@@ -6,6 +6,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
@@ -87,8 +88,15 @@ class PlaybackTimer
     val isEpisodeTimerRunning: Boolean
       get() = timer != null && option == CurrentEpisodeTimerOption
 
+    val isSmartTimerRunning: Boolean
+      get() = timer != null && option == SmartTimerOption
+
     /** True from the pause of an expiring "end of episode" timer until every listener has seen that pause. */
     var isEpisodeTimerExpiring: Boolean = false
+      private set
+
+    /** True from the pause of an expiring smart sleep timer until every listener has seen that pause. */
+    var isSmartTimerExpiring: Boolean = false
       private set
 
     // cleared on onEvents, which comes after every listener saw onPlayWhenReadyChanged: a pause
@@ -102,6 +110,7 @@ class PlaybackTimer
           if (!events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)) return
 
           isEpisodeTimerExpiring = false
+          isSmartTimerExpiring = false
           exoPlayer.removeListener(this)
         }
       }
@@ -113,9 +122,20 @@ class PlaybackTimer
       timer = null
 
       // only a player that is going to deliver the pause, or nothing would clear the flag
-      if (option == CurrentEpisodeTimerOption && exoPlayer.playWhenReady) {
-        isEpisodeTimerExpiring = true
-        exoPlayer.addListener(expiryListener)
+      if (exoPlayer.playWhenReady) {
+        when (option) {
+          CurrentEpisodeTimerOption -> {
+            isEpisodeTimerExpiring = true
+            exoPlayer.addListener(expiryListener)
+          }
+
+          SmartTimerOption -> {
+            isSmartTimerExpiring = true
+            exoPlayer.addListener(expiryListener)
+          }
+
+          else -> {}
+        }
       }
 
       // pause before the event: auto-skip must see the player paused at this exact moment
@@ -133,6 +153,7 @@ class PlaybackTimer
       timer?.let { playbackEventBus.emit(PlaybackEvent.TimerCancelled) }
       timer?.stop()
       timer = null
+      option = null
 
       exoPlayer.removeListener(playerListener)
     }

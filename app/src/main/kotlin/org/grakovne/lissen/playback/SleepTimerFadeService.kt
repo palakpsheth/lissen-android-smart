@@ -9,9 +9,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.service.PlaybackTimer
+import org.grakovne.lissen.playback.smart.AmbientTailController
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -30,11 +35,15 @@ class SleepTimerFadeService
     private val player: ExoPlayer,
     private val playbackEventBus: PlaybackEventBus,
     private val preferences: PlaybackPreferences,
+    private val playbackTimer: PlaybackTimer,
+    private val ambientTailController: AmbientTailController,
   ) : RunningComponent {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private val _isFading = MutableStateFlow(false)
+    val isFading: StateFlow<Boolean> = _isFading.asStateFlow()
+
     private var fadeJob: Job? = null
-    private var fading = false
     private var awaitingRestore = false
     private var originalVolume = 1f
 
@@ -71,20 +80,52 @@ class SleepTimerFadeService
       }
     }
 
+    /**
+     * Starts a Smart Sleep Canary Fade directly on the main thread, bypassing [settings.fadeEnabled]
+     * and the standard [SleepTimerSettings.MAX_FADE_SECONDS] cap.
+     */
+    fun startCanaryFade(fadeSeconds: Int) {
+      val clampedSeconds = fadeSeconds.coerceAtLeast(1)
+      fadeJob?.cancel()
+      fadeJob = null
+      awaitingRestore = false
+      if (!_isFading.value) {
+        originalVolume = player.volume
+      }
+      startFade(clampedSeconds.toLong(), captureVolume = false)
+    }
+
+    /** Cancels an active fade (e.g., Canary Fade rescue) and restores [originalVolume] immediately. */
+    fun cancelFadeAndRestore(): Boolean {
+      fadeJob?.cancel()
+      fadeJob = null
+
+      if (!_isFading.value) return false
+      _isFading.value = false
+      restoreVolume()
+      return true
+    }
+
     private fun onTick(remainingSeconds: Long) {
-      if (fading) return
+      if (playbackTimer.isSmartTimerRunning) return
+      if (_isFading.value) return
 
       val settings = preferences.getSleepTimerSettings()
       if (!settings.fadeEnabled) return
 
       if (remainingSeconds <= 0L || remainingSeconds > settings.fadeSeconds) return
 
-      startFade(remainingSeconds)
+      startFade(remainingSeconds, captureVolume = true)
     }
 
-    private fun startFade(remainingSeconds: Long) {
-      fading = true
-      originalVolume = player.volume
+    private fun startFade(
+      remainingSeconds: Long,
+      captureVolume: Boolean,
+    ) {
+      _isFading.value = true
+      if (captureVolume) {
+        originalVolume = player.volume
+      }
 
       val durationMillis = remainingSeconds * MILLIS_PER_SECOND
       Timber.d("Sleep timer fade started: volume=$originalVolume, durationMillis=$durationMillis")
@@ -107,13 +148,17 @@ class SleepTimerFadeService
       fadeJob?.cancel()
       fadeJob = null
 
-      if (!fading) return
+      if (!_isFading.value) return
 
       // Force zero volume at the exact moment of the pause, even if the ramp is slightly behind.
-      player.volume = 0f
-      fading = false
+      if (!ambientTailController.isAmbientTailPlaying.value) {
+        player.volume = 0f
+      }
+      _isFading.value = false
 
-      if (player.isPlaying) {
+      if (ambientTailController.isAmbientTailPlaying.value) {
+        awaitingRestore = false
+      } else if (player.isPlaying) {
         awaitingRestore = true
       } else {
         restoreVolume()
@@ -124,9 +169,9 @@ class SleepTimerFadeService
       fadeJob?.cancel()
       fadeJob = null
 
-      // after an expiry `fading` is already cleared, so a late cancellation keeps the silence
-      if (fading) {
-        fading = false
+      // after an expiry `_isFading` is already cleared, so a late cancellation keeps the silence
+      if (_isFading.value) {
+        _isFading.value = false
         restoreVolume()
       }
     }
@@ -139,6 +184,10 @@ class SleepTimerFadeService
 
     private fun restoreVolume() {
       awaitingRestore = false
+      if (ambientTailController.isAmbientTailPlaying.value) {
+        Timber.d("Sleep timer fade restore suppressed while ambient tail is playing")
+        return
+      }
       player.volume = originalVolume
       Timber.d("Sleep timer fade reverted: volume=$originalVolume")
     }

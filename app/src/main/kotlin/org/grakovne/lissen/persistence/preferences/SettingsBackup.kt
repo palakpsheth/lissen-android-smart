@@ -7,6 +7,7 @@ import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 
@@ -35,6 +36,7 @@ data class SettingsBackup(
   val defaultSleepTimerType: String? = null,
   val defaultSleepTimerMinutes: Int? = null,
   val sleepTimerSettings: SleepTimerSettings? = null,
+  val smartSleepLearnedState: SmartSleepLearnedState? = null,
   val crashReportingEnabled: Boolean? = null,
   val activityLoggingEnabled: Boolean? = null,
   val forceCacheEnabled: Boolean? = null,

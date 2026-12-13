@@ -19,6 +19,7 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import org.grakovne.lissen.domain.DurationTimerOption
+import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.ui.activity.AppActivity
@@ -54,10 +55,14 @@ class SleepTimerSettingsE2ETest {
       override fun before() {
         hiltRule.inject()
         preferencesReset.clearAll()
+        playbackPreferences.saveDefaultTimerOption(null)
+        playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         E2ESession.restore()
       }
 
       override fun after() {
+        playbackPreferences.saveDefaultTimerOption(null)
+        playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         playbackTeardown.run()
       }
     }

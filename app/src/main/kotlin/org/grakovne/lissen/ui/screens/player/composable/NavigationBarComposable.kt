@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.R
 import org.grakovne.lissen.content.cache.persistent.CacheState
@@ -41,6 +42,7 @@ import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.downloadableSeries
 import org.grakovne.lissen.playback.service.calculateChapterIndex
 import org.grakovne.lissen.ui.extensions.formatPlaybackSpeed
@@ -48,6 +50,7 @@ import org.grakovne.lissen.ui.extensions.formatTime
 import org.grakovne.lissen.ui.icons.TimerPlay
 import org.grakovne.lissen.ui.navigation.AppNavigationService
 import org.grakovne.lissen.viewmodel.CachingModelView
+import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
 import org.grakovne.lissen.viewmodel.PlayerViewModel
 
 @Composable
@@ -58,6 +61,7 @@ fun NavigationBarComposable(
   navController: AppNavigationService,
   modifier: Modifier = Modifier,
   libraryType: LibraryType,
+  playbackSettingsViewModel: PlaybackSettingsViewModel = hiltViewModel(),
 ) {
   val cacheProgress: CacheState by contentCachingModelView.getProgress(book.id).collectAsState()
   val timerOption by playerViewModel.timerOption.collectAsState()
@@ -199,6 +203,19 @@ fun NavigationBarComposable(
               )
             }
 
+            SmartTimerOption -> {
+              Text(
+                text =
+                  timerRemaining
+                    ?.toInt()
+                    ?.formatTime(false)
+                    ?: stringResource(R.string.timer_option_smart_short),
+                style = labelStyle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+
             null -> {
               Text(
                 text = stringResource(R.string.player_screen_timer_navigation),
@@ -233,6 +250,9 @@ fun NavigationBarComposable(
           currentOption = timerOption,
           onOptionSelected = { playerViewModel.setTimer(it) },
           onDismissRequest = { timerExpanded = false },
+          shouldPromptSmartSleepPermissions = playbackSettingsViewModel::shouldPromptSmartSleepPermissionsOnce,
+          onSmartSleepPermissionsPrompted = playbackSettingsViewModel::markSmartSleepPermissionsPromptedOnce,
+          onLocationPermissionResult = playbackSettingsViewModel::onLocationPermissionResult,
         )
       }
 

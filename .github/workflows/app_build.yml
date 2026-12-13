@@ -1,53 +1,97 @@
-name: App Building
-
-env:
-  # The name of the main module repository
-  main_project_module: app
+name: CI
 
 on:
   push:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
-
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: app-build-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    runs-on: self-hosted
-    #runs-on: ubuntu-latest
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      # Set Current Date As Env Variable
-      - name: Set current date as env variable
-        run: echo "date_today=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
+      - name: Security and policy checks
+        run: |
+          FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "FAIL: Forbidden secret or local build artifact tracked in git:" >&2
+            echo "$FORBIDDEN" >&2
+            exit 1
+          fi
+          GITLEAKS_VERSION="8.30.1"
+          GITLEAKS_TAR="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TAR}" -o "$RUNNER_TEMP/${GITLEAKS_TAR}"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o "$RUNNER_TEMP/checksums.txt"
+          (cd "$RUNNER_TEMP" && grep -E "[[:space:]]${GITLEAKS_TAR}$" checksums.txt | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/${GITLEAKS_TAR}" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" detect --source . --no-git --config .gitleaks.toml --no-banner
 
-      # Set Repository Name As Env Variable
-      - name: Set repository name as env variable
-        run: echo "repository_name=$(echo '${{ github.repository }}' | awk -F '/' '{print $2}')" >> $GITHUB_ENV
+          grep -q 'android:foregroundServiceType="mediaPlayback"' app/src/main/AndroidManifest.xml
+          if grep -qE 'FOREGROUND_SERVICE_LOCATION|RECORD_AUDIO|foregroundServiceType=".*location' app/src/main/AndroidManifest.xml; then
+            echo "FAIL: Forbidden FGS location or RECORD_AUDIO permission/service type found in AndroidManifest.xml" >&2
+            exit 1
+          fi
+          grep -Fq 'buildConfigField("String", "ACRA_URI", "\"\"")' app/build.gradle.kts
+          if grep -q 'acrarium\.grakovne\.org' app/src/main/kotlin/org/grakovne/lissen/LissenApplication.kt; then
+            echo "FAIL: Upstream ACRA URI still present in LissenApplication.kt" >&2
+            exit 1
+          fi
+          grep -q 'Fork of GrakovNe/lissen-android' app/src/main/res/values/strings.xml
+          grep -q 'GrakovNe/lissen-android' README.md
+          grep -q 'smart_sleep_telemetry' app/src/main/res/xml/backup_rules.xml
+          grep -q 'smart_sleep_telemetry' app/src/main/res/xml/data_extraction_rules.xml
+          python3 scripts/mock_abs_server.py --selftest
 
-      - name: Set Up JDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '25'
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
 
-      # The runner is persistent and keeps its own Gradle home; saving it to the
-      # GitHub cache only costs an upload (16 minutes on a push to main).
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-disabled: true
+      - name: Lint
+        run: ./gradlew --no-daemon lintKotlin
 
-      - name: Change wrapper permissions
-        run: chmod +x ./gradlew
+  test:
+    name: test
+    runs-on: ubuntu-latest
 
-      # Run Build Project
-      - name: Build gradle project
-        run: ./gradlew build -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Test
+        run: >
+          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
+          :app:testDebugUnitTest
+          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Build
+        run: >
+          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
+          :app:assembleDebug :app:assembleDebugAndroidTest
+          :app:assembleMinified :minifiedTest:assembleMinified
+          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas

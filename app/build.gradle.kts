@@ -87,12 +87,18 @@ android {
   }
   
   defaultConfig {
-    applicationId = "org.grakovne.lissen"
+    applicationId = "com.triplicatebio.lissen"
     minSdk = 28
     targetSdk = 37
-    versionCode = 11311
-    versionName = "1.13.11-release"
-    
+    val upstreamVersionCode = 11311
+    val forkPatch = 1
+    versionCode = upstreamVersionCode * 100 + forkPatch
+    versionName = "1.13.11-smart.1"
+
+    manifestPlaceholders["oauthScheme"] = "lissensmart"
+    buildConfigField("String", "OAUTH_SCHEME", "\"lissensmart\"")
+    buildConfigField("String", "ACRA_URI", "\"\"")
+
     testInstrumentationRunner = "org.grakovne.lissen.HiltTestRunner"
     
     if (project.hasProperty("RELEASE_STORE_FILE")) {

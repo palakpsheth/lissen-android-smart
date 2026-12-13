@@ -10,7 +10,7 @@ class DiagnosticsPreferences
   constructor(
     private val store: SecurePreferenceStore,
   ) {
-    fun getAcraEnabled(): Boolean = store.getBoolean(ACRA.PREF_ENABLE_ACRA, true)
+    fun getAcraEnabled(): Boolean = store.getBoolean(ACRA.PREF_ENABLE_ACRA, false)
 
     fun saveAcraEnabled(enabled: Boolean) = store.putBoolean(ACRA.PREF_ENABLE_ACRA, enabled)
 

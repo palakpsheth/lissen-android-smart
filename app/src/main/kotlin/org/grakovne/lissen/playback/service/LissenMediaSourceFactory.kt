@@ -11,10 +11,15 @@ import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SilenceMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.wav.WavExtractor
 import kotlinx.parcelize.Parcelize
 import org.grakovne.lissen.playback.service.PlaybackService.Companion.FILE_SEGMENTS
+import org.grakovne.lissen.playback.smart.AMBIENT_MEDIA_ID_PREFIX
+import org.grakovne.lissen.playback.smart.ProceduralNoiseDataSource
 
 @Parcelize
 data class FileClip(
@@ -61,6 +66,14 @@ class LissenMediaSourceFactory(
   override fun getSupportedTypes(): IntArray = mediaSourceFactory.supportedTypes
 
   override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+    if (mediaItem.mediaId.startsWith(AMBIENT_MEDIA_ID_PREFIX)) {
+      return ProgressiveMediaSource
+        .Factory(
+          ProceduralNoiseDataSource.Factory(),
+          ExtractorsFactory { arrayOf(WavExtractor()) },
+        ).createMediaSource(mediaItem)
+    }
+
     fun FileClip.toMediaSource(
       bookId: String,
       metadata: MediaMetadata? = null,

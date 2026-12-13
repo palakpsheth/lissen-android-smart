@@ -5,6 +5,7 @@ import org.grakovne.lissen.common.ColorScheme
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.NetworkTypeAutoCache
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.makeDownloadOption
 import org.grakovne.lissen.domain.makeId
 import javax.inject.Inject
@@ -46,6 +47,11 @@ class SettingsBackupManager
         defaultSleepTimerType = timerDto?.type,
         defaultSleepTimerMinutes = timerDto?.minutes,
         sleepTimerSettings = playback.getSleepTimerSettings(),
+        smartSleepLearnedState =
+          playback
+            .getSmartSleepLearnedState()
+            .copy(lastUnrescuedExpiry = null)
+            .takeIf { it != SmartSleepLearnedState.Empty },
         crashReportingEnabled = diagnostics.getAcraEnabled(),
         activityLoggingEnabled = diagnostics.isActivityLoggingEnabled(),
         forceCacheEnabled = library.isForceCache(),
@@ -105,11 +111,13 @@ class SettingsBackupManager
       backup.downloadChaptersCount?.let { download.saveDownloadChaptersCount(it) }
 
       if (backup.defaultSleepTimerType != null) {
-        val option = TimerOptionDto(type = backup.defaultSleepTimerType, minutes = backup.defaultSleepTimerMinutes).toTimerOption()
-        playback.saveDefaultTimerOption(option)
+        TimerOptionDto(type = backup.defaultSleepTimerType, minutes = backup.defaultSleepTimerMinutes)
+          .toTimerOption()
+          ?.let { playback.saveDefaultTimerOption(it) }
       }
 
       backup.sleepTimerSettings?.let { playback.saveSleepTimerSettings(it) }
+      backup.smartSleepLearnedState?.let { playback.saveSmartSleepLearnedState(it.clamped()) }
 
       backup.crashReportingEnabled?.let { diagnostics.saveAcraEnabled(it) }
       backup.activityLoggingEnabled?.let { diagnostics.saveActivityLoggingEnabled(it) }
@@ -126,28 +134,4 @@ class SettingsBackupManager
       backup.customHeaders?.let { connection.saveCustomHeaders(it) }
       backup.localUrls?.let { connection.saveLocalUrls(it) }
     }
-
-    private fun org.grakovne.lissen.domain.TimerOption.toDto() =
-      when (this) {
-        org.grakovne.lissen.domain.CurrentEpisodeTimerOption -> TimerOptionDto(type = "episode")
-        is org.grakovne.lissen.domain.DurationTimerOption -> TimerOptionDto(type = "duration", minutes = duration)
-      }
-
-    private fun TimerOptionDto.toTimerOption(): org.grakovne.lissen.domain.TimerOption? =
-      when (type) {
-        "episode" -> {
-          org.grakovne.lissen.domain.CurrentEpisodeTimerOption
-        }
-
-        "duration" -> {
-          minutes?.let {
-            org.grakovne.lissen.domain
-              .DurationTimerOption(it)
-          }
-        }
-
-        else -> {
-          null
-        }
-      }
   }

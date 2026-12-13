@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme.typography
 import androidx.compose.material3.Text
@@ -63,7 +64,10 @@ fun SpeedSliderSegment(
       val itemHeightDp = with(LocalDensity.current) { fontSize.toDp() }
 
       Box(
-        modifier = Modifier.height(itemHeightDp),
+        modifier =
+          Modifier
+            .height(itemHeightDp)
+            .wrapContentWidth(unbounded = true),
         contentAlignment = Alignment.Center,
       ) {
         when (label) {
@@ -72,6 +76,8 @@ fun SpeedSliderSegment(
               text = label.toString(),
               fontSize = fontSize,
               lineHeight = fontSize,
+              maxLines = 1,
+              softWrap = false,
             )
           }
 

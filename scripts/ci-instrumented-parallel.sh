@@ -37,7 +37,7 @@ DEBUG_APP_APK="app/build/outputs/apk/debug/app-debug.apk"
 DEBUG_TEST_APK="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 
 MINIFIED_INSTR="org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner"
-CONNECTED_INSTR="org.grakovne.lissen.debug.test/org.grakovne.lissen.HiltTestRunner"
+CONNECTED_INSTR="com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner"
 
 # Shard plan: balanced by measured wall time. Slots 1 and 2 run explicit class
 # lists and the last slot runs everything else (notClass), so a new test class
@@ -94,19 +94,21 @@ set_avd_config() {
 
 create_avds() {
   local avdmanager="$SDK/cmdline-tools/latest/bin/avdmanager"
+  local avd_dir="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
   [ -x "$avdmanager" ] || avdmanager="$(command -v avdmanager)"
+  mkdir -p "$avd_dir"
   for slot in $SLOTS; do
     local name="$AVD_PREFIX-$slot" ram="$E2E_RAM"
     [ "$slot" = "0" ] && ram="$CONNECTED_RAM"
-    if [ ! -f "$HOME/.android/avd/$name.ini" ]; then
+    if [ ! -f "$avd_dir/$name.ini" ]; then
       log "creating AVD $name"
       echo no | "$avdmanager" create avd -n "$name" \
         -k "system-images;android-34;google_apis;x86_64" -d pixel_6 --force >/dev/null
     fi
-    local cfg="$HOME/.android/avd/$name.avd/config.ini"
+    local cfg="$avd_dir/$name.avd/config.ini"
     # A killed emulator leaves this lock behind and the next boot aborts with
     # "Running multiple emulators with the same AVD is an experimental feature".
-    rm -f "$HOME/.android/avd/$name.avd/multiinstance.lock"
+    rm -f "$avd_dir/$name.avd/multiinstance.lock"
     set_avd_config "$cfg" hw.ramSize "$ram"
     # 512 MB dalvik heap: the old emulator-runner action set heap-size 512M and
     # CoverOomReproTest asserts the 16 MB/stream behaviour of a 512 MB heap.
@@ -307,7 +309,7 @@ DEBUG_SERIAL="$(serial_of 0)"
 log "installing debug APKs"
 $ADB -s "$DEBUG_SERIAL" install -r "$DEBUG_APP_APK" >/dev/null || { log "install failed: $DEBUG_APP_APK"; exit 1; }
 $ADB -s "$DEBUG_SERIAL" install -r -t "$DEBUG_TEST_APK" >/dev/null || { log "install failed: $DEBUG_TEST_APK"; exit 1; }
-prepare_device "$DEBUG_SERIAL" org.grakovne.lissen.debug
+prepare_device "$DEBUG_SERIAL" com.triplicatebio.lissen.debug
 start_logcat 0
 
 log "running connected suite on slot 0"
@@ -331,7 +333,7 @@ prepare_e2e_slot() {
   # Uninstall, not reinstall: the launcher drops its widget host views for a
   # removed package. pm clear alone leaves the previous run's pins behind as
   # zombie cells, and pinWidget then drags onto occupied/rejected targets.
-  $ADB -s "$serial" uninstall org.grakovne.lissen.minified >/dev/null 2>&1 || true
+  $ADB -s "$serial" uninstall com.triplicatebio.lissen.minified >/dev/null 2>&1 || true
   $ADB -s "$serial" uninstall org.grakovne.lissen.minifiedtest >/dev/null 2>&1 || true
   $ADB -s "$serial" install "$MINIFIED_APP_APK" >/dev/null || { log "install failed: $MINIFIED_APP_APK"; return 1; }
   $ADB -s "$serial" install -t "$MINIFIED_TEST_APK" >/dev/null || { log "install failed: $MINIFIED_TEST_APK"; return 1; }
@@ -341,7 +343,7 @@ prepare_e2e_slot() {
   $ADB -s "$serial" shell pm clear com.google.android.apps.nexuslauncher >/dev/null 2>&1 || true
   $ADB -s "$serial" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
   sleep 3
-  prepare_device "$serial" org.grakovne.lissen.minified
+  prepare_device "$serial" com.triplicatebio.lissen.minified
 }
 # Each guest installs and AOT-compiles on its own vCPUs, so the slots are
 # prepared side by side instead of one after another.

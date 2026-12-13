@@ -9,6 +9,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -19,6 +20,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.service.PlaybackTimer
+import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -239,7 +242,13 @@ class SleepTimerFadeServiceTest {
     every { preferences.getSleepTimerSettings() } returns SleepTimerSettings(fadeEnabled = enabled, fadeSeconds = fadeSeconds)
 
     val bus = PlaybackEventBus()
-    SleepTimerFadeService(player, bus, preferences).onCreate()
+    val playbackTimer = mockk<PlaybackTimer>(relaxed = true) { every { isSmartTimerRunning } returns false }
+    val ambientTailController =
+      mockk<AmbientTailController>(relaxed = true) {
+        every { isAmbientTailPlaying } returns
+          MutableStateFlow(false)
+      }
+    SleepTimerFadeService(player, bus, preferences, playbackTimer, ambientTailController).onCreate()
     advanceUntilIdle()
 
     test(bus)

@@ -33,6 +33,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import org.grakovne.lissen.BuildConfig
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.restartApplication
 import org.grakovne.lissen.common.shareFile
@@ -52,7 +53,6 @@ fun AdvancedSettingsComposable(
   val cachingModelView: CachingModelView = hiltViewModel()
   val viewModel: DiagnosticsSettingsViewModel = hiltViewModel()
 
-  val crashReporting by viewModel.crashReporting.collectAsState()
   val activityLoggingEnabled by viewModel.activityLoggingEnabled.collectAsState()
   val activityLoggingEnabledOnStart = viewModel.activityLoggingEnabledOnStart
 
@@ -86,11 +86,14 @@ fun AdvancedSettingsComposable(
               .verticalScroll(rememberScrollState()),
           horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-          SettingsToggleItem(
-            title = stringResource(R.string.settings_screen_crash_report_title),
-            description = stringResource(R.string.settings_screen_crash_report_description),
-            initialState = crashReporting,
-          ) { viewModel.preferCrashReporting(it) }
+          if (BuildConfig.ACRA_URI.isNotBlank()) {
+            val crashReporting by viewModel.crashReporting.collectAsState()
+            SettingsToggleItem(
+              title = stringResource(R.string.settings_screen_crash_report_title),
+              description = stringResource(R.string.settings_screen_crash_report_description),
+              initialState = crashReporting,
+            ) { viewModel.preferCrashReporting(it) }
+          }
 
           SettingsToggleItem(
             title = stringResource(R.string.settings_screen_activity_logging_title),

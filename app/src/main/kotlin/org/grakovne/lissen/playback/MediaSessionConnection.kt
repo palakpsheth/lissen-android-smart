@@ -35,6 +35,7 @@ class MediaSessionConnection
     override val isPlaying: Boolean get() = controller?.isPlaying ?: false
     override val currentMediaItemIndex: Int get() = controller?.currentMediaItemIndex ?: 0
     override val currentPositionMs: Long get() = controller?.currentPosition ?: 0L
+    override val currentMediaId: String? get() = controller?.currentMediaItem?.mediaId
 
     override fun connect(
       listener: PlayerConnection.Listener,

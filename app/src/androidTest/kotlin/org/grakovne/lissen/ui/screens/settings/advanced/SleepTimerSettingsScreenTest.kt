@@ -9,27 +9,46 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.TelemetryStorageStats
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
+import org.grakovne.lissen.viewmodel.SmartSleepOptimizationStatus
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import java.util.Locale
 
 @OptIn(ExperimentalTestApi::class)
 class SleepTimerSettingsScreenTest {
   @get:Rule
   val composeRule = createComposeRule()
 
-  private fun viewModelWith(defaultTimerOption: TimerOption?): PlaybackSettingsViewModel {
+  private fun viewModelWith(
+    defaultTimerOption: TimerOption?,
+    sleepTimerSettings: SleepTimerSettings = SleepTimerSettings.Default,
+    learnedState: SmartSleepLearnedState = SmartSleepLearnedState.Empty,
+    telemetryStats: TelemetryStorageStats = TelemetryStorageStats(),
+  ): PlaybackSettingsViewModel {
     val viewModel = mockk<PlaybackSettingsViewModel>(relaxed = true)
     every { viewModel.sleepTimerFade } returns MutableStateFlow(30)
     every { viewModel.defaultTimerOption } returns MutableStateFlow(defaultTimerOption)
+    every { viewModel.sleepTimerSettings } returns MutableStateFlow(sleepTimerSettings)
+    every { viewModel.smartSleepLearnedState } returns MutableStateFlow(learnedState)
+    every { viewModel.telemetryStats } returns MutableStateFlow(telemetryStats)
+    every { viewModel.isOptimizingKnobs } returns MutableStateFlow(false)
+    every { viewModel.lastOptimizationStatus } returns MutableStateFlow(SmartSleepOptimizationStatus.Idle)
+    every { viewModel.shouldPromptSmartSleepPermissionsOnce() } returns false
     return viewModel
   }
 
@@ -91,6 +110,107 @@ class SleepTimerSettingsScreenTest {
         withArg { option -> assertTrue(option is DurationTimerOption && option.duration == 15) },
       )
     }
+  }
+
+  @Test
+  fun timerSettingsScreen_showsSmartSleepDrivingAmbientAndTelemetryRows() {
+    val stats =
+      TelemetryStorageStats(
+        sessionCount = 4,
+        labeledSessionCount = 3,
+        rawWaveformHours = 1.2f,
+        usedBytes = (12.5 * 1024 * 1024).toLong(),
+        budgetBytes = 250L * 1024L * 1024L,
+      )
+    val settings =
+      SleepTimerSettings.Default.copy(
+        ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+        ambientSoundMinutes = 15,
+      )
+
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel =
+          viewModelWith(
+            defaultTimerOption = SmartTimerOption,
+            sleepTimerSettings = settings,
+            telemetryStats = stats,
+          ),
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule.onNodeWithText("Smart sleep timer").assertIsDisplayed()
+    composeRule.onNodeWithText("Bedtime schedule & Smart sleep").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("Signal multipliers").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("Ambient tail").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("Brown noise", substring = true).performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("Driving, flight & steps").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("On-device telemetry & optimizer").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("4 sessions", substring = true).performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun timerSettingsScreen_showsLocalizedMphForImperialLocale() {
+    val previousLocale = Locale.getDefault()
+    Locale.setDefault(Locale.US)
+    try {
+      composeRule.setContent {
+        SleepTimerSettingsScreenContent(
+          viewModel = viewModelWith(null),
+          libraryType = LibraryType.LIBRARY,
+          onBack = {},
+        )
+      }
+
+      composeRule.onNodeWithText("16 mph", substring = true).performScrollTo().assertIsDisplayed()
+    } finally {
+      Locale.setDefault(previousLocale)
+    }
+  }
+
+  @Test
+  fun timerSettingsScreen_showsLocalizedKmhForMetricLocale() {
+    val previousLocale = Locale.getDefault()
+    Locale.setDefault(Locale.GERMANY)
+    try {
+      composeRule.setContent {
+        SleepTimerSettingsScreenContent(
+          viewModel = viewModelWith(null),
+          libraryType = LibraryType.LIBRARY,
+          onBack = {},
+        )
+      }
+
+      composeRule.onNodeWithText("25 km/h", substring = true).performScrollTo().assertIsDisplayed()
+    } finally {
+      Locale.setDefault(previousLocale)
+    }
+  }
+
+  @Test
+  fun timerSettingsScreen_pickingSmartSleepPillSavesSmartTimerOption() {
+    val viewModel = viewModelWith(null)
+
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel = viewModel,
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule.onNodeWithText("Default sleep timer while playing").performClick()
+
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Smart sleep"),
+      timeoutMillis = WAIT_MS,
+    )
+
+    composeRule.onNodeWithText("Smart sleep").performClick()
+
+    verify { viewModel.saveDefaultTimerOption(SmartTimerOption) }
   }
 
   private companion object {

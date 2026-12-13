@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Lissen Smart Native Git Pre-Push Hook (modeled on VarDictRust .githooks/pre-push)
+# Blocks direct pushes to main, guards release tags and 3-way mergeability, runs gitleaks and fast lint/unit smoke checks.
+set -euo pipefail
+
+ts() { date '+[%H:%M:%S]'; }
+HOOK_T0=$SECONDS
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+REFS=()
+while read -r local_ref local_oid remote_ref remote_oid; do
+  REFS+=("$local_ref" "$local_oid" "$remote_ref" "$remote_oid")
+done
+
+if [ ${#REFS[@]} -eq 0 ]; then
+  exit 0
+fi
+
+# 1. Block forbidden direct pushes to main
+for ((i=0; i<${#REFS[@]}; i+=4)); do
+  remote_ref="${REFS[i+2]}"
+  if [[ "$remote_ref" =~ refs/heads/main$ ]]; then
+    echo "================================================================================" >&2
+    echo " ERROR: Direct push to 'main' is forbidden by repository governance!" >&2
+    echo " Push to a feature branch and merge via Pull Request (.agents/skills/lissen-smart-pr)." >&2
+    echo "================================================================================" >&2
+    exit 1
+  fi
+done
+
+# 2. Collect changed files across non-deletion updates
+ALL_CHANGED_FILES=""
+HAS_NON_DELETION=false
+ZERO_OID="0000000000000000000000000000000000000000"
+
+for ((i=0; i<${#REFS[@]}; i+=4)); do
+  local_oid="${REFS[i+1]}"
+  remote_oid="${REFS[i+3]}"
+  if [[ "$local_oid" == "$ZERO_OID" ]]; then
+    continue
+  fi
+  HAS_NON_DELETION=true
+  if [[ "$remote_oid" == "$ZERO_OID" ]]; then
+    CHANGED=$(git diff --name-only origin/main..."$local_oid" 2>/dev/null || git diff --name-only main..."$local_oid" 2>/dev/null || git diff-tree --no-commit-id --name-only -r "$local_oid" 2>/dev/null || true)
+  else
+    CHANGED=$(git diff --name-only "$remote_oid".."$local_oid" 2>/dev/null || true)
+  fi
+  ALL_CHANGED_FILES="$ALL_CHANGED_FILES"$'\n'"$CHANGED"
+done
+
+if [ "$HAS_NON_DELETION" = false ]; then
+  exit 0
+fi
+
+# 3. Block release tags not on origin/main and check 3-way mergeability against origin/main
+git fetch origin main --quiet 2>/dev/null || true
+for ((i=0; i<${#REFS[@]}; i+=4)); do
+  local_ref="${REFS[i]}"
+  local_oid="${REFS[i+1]}"
+  remote_ref="${REFS[i+2]}"
+  if [[ "$local_oid" == "$ZERO_OID" ]]; then
+    continue
+  fi
+  if [[ "$remote_ref" == refs/tags/v* || "$local_ref" == refs/tags/v* ]]; then
+    tag_commit="$(git rev-parse --verify "${local_oid}^{commit}" 2>/dev/null || true)"
+    if [ -z "$tag_commit" ] || ! git merge-base --is-ancestor "$tag_commit" origin/main 2>/dev/null; then
+      echo "ERROR: Release tag '${remote_ref}' is not an ancestor of 'origin/main'." >&2
+      exit 1
+    fi
+  fi
+done
+
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  if ! git merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
+    base="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+    if [[ -n "$base" ]] && git merge-tree "$base" origin/main HEAD | awk '/^\+<<<<<<< \.our$/ { found=1 } END { exit !found }'; then
+      echo "ERROR: Branch has merge conflicts with 'origin/main'. Rebase before pushing." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 4. Forbidden secret / artifact tracking check + gitleaks scan
+cd "$ROOT_DIR"
+FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
+if [ -n "$FORBIDDEN" ]; then
+  echo "ERROR: Forbidden secret or local build artifact tracked in git:" >&2
+  echo "$FORBIDDEN" >&2
+  exit 1
+fi
+
+GITLEAKS_BIN=""
+if command -v gitleaks >/dev/null 2>&1; then
+  GITLEAKS_BIN="$(command -v gitleaks)"
+elif [ -x "${HOME}/.local/bin/gitleaks" ]; then
+  GITLEAKS_BIN="${HOME}/.local/bin/gitleaks"
+fi
+if [ -z "$GITLEAKS_BIN" ]; then
+  echo "ERROR: gitleaks not found on PATH or ~/.local/bin/gitleaks." >&2
+  echo "Install gitleaks (https://github.com/gitleaks/gitleaks) before pushing." >&2
+  exit 1
+fi
+echo "=== $(ts) [pre-push] Scanning working tree and fork commits with gitleaks ==="
+"$GITLEAKS_BIN" detect --source . --no-git --config .gitleaks.toml --no-banner
+BASE_REF="a1072abb"
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  BASE_REF="origin/main"
+fi
+if [ "$(git rev-list --count "${BASE_REF}..HEAD" 2>/dev/null || echo 0)" -gt 0 ]; then
+  "$GITLEAKS_BIN" detect --source . --log-opts="${BASE_REF}..HEAD" --config .gitleaks.toml --no-banner
+fi
+
+# 5. Fast lint + unit smoke gate when code/config changed
+CODE_CHANGES=$(echo "$ALL_CHANGED_FILES" | grep -E '\.kt$|\.kts$|\.xml$|gradle/|app/|minifiedTest/|scripts/|\.github/|\.githooks/|\.agents/|\.gitleaks' || true)
+if [ -z "$CODE_CHANGES" ]; then
+  echo "=== $(ts) [pre-push] Docs-only changes; skipping Gradle smoke gate ==="
+  exit 0
+fi
+
+ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
+if [ -f "$ENV_ACTIVATE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_ACTIVATE"
+  init_wt_gradle_home "$ROOT_DIR/.gradle-user-home"
+  echo "=== $(ts) [pre-push] Running offline lintKotlin + :app:testDebugUnitTest ==="
+  ./gradlew $GRADLE_OFFLINE_FLAGS lintKotlin :app:testDebugUnitTest
+else
+  echo "=== $(ts) [pre-push] Running lintKotlin + :app:testDebugUnitTest ==="
+  ./gradlew --no-daemon lintKotlin :app:testDebugUnitTest
+fi
+
+echo "=== $(ts) [pre-push] All pre-push gates PASSED ($((SECONDS - HOOK_T0))s) ==="

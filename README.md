@@ -1,19 +1,16 @@
-# Lissen - Clean Audiobookshelf Player
-[![Build Lissen App](https://github.com/GrakovNe/lissen-android/actions/workflows/app_build.yml/badge.svg)](https://github.com/GrakovNe/lissen-android/actions/workflows/app_build.yml)
+# Lissen Smart - Fork of Lissen (Clean Audiobookshelf Player)
+
+> **Fork of [GrakovNe/lissen-android](https://github.com/GrakovNe/lissen-android)** by Max Grakov (MIT License). All credit for the core Lissen Android audiobook player belongs to Max Grakov and upstream contributors. This fork (`com.triplicatebio.lissen`, OAuth scheme `lissensmart://oauth`) adds a zero-LLM 13-signal Smart Sleep Timer, strictly on-device telemetry & counterfactual knob optimizer, procedural brown-noise/soft-rain ambient tail, and upstream ACRA disablement.
+
+[![CI](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml/badge.svg)](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml)
+
+<p align="center"><sub>Upstream Lissen (<code>org.grakovne.lissen</code>) store releases:</sub></p>
 
 <p align="center">
-  <a href="https://play.google.com/store/apps/details?id=org.grakovne.lissen"><img src="https://upload.wikimedia.org/wikipedia/commons/7/78/Google_Play_Store_badge_EN.svg" alt="Get it on Google Play" height="60" align="middle"></a>&nbsp;&nbsp;&nbsp;<!--
-  --><a href="https://f-droid.org/packages/org.grakovne.lissen"><img src="https://upload.wikimedia.org/wikipedia/commons/a/a3/Get_it_on_F-Droid_%28material_design%29.svg" alt="Get it on F-Droid" height="60" align="middle"></a><!--
-  --><a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22org.grakovne.lissen%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGrakovNe%2Flissen-android%22%2C%22author%22%3A%22GrakovNe%22%2C%22name%22%3A%22Lissen%22%7D"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="89" align="middle"></a>
+  <a href="https://play.google.com/store/apps/details?id=org.grakovne.lissen"><img src="https://upload.wikimedia.org/wikipedia/commons/7/78/Google_Play_Store_badge_EN.svg" alt="Upstream Lissen on Google Play" height="60" align="middle"></a>&nbsp;&nbsp;&nbsp;<!--
+  --><a href="https://f-droid.org/packages/org.grakovne.lissen"><img src="https://upload.wikimedia.org/wikipedia/commons/a/a3/Get_it_on_F-Droid_%28material_design%29.svg" alt="Upstream Lissen on F-Droid" height="60" align="middle"></a><!--
+  --><a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22org.grakovne.lissen%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FGrakovNe%2Flissen-android%22%2C%22author%22%3A%22GrakovNe%22%2C%22name%22%3A%22Lissen%22%7D"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Upstream Lissen on Obtainium" height="89" align="middle"></a>
 </p>
-
-# Project Update
-
-From **18 December 2026** to **11 January 2027**, I will be away celebrating my annual Russian holidays. During this period, I will not be able to work on the project.
-
-After **11 January 2027**, I will return, and we will **continue** building a clean, reliable, and beautiful audiobook application together.
-
-Wishing everyone a warm and joyful holiday season
 
 ### Features
 
@@ -44,7 +41,7 @@ While not every feature request will be implemented, all ideas are welcome and w
 
 1. Clone the repository:
 ```
-git clone https://github.com/grakovne/lissen.git
+git clone https://github.com/palakpsheth/lissen-android-smart.git
 ```
 
 2. Setup the SDK into your local.properties file
@@ -64,14 +61,14 @@ nano local.properties
 Release APKs are signed with the following certificate (SHA-256 fingerprint):
 
 ```
-org.grakovne.lissen
-1A:E5:50:AB:71:2B:C1:78:53:DF:F5:9F:52:C0:69:7E:CC:48:85:4C:9B:7E:51:B4:7A:6F:79:C9:D2:D0:FA:E4
+com.triplicatebio.lissen
+2B:9F:C9:81:39:1F:69:F8:03:63:7E:3B:04:57:48:7D:A3:52:81:C7:F1:55:41:58:4C:61:0A:23:4D:2A:82:8F
 ```
 
 Verify an APK with [apksigner](https://developer.android.com/tools/apksigner):
 
 ```
-apksigner verify --print-certs lissen.apk
+apksigner verify --print-certs lissen-smart.apk
 ```
 
 ### Localization

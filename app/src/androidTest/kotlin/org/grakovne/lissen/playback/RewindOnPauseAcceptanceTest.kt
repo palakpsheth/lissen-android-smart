@@ -8,10 +8,12 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -35,12 +37,16 @@ class RewindOnPauseAcceptanceTest : RealPlayerTest() {
     val playbackPreferences = mockk<PlaybackPreferences>()
     every { playbackPreferences.getRewindOnPause() } returns RewindOnPauseSettings(enabled = true, seconds = 2)
 
+    val ambientTailController = mockk<AmbientTailController>(relaxed = true)
+    every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
+
     RewindOnPauseService(
       player = player,
       preferences = playbackPreferences,
       autoSkipPreferences = autoSkipPreferences,
       syncState = syncState,
       playbackTimer = timer,
+      ambientTailController = ambientTailController,
     ).onCreate()
   }
 

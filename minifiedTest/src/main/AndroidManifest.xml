@@ -3,6 +3,6 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <application android:usesCleartextTraffic="true" />
   <queries>
-    <package android:name="org.grakovne.lissen.minified" />
+    <package android:name="com.triplicatebio.lissen.minified" />
   </queries>
 </manifest>

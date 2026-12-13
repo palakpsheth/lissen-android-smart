@@ -6,6 +6,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -13,16 +14,21 @@ import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.SeekTime
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.podcast
 import org.grakovne.lissen.playback.autoskip.AutoSkipConfiguration
 import org.grakovne.lissen.playback.autoskip.AutoSkipPreferences
 import org.grakovne.lissen.playback.autoskip.PlaybackSteps
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.time.Clock
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -101,16 +107,30 @@ class MediaRepositoryThreadingTest {
         val autoSkipPreferences = mockk<AutoSkipPreferences>(relaxed = true)
         every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
+        val smartSleepTimerService =
+          mockk<SmartSleepTimerService>(relaxed = true) {
+            every { smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
+          }
+        val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
+        val ambientTailController =
+          mockk<AmbientTailController>(relaxed = true) {
+            every { isAmbientTailPlaying } returns MutableStateFlow(false)
+          }
+
         val repository =
           MediaRepository(
             preferences,
             autoSkipPreferences,
             mediaChannel,
             PlaybackEventBus(),
-            DefaultTimerActivator(preferences),
+            DefaultTimerActivator(preferences, Clock.systemDefaultZone(), mockk(relaxed = true)),
             player,
             InlineMainThread(),
             PlaybackSteps(),
+            Clock.systemDefaultZone(),
+            smartSleepTimerService,
+            smartSleepTelemetryRecorder,
+            ambientTailController,
           ).apply { this.ioDispatcher = ioDispatcher }
 
         val mainThread = withContext(mainDispatcher) { Thread.currentThread() }

@@ -4,11 +4,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -16,9 +19,12 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme.colorScheme
 import androidx.compose.material3.MaterialTheme.typography
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -33,9 +39,11 @@ import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.components.slider.SleepTimerSlider
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepPermissionPromptEffect
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,9 +52,20 @@ fun TimerComposable(
   libraryType: LibraryType,
   onOptionSelected: (TimerOption?) -> Unit,
   onDismissRequest: () -> Unit,
+  shouldPromptSmartSleepPermissions: () -> Boolean = { false },
+  onSmartSleepPermissionsPrompted: () -> Unit = {},
+  onLocationPermissionResult: (Boolean) -> Unit = {},
 ) {
   val view = LocalView.current
   val context = LocalContext.current
+  var smartSleepActivated by remember { mutableStateOf(false) }
+
+  SmartSleepPermissionPromptEffect(
+    trigger = smartSleepActivated || currentOption == SmartTimerOption,
+    shouldPromptOnce = shouldPromptSmartSleepPermissions,
+    onPrompted = onSmartSleepPermissionsPrompted,
+    onLocationPermissionResult = onLocationPermissionResult,
+  )
 
   LissenModalBottomSheet(
     containerColor = colorScheme.background,
@@ -77,6 +96,55 @@ fun TimerComposable(
             onOptionSelected(it)
           },
         )
+
+        val smartSelected = currentOption.isSame(SmartTimerOption)
+
+        FilledTonalButton(
+          onClick = {
+            withHaptic(view) {
+              smartSleepActivated = true
+              onOptionSelected(SmartTimerOption)
+            }
+          },
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(bottom = 12.dp),
+          shape = CircleShape,
+          colors =
+            ButtonDefaults.filledTonalButtonColors(
+              containerColor =
+                if (smartSelected) {
+                  colorScheme.primary
+                } else {
+                  colorScheme.surfaceContainer
+                },
+              contentColor =
+                if (smartSelected) {
+                  colorScheme.onPrimary
+                } else {
+                  colorScheme.onSurfaceVariant
+                },
+            ),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Bedtime,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = stringResource(R.string.timer_option_smart_pill),
+            style =
+              if (smartSelected) {
+                typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+              } else {
+                typography.labelLarge
+              },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
 
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -142,6 +210,7 @@ private fun TimerOption?.isSame(that: TimerOption?) =
   when (this) {
     CurrentEpisodeTimerOption -> that == CurrentEpisodeTimerOption
     is DurationTimerOption -> that is DurationTimerOption && that.duration == this.duration
+    SmartTimerOption -> that == SmartTimerOption
     null -> that == null
   }
 

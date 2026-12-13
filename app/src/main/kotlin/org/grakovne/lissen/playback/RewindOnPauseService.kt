@@ -11,6 +11,7 @@ import org.grakovne.lissen.playback.autoskip.durationMs
 import org.grakovne.lissen.playback.autoskip.skippable
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.smart.AmbientTailController
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,6 +34,7 @@ class RewindOnPauseService
     private val autoSkipPreferences: AutoSkipPreferences,
     private val syncState: SyncStateStore,
     private val playbackTimer: PlaybackTimer,
+    private val ambientTailController: AmbientTailController,
   ) : RunningComponent {
     // audio has played since the last jump or pause: without it a pause has nothing to repeat, and
     // onPlayWhenReadyChanged fires again when only the reason of the pause changes
@@ -71,7 +73,12 @@ class RewindOnPauseService
 
       val settings = preferences.getRewindOnPause()
       if (!settings.enabled) return
-      if (playbackTimer.isEpisodeTimerExpiring) return
+      if (playbackTimer.isEpisodeTimerExpiring ||
+        playbackTimer.isSmartTimerExpiring ||
+        ambientTailController.isAmbientTailPlaying.value
+      ) {
+        return
+      }
       if (player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE) return
 
       val position = player.currentPosition

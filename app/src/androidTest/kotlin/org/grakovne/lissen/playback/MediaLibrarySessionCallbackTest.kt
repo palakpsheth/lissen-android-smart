@@ -41,12 +41,18 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.SeekTime
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.FileClip
 import org.grakovne.lissen.playback.service.PlaybackService.Companion.FILE_SEGMENTS
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import org.grakovne.lissen.playback.smart.ActiveMediaControllers
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -66,6 +72,7 @@ class MediaLibrarySessionCallbackTest {
   private lateinit var lissenMediaProvider: LissenMediaProvider
   private lateinit var libraryTree: MediaLibraryTree
   private lateinit var playbackSynchronizationService: PlaybackSynchronizationService
+  private lateinit var activeMediaControllers: ActiveMediaControllers
   private lateinit var callback: MediaLibrarySessionCallback
   private lateinit var serviceScope: CoroutineScope
   private lateinit var seekTime: MutableStateFlow<SeekTime>
@@ -94,14 +101,25 @@ class MediaLibrarySessionCallbackTest {
     every { preferences.getSeekTime() } answers { seekTime.value }
     every { mediaRepository.playbackSpeed } returns playbackSpeed
 
+    activeMediaControllers = ActiveMediaControllers()
+    val ambientTailController = mockk<AmbientTailController>(relaxed = true)
+    val smartSleepTimerService = mockk<SmartSleepTimerService>(relaxed = true)
+    val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
+    every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
+    every { smartSleepTimerService.smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
+
     callback =
       MediaLibrarySessionCallback(
-        context,
-        preferences,
-        mediaRepository,
-        lissenMediaProvider,
-        libraryTree,
-        playbackSynchronizationService,
+        context = context,
+        preferences = preferences,
+        mediaRepository = mediaRepository,
+        lissenMediaProvider = lissenMediaProvider,
+        libraryTree = libraryTree,
+        playbackSynchronizationService = playbackSynchronizationService,
+        activeMediaControllers = activeMediaControllers,
+        ambientTailController = ambientTailController,
+        smartSleepTimerService = smartSleepTimerService,
+        smartSleepTelemetryRecorder = smartSleepTelemetryRecorder,
       )
     callback.observeMediaButtons(session, serviceScope)
   }
@@ -572,6 +590,28 @@ class MediaLibrarySessionCallbackTest {
     assertEquals(6, buttons.size)
     assertEquals(CommandButton.ICON_BOOKMARK_UNFILLED, buttons.last().icon)
     assertTrue(result.availableSessionCommands.contains(bookmarkCommand))
+  }
+
+  @Test
+  fun onConnectAndOnDisconnected_trackAndroidAutoControllersWithRefCounting() {
+    val autoController1 = mockk<MediaSession.ControllerInfo>(relaxed = true)
+    val autoController2 = mockk<MediaSession.ControllerInfo>(relaxed = true)
+    every { autoController1.packageName } returns "com.google.android.projection.gearhead"
+    every { autoController2.packageName } returns "com.google.android.projection.gearhead"
+
+    assertFalse(activeMediaControllers.isAndroidAutoConnected())
+
+    callback.onConnect(session, autoController1)
+    assertTrue(activeMediaControllers.isAndroidAutoConnected())
+
+    callback.onConnect(session, autoController2)
+    assertTrue(activeMediaControllers.isAndroidAutoConnected())
+
+    callback.onDisconnected(session, autoController1)
+    assertTrue(activeMediaControllers.isAndroidAutoConnected())
+
+    callback.onDisconnected(session, autoController2)
+    assertFalse(activeMediaControllers.isAndroidAutoConnected())
   }
 
   @Test

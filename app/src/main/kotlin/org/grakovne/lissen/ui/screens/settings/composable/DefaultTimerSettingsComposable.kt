@@ -23,6 +23,7 @@ import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.ui.screens.player.composable.TimerComposable
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
 
@@ -56,6 +57,10 @@ fun DefaultTimerSettingsComposable(
           opt.duration,
         )
       }
+
+      SmartTimerOption -> {
+        stringResource(R.string.timer_option_smart)
+      }
     }
 
   Row(
@@ -85,6 +90,9 @@ fun DefaultTimerSettingsComposable(
       libraryType = libraryType,
       onOptionSelected = { viewModel.saveDefaultTimerOption(it) },
       onDismissRequest = { timerExpanded = false },
+      shouldPromptSmartSleepPermissions = viewModel::shouldPromptSmartSleepPermissionsOnce,
+      onSmartSleepPermissionsPrompted = viewModel::markSmartSleepPermissionsPromptedOnce,
+      onLocationPermissionResult = viewModel::onLocationPermissionResult,
     )
   }
 }

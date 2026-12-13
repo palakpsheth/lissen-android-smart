@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.DetailedItem
@@ -21,9 +23,11 @@ import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.grakovne.lissen.playback.service.PlaybackService.Companion.CHAPTER_START_MS
+import org.grakovne.lissen.playback.smart.isAmbientMediaActive
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.cancellation.CancellationException
 
 @Singleton
 class PlaybackSynchronizationService
@@ -42,13 +46,28 @@ class PlaybackSynchronizationService
     private var syncJob: Job? = null
     private val syncRunner = CoalescingRunner<SyncSnapshot>()
 
+    @Volatile
+    private var syncSuspendedForFlush = false
+
     init {
       exoPlayer.addListener(
         object : Player.Listener {
+          override fun onPlayWhenReadyChanged(
+            playWhenReady: Boolean,
+            reason: Int,
+          ) {
+            if (playWhenReady && !exoPlayer.isAmbientMediaActive()) {
+              syncSuspendedForFlush = false
+            }
+          }
+
           override fun onEvents(
             player: Player,
             events: Player.Events,
           ) {
+            if (player.playWhenReady && !exoPlayer.isAmbientMediaActive()) {
+              syncSuspendedForFlush = false
+            }
             if (syncEvents.any(events::contains)) {
               handleSyncEvent()
             }
@@ -59,6 +78,7 @@ class PlaybackSynchronizationService
             newPosition: Player.PositionInfo,
             reason: Int,
           ) {
+            if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
             // a queue swap and the prepare seek's adjustment carry other reasons
             if (reason != Player.DISCONTINUITY_REASON_SEEK) return
             syncState.update { it.engage() }
@@ -71,6 +91,7 @@ class PlaybackSynchronizationService
 
     fun startPlaybackSynchronization(item: DetailedItem) {
       Timber.d("Starting playback synchronization for ${item.id}")
+      syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       syncState.update { it.start(item) }
@@ -79,13 +100,21 @@ class PlaybackSynchronizationService
 
     fun cancelSynchronization() {
       Timber.d("Cancelling playback synchronization for ${syncState.value.item?.id}")
+      syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       listeningMark = listeningMark.copy(playingSince = null)
       syncState.update { it.cancel() }
     }
 
+    fun suspendSyncForExpirySeek() {
+      syncSuspendedForFlush = true
+      serviceScope.coroutineContext.cancelChildren()
+      syncJob = null
+    }
+
     private fun handleSyncEvent() {
+      if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
       serviceScope.launch { runSync() }
 
       if (syncJob?.isActive == true) return
@@ -93,7 +122,7 @@ class PlaybackSynchronizationService
       syncJob =
         serviceScope
           .launch {
-            while (isActive && exoPlayer.syncTicking) {
+            while (isActive && exoPlayer.syncTicking && !exoPlayer.isAmbientMediaActive() && !syncSuspendedForFlush) {
               delay(chooseSyncInterval(exoPlayer.duration, exoPlayer.currentPosition))
 
               runSync()
@@ -104,11 +133,54 @@ class PlaybackSynchronizationService
     }
 
     /**
+     * Flushes an exact paused position for [item] and suspends periodic sync before the player
+     * queue is swapped (e.g., to a procedural ambient sound tail).
+     */
+    suspend fun flushPausedProgressAndSuspendSync(
+      item: DetailedItem,
+      totalSeconds: Double,
+      chapterSeconds: Double,
+    ) {
+      syncSuspendedForFlush = true
+      serviceScope.coroutineContext.cancelChildren()
+      syncJob = null
+
+      if (item.chapters.isEmpty()) return
+
+      val nowMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+      listeningMark = accumulateListening(listeningMark, isPlaying = false, now = nowMs)
+
+      val completed = CompletableDeferred<Unit>()
+      val chapterIndex = calculateChapterIndex(item, totalSeconds).coerceIn(0, item.chapters.lastIndex)
+      val snapshot =
+        SyncSnapshot(
+          progress = PlaybackProgress(currentTotalTime = totalSeconds, currentChapterTime = chapterSeconds),
+          timeListened = listeningMark.unsyncedMs / 1000.0,
+          paused = true,
+          chapter = ReportedChapter(item, chapterIndex),
+          onCompleted = completed,
+        )
+
+      syncRunner.enqueueMandatory(snapshot)
+      while (!completed.isCompleted) {
+        drainSyncs(item)
+        if (!completed.isCompleted) {
+          yield()
+        }
+        if (!completed.isCompleted) {
+          delay(FLUSH_DRAIN_POLL_MS)
+        }
+      }
+      completed.await()
+    }
+
+    /**
      * Reports chapter [chapterIndex] as fully played, for a chapter left before its end. It is
      * queued on the caller's thread as mandatory, so the sync of the next chapter neither drops
      * it nor overtakes it. The listening time stays with the regular syncs.
      */
     fun reportChapterEnd(chapterIndex: Int) {
+      if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
       val currentItem = syncState.value.item ?: return
       val chapter = currentItem.chapters.getOrNull(chapterIndex) ?: return
 
@@ -127,6 +199,7 @@ class PlaybackSynchronizationService
     }
 
     private suspend fun runSync() {
+      if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
       val overallProgress = getProgress(exoPlayer) ?: return
       val currentItem = syncState.value.item ?: return
 
@@ -163,21 +236,27 @@ class PlaybackSynchronizationService
     private suspend fun drainSyncs(currentItem: DetailedItem) =
       withContext(ioDispatcher) {
         syncRunner.drain { snapshot ->
-          val item = snapshot.itemOr(currentItem)
+          try {
+            val item = snapshot.itemOr(currentItem)
 
-          when (item.id) {
-            currentItem.id -> {
-              try {
-                performSync(item, snapshot)
-              } catch (e: Exception) {
-                Timber.e(e, "Error during sync")
+            when (item.id) {
+              currentItem.id -> {
+                try {
+                  performSync(item, snapshot)
+                } catch (e: CancellationException) {
+                  throw e
+                } catch (e: Exception) {
+                  Timber.e(e, "Error during sync")
+                }
+              }
+
+              // the item was left before its report went out: a session opened for it would never close
+              else -> {
+                Timber.d("Dropping a report for ${item.id}: ${currentItem.id} is playing now")
               }
             }
-
-            // the item was left before its report went out: a session opened for it would never close
-            else -> {
-              Timber.d("Dropping a report for ${item.id}: ${currentItem.id} is playing now")
-            }
+          } finally {
+            snapshot.onCompleted?.complete(Unit)
           }
         }
       }
@@ -229,9 +308,7 @@ class PlaybackSynchronizationService
                 syncState.value.localSession?.let { local -> syncSnapshot(local, item, chapterIndex, snapshot) }
               }
 
-              else -> {
-                Unit
-              }
+              else -> {}
             }
           },
         )
@@ -276,6 +353,7 @@ class PlaybackSynchronizationService
         }
 
     companion object {
+      private const val FLUSH_DRAIN_POLL_MS = 10L
       private val syncEvents =
         listOf(
           Player.EVENT_MEDIA_ITEM_TRANSITION,
@@ -294,6 +372,7 @@ private data class SyncSnapshot(
   val timeListened: Double,
   val paused: Boolean,
   val chapter: ReportedChapter? = null,
+  val onCompleted: CompletableDeferred<Unit>? = null,
 ) {
   fun itemOr(current: DetailedItem): DetailedItem = chapter?.item ?: current
 

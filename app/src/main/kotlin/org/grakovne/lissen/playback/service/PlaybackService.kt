@@ -3,6 +3,7 @@ package org.grakovne.lissen.playback.service
 import android.content.Intent
 import android.os.Bundle
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -21,12 +22,17 @@ import org.grakovne.lissen.content.ExternalCoverProvider
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.SmartSleepPhase
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.playback.MediaLibrarySessionProvider
 import org.grakovne.lissen.playback.PlaybackCommand
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
+import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.isInRestartWindow
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -47,14 +53,25 @@ class PlaybackService : MediaLibraryService() {
   @Inject
   lateinit var playbackEventBus: PlaybackEventBus
 
+  @Inject
+  lateinit var sleepTimerFadeService: SleepTimerFadeService
+
+  @Inject
+  lateinit var ambientTailController: AmbientTailController
+
+  @Inject
+  lateinit var smartSleepTimerService: SmartSleepTimerService
+
   private var session: MediaLibrarySession? = null
 
   private val playerServiceScope = MainScope()
 
+  @OptIn(UnstableApi::class)
   override fun onCreate() {
     super.onCreate()
     Timber.d("PlaybackService created")
 
+    exoPlayer.setWakeMode(C.WAKE_MODE_LOCAL)
     session = getSession()
 
     playerServiceScope.launch {
@@ -73,6 +90,32 @@ class PlaybackService : MediaLibraryService() {
           PlaybackCommand.CancelTimer -> {
             Timber.d("Command received: CANCEL_TIMER")
             cancelTimer()
+          }
+
+          is PlaybackCommand.StartSmartTimer -> {
+            Timber.d("Command received: START_SMART_TIMER source=${command.source}")
+            playbackTimer.stopTimer()
+            smartSleepTimerService.startSmartTimer(command.source)
+          }
+
+          PlaybackCommand.StopSmartTimer -> {
+            Timber.d("Command received: STOP_SMART_TIMER")
+            smartSleepTimerService.stopSmartTimer()
+          }
+
+          is PlaybackCommand.StartCanaryFade -> {
+            if (smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING) {
+              Timber.d("Command received: START_CANARY_FADE fadeSeconds=${command.fadeSeconds}")
+              sleepTimerFadeService.startCanaryFade(command.fadeSeconds)
+              playbackTimer.startTimer(command.fadeSeconds.toDouble(), SmartTimerOption)
+            } else {
+              Timber.d("Ignoring stale START_CANARY_FADE command (phase=${smartSleepTimerService.smartSleepPhase.value})")
+            }
+          }
+
+          PlaybackCommand.AmbientTailStopRequested -> {
+            Timber.d("Command received: AMBIENT_TAIL_STOP_REQUESTED")
+            ambientTailController.stopAndRestorePausedBook(earlyStop = true)
           }
         }
       }
@@ -105,6 +148,9 @@ class PlaybackService : MediaLibraryService() {
 
   override fun onDestroy() {
     Timber.d("PlaybackService destroyed")
+    smartSleepTimerService.cancelPendingExpiry()
+    smartSleepTimerService.stopSmartTimer()
+    ambientTailController.cancelWithoutRestore()
     playbackSynchronizationService.cancelSynchronization()
     playerServiceScope.cancel()
 
@@ -118,6 +164,8 @@ class PlaybackService : MediaLibraryService() {
 
   @OptIn(UnstableApi::class)
   private suspend fun preparePlayback(book: DetailedItem) {
+    smartSleepTimerService.cancelPendingExpiry()
+    ambientTailController.cancelWithoutRestore()
     exoPlayer.playWhenReady = false
 
     withContext(Dispatchers.IO) {
@@ -149,11 +197,15 @@ class PlaybackService : MediaLibraryService() {
     delay: Double,
     option: TimerOption,
   ) {
+    if (option != SmartTimerOption) {
+      smartSleepTimerService.stopSmartTimer()
+    }
     playbackTimer.startTimer(delay, option)
     Timber.d("Timer started for ${delay * 1000} ms.")
   }
 
   private fun cancelTimer() {
+    smartSleepTimerService.stopSmartTimer()
     playbackTimer.stopTimer()
     Timber.d("Timer canceled.")
   }
