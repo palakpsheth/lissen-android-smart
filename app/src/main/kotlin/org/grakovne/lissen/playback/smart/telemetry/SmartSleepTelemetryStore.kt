@@ -37,7 +37,9 @@ class SmartSleepTelemetryStore
   ) {
     private val lock = Any()
     private val sessionDirs = mutableMapOf<String, File>()
+    private val openSessionDirs = mutableSetOf<File>()
     private var cachedSalt: ByteArray? = null
+    private var lastExportedZipFile: File? = null
 
     private val manifestAdapter = moshi.adapter(RecordedSleepSessionManifest::class.java)
     private val eventAdapter = moshi.adapter(TelemetryDiscreteEvent::class.java)
@@ -75,8 +77,12 @@ class SmartSleepTelemetryStore
       bookId: String,
       smartTimerActive: Boolean,
       activationSource: TimerActivationSource? = null,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
     ): String =
       synchronized(lock) {
+        if (!ensureFreeDiskFloorLocked(maxStorageMb)) {
+          return@synchronized ""
+        }
         val safeId = sanitizeSessionId(sessionId)
         val dir = File(sessionsDir, "${startedAtEpochMs}_$safeId")
         dir.mkdirs()
@@ -95,16 +101,19 @@ class SmartSleepTelemetryStore
           )
         writeManifestAtomic(dir, manifest)
         sessionDirs[sessionId] = dir
+        openSessionDirs.add(dir)
         sessionId
       }
 
     fun appendFrames1Hz(
       sessionId: String,
       frames: List<TelemetryFrame1Hz>,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
     ) {
       if (frames.isEmpty()) return
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
+        if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
         SmartSleepBinaryCodec.appendFrames1HzChunk(File(dir, FRAMES_1HZ_FILE_NAME), frames)
       }
     }
@@ -117,11 +126,8 @@ class SmartSleepTelemetryStore
       if (samples.isEmpty()) return false
       return synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return false
-        if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
-          pruneToBudgetLocked(maxStorageMb)
-          if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
-            return false
-          }
+        if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) {
+          return false
         }
         SmartSleepBinaryCodec.appendImu20HzChunk(File(dir, IMU_20HZ_FILE_NAME), samples)
         true
@@ -131,9 +137,11 @@ class SmartSleepTelemetryStore
     fun appendBurst20Hz(
       sessionId: String,
       burst: ImuBurstWindow,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
     ) {
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
+        if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
         SmartSleepBinaryCodec.appendBurstWindow(File(dir, BURSTS_20HZ_FILE_NAME), burst)
       }
     }
@@ -141,9 +149,11 @@ class SmartSleepTelemetryStore
     fun appendEvent(
       sessionId: String,
       event: TelemetryDiscreteEvent,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
     ) {
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
+        if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
         val line = "${eventAdapter.toJson(event)}\n"
         FileOutputStream(File(dir, EVENTS_JSONL_FILE_NAME), true).use { fos ->
           fos.write(line.toByteArray(Charsets.UTF_8))
@@ -173,6 +183,7 @@ class SmartSleepTelemetryStore
             outcomeLabel = updatedLabel,
           ),
         )
+        openSessionDirs.remove(dir)
         pruneToBudgetLocked(maxStorageMb)
       }
     }
@@ -396,9 +407,13 @@ class SmartSleepTelemetryStore
             }
           }
 
+          lastExportedZipFile = targetZipFile
           targetZipFile
         }.getOrElse {
           targetZipFile.delete()
+          if (lastExportedZipFile == targetZipFile) {
+            lastExportedZipFile = null
+          }
           null
         }
       }
@@ -406,12 +421,27 @@ class SmartSleepTelemetryStore
     fun wipeAll() {
       synchronized(lock) {
         sessionDirs.clear()
+        openSessionDirs.clear()
+        lastExportedZipFile?.delete()
+        lastExportedZipFile = null
+        saltFile.delete()
+        cachedSalt = null
         val currentSessions = sessionsDir
         if (!currentSessions.exists()) return
         val stagingDelete = File(rootDir, ".sessions_wipe_${System.nanoTime()}")
         val target = if (currentSessions.renameTo(stagingDelete)) stagingDelete else currentSessions
         target.deleteRecursively()
       }
+    }
+
+    private fun ensureFreeDiskFloorLocked(maxStorageMb: Int): Boolean {
+      if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
+        pruneToBudgetLocked(maxStorageMb)
+        if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
+          return false
+        }
+      }
+      return true
     }
 
     private fun pruneToBudgetLocked(maxStorageMb: Int) {
@@ -446,23 +476,34 @@ class SmartSleepTelemetryStore
         }
       }
 
-      // Phase 2: Enforce Tier A <= 30% budget and <= 730 sessions FIFO
+      // Phase 2: Enforce Tier A <= 30% budget, <= 730 sessions FIFO, and >= 1 GB free disk (skipping active open sessions)
       var remainingCount = entries.size
       val iter = entries.iterator()
       while (iter.hasNext()) {
         val needsTierAEviction =
           remainingCount > MAX_TIER_A_SESSIONS ||
             totalTierA > tierABudgetBytes ||
-            totalTierA + totalTierB > budgetBytes
+            totalTierA + totalTierB > budgetBytes ||
+            freeBytesProvider() < MIN_FREE_DISK_BYTES
         if (!needsTierAEviction) break
 
         val oldest = iter.next()
-        val manifestSessionId = readManifest(oldest.dir)?.sessionId
+        val manifest = readManifest(oldest.dir)
+        val isOpenSession =
+          if (manifest != null) {
+            manifest.endedAtEpochMs == null
+          } else {
+            oldest.dir in openSessionDirs
+          }
+        if (isOpenSession) continue
+
         oldest.dir.deleteRecursively()
+        val manifestSessionId = manifest?.sessionId
         if (manifestSessionId != null) {
           sessionDirs.remove(manifestSessionId)
         }
         sessionDirs.entries.removeIf { it.value == oldest.dir }
+        openSessionDirs.remove(oldest.dir)
         totalTierA -= oldest.tierABytes
         totalTierB -= oldest.tierBBytes
         remainingCount -= 1
@@ -473,8 +514,8 @@ class SmartSleepTelemetryStore
       cachedSalt?.let { return it }
       val file = saltFile
       if (file.isFile && file.length() == SALT_BYTES.toLong()) {
-        val loaded = file.readBytes()
-        if (loaded.size == SALT_BYTES) {
+        val loaded = runCatching { file.readBytes() }.getOrNull()
+        if (loaded != null && loaded.size == SALT_BYTES && loaded.any { it != 0.toByte() }) {
           cachedSalt = loaded
           return loaded
         }
@@ -487,6 +528,7 @@ class SmartSleepTelemetryStore
     }
 
     private fun resolveSessionDir(sessionId: String): File? {
+      if (sessionId.isEmpty()) return null
       sessionDirs[sessionId]?.takeIf { it.isDirectory }?.let { return it }
       val safeId = sanitizeSessionId(sessionId)
       val suffix = "_$safeId"

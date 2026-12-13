@@ -13,9 +13,13 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.CRC32
+import java.util.zip.Deflater
 import kotlin.random.Random
 
 class SmartSleepBinaryCodecTest {
@@ -266,6 +270,127 @@ class SmartSleepBinaryCodecTest {
     assertEquals(emptyList<TelemetryFrame1Hz>(), SmartSleepBinaryCodec.readFrames1Hz(badMagic))
     assertEquals(emptyList<ImuSample20Hz>(), SmartSleepBinaryCodec.readImu20Hz(badMagic))
     assertEquals(emptyList<ImuBurstWindow>(), SmartSleepBinaryCodec.readBurstWindows(badMagic))
+  }
+
+  @Test
+  fun `readChunks stops cleanly at cumulative uncompressed byte and record ceilings on multi-chunk zlib zero-bombs`() {
+    // 1. 1 Hz frames zero-bomb: 10 chunks * 60_000 zero frames = 600_000 frames (~38.4 MB uncompressed in ~40 KB on disk)
+    // Ceiling is 250_000 frames -> must stop after 4 chunks (240_000 frames) without OOM
+    val framesBomb = File(tempDir, "frames_bomb.bin")
+    writeRepeatedZeroChunks(
+      file = framesBomb,
+      streamType = SmartSleepBinaryCodec.STREAM_TYPE_FRAMES_1HZ,
+      recordSize = SmartSleepBinaryCodec.FRAME_1HZ_RECORD_SIZE,
+      recordCountPerChunk = 60_000,
+      uncompressedPayload = ByteArray(60_000 * SmartSleepBinaryCodec.FRAME_1HZ_RECORD_SIZE),
+      chunkCount = 10,
+    )
+    val decodedFrames = SmartSleepBinaryCodec.readFrames1Hz(framesBomb)
+    assertEquals(240_000, decodedFrames.size)
+
+    // 2. 20 Hz IMU zero-bomb: 18 chunks * 65_535 zero samples = 1_179_630 samples (~23.6 MB uncompressed)
+    // Ceiling is 1_000_000 samples -> must stop after 15 chunks (983_025 samples) without OOM
+    val imuBomb = File(tempDir, "imu_bomb.bin")
+    writeRepeatedZeroChunks(
+      file = imuBomb,
+      streamType = SmartSleepBinaryCodec.STREAM_TYPE_IMU_20HZ,
+      recordSize = SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE,
+      recordCountPerChunk = 65_535,
+      uncompressedPayload = ByteArray(65_535 * SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE),
+      chunkCount = 18,
+    )
+    val decodedImu = SmartSleepBinaryCodec.readImu20Hz(imuBomb)
+    assertEquals(15 * 65_535, decodedImu.size)
+
+    // 3. Bursts uncompressed byte zero-bomb: 30 chunks * (10 + 65_535 * 20) B = ~39.3 MB uncompressed in ~40 KB on disk
+    // Ceiling is 32 MB (33_554_432 B) -> must stop after 25 chunks (32_767_750 B <= 32 MB) without OOM
+    val burstsByteBomb = File(tempDir, "bursts_byte_bomb.bin")
+    val burstPayloadSize = 10 + 65_535 * SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE
+    writeRepeatedZeroChunks(
+      file = burstsByteBomb,
+      streamType = SmartSleepBinaryCodec.STREAM_TYPE_BURSTS_20HZ,
+      recordSize = SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE,
+      recordCountPerChunk = 65_535,
+      uncompressedPayload = ByteArray(burstPayloadSize),
+      chunkCount = 30,
+    )
+    val decodedByteBombBursts = SmartSleepBinaryCodec.readBurstWindows(burstsByteBomb)
+    assertEquals(25, decodedByteBombBursts.size)
+    assertTrue(decodedByteBombBursts.size.toLong() * burstPayloadSize <= 32L * 1024L * 1024L)
+
+    // 4. Bursts record count bomb: 4_500 tiny 1-sample bursts (<< 32 MB)
+    // Ceiling is 4_096 bursts -> must stop cleanly at 4_096
+    val burstsCountBomb = File(tempDir, "bursts_count_bomb.bin")
+    writeRepeatedZeroChunks(
+      file = burstsCountBomb,
+      streamType = SmartSleepBinaryCodec.STREAM_TYPE_BURSTS_20HZ,
+      recordSize = SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE,
+      recordCountPerChunk = 1,
+      uncompressedPayload = ByteArray(10 + SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE),
+      chunkCount = 4_500,
+    )
+    val decodedCountBombBursts = SmartSleepBinaryCodec.readBurstWindows(burstsCountBomb)
+    assertEquals(4_096, decodedCountBombBursts.size)
+  }
+
+  private fun writeRepeatedZeroChunks(
+    file: File,
+    streamType: Byte,
+    recordSize: Int,
+    recordCountPerChunk: Int,
+    uncompressedPayload: ByteArray,
+    chunkCount: Int,
+  ) {
+    val crc = CRC32().apply { update(uncompressedPayload) }.value
+    val deflater = Deflater(Deflater.BEST_COMPRESSION)
+    val deflated =
+      try {
+        deflater.setInput(uncompressedPayload)
+        deflater.finish()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (!deflater.finished()) {
+          val n = deflater.deflate(buf)
+          if (n > 0) {
+            out.write(buf, 0, n)
+          } else if (deflater.needsInput()) {
+            break
+          }
+        }
+        out.toByteArray()
+      } finally {
+        deflater.end()
+      }
+
+    val header =
+      ByteBuffer
+        .allocate(SmartSleepBinaryCodec.FILE_HEADER_SIZE)
+        .order(ByteOrder.BIG_ENDIAN)
+        .apply {
+          put("LSTS".toByteArray(Charsets.US_ASCII))
+          putShort(SmartSleepBinaryCodec.SCHEMA_VERSION.toShort())
+          put(streamType)
+          putShort(recordSize.toShort())
+        }.array()
+
+    val chunk =
+      ByteBuffer
+        .allocate(SmartSleepBinaryCodec.CHUNK_ENVELOPE_SIZE + deflated.size)
+        .order(ByteOrder.BIG_ENDIAN)
+        .apply {
+          putShort(recordCountPerChunk.toShort())
+          putInt(deflated.size)
+          putInt(crc.toInt())
+          put(deflated)
+        }.array()
+
+    FileOutputStream(file).use { fos ->
+      fos.write(header)
+      repeat(chunkCount) {
+        fos.write(chunk)
+      }
+      fos.flush()
+    }
   }
 
   private fun sampleFrame(

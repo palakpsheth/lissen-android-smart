@@ -33,6 +33,10 @@ object SmartSleepBinaryCodec {
   const val STREAM_TYPE_BURSTS_20HZ: Byte = 3
   const val FRAME_1HZ_RECORD_SIZE = 64
   const val IMU_20HZ_RECORD_SIZE = 20
+  const val MAX_TOTAL_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+  const val MAX_TOTAL_FRAMES_1HZ_RECORDS = 250_000
+  const val MAX_TOTAL_IMU_20HZ_RECORDS = 1_000_000
+  const val MAX_TOTAL_BURSTS_20HZ_RECORDS = 4_096
 
   private const val BURST_HEADER_SIZE = 10
   private const val MAX_RECORDS_PER_CHUNK = 0xFFFF
@@ -225,6 +229,7 @@ object SmartSleepBinaryCodec {
       file = file,
       expectedStreamType = STREAM_TYPE_FRAMES_1HZ,
       expectedRecordSize = FRAME_1HZ_RECORD_SIZE,
+      maxTotalRecords = MAX_TOTAL_FRAMES_1HZ_RECORDS,
       expectedUncompressedLength = { count -> count * FRAME_1HZ_RECORD_SIZE },
     ) { recordCount, uncompressed ->
       for (i in 0 until recordCount) {
@@ -261,6 +266,7 @@ object SmartSleepBinaryCodec {
       file = file,
       expectedStreamType = STREAM_TYPE_IMU_20HZ,
       expectedRecordSize = IMU_20HZ_RECORD_SIZE,
+      maxTotalRecords = MAX_TOTAL_IMU_20HZ_RECORDS,
       expectedUncompressedLength = { count -> count * IMU_20HZ_RECORD_SIZE },
     ) { recordCount, uncompressed ->
       for (i in 0 until recordCount) {
@@ -335,7 +341,9 @@ object SmartSleepBinaryCodec {
       file = file,
       expectedStreamType = STREAM_TYPE_BURSTS_20HZ,
       expectedRecordSize = IMU_20HZ_RECORD_SIZE,
+      maxTotalRecords = MAX_TOTAL_BURSTS_20HZ_RECORDS,
       expectedUncompressedLength = { count -> BURST_HEADER_SIZE + count * IMU_20HZ_RECORD_SIZE },
+      recordsPerChunk = { 1 },
     ) { recordCount, uncompressed ->
       val header = ByteBuffer.wrap(uncompressed, 0, BURST_HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
       val triggerOrdinal = header.short.toInt() and 0xFFFF
@@ -396,7 +404,9 @@ object SmartSleepBinaryCodec {
     file: File,
     expectedStreamType: Byte,
     expectedRecordSize: Int,
+    maxTotalRecords: Int,
     expectedUncompressedLength: (Int) -> Int,
+    recordsPerChunk: (Int) -> Int = { it },
     onChunk: (recordCount: Int, uncompressed: ByteArray) -> Unit,
   ) {
     if (!file.exists() || !file.isFile) return
@@ -409,6 +419,8 @@ object SmartSleepBinaryCodec {
           return
         }
         var remaining = fileLen - FILE_HEADER_SIZE
+        var totalUncompressedBytes = 0L
+        var totalRecords = 0L
         while (remaining >= CHUNK_ENVELOPE_SIZE) {
           val envelopeBytes = readExactOrNull(input, CHUNK_ENVELOPE_SIZE) ?: break
           remaining -= CHUNK_ENVELOPE_SIZE
@@ -422,11 +434,22 @@ object SmartSleepBinaryCodec {
             break
           }
 
+          val expectedUncompressed = expectedUncompressedLength(recordCount)
+          val chunkRecords = recordsPerChunk(recordCount)
+          if (expectedUncompressed <= 0 || chunkRecords <= 0) {
+            break
+          }
+          if (totalUncompressedBytes + expectedUncompressed.toLong() > MAX_TOTAL_UNCOMPRESSED_BYTES.toLong()) {
+            break
+          }
+          if (totalRecords + chunkRecords.toLong() > maxTotalRecords.toLong()) {
+            break
+          }
+
           val compressedLen = compressedLenLong.toInt()
           val compressedBytes = readExactOrNull(input, compressedLen) ?: break
           remaining -= compressedLenLong
 
-          val expectedUncompressed = expectedUncompressedLength(recordCount)
           val uncompressed = inflateExact(compressedBytes, expectedUncompressed) ?: break
 
           val actualCrc = CRC32().apply { update(uncompressed) }.value and 0xFFFF_FFFFL
@@ -434,6 +457,8 @@ object SmartSleepBinaryCodec {
             break
           }
 
+          totalUncompressedBytes += expectedUncompressed.toLong()
+          totalRecords += chunkRecords.toLong()
           onChunk(recordCount, uncompressed)
         }
       }

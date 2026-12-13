@@ -203,6 +203,7 @@ class SmartSleepTelemetryStoreTest {
       val startedMs = baseEpoch + i * 60_000L
       val sid = "s-$i"
       store.openSession(sid, startedMs, "book-$i", true, TimerActivationSource.SCHEDULED)
+      store.closeSession(sid, startedMs + 30_000L, SmartSleepSurface.MATTRESS, maxStorageMb = 250)
     }
 
     store.pruneToBudget(maxStorageMb = 250)
@@ -221,24 +222,133 @@ class SmartSleepTelemetryStoreTest {
   }
 
   @Test
-  fun `free disk floor below 1 GB skips Tier B writes while preserving Tier A`() {
+  fun `free disk floor below 1 GB fails closed on all Tier A and Tier B writers and resumes above 1 GB`() {
     var availableBytes = 512L * 1024L * 1024L // 512 MB (< 1 GB floor)
     val store = SmartSleepTelemetryStore(tempDir) { availableBytes }
 
     val startMs = 1_700_000_000_000L
-    val sid = store.openSession("sess-low-disk", startMs, "book-low-disk", true, TimerActivationSource.MANUAL)
-    store.appendFrames1Hz(sid, listOf(sampleFrame(0L)))
-    val written = store.appendImu20Hz(sid, List(100) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) }, 250)
+    // openSession fails closed without creating files when < 1 GB
+    val blockedSid = store.openSession("sess-blocked", startMs, "book-low-disk", true, TimerActivationSource.MANUAL)
+    assertEquals("", blockedSid)
+    assertFalse(File(tempDir, "sessions").exists())
+    assertFalse(File(tempDir, ".local_salt").exists())
 
-    assertFalse(written)
+    // Raise free disk above 1 GB to open session, then drop back < 1 GB mid-session
+    availableBytes = 2L * 1024L * 1024L * 1024L
+    val sid = store.openSession("sess-low-disk", startMs, "book-low-disk", true, TimerActivationSource.MANUAL)
+    assertEquals("sess-low-disk", sid)
     val dir = File(File(tempDir, "sessions"), "${startMs}_$sid")
-    assertTrue(File(dir, "frames_1hz.bin").exists())
+    assertTrue(File(dir, "manifest.json").exists())
+
+    availableBytes = 512L * 1024L * 1024L
+    val burst =
+      ImuBurstWindow(
+        triggerEvent = SmartSleepEventType.SHAKE_RESCUE,
+        startElapsedMs = 1_000L,
+        samples = List(10) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) },
+      )
+    val event = TelemetryDiscreteEvent(1_000L, startMs + 1_000L, SmartSleepEventType.SESSION_START)
+
+    store.appendFrames1Hz(sid, listOf(sampleFrame(0L)))
+    store.appendBurst20Hz(sid, burst)
+    store.appendEvent(sid, event)
+    val imuWritten = store.appendImu20Hz(sid, List(100) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) }, 250)
+
+    assertFalse(imuWritten)
+    assertFalse(File(dir, "frames_1hz.bin").exists())
+    assertFalse(File(dir, "bursts_20hz.bin").exists())
+    assertFalse(File(dir, "events.jsonl").exists())
     assertFalse(File(dir, "imu_20hz.bin").exists())
 
-    // Once free disk rises above 1 GB, Tier B writes succeed
+    // Once free disk rises above 1 GB, all Tier A and Tier B writers succeed
     availableBytes = 2L * 1024L * 1024L * 1024L
+    store.appendFrames1Hz(sid, listOf(sampleFrame(0L)))
+    store.appendBurst20Hz(sid, burst)
+    store.appendEvent(sid, event)
     assertTrue(store.appendImu20Hz(sid, List(100) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) }, 250))
+
+    assertTrue(File(dir, "frames_1hz.bin").exists())
+    assertTrue(File(dir, "bursts_20hz.bin").exists())
+    assertTrue(File(dir, "events.jsonl").exists())
     assertTrue(File(dir, "imu_20hz.bin").exists())
+  }
+
+  @Test
+  fun `low disk openSession prunes closed sessions first and succeeds once above 1 GB`() {
+    val sessionsDir = File(tempDir, "sessions")
+    val oldStart = 1_700_000_000_000L
+    val oldDir = File(sessionsDir, "${oldStart}_s-old-closed")
+    var lowDiskArmed = false
+
+    val store =
+      SmartSleepTelemetryStore(tempDir) {
+        if (lowDiskArmed && oldDir.exists()) 512L * 1024L * 1024L else 2L * 1024L * 1024L * 1024L
+      }
+
+    assertEquals("s-old-closed", store.openSession("s-old-closed", oldStart, "book-old", true, TimerActivationSource.SCHEDULED))
+    store.appendFrames1Hz("s-old-closed", listOf(sampleFrame(0L)))
+    store.closeSession("s-old-closed", oldStart + 600_000L, SmartSleepSurface.MATTRESS, 250)
+    assertTrue(oldDir.exists())
+
+    lowDiskArmed = true
+    val newStart = oldStart + 3_600_000L
+    val newSid = store.openSession("s-new", newStart, "book-new", true, TimerActivationSource.MANUAL)
+
+    assertEquals("s-new", newSid)
+    assertFalse(oldDir.exists())
+    assertTrue(File(sessionsDir, "${newStart}_s-new").isDirectory)
+  }
+
+  @Test
+  fun `pruneToBudget protects active open session directory while allowing Tier B stripping and closed eviction`() {
+    var availableBytes = TEN_GB
+    val store = SmartSleepTelemetryStore(tempDir) { availableBytes }
+    val sessionsDir = File(tempDir, "sessions")
+
+    // Open session has EARLIEST timestamp (so it is inspected first in Phase 1 and Phase 2)
+    val openStart = 1_700_000_000_000L
+    val openSid = store.openSession("s-open", openStart, "book-open", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz(openSid, listOf(sampleFrame(0L), sampleFrame(1_000L)))
+    store.appendBurst20Hz(
+      openSid,
+      ImuBurstWindow(
+        triggerEvent = SmartSleepEventType.CANARY_FADE_START,
+        startElapsedMs = 1_000L,
+        samples = List(10) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) },
+      ),
+    )
+    store.appendEvent(openSid, TelemetryDiscreteEvent(0L, openStart, SmartSleepEventType.SESSION_START))
+    assertTrue(store.appendImu20Hz(openSid, List(100) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) }, 250))
+
+    // Closed session has LATER timestamp
+    val closedStart = openStart + 3_600_000L
+    val closedSid = store.openSession("s-closed", closedStart, "book-closed", true, TimerActivationSource.SCHEDULED)
+    store.appendFrames1Hz(closedSid, listOf(sampleFrame(0L)))
+    store.closeSession(closedSid, closedStart + 600_000L, SmartSleepSurface.NIGHTSTAND, 250)
+
+    val openDir = File(sessionsDir, "${openStart}_$openSid")
+    val closedDir = File(sessionsDir, "${closedStart}_$closedSid")
+    assertTrue(File(openDir, "imu_20hz.bin").exists())
+    assertTrue(closedDir.exists())
+
+    // Drop free disk below 1 GB and prune mid-session
+    availableBytes = 512L * 1024L * 1024L
+    store.pruneToBudget(maxStorageMb = 25)
+
+    // Closed session evicted; open session lost Tier B imu_20hz.bin but kept directory and all Tier A files
+    assertFalse(closedDir.exists())
+    assertFalse(File(openDir, "imu_20hz.bin").exists())
+    assertTrue(openDir.isDirectory)
+    assertTrue(File(openDir, "manifest.json").exists())
+    assertTrue(File(openDir, "frames_1hz.bin").exists())
+    assertTrue(File(openDir, "bursts_20hz.bin").exists())
+    assertTrue(File(openDir, "events.jsonl").exists())
+
+    // Fresh store instance (empty in-memory sessionDirs) still protects open manifest (endedAtEpochMs == null)
+    val reopenedStore = SmartSleepTelemetryStore(tempDir) { 512L * 1024L * 1024L }
+    reopenedStore.pruneToBudget(maxStorageMb = 25)
+    assertTrue(openDir.isDirectory)
+    assertTrue(File(openDir, "manifest.json").exists())
   }
 
   @Test
@@ -254,15 +364,16 @@ class SmartSleepTelemetryStoreTest {
       }
 
     store.openSession("s-old", oldStart, "book-old", true, TimerActivationSource.SCHEDULED)
-    // First create old imu file while temporarily above floor
+    val newStart = oldStart + 3_600_000L
+    store.openSession("s-new", newStart, "book-new", true, TimerActivationSource.SCHEDULED)
+
+    // Create old imu file so free space drops below 1 GB before appendImu20Hz
     SmartSleepBinaryCodec.appendImu20HzChunk(
       oldImuFile,
       List(100) { ImuSample20Hz(50, 1, 2, 3, 4, 5, 6, -9810, 0) },
     )
     assertTrue(oldImuFile.exists())
 
-    val newStart = oldStart + 3_600_000L
-    store.openSession("s-new", newStart, "book-new", true, TimerActivationSource.SCHEDULED)
     val written = store.appendImu20Hz("s-new", List(50) { ImuSample20Hz(50, 9, 8, 7, 6, 5, 4, -9810, 0) }, 250)
 
     assertTrue(written)
@@ -450,7 +561,7 @@ class SmartSleepTelemetryStoreTest {
   }
 
   @Test
-  fun `wipeAll removes all sessions and preserves local_salt`() {
+  fun `wipeAll removes all sessions, deletes exported zip, and rotates local_salt`() {
     val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
     val hashBefore = store.hashBookId("persistent-book")
 
@@ -458,14 +569,132 @@ class SmartSleepTelemetryStoreTest {
     store.appendFrames1Hz("s-wipe-1", listOf(sampleFrame(0L)))
     store.closeSession("s-wipe-1", 1_700_000_600_000L, SmartSleepSurface.MATTRESS, 250)
 
+    val exportedZip = File(tempDir, "exports/cached_export.zip")
+    val exported = store.exportDatasetZip(exportedZip, SleepTimerSettings.Default, SmartSleepLearnedState.Empty)
+    assertNotNull(exported)
+    assertTrue(exportedZip.exists())
     assertEquals(1, store.loadReplayableSessions().size)
 
     store.wipeAll()
 
     assertEquals(0, store.loadReplayableSessions().size)
     assertEquals(0, store.getStorageStats(250, null, null).sessionCount)
-    assertTrue(File(tempDir, ".local_salt").exists())
-    assertEquals(hashBefore, store.hashBookId("persistent-book"))
+    assertFalse(exportedZip.exists())
+    assertFalse(File(tempDir, ".local_salt").exists())
+
+    val hashAfter = store.hashBookId("persistent-book")
+    assertNotEquals(hashBefore, hashAfter)
+    assertEquals(16L, File(tempDir, ".local_salt").length())
+
+    // Calling wipeAll when no sessions directory exists still deletes exported zip and rotates salt
+    val secondZip = File(tempDir, "exports/empty_sessions_export.zip")
+    assertNotNull(store.exportDatasetZip(secondZip, SleepTimerSettings.Default, SmartSleepLearnedState.Empty))
+    assertTrue(secondZip.exists())
+    assertFalse(File(tempDir, "sessions").exists())
+
+    store.wipeAll()
+
+    assertFalse(secondZip.exists())
+    assertFalse(File(tempDir, ".local_salt").exists())
+    val hashAfterSecondWipe = store.hashBookId("persistent-book")
+    assertNotEquals(hashAfter, hashAfterSecondWipe)
+  }
+
+  @Test
+  fun `corrupt or truncated manifest json is skipped while valid sessions load cleanly`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val startMs = 1_700_000_000_000L
+    store.openSession("s-valid", startMs, "book-valid", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz("s-valid", listOf(sampleFrame(0L)))
+    store.closeSession("s-valid", startMs + 600_000L, SmartSleepSurface.MATTRESS, 250)
+
+    val sessionsDir = File(tempDir, "sessions")
+    val truncatedDir = File(sessionsDir, "${startMs + 1_000L}_s-truncated").apply { mkdirs() }
+    File(truncatedDir, "manifest.json").writeText("{\"sessionId\":\"s-truncated\",\"schemaVersion\":1,")
+
+    val garbageDir = File(sessionsDir, "${startMs + 2_000L}_s-garbage").apply { mkdirs() }
+    File(garbageDir, "manifest.json").writeBytes(byteArrayOf(0x00, 0xFF.toByte(), 0x13, 0x37))
+
+    val sessions = store.loadReplayableSessions()
+    assertEquals(1, sessions.size)
+    assertEquals("s-valid", sessions.single().manifest.sessionId)
+
+    val stats = store.getStorageStats(maxStorageMb = 250)
+    assertEquals(1, stats.sessionCount)
+  }
+
+  @Test
+  fun `malformed trailing events jsonl line is skipped while prior valid events are preserved`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val startMs = 1_700_000_000_000L
+    val sid = store.openSession("s-events", startMs, "book-events", true, TimerActivationSource.MANUAL)
+    val event1 = TelemetryDiscreteEvent(1_000L, startMs + 1_000L, SmartSleepEventType.SESSION_START)
+    val event2 = TelemetryDiscreteEvent(2_000L, startMs + 2_000L, SmartSleepEventType.SHAKE_RESCUE, 6.5f, 90.0)
+    store.appendEvent(sid, event1)
+    store.appendEvent(sid, event2)
+    store.closeSession(sid, startMs + 600_000L, SmartSleepSurface.MATTRESS, 250)
+
+    val eventsFile = File(File(File(tempDir, "sessions"), "${startMs}_$sid"), "events.jsonl")
+    eventsFile.appendText("{\"elapsedMs\":3000,\"type\":\"CANARY_FADE")
+
+    val loaded = store.loadReplayableSessions().single()
+    assertEquals(listOf(event1, event2), loaded.events)
+  }
+
+  @Test
+  fun `truncated oversized or all-zero local_salt is regenerated to 16 bytes`() {
+    val saltFile = File(tempDir, ".local_salt")
+
+    // Truncated 4-byte salt
+    saltFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+    val storeAfterTrunc = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val hash1 = storeAfterTrunc.hashBookId("book-salt")
+    assertEquals(16, hash1.length)
+    assertEquals(16L, saltFile.length())
+    assertEquals(hash1, SmartSleepTelemetryStore(tempDir) { TEN_GB }.hashBookId("book-salt"))
+
+    // Oversized 32-byte salt
+    saltFile.writeBytes(ByteArray(32) { (it + 1).toByte() })
+    val storeAfterOversized = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val hash2 = storeAfterOversized.hashBookId("book-salt")
+    assertEquals(16, hash2.length)
+    assertEquals(16L, saltFile.length())
+    assertNotEquals(hash1, hash2)
+
+    // Corrupt all-zero 16-byte salt
+    saltFile.writeBytes(ByteArray(16))
+    val storeAfterZero = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val hash3 = storeAfterZero.hashBookId("book-salt")
+    assertEquals(16, hash3.length)
+    assertEquals(16L, saltFile.length())
+    assertTrue(saltFile.readBytes().any { it != 0.toByte() })
+    assertNotEquals(hash2, hash3)
+  }
+
+  @Test
+  fun `exportDatasetZip excludes tmp files inside session directories`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val startMs = 1_700_000_000_000L
+    val sid = store.openSession("s-tmp-filter", startMs, "book-tmp", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz(sid, listOf(sampleFrame(0L)))
+    store.appendEvent(sid, TelemetryDiscreteEvent(0L, startMs, SmartSleepEventType.SESSION_START))
+    store.closeSession(sid, startMs + 600_000L, SmartSleepSurface.NIGHTSTAND, 250)
+
+    val sessionDir = File(File(tempDir, "sessions"), "${startMs}_$sid")
+    File(sessionDir, "manifest.json.tmp").writeText("{\"partial\":true")
+    File(sessionDir, "frames_1hz.bin.tmp").writeBytes(byteArrayOf(1, 2, 3))
+
+    val targetZip = File(tempDir, "exports/tmp_filter.zip")
+    val exported = store.exportDatasetZip(targetZip, SleepTimerSettings.Default, SmartSleepLearnedState.Empty)
+    assertNotNull(exported)
+
+    ZipFile(exported!!).use { zip ->
+      val names = zip.fileHeaders.map { it.fileName }.toSet()
+      assertFalse(names.any { it.endsWith(".tmp") }, "Unexpected .tmp entries in export: $names")
+      assertTrue(names.any { it.endsWith("manifest.json") })
+      assertTrue(names.any { it.endsWith("frames_1hz.bin") })
+      assertTrue(names.any { it.endsWith("events.jsonl") })
+    }
   }
 
   private fun sampleFrame(elapsedMs: Long): TelemetryFrame1Hz =
