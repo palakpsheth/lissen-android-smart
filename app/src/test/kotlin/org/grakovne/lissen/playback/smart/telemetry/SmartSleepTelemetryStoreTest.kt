@@ -344,11 +344,42 @@ class SmartSleepTelemetryStoreTest {
     assertTrue(File(openDir, "bursts_20hz.bin").exists())
     assertTrue(File(openDir, "events.jsonl").exists())
 
-    // Fresh store instance (empty in-memory sessionDirs) still protects open manifest (endedAtEpochMs == null)
+    // Fresh store instance (simulating process restart after crash/kill): orphaned endedAtEpochMs == null session IS evicted
     val reopenedStore = SmartSleepTelemetryStore(tempDir) { 512L * 1024L * 1024L }
     reopenedStore.pruneToBudget(maxStorageMb = 25)
-    assertTrue(openDir.isDirectory)
-    assertTrue(File(openDir, "manifest.json").exists())
+    assertFalse(openDir.exists())
+    assertFalse(File(openDir, "manifest.json").exists())
+  }
+
+  @Test
+  fun `pruneToBudget Phase 2 evicts orphaned null-ended sessions under Tier A cap while protecting live open session`() {
+    val sessionsDir = File(tempDir, "sessions")
+    val baseEpoch = 1_700_000_000_000L
+
+    // Previous process opened sessions and crashed before closeSession (endedAtEpochMs == null)
+    val crashedStore = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val orphanDir = File(sessionsDir, "${baseEpoch}_s-orphan-0")
+    for (i in 0 until SmartSleepTelemetryStore.MAX_TIER_A_SESSIONS) {
+      val startedMs = baseEpoch + i * 60_000L
+      val sid = if (i == 0) "s-orphan-0" else "s-hist-$i"
+      crashedStore.openSession(sid, startedMs, "book-$i", true, TimerActivationSource.MANUAL)
+      if (i > 0) {
+        crashedStore.closeSession(sid, startedMs + 30_000L, SmartSleepSurface.NIGHTSTAND, maxStorageMb = 250)
+      }
+    }
+    assertTrue(orphanDir.exists())
+
+    // Fresh store instance opens a new live session (total = MAX_TIER_A_SESSIONS + 1)
+    val liveStore = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val liveStart = baseEpoch + SmartSleepTelemetryStore.MAX_TIER_A_SESSIONS * 60_000L
+    val liveSid = liveStore.openSession("s-live", liveStart, "book-live", true, TimerActivationSource.MANUAL)
+    val liveDir = File(sessionsDir, "${liveStart}_$liveSid")
+
+    liveStore.pruneToBudget(maxStorageMb = 250)
+
+    assertFalse(orphanDir.exists(), "Orphaned endedAtEpochMs==null session from past process must be evicted")
+    assertTrue(liveDir.isDirectory, "Live open session tracked by this store instance must stay protected")
+    assertEquals(SmartSleepTelemetryStore.MAX_TIER_A_SESSIONS, liveStore.getStorageStats(250).sessionCount)
   }
 
   @Test
@@ -390,6 +421,7 @@ class SmartSleepTelemetryStoreTest {
     val s1Start = 1_700_000_000_000L
     val s1End = s1Start + 1_800_000L // 30 min session
     store.openSession("s1", s1Start, "book-1", true, TimerActivationSource.SCHEDULED)
+    assertTrue(store.markUnrescuedExpiry("s1", appliedExtraRewindMinutes = 0))
     store.closeSession("s1", s1End, SmartSleepSurface.MATTRESS, 250)
     assertTrue(
       store.recordPostResumeManualSeek(
@@ -404,6 +436,7 @@ class SmartSleepTelemetryStoreTest {
     val s2Start = s1End + 24 * hourMs
     val s2End = s2Start + 1_800_000L
     store.openSession("s2", s2Start, "book-2", true, TimerActivationSource.SCHEDULED)
+    assertTrue(store.markUnrescuedExpiry("s2", appliedExtraRewindMinutes = 2))
     store.closeSession("s2", s2End, SmartSleepSurface.NIGHTSTAND, 250)
     assertTrue(
       store.recordPostResumeManualSeek(
@@ -418,6 +451,7 @@ class SmartSleepTelemetryStoreTest {
     val s3Start = s2End + 24 * hourMs
     val s3End = s3Start + 1_800_000L
     store.openSession("s3", s3Start, "book-3", true, TimerActivationSource.MANUAL)
+    assertTrue(store.markUnrescuedExpiry("s3", appliedExtraRewindMinutes = 0))
     store.closeSession("s3", s3End, SmartSleepSurface.MATTRESS, 250)
     assertTrue(
       store.recordPostResumeManualSeek(
@@ -432,6 +466,7 @@ class SmartSleepTelemetryStoreTest {
     val s4Start = s3End + 24 * hourMs
     val s4End = s4Start + 1_800_000L
     store.openSession("s4", s4Start, "book-4", true, TimerActivationSource.MANUAL)
+    assertTrue(store.markUnrescuedExpiry("s4", appliedExtraRewindMinutes = 0))
     store.closeSession("s4", s4End, SmartSleepSurface.NIGHTSTAND, 250)
     assertFalse(
       store.recordPostResumeManualSeek(
@@ -477,6 +512,7 @@ class SmartSleepTelemetryStoreTest {
     store.openSession("s-rescue", startMs, "book-r", true, TimerActivationSource.SCHEDULED)
     assertTrue(store.recordAwakeRescue("s-rescue", 300_000L))
     assertTrue(store.recordAwakeRescue("s-rescue", 650_000L))
+    assertTrue(store.markUnrescuedExpiry("s-rescue", appliedExtraRewindMinutes = 0))
     store.closeSession("s-rescue", endMs, SmartSleepSurface.MATTRESS, 250)
 
     // Too early (2h) -> ignored
@@ -697,7 +733,251 @@ class SmartSleepTelemetryStoreTest {
     }
   }
 
-  private fun sampleFrame(elapsedMs: Long): TelemetryFrame1Hz =
+  @Test
+  fun `updateSessionActivation persists mid-session arming and preserves first-arming elapsed ms`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val startMs = 1_700_000_000_000L
+
+    // Unarmed session starts with smartTimerActive=false and smartTimerActivatedElapsedMs=null
+    val sid = store.openSession("s-mid-arm", startMs, "book-arm", smartTimerActive = false, activationSource = null)
+    val initialManifest = store.loadReplayableSessions().single().manifest
+    assertFalse(initialManifest.smartTimerActive)
+    assertNull(initialManifest.activationSource)
+    assertNull(initialManifest.smartTimerActivatedElapsedMs)
+
+    // Mid-session arming at 10 minutes
+    assertTrue(
+      store.updateSessionActivation(
+        sessionId = sid,
+        smartTimerActive = true,
+        activationSource = TimerActivationSource.SCHEDULED,
+        activatedElapsedMs = 600_000L,
+      ),
+    )
+
+    // Subsequent update with later elapsedMs or deactivation MUST preserve first-arming timestamp and source
+    assertFalse(
+      store.updateSessionActivation(
+        sessionId = sid,
+        smartTimerActive = true,
+        activationSource = TimerActivationSource.MANUAL,
+        activatedElapsedMs = 900_000L,
+      ),
+    )
+    assertFalse(
+      store.updateSessionActivation(
+        sessionId = sid,
+        smartTimerActive = false,
+        activationSource = null,
+        activatedElapsedMs = null,
+      ),
+    )
+
+    val updatedManifest = store.loadReplayableSessions().single().manifest
+    assertTrue(updatedManifest.smartTimerActive)
+    assertEquals(TimerActivationSource.SCHEDULED, updatedManifest.activationSource)
+    assertEquals(600_000L, updatedManifest.smartTimerActivatedElapsedMs)
+
+    // Session opened with smartTimerActive=true records smartTimerActivatedElapsedMs=0L
+    val armedSid =
+      store.openSession(
+        "s-pre-arm",
+        startMs + 10_000L,
+        "book-arm2",
+        smartTimerActive = true,
+        activationSource = TimerActivationSource.MANUAL,
+      )
+    val armedManifest = store.loadReplayableSessions().first { it.manifest.sessionId == armedSid }.manifest
+    assertTrue(armedManifest.smartTimerActive)
+    assertEquals(TimerActivationSource.MANUAL, armedManifest.activationSource)
+    assertEquals(0L, armedManifest.smartTimerActivatedElapsedMs)
+  }
+
+  @Test
+  fun `ordinary unarmed daytime pauses never receive sleep labels and awake rescue clears unrescued expiry`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val hourMs = 3_600_000L
+    val startMs = 1_700_000_000_000L
+    val endMs = startMs + 1_200_000L
+
+    // Ordinary unarmed daytime pause (no markUnrescuedExpiry)
+    store.openSession("s-daytime-pause", startMs, "book-day", smartTimerActive = false, activationSource = null)
+    store.closeSession("s-daytime-pause", endMs, SmartSleepSurface.UNKNOWN, 250)
+
+    assertFalse(store.recordMorningUnlock(endMs + 6 * hourMs))
+    assertFalse(store.recordPostResumeManualSeek("book-day", endMs + 2 * hourMs, 0.0, 0.0))
+    val daytimeSession = store.loadReplayableSessions().single()
+    assertNull(daytimeSession.manifest.outcomeLabel)
+
+    // Session marked expired then rescued while awake -> hadUnrescuedExpiry cleared
+    val s2Start = endMs + hourMs
+    val s2End = s2Start + 1_200_000L
+    store.openSession("s-rescued-after-mark", s2Start, "book-day", smartTimerActive = true, activationSource = TimerActivationSource.MANUAL)
+    assertTrue(store.markUnrescuedExpiry("s-rescued-after-mark", appliedExtraRewindMinutes = 3))
+    val marked = store.loadReplayableSessions().first { it.manifest.sessionId == "s-rescued-after-mark" }.manifest
+    assertTrue(marked.hadUnrescuedExpiry)
+    assertEquals(3, marked.appliedExtraRewindMinutes)
+
+    assertTrue(store.recordAwakeRescue("s-rescued-after-mark", 900_000L))
+    store.closeSession("s-rescued-after-mark", s2End, SmartSleepSurface.MATTRESS, 250)
+
+    val rescuedManifest = store.loadReplayableSessions().first { it.manifest.sessionId == "s-rescued-after-mark" }.manifest
+    assertFalse(rescuedManifest.hadUnrescuedExpiry)
+    assertEquals(0, rescuedManifest.appliedExtraRewindMinutes)
+    assertFalse(store.recordMorningUnlock(s2End + 6 * hourMs))
+    assertFalse(store.recordPostResumeManualSeek("book-day", s2End + 6 * hourMs, -180.0, 45.0))
+  }
+
+  @Test
+  fun `recordPostResumeManualSeek converts media seek seconds to wall-clock ms across all branches using playbackSpeed history`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val hourMs = 3_600_000L
+
+    // 1. Overrun at constant 2.0x: -480s media rewind = 240s wall-clock elapsed time
+    val s1Start = 1_700_000_000_000L
+    val s1End = s1Start + 1_800_000L // 1800s
+    store.openSession("s-2x-overrun", s1Start, "book-2x-1", true, TimerActivationSource.SCHEDULED)
+    store.appendFrames1Hz("s-2x-overrun", List(1_800) { sec -> sampleFrame(sec * 1_000L, playbackSpeed = 2.0f) })
+    store.markUnrescuedExpiry("s-2x-overrun", appliedExtraRewindMinutes = 0)
+    store.closeSession("s-2x-overrun", s1End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-2x-1", s1End + 6 * hourMs, -480.0, 60.0))
+
+    // 2. Variable speed (0..599s at 1.0x, 600..899s at 2.0x): -800s media rewind = 300s @ 2x (600s media) + 200s @ 1x (200s media) = 500s wall
+    val s2Start = s1End + 24 * hourMs
+    val s2End = s2Start + 900_000L // 900s
+    store.openSession("s-var-speed", s2Start, "book-var", true, TimerActivationSource.MANUAL)
+    val varFrames =
+      List(900) { sec ->
+        sampleFrame(sec * 1_000L, playbackSpeed = if (sec < 600) 1.0f else 2.0f)
+      }
+    store.appendFrames1Hz("s-var-speed", varFrames)
+    store.markUnrescuedExpiry("s-var-speed", appliedExtraRewindMinutes = 0)
+    store.closeSession("s-var-speed", s2End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-var", s2End + 6 * hourMs, -800.0, 0.0))
+
+    // 3. Forward skip (+90s media at 2.0x = +45s wall) -> OVER_REWIND_MORNING_SKIP: netRewind = 120 - 45 = 75s
+    val s3Start = s2End + 24 * hourMs
+    val s3End = s3Start + 1_800_000L
+    store.openSession("s-2x-skip", s3Start, "book-2x-3", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz("s-2x-skip", List(1_800) { sec -> sampleFrame(sec * 1_000L, playbackSpeed = 2.0f) })
+    store.markUnrescuedExpiry("s-2x-skip", appliedExtraRewindMinutes = 2)
+    store.closeSession("s-2x-skip", s3End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-2x-3", s3End + 6 * hourMs, 90.0, 120.0))
+
+    // 4. EXACT_HIT with small -20s media seek at 2.0x = -10s wall -> netRewind = 45 + 10 = 55s
+    val s4Start = s3End + 24 * hourMs
+    val s4End = s4Start + 1_800_000L
+    store.openSession("s-2x-exact-neg", s4Start, "book-2x-4", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz("s-2x-exact-neg", List(1_800) { sec -> sampleFrame(sec * 1_000L, playbackSpeed = 2.0f) })
+    store.markUnrescuedExpiry("s-2x-exact-neg", appliedExtraRewindMinutes = 0)
+    store.closeSession("s-2x-exact-neg", s4End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-2x-4", s4End + 6 * hourMs, -20.0, 45.0))
+
+    // 5. EXACT_HIT with small +30s media skip at 2.0x = +15s wall -> netRewind = 45 - 15 = 30s
+    val s5Start = s4End + 24 * hourMs
+    val s5End = s5Start + 1_800_000L
+    store.openSession("s-2x-exact-pos", s5Start, "book-2x-5", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz("s-2x-exact-pos", List(1_800) { sec -> sampleFrame(sec * 1_000L, playbackSpeed = 2.0f) })
+    store.markUnrescuedExpiry("s-2x-exact-pos", appliedExtraRewindMinutes = 0)
+    store.closeSession("s-2x-exact-pos", s5End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-2x-5", s5End + 6 * hourMs, 30.0, 45.0))
+
+    // 6. Invalid zero playbackSpeed falls back safely to 1.0x (-120s media = 120s wall)
+    val s6Start = s5End + 24 * hourMs
+    val s6End = s6Start + 1_800_000L
+    store.openSession("s-zero-speed", s6Start, "book-zero", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz("s-zero-speed", List(10) { sec -> sampleFrame(sec * 1_000L, playbackSpeed = 0.0f) })
+    store.markUnrescuedExpiry("s-zero-speed", appliedExtraRewindMinutes = 0)
+    store.closeSession("s-zero-speed", s6End, SmartSleepSurface.NIGHTSTAND, 250)
+    assertTrue(store.recordPostResumeManualSeek("book-zero", s6End + 6 * hourMs, -120.0, 60.0))
+
+    val byId = store.loadReplayableSessions().associateBy { it.manifest.sessionId }
+    val overrunLabel = requireNotNull(byId.getValue("s-2x-overrun").manifest.outcomeLabel)
+    val varLabel = requireNotNull(byId.getValue("s-var-speed").manifest.outcomeLabel)
+    val skipLabel = requireNotNull(byId.getValue("s-2x-skip").manifest.outcomeLabel)
+    val exactNegLabel = requireNotNull(byId.getValue("s-2x-exact-neg").manifest.outcomeLabel)
+    val exactPosLabel = requireNotNull(byId.getValue("s-2x-exact-pos").manifest.outcomeLabel)
+    val zeroSpeedLabel = requireNotNull(byId.getValue("s-zero-speed").manifest.outcomeLabel)
+    // 1800s - (60s + 240s) = 1500s
+    assertEquals(1_500_000L, overrunLabel.inferredTrueSleepElapsedMs)
+    // 900s - 500s = 400s
+    assertEquals(400_000L, varLabel.inferredTrueSleepElapsedMs)
+    // 1800s - (120s - 45s) = 1725s
+    assertEquals(1_725_000L, skipLabel.inferredTrueSleepElapsedMs)
+    // 1800s - (45s + 10s) = 1745s
+    assertEquals(SmartSleepOutcomeType.EXACT_HIT, exactNegLabel.outcomeType)
+    assertEquals(1_745_000L, exactNegLabel.inferredTrueSleepElapsedMs)
+    // 1800s - (45s - 15s) = 1770s
+    assertEquals(SmartSleepOutcomeType.EXACT_HIT, exactPosLabel.outcomeType)
+    assertEquals(1_770_000L, exactPosLabel.inferredTrueSleepElapsedMs)
+    // 1800s - (60s + 120s) = 1620s
+    assertEquals(1_620_000L, zeroSpeedLabel.inferredTrueSleepElapsedMs)
+  }
+
+  @Test
+  fun `active appends enforce maxStorageMb every 512KB and cap active session imu_20hz at Tier B budget while keeping 1Hz`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val rng = Random(123)
+    val sessionsDir = File(tempDir, "sessions")
+
+    fun noisyImuChunk(count: Int): List<ImuSample20Hz> =
+      List(count) {
+        ImuSample20Hz(
+          dtMs = rng.nextInt(),
+          axMmS2 = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          ayMmS2 = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          azMmS2 = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          wxMradS = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          wyMradS = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          wzMradS = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          gravZMmS2 = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+          flags = rng.nextInt(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),
+        )
+      }
+
+    // 1. Seed 5 closed sessions with ~4 MB Tier B each (~20 MB total) under high budget
+    val oldStart = 1_700_000_000_000L
+    for (idx in 0 until 5) {
+      val sStart = oldStart + idx * 3_600_000L
+      val sid = "s-seed-$idx"
+      store.openSession(sid, sStart, "book-$idx", true, TimerActivationSource.MANUAL, maxStorageMb = 1024)
+      store.appendFrames1Hz(sid, listOf(sampleFrame(0L)), maxStorageMb = 1024)
+      repeat(4) {
+        assertTrue(store.appendImu20Hz(sid, noisyImuChunk(50_000), maxStorageMb = 1024))
+      }
+      store.closeSession(sid, sStart + 1_800_000L, SmartSleepSurface.MATTRESS, maxStorageMb = 1024)
+    }
+
+    val oldestImuFile = File(File(sessionsDir, "${oldStart}_s-seed-0"), "imu_20hz.bin")
+    assertTrue(oldestImuFile.exists())
+
+    // 2. Open an active session with tight maxStorageMb = 25 (Tier B = 17.5 MB) and write >= 512 KB WITHOUT closing
+    val activeStart = oldStart + 10 * 3_600_000L
+    val activeSid = store.openSession("s-active", activeStart, "book-active", true, TimerActivationSource.MANUAL, maxStorageMb = 25)
+    assertTrue(store.appendImu20Hz(activeSid, noisyImuChunk(50_000), maxStorageMb = 25))
+
+    // Periodic mid-session pruning evicted oldest closed session's imu_20hz.bin even with 10 GB free disk
+    assertFalse(oldestImuFile.exists(), "Periodic >=512KB prune must evict oldest Tier B during active appends")
+
+    // 3. Keep appending noisy IMU chunks to the SAME active session until its own imu_20hz.bin hits Tier B cap (17.5 MB)
+    var capped = false
+    repeat(25) {
+      if (!store.appendImu20Hz(activeSid, noisyImuChunk(50_000), maxStorageMb = 25)) {
+        capped = true
+      }
+    }
+    assertTrue(capped, "Active session imu_20hz.bin must cap/skip once exceeding Tier B budget")
+
+    // Lightweight Tier A 1 Hz frames MUST still succeed on the capped active session
+    store.appendFrames1Hz(activeSid, listOf(sampleFrame(1_000L), sampleFrame(2_000L)), maxStorageMb = 25)
+    val activeRecord = store.loadReplayableSessions().first { it.manifest.sessionId == activeSid }
+    assertEquals(2, activeRecord.frames1Hz.size)
+  }
+
+  private fun sampleFrame(
+    elapsedMs: Long,
+    playbackSpeed: Float = 1.0f,
+  ): TelemetryFrame1Hz =
     TelemetryFrame1Hz(
       elapsedMs = elapsedMs,
       lux = 1.5f,
@@ -728,7 +1008,7 @@ class SmartSleepTelemetryStoreTest {
       pressureHpa = 1012.0f,
       inCarMode = false,
       speedKmh = 0.0f,
-      playbackSpeed = 1.0f,
+      playbackSpeed = playbackSpeed,
       stepCountDelta = 0,
       readiness = 0.50f,
       phase = SmartSleepPhase.ARMED_MATTRESS,

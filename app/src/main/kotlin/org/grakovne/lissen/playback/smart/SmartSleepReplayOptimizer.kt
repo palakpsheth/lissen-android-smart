@@ -15,9 +15,14 @@ import org.grakovne.lissen.domain.TimerActivationSource
 import org.grakovne.lissen.domain.TravelContextRules
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class ReplayOptimizationResult(
@@ -44,10 +49,15 @@ class SmartSleepReplayOptimizer
       var bestState = cleanLearned.copy(localGroundPressureHpa = localGroundPressureHpa)
       var bestResolved = cleanSettings.resolve(bestState)
 
+      val labeledSessions =
+        sessions.filter { record ->
+          val label = record.manifest.outcomeLabel
+          label != null && label.outcomeType != SmartSleepOutcomeType.UNLABELED
+        }
+
       val prepared =
-        sessions.mapNotNull { record ->
-          val label = record.manifest.outcomeLabel ?: return@mapNotNull null
-          if (label.outcomeType == SmartSleepOutcomeType.UNLABELED || record.frames1Hz.isEmpty()) {
+        labeledSessions.mapNotNull { record ->
+          if (record.frames1Hz.isEmpty()) {
             return@mapNotNull null
           }
           prepareSession(record, nowEpochMs, bestResolved)
@@ -55,7 +65,7 @@ class SmartSleepReplayOptimizer
 
       val sessionsCount = prepared.size
 
-      if (sessionsCount == 0 && sessions.all { it.bursts20Hz.isEmpty() }) {
+      if (sessionsCount == 0 && labeledSessions.size < MIN_SESSIONS_FOR_THRESHOLDS && sessions.all { it.bursts20Hz.isEmpty() }) {
         val stateWithGround =
           if (localGroundPressureHpa != cleanLearned.localGroundPressureHpa) {
             enforceImmutableDisabledKnobs(
@@ -241,6 +251,19 @@ class SmartSleepReplayOptimizer
         }
       }
 
+      // Post-replay scheduleEndMinutes & extraPreFadeRewindMinutes learning (completes 32/32 knobs)
+      bestState =
+        enforceImmutableDisabledKnobs(
+          settings = cleanSettings,
+          original = cleanLearned,
+          updated =
+            applyScheduleAndRewindUpdates(
+              settings = cleanSettings,
+              currentState = bestState,
+              labeledSessions = labeledSessions,
+            ),
+        )
+
       val finalLossFloat = bestLoss.toFloat().takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
       val initialLossFloat = initialLoss.toFloat().takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
 
@@ -255,7 +278,7 @@ class SmartSleepReplayOptimizer
                 bestState
                   .copy(
                     localGroundPressureHpa = localGroundPressureHpa,
-                    trainedSessionsCount = maxOf(cleanLearned.trainedSessionsCount, sessionsCount),
+                    trainedSessionsCount = maxOf(cleanLearned.trainedSessionsCount, maxOf(sessionsCount, labeledSessions.size)),
                     lastOptimizedAtEpochMs = nowEpochMs,
                     lastReplayLoss = finalLossFloat,
                   ).clamped(),
@@ -270,6 +293,156 @@ class SmartSleepReplayOptimizer
         sessionsEvaluated = sessionsCount,
         optimizedKnobsCount = optimizedCount,
       )
+    }
+
+    private fun applyScheduleAndRewindUpdates(
+      settings: SleepTimerSettings,
+      currentState: SmartSleepLearnedState,
+      labeledSessions: List<ReplayableSessionRecord>,
+    ): SmartSleepLearnedState {
+      var updated = currentState
+      updated = learnScheduleEndMinutes(settings, updated, labeledSessions)
+      updated = learnExtraPreFadeRewindMinutes(settings, updated, labeledSessions)
+      return updated.clamped()
+    }
+
+    private fun learnScheduleEndMinutes(
+      settings: SleepTimerSettings,
+      currentState: SmartSleepLearnedState,
+      labeledSessions: List<ReplayableSessionRecord>,
+    ): SmartSleepLearnedState {
+      if (!settings.scheduleEndMinutes.learnEnabled || labeledSessions.size < MIN_SESSIONS_FOR_THRESHOLDS) {
+        return currentState
+      }
+      val wakeMinutes = labeledSessions.mapNotNull(::extractWakeLocalMinuteOfDay)
+      val targetMinute = circularMeanMinuteOfDay(wakeMinutes) ?: return currentState
+      val currentEffective =
+        (currentState.scheduleEndMinutes ?: settings.scheduleEndMinutes.manualValue)
+          .coerceIn(0, SleepTimerSettings.MAX_MINUTE_OF_DAY)
+      return if (targetMinute != currentEffective) {
+        currentState.copy(scheduleEndMinutes = targetMinute)
+      } else {
+        currentState
+      }
+    }
+
+    private fun extractWakeLocalMinuteOfDay(record: ReplayableSessionRecord): Int? {
+      val label = record.manifest.outcomeLabel ?: return null
+      if (label.outcomeType == SmartSleepOutcomeType.DAYTIME_AWAKE_CALIBRATION) return null
+      val isSleepOutcome = isLabeledSleepOutcome(label.outcomeType)
+      val unlockEpochMs = label.morningUnlockEpochMs
+      val closedEpochMs = label.closedAtEpochMs.takeIf { it > 0L } ?: record.manifest.endedAtEpochMs
+
+      if (!isSleepOutcome && unlockEpochMs == null) return null
+
+      val utcOffsetMinutes = record.frames1Hz.lastOrNull()?.utcOffsetMinutes ?: 0
+      if (unlockEpochMs != null) {
+        val minute = epochMsToLocalMinuteOfDay(unlockEpochMs, utcOffsetMinutes)
+        val postExpiryDelayMs = closedEpochMs?.let { unlockEpochMs - it }
+        val isPlausiblePostExpiryWake =
+          postExpiryDelayMs != null &&
+            postExpiryDelayMs in MIN_POST_EXPIRY_WAKE_DELAY_MS..MAX_POST_EXPIRY_WAKE_DELAY_MS
+        return minute.takeIf { it in WAKE_WINDOW_START_MINUTE..WAKE_WINDOW_END_MINUTE || isPlausiblePostExpiryWake }
+      }
+
+      val fallbackEpochMs = closedEpochMs ?: return null
+      val minute = epochMsToLocalMinuteOfDay(fallbackEpochMs, utcOffsetMinutes)
+      return minute.takeIf { it in WAKE_WINDOW_START_MINUTE..WAKE_WINDOW_END_MINUTE }
+    }
+
+    private fun learnExtraPreFadeRewindMinutes(
+      settings: SleepTimerSettings,
+      currentState: SmartSleepLearnedState,
+      labeledSessions: List<ReplayableSessionRecord>,
+    ): SmartSleepLearnedState {
+      if (!settings.extraPreFadeRewindMinutes.learnEnabled || labeledSessions.size < MIN_SESSIONS_FOR_THRESHOLDS) {
+        return currentState
+      }
+      val idealTargets =
+        labeledSessions.mapNotNull { record ->
+          val label = record.manifest.outcomeLabel ?: return@mapNotNull null
+          if (!isLabeledSleepOutcome(label.outcomeType)) return@mapNotNull null
+          val netSeekSec = label.netMorningSeekSeconds?.takeIf { it.isFinite() } ?: return@mapNotNull null
+          val trailingSpeed =
+            record.frames1Hz
+              .lastOrNull()
+              ?.playbackSpeed
+              ?.takeIf { it.isFinite() && it >= MIN_VALID_PLAYBACK_SPEED }
+              ?.toDouble()
+              ?: 1.0
+          val wallClockSeekSeconds = netSeekSec / trailingSpeed
+          val appliedMinutes =
+            record.manifest.appliedExtraRewindMinutes.coerceIn(
+              SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES,
+              SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
+            )
+          (appliedMinutes.toDouble() - (wallClockSeekSeconds / 60.0))
+            .roundToInt()
+            .coerceIn(
+              SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES,
+              SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
+            )
+        }
+      if (idealTargets.isEmpty()) return currentState
+
+      val currentMinutes =
+        (currentState.extraPreFadeRewindMinutes ?: settings.extraPreFadeRewindMinutes.manualValue)
+          .coerceIn(
+            SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES,
+            SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
+          )
+      val currentError = idealTargets.sumOf { abs(currentMinutes - it) }
+      var bestCandidate = currentMinutes
+      var bestError = currentError
+
+      for (candidate in SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES..SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES) {
+        val candidateError = idealTargets.sumOf { abs(candidate - it) }
+        if (
+          candidateError < bestError ||
+          (candidateError == bestError && abs(candidate - currentMinutes) < abs(bestCandidate - currentMinutes))
+        ) {
+          bestError = candidateError
+          bestCandidate = candidate
+        }
+      }
+
+      return if (bestError < currentError && bestCandidate != currentMinutes) {
+        currentState.copy(extraPreFadeRewindMinutes = bestCandidate)
+      } else {
+        currentState
+      }
+    }
+
+    private fun isLabeledSleepOutcome(outcomeType: SmartSleepOutcomeType): Boolean =
+      outcomeType == SmartSleepOutcomeType.EXACT_HIT ||
+        outcomeType == SmartSleepOutcomeType.OVERRUN_MORNING_REWIND ||
+        outcomeType == SmartSleepOutcomeType.OVER_REWIND_MORNING_SKIP
+
+    private fun epochMsToLocalMinuteOfDay(
+      epochMs: Long,
+      utcOffsetMinutes: Int,
+    ): Int {
+      val localEpochMs = epochMs + utcOffsetMinutes.toLong() * 60_000L
+      val totalMinutes = Math.floorDiv(localEpochMs, 60_000L)
+      return Math.floorMod(totalMinutes, SleepTimerSettings.MINUTES_PER_DAY.toLong()).toInt()
+    }
+
+    private fun circularMeanMinuteOfDay(minutes: List<Int>): Int? {
+      if (minutes.isEmpty()) return null
+      val twoPi = 2.0 * PI
+      var sumCos = 0.0
+      var sumSin = 0.0
+      for (m in minutes) {
+        val norm = Math.floorMod(m, SleepTimerSettings.MINUTES_PER_DAY)
+        val theta = twoPi * (norm.toDouble() / SleepTimerSettings.MINUTES_PER_DAY.toDouble())
+        sumCos += cos(theta)
+        sumSin += sin(theta)
+      }
+      if (hypot(sumCos, sumSin) < CIRCULAR_MEAN_EPSILON) return null
+      val angle = atan2(sumSin, sumCos)
+      val positiveAngle = if (angle < 0.0) angle + twoPi else angle
+      val minute = (positiveAngle / twoPi * SleepTimerSettings.MINUTES_PER_DAY).roundToInt()
+      return Math.floorMod(minute, SleepTimerSettings.MINUTES_PER_DAY)
     }
 
     private fun applyBurstDspUpdates(
@@ -794,8 +967,20 @@ class SmartSleepReplayOptimizer
       record: ReplayableSessionRecord,
       nowEpochMs: Long,
       resolved: ResolvedSmartSleepThresholds,
-    ): PreparedSession {
-      val frames = record.frames1Hz
+    ): PreparedSession? {
+      val activationStartMs =
+        if (record.manifest.smartTimerActive) {
+          record.manifest.smartTimerActivatedElapsedMs?.coerceAtLeast(0L) ?: 0L
+        } else {
+          0L
+        }
+      val frames =
+        if (activationStartMs > 0L) {
+          record.frames1Hz.filter { it.elapsedMs >= activationStartMs }
+        } else {
+          record.frames1Hz
+        }
+      if (frames.isEmpty()) return null
       val n = frames.size
       val label = record.manifest.outcomeLabel!!
 
@@ -1712,6 +1897,12 @@ class SmartSleepReplayOptimizer
       private const val HANDHELD_BURST_MARGIN = 0.85f
       private const val CANARY_FADE_HEADROOM_SECONDS = 10f
       private const val CANARY_FADE_TRUST_RADIUS_SEC = 30
+      private const val WAKE_WINDOW_START_MINUTE = 3 * 60
+      private const val WAKE_WINDOW_END_MINUTE = 13 * 60
+      private const val MIN_POST_EXPIRY_WAKE_DELAY_MS = 4L * 3_600_000L
+      private const val MAX_POST_EXPIRY_WAKE_DELAY_MS = 18L * 3_600_000L
+      private const val CIRCULAR_MEAN_EPSILON = 1e-6
+      private const val MIN_VALID_PLAYBACK_SPEED = 0.1f
 
       private const val MASK_DARK_LUX = 1L shl 0
       private const val MASK_BRIGHT_LUX = 1L shl 19
