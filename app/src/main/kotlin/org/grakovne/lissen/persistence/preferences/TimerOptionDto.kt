@@ -1,11 +1,13 @@
 package org.grakovne.lissen.persistence.preferences
 
+import androidx.annotation.Keep
 import com.squareup.moshi.JsonClass
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 
+@Keep
 @JsonClass(generateAdapter = true)
 internal data class TimerOptionDto(
   val type: String,

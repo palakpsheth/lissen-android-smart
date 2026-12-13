@@ -18,6 +18,7 @@ import org.grakovne.lissen.common.NetworkTypeAutoCache
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.EqualizerSettings
+import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
@@ -219,6 +220,34 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `strips lastUnrescuedExpiry when exporting smart sleep learned state`() {
+      val expiry =
+        LastUnrescuedExpiry(
+          bookId = "book-local-only",
+          expiryEpochMs = 1_750_000_000_000L,
+          rewoundToBookSeconds = 420.0,
+          appliedExtraRewindMinutes = 2,
+        )
+      val learnedWithExpiry =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 28,
+          trainedSessionsCount = 4,
+          lastUnrescuedExpiry = expiry,
+        )
+      every { sharedPreferences.getString("smart_sleep_learned_state", null) } returns
+        moshi.adapter(SmartSleepLearnedState::class.java).toJson(learnedWithExpiry)
+
+      val backup = preferences.exportSettings()
+      assertEquals(SmartSleepLearnedState(nightstandBaseMinutes = 28, trainedSessionsCount = 4), backup.smartSleepLearnedState)
+      assertNull(backup.smartSleepLearnedState?.lastUnrescuedExpiry)
+
+      // When only lastUnrescuedExpiry is populated, stripping leaves Empty so backup omits it
+      every { sharedPreferences.getString("smart_sleep_learned_state", null) } returns
+        moshi.adapter(SmartSleepLearnedState::class.java).toJson(SmartSleepLearnedState(lastUnrescuedExpiry = expiry))
+      assertNull(preferences.exportSettings().smartSleepLearnedState)
+    }
+
+    @Test
     fun `maps null default sleep timer when nothing stored`() {
       every { sharedPreferences.getString("default_sleep_timer", null) } returns null
 
@@ -257,7 +286,7 @@ class SettingsBackupManagerTest {
 
     @Test
     fun `maps crash reporting, activity logging, force cache, bypass ssl and user agent`() {
-      every { sharedPreferences.getBoolean("acra.enable", true) } returns false
+      every { sharedPreferences.getBoolean("acra.enable", false) } returns true
       every { sharedPreferences.getBoolean("activity_logging_enabled", true) } returns false
       every { sharedPreferences.getBoolean("cache_force_enabled", false) } returns true
       every { sharedPreferences.getBoolean("bypass_ssl", false) } returns true
@@ -265,7 +294,7 @@ class SettingsBackupManagerTest {
 
       val backup = preferences.exportSettings()
 
-      assertFalse(backup.crashReportingEnabled == true)
+      assertTrue(backup.crashReportingEnabled == true)
       assertFalse(backup.activityLoggingEnabled == true)
       assertTrue(backup.forceCacheEnabled == true)
       assertTrue(backup.bypassSsl == true)
@@ -533,6 +562,15 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `ignores invalid or incomplete default sleep timer without wiping existing preference`() {
+      preferences.importSettings(SettingsBackup(defaultSleepTimerType = "unknown_future_timer"))
+      preferences.importSettings(SettingsBackup(defaultSleepTimerType = "duration", defaultSleepTimerMinutes = null))
+
+      verify(exactly = 0) { editor.putString("default_sleep_timer", any()) }
+      verify(exactly = 0) { editor.remove("default_sleep_timer") }
+    }
+
+    @Test
     fun `saves rewind on pause settings`() {
       preferences.importSettings(SettingsBackup(rewindOnPause = RewindOnPauseSettings(enabled = true, seconds = 10)))
 
@@ -581,12 +619,18 @@ class SettingsBackupManagerTest {
       val legacyJson =
         """{"schemaVersion":1,"colorScheme":"DARK","defaultSleepTimerType":"duration","defaultSleepTimerMinutes":30,"sleepTimerSettings":{"fadeEnabled":true,"fadeSeconds":30}}"""
       val backup = moshi.adapter(SettingsBackup::class.java).fromJson(legacyJson)!!
+      val settingsSlot = slot<String>()
 
       preferences.importSettings(backup)
 
       assertNull(backup.smartSleepLearnedState)
       assertEquals(SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30), backup.sleepTimerSettings)
       verify { editor.putString("preferred_color_scheme", "DARK") }
+      verify { editor.putString("sleep_timer_settings", capture(settingsSlot)) }
+      assertEquals(
+        SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30),
+        moshi.adapter(SleepTimerSettings::class.java).fromJson(settingsSlot.captured),
+      )
       verify(exactly = 0) { editor.putString("smart_sleep_learned_state", any()) }
     }
 

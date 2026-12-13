@@ -70,6 +70,7 @@ class OperationErrorTest {
 
   @Test
   fun `InvalidRedirectUri formats the message with auth scheme and host`() {
+    assertEquals("lissensmart", AuthScheme)
     every {
       context.getString(R.string.login_error_lissen_auth_scheme_must_be_whitelisted, AuthScheme, "oauth")
     } returns "redirect-uri-error"

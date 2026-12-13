@@ -1,5 +1,6 @@
 package org.grakovne.lissen.playback.smart
 
+import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -276,5 +277,149 @@ class SmartSleepOnlineLearnerTest {
           ),
       )
     assertEquals(first, second)
+  }
+
+  @Test
+  fun `calibrates localGroundPressureHpa down to 700 hPa on stationary Wi-Fi and guards upper 1085 hPa bound`() {
+    val learner = SmartSleepOnlineLearner()
+    val settings = SleepTimerSettings.Default
+
+    val at700 =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = SmartSleepLearnedState.Empty,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "high-alt-700",
+            airplaneMode = false,
+            networkTransport = NetworkTransport.WIFI,
+            pressureHpa = 700.0f,
+            gpsSpeedKmh = 0.0f,
+          ),
+      )
+    assertEquals(700.0f, at700.localGroundPressureHpa)
+
+    val atBogota =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = at700,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "high-alt-bogota",
+            airplaneMode = false,
+            networkTransport = NetworkTransport.WIFI,
+            pressureHpa = 750.0f,
+            gpsSpeedKmh = 10.0f,
+          ),
+      )
+    assertEquals(710.0f, atBogota.localGroundPressureHpa!!, 1e-4f)
+
+    // Out-of-bounds below 700 hPa or above 1085 hPa are rejected
+    val belowMin =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = atBogota,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "too-low-699",
+            airplaneMode = false,
+            networkTransport = NetworkTransport.WIFI,
+            pressureHpa = 699.0f,
+            gpsSpeedKmh = 0.0f,
+          ),
+      )
+    assertEquals(710.0f, belowMin.localGroundPressureHpa!!, 1e-4f)
+
+    val aboveMax =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = atBogota,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "too-high-1086",
+            airplaneMode = false,
+            networkTransport = NetworkTransport.WIFI,
+            pressureHpa = 1086.0f,
+            gpsSpeedKmh = 0.0f,
+          ),
+      )
+    assertEquals(710.0f, aboveMax.localGroundPressureHpa!!, 1e-4f)
+
+    val atMax =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = SmartSleepLearnedState.Empty,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "max-1085",
+            airplaneMode = false,
+            networkTransport = NetworkTransport.WIFI,
+            pressureHpa = 1085.0f,
+            gpsSpeedKmh = 0.0f,
+          ),
+      )
+    assertEquals(1085.0f, atMax.localGroundPressureHpa)
+  }
+
+  @Test
+  fun `clamps raw observations into each knob range before EMA to prevent single-session outlier slam`() {
+    val learner = SmartSleepOnlineLearner()
+    val settings = SleepTimerSettings.Default
+
+    val updated =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = SmartSleepLearnedState.Empty,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "outlier-obs",
+            observedNightstandMinutes = 10_000f,
+            observedDarkLux = 500f,
+            observedCanaryFadeSeconds = 9_999f,
+          ),
+        emaAlpha = 0.20f,
+      )
+
+    // Pre-EMA clamp: 10000 -> 90; 20 + 0.20 * (90 - 20) = 34
+    assertEquals(34, updated.nightstandBaseMinutes)
+    // Pre-EMA clamp: 500 -> 30; 3 + 0.20 * (30 - 3) = 8.4
+    assertEquals(8.4f, updated.darkLuxThreshold!!, 1e-4f)
+    // Pre-EMA clamp: 9999 -> 120; 45 + 0.20 * (120 - 45) = 60
+    assertEquals(60, updated.canaryFadeSeconds)
+  }
+
+  @Test
+  fun `caps darkLuxThreshold when brightLuxThreshold is locked and preserves disabled knobs after clamping`() {
+    val learner = SmartSleepOnlineLearner()
+    val settings =
+      SleepTimerSettings(
+        darkLuxThreshold = LearnableFloat(manualValue = 3.0f, learnEnabled = true),
+        brightLuxThreshold = LearnableFloat(manualValue = 15.0f, learnEnabled = false),
+      )
+    val existing =
+      SmartSleepLearnedState(
+        darkLuxThreshold = 5.0f,
+        brightLuxThreshold = 14.0f,
+      )
+
+    val updated =
+      learner.learnFromSession(
+        settings = settings,
+        currentLearned = existing,
+        observation =
+          SmartSleepSessionObservation(
+            sessionId = "locked-bright-lux",
+            observedDarkLux = 25.0f,
+            observedBrightLux = 120.0f,
+          ),
+        emaAlpha = 0.50f,
+      )
+
+    assertEquals(14.0f, updated.brightLuxThreshold)
+    assertTrue(
+      (updated.darkLuxThreshold ?: 0f) <= 15.0f / SleepTimerSettings.BRIGHT_TO_DARK_LUX_MIN_RATIO + 1e-4f,
+      "Expected darkLuxThreshold <= 6.0f, got ${updated.darkLuxThreshold}",
+    )
+    assertEquals(15.0f, settings.resolve(updated).brightLuxThreshold, 1e-4f)
   }
 }

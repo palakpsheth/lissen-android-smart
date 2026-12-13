@@ -27,6 +27,7 @@ class SmartSleepScoreEngine(
     localGroundPressureHpa = learned.clamped().localGroundPressureHpa,
   )
 
+  @Volatile
   private var readinessDouble: Double = 0.0
   private var lastElapsedMs: Long = Long.MIN_VALUE
   private var previousChargingOrdinal: Int = -1
@@ -38,20 +39,30 @@ class SmartSleepScoreEngine(
   private var lastDedicatedAccelSampleMs: Long = Long.MIN_VALUE
   private var lastShakeHitMs: Long = Long.MIN_VALUE
 
+  @Volatile
   var phase: SmartSleepPhase = SmartSleepPhase.CALIBRATING
     private set
+
+  @Volatile
   var surface: SmartSleepSurface = SmartSleepSurface.UNKNOWN
     private set
+
+  @Volatile
   var isCanaryFading: Boolean = false
     private set
+
+  @Volatile
   var projectedRemainingSeconds: Long? = null
     private set
+
+  @Volatile
   var lastMultiplier: Float = 1.0f
     private set
 
   val readiness: Float
     get() = readinessDouble.toFloat()
 
+  @Synchronized
   fun updateThresholds(
     resolved: ResolvedSmartSleepThresholds,
     localGroundPressureHpa: Float? = this.localGroundPressureHpa,
@@ -60,6 +71,7 @@ class SmartSleepScoreEngine(
     this.localGroundPressureHpa = localGroundPressureHpa?.takeIf { it.isFinite() }
   }
 
+  @Synchronized
   fun reset() {
     readinessDouble = 0.0
     lastElapsedMs = Long.MIN_VALUE
@@ -78,6 +90,7 @@ class SmartSleepScoreEngine(
     lastMultiplier = 1.0f
   }
 
+  @Synchronized
   internal fun resetForReplay(
     resolved: ResolvedSmartSleepThresholds,
     activationSource: TimerActivationSource,
@@ -89,6 +102,7 @@ class SmartSleepScoreEngine(
     reset()
   }
 
+  @Synchronized
   fun onUserInteraction(reason: SmartSleepEventType? = null): List<SmartSleepAction> {
     val wasFading = isCanaryFading
     isCanaryFading = false
@@ -121,6 +135,7 @@ class SmartSleepScoreEngine(
     }
   }
 
+  @Synchronized
   fun onAccelSample(
     elapsedRealtimeMs: Long,
     linearAccelMagnitude: Float,
@@ -136,6 +151,7 @@ class SmartSleepScoreEngine(
     return null
   }
 
+  @Synchronized
   fun onSignal(snapshot: SmartSleepSignalSnapshot): List<SmartSleepAction> {
     val outcome =
       evaluateStep(
@@ -609,9 +625,12 @@ class SmartSleepScoreEngine(
     val previousHit = lastShakeHitMs
     if (previousHit != Long.MIN_VALUE) {
       val gapMs = elapsedRealtimeMs - previousHit
-      if (gapMs in 0L..SHAKE_WINDOW_MS) {
+      if (gapMs in MIN_SHAKE_GAP_MS..SHAKE_WINDOW_MS) {
         lastShakeHitMs = Long.MIN_VALUE
         return true
+      }
+      if (gapMs in 0L until MIN_SHAKE_GAP_MS) {
+        return false
       }
     }
     lastShakeHitMs = elapsedRealtimeMs
@@ -642,6 +661,7 @@ class SmartSleepScoreEngine(
       SmartSleepSurface.UNKNOWN -> SmartSleepPhase.CALIBRATING
     }
 
+  @Synchronized
   internal fun evaluateConstantRun(
     startElapsedMs: Long,
     stepDtMs: Long,
@@ -708,14 +728,17 @@ class SmartSleepScoreEngine(
       return Long.MIN_VALUE
     }
 
+    val hasLux = lux.isFinite() && lux >= 0f
     val stepDtSec = (stepDtMs / 1000f).coerceIn(0f, MAX_DT_SECONDS)
     if (phase == SmartSleepPhase.DRIVING_SUPPRESSED) {
+      updateLightHysteresis(hasLux, lux, remainingSteps * stepDtSec)
       lastElapsedMs += remainingSteps * stepDtMs
       return Long.MIN_VALUE
     }
 
     if (phase == SmartSleepPhase.HANDHELD_ACTIVE) {
       val totalDt = remainingSteps * stepDtSec
+      updateLightHysteresis(hasLux, lux, totalDt)
       handheldSeconds += totalDt
       if (handheldSeconds >= HANDHELD_SURFACE_RESET_SECONDS) {
         surface = SmartSleepSurface.UNKNOWN
@@ -731,7 +754,6 @@ class SmartSleepScoreEngine(
       return Long.MIN_VALUE
     }
 
-    val hasLux = lux.isFinite() && lux >= 0f
     val stepAwake = resolved.stepDetectorEnabled && stepsInLast10s >= MIN_AWAKE_STEPS_10S
     val nightstandTotalSec = SURFACE_SETTLE_SECONDS + SURFACE_CLASSIFY_WINDOW_SECONDS
 
@@ -861,6 +883,7 @@ class SmartSleepScoreEngine(
     const val LOUD_SPEAKER_VOLUME_THRESHOLD = 0.75f
     const val MIN_TOTAL_MULTIPLIER = 0.25f
     const val MAX_TOTAL_MULTIPLIER = 2.50f
+    const val MIN_SHAKE_GAP_MS = 100L
     const val SHAKE_WINDOW_MS = 600L
     const val MIN_AWAKE_STEPS_10S = 2
 

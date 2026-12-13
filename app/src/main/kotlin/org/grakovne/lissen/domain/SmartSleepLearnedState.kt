@@ -54,28 +54,8 @@ data class SmartSleepLearnedState(
   val lastReplayLoss: Float? = null,
   val lastUnrescuedExpiry: LastUnrescuedExpiry? = null,
 ) {
-  fun clamped(): SmartSleepLearnedState {
-    val clampedDarkLux =
-      darkLuxThreshold.finiteCoerceIn(
-        SleepTimerSettings.MIN_DARK_LUX_THRESHOLD,
-        SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
-      )
-    val minBrightLux =
-      if (clampedDarkLux != null) {
-        maxOf(
-          SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD,
-          clampedDarkLux * SleepTimerSettings.BRIGHT_TO_DARK_LUX_MIN_RATIO,
-        )
-      } else {
-        SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD
-      }
-    val clampedBrightLux =
-      brightLuxThreshold.finiteCoerceIn(
-        minBrightLux,
-        SleepTimerSettings.MAX_BRIGHT_LUX_THRESHOLD,
-      )
-
-    return copy(
+  fun clamped(): SmartSleepLearnedState =
+    copy(
       scheduleStartMinutes = scheduleStartMinutes?.coerceIn(0, SleepTimerSettings.MAX_MINUTE_OF_DAY),
       scheduleEndMinutes = scheduleEndMinutes?.coerceIn(0, SleepTimerSettings.MAX_MINUTE_OF_DAY),
       nightstandBaseMinutes =
@@ -103,8 +83,16 @@ data class SmartSleepLearnedState(
           SleepTimerSettings.MIN_GYRO_HANDHELD_THRESHOLD_RAD_S,
           SleepTimerSettings.MAX_GYRO_HANDHELD_THRESHOLD_RAD_S,
         ),
-      darkLuxThreshold = clampedDarkLux,
-      brightLuxThreshold = clampedBrightLux,
+      darkLuxThreshold =
+        darkLuxThreshold.finiteCoerceIn(
+          SleepTimerSettings.MIN_DARK_LUX_THRESHOLD,
+          SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
+        ),
+      brightLuxThreshold =
+        brightLuxThreshold.finiteCoerceIn(
+          SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD,
+          SleepTimerSettings.MAX_BRIGHT_LUX_THRESHOLD,
+        ),
       canaryFadeSeconds =
         canaryFadeSeconds?.coerceIn(
           SleepTimerSettings.MIN_CANARY_FADE_SECONDS,
@@ -184,7 +172,6 @@ data class SmartSleepLearnedState(
           )
         },
     )
-  }
 
   fun clearKey(key: SmartSleepThresholdKey): SmartSleepLearnedState =
     when (key) {

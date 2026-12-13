@@ -14,45 +14,45 @@ class SleepTimerScheduleTest {
   inner class ScheduleWindow {
     @Test
     fun `handles midnight-wrapping default schedule 22_00 to 06_00`() {
-      val settings = SleepTimerSettings.Default
+      val resolved = SleepTimerSettings.Default.resolve()
 
-      assertFalse(settings.isWithinSchedule(21 * 60 + 59))
-      assertTrue(settings.isWithinSchedule(22 * 60))
-      assertTrue(settings.isWithinSchedule(23 * 60 + 59))
-      assertTrue(settings.isWithinSchedule(0))
-      assertTrue(settings.isWithinSchedule(2 * 60))
-      assertTrue(settings.isWithinSchedule(5 * 60 + 59))
-      assertFalse(settings.isWithinSchedule(6 * 60))
-      assertFalse(settings.isWithinSchedule(12 * 60))
+      assertFalse(resolved.isWithinSchedule(21 * 60 + 59))
+      assertTrue(resolved.isWithinSchedule(22 * 60))
+      assertTrue(resolved.isWithinSchedule(23 * 60 + 59))
+      assertTrue(resolved.isWithinSchedule(0))
+      assertTrue(resolved.isWithinSchedule(2 * 60))
+      assertTrue(resolved.isWithinSchedule(5 * 60 + 59))
+      assertFalse(resolved.isWithinSchedule(6 * 60))
+      assertFalse(resolved.isWithinSchedule(12 * 60))
     }
 
     @Test
     fun `handles same-day non-wrapping schedule`() {
-      val settings =
+      val resolved =
         SleepTimerSettings(
           scheduleStartMinutes = LearnableInt(9 * 60),
           scheduleEndMinutes = LearnableInt(17 * 60),
-        )
+        ).resolve()
 
-      assertFalse(settings.isWithinSchedule(8 * 60 + 59))
-      assertTrue(settings.isWithinSchedule(9 * 60))
-      assertTrue(settings.isWithinSchedule(13 * 60))
-      assertTrue(settings.isWithinSchedule(16 * 60 + 59))
-      assertFalse(settings.isWithinSchedule(17 * 60))
+      assertFalse(resolved.isWithinSchedule(8 * 60 + 59))
+      assertTrue(resolved.isWithinSchedule(9 * 60))
+      assertTrue(resolved.isWithinSchedule(13 * 60))
+      assertTrue(resolved.isWithinSchedule(16 * 60 + 59))
+      assertFalse(resolved.isWithinSchedule(17 * 60))
     }
 
     @Test
     fun `treats equal start and end as 24-hour schedule`() {
-      val settings =
+      val resolved =
         SleepTimerSettings(
           scheduleStartMinutes = LearnableInt(1320),
           scheduleEndMinutes = LearnableInt(1320),
-        )
+        ).resolve()
 
-      assertTrue(settings.isWithinSchedule(0))
-      assertTrue(settings.isWithinSchedule(720))
-      assertTrue(settings.isWithinSchedule(1320))
-      assertTrue(settings.isWithinSchedule(1439))
+      assertTrue(resolved.isWithinSchedule(0))
+      assertTrue(resolved.isWithinSchedule(720))
+      assertTrue(resolved.isWithinSchedule(1320))
+      assertTrue(resolved.isWithinSchedule(1439))
     }
 
     @Test
@@ -68,44 +68,44 @@ class SleepTimerScheduleTest {
 
     @Test
     fun `computes core night wrapping across midnight for 20_00 to 04_00`() {
-      val settings =
+      val resolved =
         SleepTimerSettings(
           scheduleStartMinutes = LearnableInt(20 * 60),
           scheduleEndMinutes = LearnableInt(4 * 60),
-        )
+        ).resolve()
 
-      assertFalse(settings.isCoreNight(21 * 60 + 59))
-      assertTrue(settings.isCoreNight(22 * 60))
-      assertTrue(settings.isCoreNight(0))
-      assertTrue(settings.isCoreNight(1 * 60 + 59))
-      assertFalse(settings.isCoreNight(2 * 60))
+      assertFalse(resolved.isCoreNight(21 * 60 + 59))
+      assertTrue(resolved.isCoreNight(22 * 60))
+      assertTrue(resolved.isCoreNight(0))
+      assertTrue(resolved.isCoreNight(1 * 60 + 59))
+      assertFalse(resolved.isCoreNight(2 * 60))
     }
 
     @Test
     fun `caps core night half-width to half of short schedule duration`() {
-      val settings =
+      val resolved =
         SleepTimerSettings(
           scheduleStartMinutes = LearnableInt(23 * 60),
           scheduleEndMinutes = LearnableInt(1 * 60),
-        )
+        ).resolve()
 
-      assertFalse(settings.isCoreNight(22 * 60 + 59))
-      assertTrue(settings.isCoreNight(23 * 60))
-      assertTrue(settings.isCoreNight(0))
-      assertTrue(settings.isCoreNight(59))
-      assertFalse(settings.isCoreNight(60))
+      assertFalse(resolved.isCoreNight(22 * 60 + 59))
+      assertTrue(resolved.isCoreNight(23 * 60))
+      assertTrue(resolved.isCoreNight(0))
+      assertTrue(resolved.isCoreNight(59))
+      assertFalse(resolved.isCoreNight(60))
     }
 
     @Test
     fun `returns false for core night when start equals end`() {
-      val settings =
+      val resolved =
         SleepTimerSettings(
           scheduleStartMinutes = LearnableInt(0),
           scheduleEndMinutes = LearnableInt(0),
-        )
+        ).resolve()
 
-      assertFalse(settings.isCoreNight(0))
-      assertFalse(settings.isCoreNight(120))
+      assertFalse(resolved.isCoreNight(0))
+      assertFalse(resolved.isCoreNight(120))
     }
   }
 
@@ -255,6 +255,53 @@ class SleepTimerScheduleTest {
         }
       assertEquals(SmartSleepLearnedState.Empty, allCleared)
     }
+
+    @Test
+    fun `clamped SmartSleepLearnedState clamps brightLuxThreshold standalone without darkLux coupling`() {
+      val clamped =
+        SmartSleepLearnedState(
+          darkLuxThreshold = 20.0f,
+          brightLuxThreshold = 15.0f,
+        ).clamped()
+
+      assertEquals(20.0f, clamped.darkLuxThreshold)
+      assertEquals(15.0f, clamped.brightLuxThreshold)
+
+      val lowClamped = SmartSleepLearnedState(brightLuxThreshold = 2.0f).clamped()
+      assertEquals(SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD, lowClamped.brightLuxThreshold)
+
+      val highClamped = SmartSleepLearnedState(brightLuxThreshold = 600.0f).clamped()
+      assertEquals(SleepTimerSettings.MAX_BRIGHT_LUX_THRESHOLD, highClamped.brightLuxThreshold)
+    }
+
+    @Test
+    fun `resolve respects locked brightLuxThreshold and caps learnable darkLuxThreshold to bright over 2_5`() {
+      val settings =
+        SleepTimerSettings(
+          darkLuxThreshold = LearnableFloat(manualValue = 3.0f, learnEnabled = true),
+          brightLuxThreshold = LearnableFloat(manualValue = 15.0f, learnEnabled = false),
+        )
+      val learned =
+        SmartSleepLearnedState(
+          darkLuxThreshold = 12.0f,
+          brightLuxThreshold = 45.0f,
+        )
+
+      val resolved = settings.resolve(learned)
+
+      assertEquals(15.0f, resolved.brightLuxThreshold, 1e-4f)
+      assertEquals(6.0f, resolved.darkLuxThreshold, 1e-4f)
+
+      val manualHighDark =
+        SleepTimerSettings(
+          darkLuxThreshold = LearnableFloat(manualValue = 10.0f, learnEnabled = true),
+          brightLuxThreshold = LearnableFloat(manualValue = 15.0f, learnEnabled = false),
+        )
+      val resolvedManual = manualHighDark.resolve(SmartSleepLearnedState.Empty)
+
+      assertEquals(15.0f, resolvedManual.brightLuxThreshold, 1e-4f)
+      assertEquals(6.0f, resolvedManual.darkLuxThreshold, 1e-4f)
+    }
   }
 
   @Nested
@@ -313,6 +360,82 @@ class SleepTimerScheduleTest {
           pressureHpa = 790f,
           localGroundHpa = 1013f,
           speedKmh = 50f,
+        ),
+      )
+    }
+
+    @Test
+    fun `detects cabin pressure boundaries at 700 and 705 hPa against Denver 835 hPa ground`() {
+      assertTrue(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 700f,
+          localGroundHpa = 1013f,
+          speedKmh = null,
+          cabinMaxHpa = 700f,
+        ),
+      )
+
+      assertTrue(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 705f,
+          localGroundHpa = 835f,
+          speedKmh = null,
+          cabinMaxHpa = 705f,
+        ),
+      )
+
+      assertFalse(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 705f,
+          localGroundHpa = 835f,
+          speedKmh = null,
+          cabinMaxHpa = 700f,
+        ),
+      )
+
+      assertTrue(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 600f,
+          localGroundHpa = 835f,
+          speedKmh = null,
+        ),
+      )
+
+      assertFalse(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 599f,
+          localGroundHpa = 835f,
+          speedKmh = null,
+        ),
+      )
+
+      // Denver ground 835 hPa: 35 hPa dip (800 hPa) does not trigger; 40 hPa drop (795 hPa) triggers
+      assertFalse(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 800f,
+          localGroundHpa = 835f,
+          speedKmh = null,
+        ),
+      )
+      assertTrue(
+        TravelContextRules.isFlightDetected(
+          airplaneMode = false,
+          onCellular = false,
+          pressureHpa = 795f,
+          localGroundHpa = 835f,
+          speedKmh = null,
         ),
       )
     }

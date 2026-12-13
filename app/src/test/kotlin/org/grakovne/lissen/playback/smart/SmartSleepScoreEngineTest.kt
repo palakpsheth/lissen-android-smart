@@ -449,6 +449,89 @@ class SmartSleepScoreEngineTest {
       // 30s / 600s = 0.05 readiness (neutral multiplier 1.0)
       assertEquals(0.05f, dtEngine.readiness, 1e-4f)
     }
+
+    @Test
+    fun `evaluateConstantRun updates light hysteresis during HANDHELD_ACTIVE and DRIVING_SUPPRESSED`() {
+      val settings =
+        SleepTimerSettings(
+          darkLuxBoost = LearnableFloat(1.40f),
+        )
+      val resolved = settings.resolve()
+
+      // 1. HANDHELD_ACTIVE in dark for 30s -> put down
+      val handheldEngine = SmartSleepScoreEngine(resolved)
+      handheldEngine.evaluateConstantRun(
+        startElapsedMs = 0L,
+        stepDtMs = 1_000L,
+        stepCount = 30,
+        localMinuteOfDay = 23 * 60,
+        screenInteractive = true,
+        linearAccelRms3s = 0.01f,
+        linearAccelP9560s = 0.02f,
+        linearAccelPeak = 0.02f,
+        mattressTossSustained = false,
+        gyroRms3sRadS = Float.NaN,
+        lux = 0.5f,
+        chargingTypeOrdinal = ChargingType.NONE.ordinal,
+        isDndActive = false,
+        hoursUntilNextWakeAlarm = Float.NaN,
+        isFaceDown = false,
+        volumeFraction = 0.5f,
+        screenBrightness = Float.NaN,
+        minutesSinceLastUnlock = 0f,
+        networkTransportOrdinal = NetworkTransport.OTHER.ordinal,
+        airplaneMode = false,
+        pressureHpa = Float.NaN,
+        inCarMode = false,
+        hasLocationPermission = false,
+        speedKmh = Float.NaN,
+        audioRouteOrdinal = AudioOutputRoute.UNKNOWN.ordinal,
+        stepsInLast10s = 0,
+        hardwareStationary = false,
+      )
+      assertEquals(SmartSleepPhase.HANDHELD_ACTIVE, handheldEngine.phase)
+      handheldEngine.onSignal(quietStillSnapshot(elapsedMs = 30_000L, screenInteractive = false, lux = 0.5f))
+      assertEquals(1.40f, handheldEngine.lastMultiplier, 1e-4f)
+
+      // 2. DRIVING_SUPPRESSED in dark for 30s -> parked
+      val drivingEngine =
+        SmartSleepScoreEngine(
+          resolved = resolved,
+          activationSource = TimerActivationSource.SCHEDULED,
+        )
+      drivingEngine.evaluateConstantRun(
+        startElapsedMs = 0L,
+        stepDtMs = 1_000L,
+        stepCount = 30,
+        localMinuteOfDay = 23 * 60,
+        screenInteractive = false,
+        linearAccelRms3s = 0.01f,
+        linearAccelP9560s = 0.02f,
+        linearAccelPeak = 0.02f,
+        mattressTossSustained = false,
+        gyroRms3sRadS = Float.NaN,
+        lux = 0.5f,
+        chargingTypeOrdinal = ChargingType.NONE.ordinal,
+        isDndActive = false,
+        hoursUntilNextWakeAlarm = Float.NaN,
+        isFaceDown = false,
+        volumeFraction = 0.5f,
+        screenBrightness = Float.NaN,
+        minutesSinceLastUnlock = 0f,
+        networkTransportOrdinal = NetworkTransport.OTHER.ordinal,
+        airplaneMode = false,
+        pressureHpa = Float.NaN,
+        inCarMode = true,
+        hasLocationPermission = false,
+        speedKmh = Float.NaN,
+        audioRouteOrdinal = AudioOutputRoute.UNKNOWN.ordinal,
+        stepsInLast10s = 0,
+        hardwareStationary = false,
+      )
+      assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, drivingEngine.phase)
+      drivingEngine.onSignal(quietStillSnapshot(elapsedMs = 30_000L, inCarMode = false, lux = 0.5f))
+      assertEquals(1.40f, drivingEngine.lastMultiplier, 1e-4f)
+    }
   }
 
   @Nested
@@ -518,6 +601,34 @@ class SmartSleepScoreEngineTest {
       assertNull(engine.onAccelSample(elapsedRealtimeMs = t + 100L, linearAccelMagnitude = 9.0f))
       assertNull(engine.onAccelSample(elapsedRealtimeMs = t + 250L, linearAccelMagnitude = 9.0f))
       assertTrue(engine.isCanaryFading)
+    }
+
+    @Test
+    fun `requires at least 100ms gap between shake hits to reject single multi-sample bump`() {
+      val settings =
+        SleepTimerSettings(
+          nightstandBaseMinutes = LearnableInt(5),
+          shakeThresholdMs2 = LearnableFloat(5.5f),
+          shakeToExtendInFade = true,
+        )
+      val engine = SmartSleepScoreEngine(settings)
+      var t = 0L
+      while (!engine.isCanaryFading && t < 600_000L) {
+        engine.onSignal(quietStillSnapshot(elapsedMs = t))
+        t += 30_000L
+      }
+      assertTrue(engine.isCanaryFading)
+
+      // Sub-100ms consecutive samples from a single bump MUST NOT trigger shake rescue
+      assertNull(engine.onAccelSample(elapsedRealtimeMs = t + 100L, linearAccelMagnitude = 8.0f))
+      assertNull(engine.onAccelSample(elapsedRealtimeMs = t + 150L, linearAccelMagnitude = 8.2f))
+      assertNull(engine.onAccelSample(elapsedRealtimeMs = t + 199L, linearAccelMagnitude = 7.9f))
+      assertTrue(engine.isCanaryFading)
+
+      // Reaching >= 100ms after first hit (within 600ms window) triggers shake rescue
+      val rescue = engine.onAccelSample(elapsedRealtimeMs = t + 200L, linearAccelMagnitude = 7.5f)
+      assertEquals(SmartSleepAction.RescueFade(SmartSleepEventType.SHAKE_RESCUE), rescue)
+      assertFalse(engine.isCanaryFading)
     }
   }
 

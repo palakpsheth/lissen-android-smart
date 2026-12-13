@@ -2,7 +2,7 @@ package org.grakovne.lissen.domain
 
 object TravelContextRules {
   const val FLIGHT_SPEED_THRESHOLD_KMH = 225f
-  const val CABIN_PRESSURE_MIN_HPA = 720f
+  const val CABIN_PRESSURE_MIN_HPA = 600f
   const val CABIN_PRESSURE_MAX_HPA = 820f
   const val CABIN_GROUND_DROP_MIN_HPA = 40f
 

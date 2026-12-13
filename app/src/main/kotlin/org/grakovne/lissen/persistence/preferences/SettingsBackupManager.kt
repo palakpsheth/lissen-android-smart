@@ -47,7 +47,11 @@ class SettingsBackupManager
         defaultSleepTimerType = timerDto?.type,
         defaultSleepTimerMinutes = timerDto?.minutes,
         sleepTimerSettings = playback.getSleepTimerSettings(),
-        smartSleepLearnedState = playback.getSmartSleepLearnedState().takeIf { it != SmartSleepLearnedState.Empty },
+        smartSleepLearnedState =
+          playback
+            .getSmartSleepLearnedState()
+            .copy(lastUnrescuedExpiry = null)
+            .takeIf { it != SmartSleepLearnedState.Empty },
         crashReportingEnabled = diagnostics.getAcraEnabled(),
         activityLoggingEnabled = diagnostics.isActivityLoggingEnabled(),
         forceCacheEnabled = library.isForceCache(),
@@ -107,8 +111,9 @@ class SettingsBackupManager
       backup.downloadChaptersCount?.let { download.saveDownloadChaptersCount(it) }
 
       if (backup.defaultSleepTimerType != null) {
-        val option = TimerOptionDto(type = backup.defaultSleepTimerType, minutes = backup.defaultSleepTimerMinutes).toTimerOption()
-        playback.saveDefaultTimerOption(option)
+        TimerOptionDto(type = backup.defaultSleepTimerType, minutes = backup.defaultSleepTimerMinutes)
+          .toTimerOption()
+          ?.let { playback.saveDefaultTimerOption(it) }
       }
 
       backup.sleepTimerSettings?.let { playback.saveSleepTimerSettings(it) }

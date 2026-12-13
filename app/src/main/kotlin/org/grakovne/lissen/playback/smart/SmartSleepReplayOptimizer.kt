@@ -12,6 +12,7 @@ import org.grakovne.lissen.domain.SmartSleepOutcomeType
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.TelemetryFrame1Hz
 import org.grakovne.lissen.domain.TimerActivationSource
+import org.grakovne.lissen.domain.TravelContextRules
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
@@ -39,6 +40,9 @@ class SmartSleepReplayOptimizer
     ): ReplayOptimizationResult {
       val cleanSettings = settings.clamped()
       val cleanLearned = currentLearned.clamped()
+      val localGroundPressureHpa = calibrateLocalGroundPressure(cleanLearned.localGroundPressureHpa, sessions)
+      var bestState = cleanLearned.copy(localGroundPressureHpa = localGroundPressureHpa)
+      var bestResolved = cleanSettings.resolve(bestState)
 
       val prepared =
         sessions.mapNotNull { record ->
@@ -46,15 +50,24 @@ class SmartSleepReplayOptimizer
           if (label.outcomeType == SmartSleepOutcomeType.UNLABELED || record.frames1Hz.isEmpty()) {
             return@mapNotNull null
           }
-          prepareSession(record, nowEpochMs)
+          prepareSession(record, nowEpochMs, bestResolved)
         }
 
       val sessionsCount = prepared.size
-      val localGroundPressureHpa = cleanLearned.localGroundPressureHpa
 
       if (sessionsCount == 0 && sessions.all { it.bursts20Hz.isEmpty() }) {
+        val stateWithGround =
+          if (localGroundPressureHpa != cleanLearned.localGroundPressureHpa) {
+            enforceImmutableDisabledKnobs(
+              settings = cleanSettings,
+              original = cleanLearned,
+              updated = cleanLearned.copy(localGroundPressureHpa = localGroundPressureHpa).clamped(),
+            )
+          } else {
+            cleanLearned
+          }
         return ReplayOptimizationResult(
-          updatedState = cleanLearned,
+          updatedState = stateWithGround,
           initialLoss = 0f,
           finalLoss = 0f,
           sessionsEvaluated = 0,
@@ -62,12 +75,10 @@ class SmartSleepReplayOptimizer
         )
       }
 
-      val engine = SmartSleepScoreEngine(cleanSettings, cleanLearned)
+      val engine = SmartSleepScoreEngine(bestResolved, TimerActivationSource.MANUAL, localGroundPressureHpa)
       val totalWeight = prepared.sumOf { it.recencyWeight }.coerceAtLeast(1e-9)
       val sessionLosses = DoubleArray(sessionsCount)
 
-      var bestState = cleanLearned
-      var bestResolved = cleanSettings.resolve(bestState)
       val initialLoss =
         if (sessionsCount > 0) {
           evaluateAllSessions(
@@ -146,7 +157,12 @@ class SmartSleepReplayOptimizer
               var candidateVal = snapValue(bestForKnob + dir * effectiveStep, spec)
               while (probes < MAX_PROBES_PER_DIR && abs(candidateVal - bestForKnob) >= spec.minStep * 0.5f) {
                 probes++
-                val candidateState = setKnobValue(bestState, key, candidateVal).clamped()
+                val candidateState =
+                  enforceImmutableDisabledKnobs(
+                    settings = cleanSettings,
+                    original = cleanLearned,
+                    updated = capCoupledDarkLux(cleanSettings, setKnobValue(bestState, key, candidateVal).clamped()),
+                  )
                 val candidateResolved = cleanSettings.resolve(candidateState)
                 val loss =
                   evaluateAffectedSessions(
@@ -182,19 +198,26 @@ class SmartSleepReplayOptimizer
       }
 
       // 20 Hz IMU burst DSP evaluation (shakeThresholdMs2, canaryFadeSeconds, mattress/handheld/gyro refinement)
+      val preBurstState = bestState
       bestState =
-        applyBurstDspUpdates(
+        enforceImmutableDisabledKnobs(
           settings = cleanSettings,
-          baselineLearned = cleanLearned,
-          currentState = bestState,
-          sessions = sessions,
-          allowMotionThresholds = sessionsCount >= MIN_SESSIONS_FOR_THRESHOLDS,
+          original = cleanLearned,
+          updated =
+            capCoupledDarkLux(
+              settings = cleanSettings,
+              state =
+                applyBurstDspUpdates(
+                  settings = cleanSettings,
+                  baselineLearned = cleanLearned,
+                  currentState = bestState,
+                  sessions = sessions,
+                  allowMotionThresholds = sessionsCount >= MIN_SESSIONS_FOR_THRESHOLDS,
+                ),
+            ),
         )
 
-      // Strictly re-pin all learnEnabled == false knobs to original cleanLearned values
-      bestState = enforceImmutableDisabledKnobs(cleanSettings, cleanLearned, bestState)
-
-      // Recompute final replay loss if burst DSP changed any replay-relevant knob
+      // Recompute final replay loss if burst DSP changed any replay-relevant knob; revert on regression
       if (sessionsCount > 0) {
         val finalResolved = cleanSettings.resolve(bestState)
         if (finalResolved != bestResolved) {
@@ -211,21 +234,34 @@ class SmartSleepReplayOptimizer
             )
           if (recomputed <= bestLoss + IMPROVEMENT_EPSILON) {
             bestLoss = recomputed
+            bestResolved = finalResolved
+          } else {
+            bestState = preBurstState
           }
         }
       }
 
-      val optimizedCount = countChangedKnobs(cleanSettings, cleanLearned, bestState)
       val finalLossFloat = bestLoss.toFloat().takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
       val initialLossFloat = initialLoss.toFloat().takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
 
       val finalizedState =
-        bestState
-          .copy(
-            trainedSessionsCount = maxOf(cleanLearned.trainedSessionsCount, sessionsCount),
-            lastOptimizedAtEpochMs = nowEpochMs,
-            lastReplayLoss = finalLossFloat,
-          ).clamped()
+        enforceImmutableDisabledKnobs(
+          settings = cleanSettings,
+          original = cleanLearned,
+          updated =
+            capCoupledDarkLux(
+              settings = cleanSettings,
+              state =
+                bestState
+                  .copy(
+                    localGroundPressureHpa = localGroundPressureHpa,
+                    trainedSessionsCount = maxOf(cleanLearned.trainedSessionsCount, sessionsCount),
+                    lastOptimizedAtEpochMs = nowEpochMs,
+                    lastReplayLoss = finalLossFloat,
+                  ).clamped(),
+            ),
+        )
+      val optimizedCount = countChangedKnobs(cleanSettings, cleanLearned, finalizedState)
 
       return ReplayOptimizationResult(
         updatedState = finalizedState,
@@ -288,7 +324,7 @@ class SmartSleepReplayOptimizer
       }
 
       // 3. Mattress toss & handheld/gyro burst DSP refinement
-      if (allowMotionThresholds || allBursts.size >= MIN_BURSTS_FOR_SHAKE_FADE) {
+      if (allowMotionThresholds) {
         val tossBursts = allBursts.filter { it.triggerEvent == SmartSleepEventType.MATTRESS_TOSS_RESET && it.samples.isNotEmpty() }
         if (settings.mattressTossThresholdMs2.learnEnabled && tossBursts.size >= MIN_BURSTS_FOR_SHAKE_FADE) {
           val tossPeaks = tossBursts.map(::extractPeakLinearAccel)
@@ -447,6 +483,7 @@ class SmartSleepReplayOptimizer
     private fun extractLinearAccelMagnitudes(burst: ImuBurstWindow): FloatArray {
       val samples = burst.samples
       val n = samples.size
+      if (n == 0) return FloatArray(0)
       val rawMags = FloatArray(n)
       for (i in 0 until n) {
         val s = samples[i]
@@ -693,9 +730,70 @@ class SmartSleepReplayOptimizer
       return (L2_PRIOR_LAMBDA / (totalWeight + 1.0)) * sumSq
     }
 
+    private fun calibrateLocalGroundPressure(
+      currentGroundHpa: Float?,
+      sessions: List<ReplayableSessionRecord>,
+    ): Float? {
+      var ground = currentGroundHpa?.takeIf { it.isFinite() }
+      val ordered = sessions.sortedBy { it.manifest.startedAtEpochMs }
+      for (session in ordered) {
+        val validPressures = ArrayList<Float>()
+        for (f in session.frames1Hz) {
+          val p = f.pressureHpa ?: continue
+          if (
+            SmartSleepOnlineLearner.isValidGroundPressureSample(
+              pressureHpa = p,
+              airplaneMode = f.airplaneMode,
+              networkTransport = f.networkTransport,
+              speedKmh = f.speedKmh,
+            )
+          ) {
+            validPressures.add(p)
+          }
+        }
+        if (validPressures.isNotEmpty()) {
+          val sessionMedian = median(validPressures)
+          ground =
+            if (ground == null) {
+              sessionMedian
+            } else {
+              val updated = ground + SmartSleepOnlineLearner.DEFAULT_EMA_ALPHA * (sessionMedian - ground)
+              if (updated.isFinite()) updated else ground
+            }
+        }
+      }
+      return ground?.takeIf { it.isFinite() }?.coerceIn(
+        SmartSleepLearnedState.MIN_GROUND_PRESSURE_HPA,
+        SmartSleepLearnedState.MAX_GROUND_PRESSURE_HPA,
+      )
+    }
+
+    private fun maxDarkLuxForSettings(settings: SleepTimerSettings): Float =
+      if (!settings.brightLuxThreshold.learnEnabled) {
+        minOf(
+          SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
+          settings.brightLuxThreshold.manualValue / SleepTimerSettings.BRIGHT_TO_DARK_LUX_MIN_RATIO,
+        ).coerceAtLeast(SleepTimerSettings.MIN_DARK_LUX_THRESHOLD)
+      } else {
+        SleepTimerSettings.MAX_DARK_LUX_THRESHOLD
+      }
+
+    private fun capCoupledDarkLux(
+      settings: SleepTimerSettings,
+      state: SmartSleepLearnedState,
+    ): SmartSleepLearnedState {
+      if (settings.brightLuxThreshold.learnEnabled || !settings.darkLuxThreshold.learnEnabled) {
+        return state
+      }
+      val currentDark = state.darkLuxThreshold ?: return state
+      val maxDarkLux = maxDarkLuxForSettings(settings)
+      return if (currentDark > maxDarkLux) state.copy(darkLuxThreshold = maxDarkLux) else state
+    }
+
     private fun prepareSession(
       record: ReplayableSessionRecord,
       nowEpochMs: Long,
+      resolved: ResolvedSmartSleepThresholds,
     ): PreparedSession {
       val frames = record.frames1Hz
       val n = frames.size
@@ -732,7 +830,12 @@ class SmartSleepReplayOptimizer
         if (f.volumeFraction <= SleepTimerSettings.MAX_QUIET_VOLUME_THRESHOLD) signalMask = signalMask or MASK_QUIET_VOL
         if (f.screenBrightness != null) signalMask = signalMask or MASK_BRIGHTNESS
         if (f.secondsSinceUnlock > 0) signalMask = signalMask or MASK_LOCK_RAMP
-        if (f.networkTransport == NetworkTransport.WIFI || f.airplaneMode || f.pressureHpa != null) {
+        if (
+          f.networkTransport == NetworkTransport.WIFI ||
+          f.airplaneMode ||
+          f.pressureHpa != null ||
+          (f.speedKmh != null && f.speedKmh.isFinite() && f.speedKmh > TravelContextRules.FLIGHT_SPEED_THRESHOLD_KMH)
+        ) {
           signalMask = signalMask or MASK_WIFI_FLIGHT
         }
         if (f.networkTransport == NetworkTransport.CELLULAR) signalMask = signalMask or MASK_CELLULAR
@@ -758,10 +861,11 @@ class SmartSleepReplayOptimizer
         }
         if (f.inCarMode || f.speedKmh != null) signalMask = signalMask or MASK_DRIVING
         if (f.pressureHpa != null) signalMask = signalMask or MASK_PRESSURE
-        if (f.localMinuteOfDay < 22 * 60 && f.localMinuteOfDay >= 6 * 60) {
-          signalMask = signalMask or MASK_DAYTIME
-        } else if (f.localMinuteOfDay < 4 * 60) {
+        if (resolved.isCoreNight(f.localMinuteOfDay)) {
           signalMask = signalMask or MASK_CORE_NIGHT
+        }
+        if (!resolved.isWithinSchedule(f.localMinuteOfDay)) {
+          signalMask = signalMask or MASK_DAYTIME
         }
       }
 
@@ -1008,7 +1112,7 @@ class SmartSleepReplayOptimizer
           boundedSpec(
             anchor = anchor,
             min = SleepTimerSettings.MIN_DARK_LUX_THRESHOLD,
-            max = SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
+            max = maxDarkLuxForSettings(settings),
             radius = 10f * trustScale,
             baseStep = 3f,
             minStep = 0.5f,
@@ -1152,14 +1256,16 @@ class SmartSleepReplayOptimizer
       baseStep: Float,
       minStep: Float,
       isInt: Boolean,
-    ): KnobSpec =
-      KnobSpec(
-        min = maxOf(min, anchor - radius),
-        max = minOf(max, anchor + radius),
+    ): KnobSpec {
+      val safeAnchor = anchor.coerceIn(min, max)
+      return KnobSpec(
+        min = maxOf(min, safeAnchor - radius),
+        max = minOf(max, safeAnchor + radius),
         baseStep = baseStep,
         minStep = minStep,
         isInt = isInt,
       )
+    }
 
     private fun snapValue(
       raw: Float,

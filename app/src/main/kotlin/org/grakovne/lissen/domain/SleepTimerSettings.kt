@@ -55,19 +55,41 @@ data class SleepTimerSettings(
   val speakerLoudSlowdown: LearnableFloat = LearnableFloat(DEFAULT_SPEAKER_LOUD_SLOWDOWN),
 ) {
   fun clamped(): SleepTimerSettings {
-    val clampedDarkLux =
-      darkLuxThreshold.clamped(
-        default = DEFAULT_DARK_LUX_THRESHOLD,
-        min = MIN_DARK_LUX_THRESHOLD,
-        max = MAX_DARK_LUX_THRESHOLD,
-      )
-    val minBrightLux = maxOf(MIN_BRIGHT_LUX_THRESHOLD, clampedDarkLux.manualValue * BRIGHT_TO_DARK_LUX_MIN_RATIO)
-    val clampedBrightLux =
-      brightLuxThreshold.clamped(
-        default = DEFAULT_BRIGHT_LUX_THRESHOLD,
-        min = minBrightLux,
-        max = MAX_BRIGHT_LUX_THRESHOLD,
-      )
+    val clampedDarkLux: LearnableFloat
+    val clampedBrightLux: LearnableFloat
+    if (!brightLuxThreshold.learnEnabled && darkLuxThreshold.learnEnabled) {
+      clampedBrightLux =
+        brightLuxThreshold.clamped(
+          default = DEFAULT_BRIGHT_LUX_THRESHOLD,
+          min = MIN_BRIGHT_LUX_THRESHOLD,
+          max = MAX_BRIGHT_LUX_THRESHOLD,
+        )
+      val maxDarkLux =
+        minOf(
+          MAX_DARK_LUX_THRESHOLD,
+          clampedBrightLux.manualValue / BRIGHT_TO_DARK_LUX_MIN_RATIO,
+        ).coerceAtLeast(MIN_DARK_LUX_THRESHOLD)
+      clampedDarkLux =
+        darkLuxThreshold.clamped(
+          default = DEFAULT_DARK_LUX_THRESHOLD,
+          min = MIN_DARK_LUX_THRESHOLD,
+          max = maxDarkLux,
+        )
+    } else {
+      clampedDarkLux =
+        darkLuxThreshold.clamped(
+          default = DEFAULT_DARK_LUX_THRESHOLD,
+          min = MIN_DARK_LUX_THRESHOLD,
+          max = MAX_DARK_LUX_THRESHOLD,
+        )
+      val minBrightLux = maxOf(MIN_BRIGHT_LUX_THRESHOLD, clampedDarkLux.manualValue * BRIGHT_TO_DARK_LUX_MIN_RATIO)
+      clampedBrightLux =
+        brightLuxThreshold.clamped(
+          default = DEFAULT_BRIGHT_LUX_THRESHOLD,
+          min = minBrightLux,
+          max = MAX_BRIGHT_LUX_THRESHOLD,
+        )
+    }
 
     return copy(
       fadeSeconds = fadeSeconds.coerceIn(MIN_FADE_SECONDS, MAX_FADE_SECONDS),
@@ -174,23 +196,49 @@ data class SleepTimerSettings(
     val cleanSettings = clamped()
     val cleanLearned = learned.clamped()
 
-    val resolvedDarkLux =
-      resolveFloat(
-        param = cleanSettings.darkLuxThreshold,
-        learnedValue = cleanLearned.darkLuxThreshold,
-        default = DEFAULT_DARK_LUX_THRESHOLD,
-        min = MIN_DARK_LUX_THRESHOLD,
-        max = MAX_DARK_LUX_THRESHOLD,
-      )
-    val minBrightLux = maxOf(MIN_BRIGHT_LUX_THRESHOLD, resolvedDarkLux * BRIGHT_TO_DARK_LUX_MIN_RATIO)
-    val resolvedBrightLux =
-      resolveFloat(
-        param = cleanSettings.brightLuxThreshold,
-        learnedValue = cleanLearned.brightLuxThreshold,
-        default = DEFAULT_BRIGHT_LUX_THRESHOLD,
-        min = minBrightLux,
-        max = MAX_BRIGHT_LUX_THRESHOLD,
-      )
+    val resolvedDarkLux: Float
+    val resolvedBrightLux: Float
+    if (!cleanSettings.brightLuxThreshold.learnEnabled && cleanSettings.darkLuxThreshold.learnEnabled) {
+      resolvedBrightLux =
+        resolveFloat(
+          param = cleanSettings.brightLuxThreshold,
+          learnedValue = cleanLearned.brightLuxThreshold,
+          default = DEFAULT_BRIGHT_LUX_THRESHOLD,
+          min = MIN_BRIGHT_LUX_THRESHOLD,
+          max = MAX_BRIGHT_LUX_THRESHOLD,
+        )
+      val maxDarkLux =
+        minOf(
+          MAX_DARK_LUX_THRESHOLD,
+          resolvedBrightLux / BRIGHT_TO_DARK_LUX_MIN_RATIO,
+        ).coerceAtLeast(MIN_DARK_LUX_THRESHOLD)
+      resolvedDarkLux =
+        resolveFloat(
+          param = cleanSettings.darkLuxThreshold,
+          learnedValue = cleanLearned.darkLuxThreshold,
+          default = DEFAULT_DARK_LUX_THRESHOLD,
+          min = MIN_DARK_LUX_THRESHOLD,
+          max = maxDarkLux,
+        )
+    } else {
+      resolvedDarkLux =
+        resolveFloat(
+          param = cleanSettings.darkLuxThreshold,
+          learnedValue = cleanLearned.darkLuxThreshold,
+          default = DEFAULT_DARK_LUX_THRESHOLD,
+          min = MIN_DARK_LUX_THRESHOLD,
+          max = MAX_DARK_LUX_THRESHOLD,
+        )
+      val minBrightLux = maxOf(MIN_BRIGHT_LUX_THRESHOLD, resolvedDarkLux * BRIGHT_TO_DARK_LUX_MIN_RATIO)
+      resolvedBrightLux =
+        resolveFloat(
+          param = cleanSettings.brightLuxThreshold,
+          learnedValue = cleanLearned.brightLuxThreshold,
+          default = DEFAULT_BRIGHT_LUX_THRESHOLD,
+          min = minBrightLux,
+          max = MAX_BRIGHT_LUX_THRESHOLD,
+        )
+    }
 
     return ResolvedSmartSleepThresholds(
       fadeEnabled = cleanSettings.fadeEnabled,
@@ -376,20 +424,6 @@ data class SleepTimerSettings(
         ),
     )
   }
-
-  fun isWithinSchedule(localMinuteOfDay: Int): Boolean =
-    isMinuteWithinSchedule(
-      startMinutes = scheduleStartMinutes.manualValue.coerceIn(0, MAX_MINUTE_OF_DAY),
-      endMinutes = scheduleEndMinutes.manualValue.coerceIn(0, MAX_MINUTE_OF_DAY),
-      localMinuteOfDay = localMinuteOfDay,
-    )
-
-  fun isCoreNight(localMinuteOfDay: Int): Boolean =
-    isMinuteInCoreNight(
-      startMinutes = scheduleStartMinutes.manualValue.coerceIn(0, MAX_MINUTE_OF_DAY),
-      endMinutes = scheduleEndMinutes.manualValue.coerceIn(0, MAX_MINUTE_OF_DAY),
-      localMinuteOfDay = localMinuteOfDay,
-    )
 
   fun withAllLearnEnabled(enabled: Boolean): SleepTimerSettings =
     copy(
