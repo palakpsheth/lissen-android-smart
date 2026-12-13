@@ -2,7 +2,7 @@
 
 > **Fork of [GrakovNe/lissen-android](https://github.com/GrakovNe/lissen-android)** by Max Grakov (MIT License). All credit for the core Lissen Android audiobook player belongs to Max Grakov and upstream contributors. This fork (`com.triplicatebio.lissen`, OAuth scheme `lissensmart://oauth`) adds a zero-LLM 13-signal Smart Sleep Timer, strictly on-device telemetry & counterfactual knob optimizer, procedural brown-noise/soft-rain ambient tail, and upstream ACRA disablement.
 
-[![Build Lissen Smart App](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml/badge.svg)](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml)
+[![CI](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml/badge.svg)](https://github.com/palakpsheth/lissen-android-smart/actions/workflows/app_build.yml)
 
 <p align="center"><sub>Upstream Lissen (<code>org.grakovne.lissen</code>) store releases:</sub></p>
 

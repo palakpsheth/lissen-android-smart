@@ -1,7 +1,4 @@
-name: App Building
-
-env:
-  main_project_module: app
+name: CI
 
 on:
   push:
@@ -14,17 +11,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: app-build-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - name: Verify forbidden tracked files and secret scan
+      - name: Security and policy checks
         run: |
           FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
           if [ -n "$FORBIDDEN" ]; then
@@ -40,47 +39,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/${GITLEAKS_TAR}" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" detect --source . --no-git --config .gitleaks.toml --no-banner
 
-      - name: Set Up Azul Zulu JDK 25
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '25'
-
-      - name: Install Android SDK 37.0 / 37.1 and Build-Tools 37.0.0
-        run: |
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKM" ]; then
-            SDKM="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
-          fi
-          set +o pipefail
-          yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
-          yes | "$SDKM" --sdk_root="$SDK" "cmdline-tools;latest"
-          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
-          yes | "$SDKM" --sdk_root="$SDK" "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" "platforms;android-37.1"
-          set -o pipefail
-          test -d "$SDK/platforms/android-37.0"
-          test -d "$SDK/platforms/android-37.1"
-          test -d "$SDK/build-tools/37.0.0"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Change wrapper permissions
-        run: chmod +x ./gradlew
-
-      - name: Run Kotlin lint, JUnit 5 tests, androidTest compile, and R8 minified builds
-        run: >
-          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
-          lintKotlin :app:testDebugUnitTest :app:assembleDebugAndroidTest
-          :app:assembleMinified :minifiedTest:assembleMinified
-          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas
-
-      - name: Verify fork attribution, FGS, and privacy invariants
-        run: |
           grep -q 'android:foregroundServiceType="mediaPlayback"' app/src/main/AndroidManifest.xml
           if grep -qE 'FOREGROUND_SERVICE_LOCATION|RECORD_AUDIO|foregroundServiceType=".*location' app/src/main/AndroidManifest.xml; then
             echo "FAIL: Forbidden FGS location or RECORD_AUDIO permission/service type found in AndroidManifest.xml" >&2
@@ -95,3 +53,45 @@ jobs:
           grep -q 'GrakovNe/lissen-android' README.md
           grep -q 'smart_sleep_telemetry' app/src/main/res/xml/backup_rules.xml
           grep -q 'smart_sleep_telemetry' app/src/main/res/xml/data_extraction_rules.xml
+          python3 scripts/mock_abs_server.py --selftest
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Lint
+        run: ./gradlew --no-daemon lintKotlin
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Test
+        run: >
+          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
+          :app:testDebugUnitTest
+          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Build
+        run: >
+          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
+          :app:assembleDebug :app:assembleDebugAndroidTest
+          :app:assembleMinified :minifiedTest:assembleMinified
+          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas

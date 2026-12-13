@@ -1,0 +1,39 @@
+name: Setup Android Toolchain
+description: Install JDK, Android SDK, and Gradle wrapper tooling
+
+runs:
+  using: composite
+  steps:
+    - name: Setup JDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'zulu'
+        java-version: '25'
+
+    - name: Setup Android SDK
+      shell: bash
+      run: |
+        SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+        echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+        echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+        SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+        if [ ! -x "$SDKM" ]; then
+          SDKM="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+        fi
+        set +o pipefail
+        yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
+        yes | "$SDKM" --sdk_root="$SDK" "cmdline-tools;latest"
+        SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+        yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
+        yes | "$SDKM" --sdk_root="$SDK" "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" "platforms;android-37.1"
+        set -o pipefail
+        test -d "$SDK/platforms/android-37.0"
+        test -d "$SDK/platforms/android-37.1"
+        test -d "$SDK/build-tools/37.0.0"
+
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v6
+
+    - name: Enable Gradle wrapper
+      shell: bash
+      run: chmod +x ./gradlew
