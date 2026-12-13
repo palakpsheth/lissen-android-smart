@@ -5,6 +5,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.preferencesOf
 import androidx.glance.appwidget.testing.unit.runGlanceAppWidgetUnitTest
+import androidx.glance.testing.unit.hasClickAction
 import androidx.glance.testing.unit.hasTestTag
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Test
@@ -42,5 +43,8 @@ class PlayerCoverWidgetTest {
 
       onNode(hasTestTag(PlayerCoverWidget.playTestTag)).assertExists()
       onNode(hasTestTag(PlayerCoverWidget.pauseTestTag)).assertDoesNotExist()
+
+      // 2x2 keeps two targets: the background launches the app, the button toggles.
+      onAllNodes(hasClickAction()).assertCountEquals(2)
     }
 }

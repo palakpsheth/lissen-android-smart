@@ -77,4 +77,18 @@ class PlayerCoverSmallWidgetTest {
       onAllNodes(hasClickAction())
         .assertAll(hasContentDescription(context.getString(R.string.a11y_pause)))
     }
+
+  @Test
+  fun togglesEvenBeforeAnyStateArrives() =
+    runGlanceAppWidgetUnitTest {
+      setAppWidgetSize(DpSize(48.dp, 48.dp))
+      setState(preferencesOf())
+      provideComposable { PlayerCoverSmallWidget().Content(context) }
+
+      // A freshly pinned widget has no preferences yet; the tile must still toggle
+      // instead of branching on the (stale) stored book id.
+      onAllNodes(hasClickAction())
+        .assertCountEquals(1)
+        .assertAll(hasContentDescription(context.getString(R.string.a11y_play)))
+    }
 }
