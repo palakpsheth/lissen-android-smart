@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.time.Clock
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MediaRepositoryTest {
@@ -136,7 +137,7 @@ class MediaRepositoryTest {
         autoSkipPreferences,
         mediaChannel,
         eventBus,
-        DefaultTimerActivator(preferences),
+        DefaultTimerActivator(preferences, Clock.systemDefaultZone(), mockk(relaxed = true)),
         player,
         mainThread,
         steps,
