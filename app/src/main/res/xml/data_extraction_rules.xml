@@ -4,10 +4,22 @@
         <exclude
             domain="sharedpref"
             path="secure_prefs.xml" />
+        <exclude
+            domain="file"
+            path="smart_sleep_telemetry" />
+        <exclude
+            domain="root"
+            path="no_backup" />
     </cloud-backup>
     <device-transfer>
         <exclude
             domain="sharedpref"
             path="secure_prefs.xml" />
+        <exclude
+            domain="file"
+            path="smart_sleep_telemetry" />
+        <exclude
+            domain="root"
+            path="no_backup" />
     </device-transfer>
 </data-extraction-rules>

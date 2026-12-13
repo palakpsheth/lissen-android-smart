@@ -22,34 +22,67 @@ import timber.log.Timber
 fun GitHubLinkComposable() {
   val uriHandler = LocalUriHandler.current
 
-  Row(
-    modifier =
-      Modifier
-        .fillMaxWidth()
-        .clickable {
-          try {
-            uriHandler.openUri("https://github.com/GrakovNe/lissen-android")
-          } catch (ex: Exception) {
-            Timber.d("Unable to open Github Link due to ${ex.message}")
-          }
-        }.padding(horizontal = 24.dp, vertical = 12.dp),
-  ) {
-    Column(
-      modifier = Modifier.weight(1f),
+  Column(modifier = Modifier.fillMaxWidth()) {
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .clickable {
+            try {
+              uriHandler.openUri("https://github.com/palakpsheth/lissen-android-smart")
+            } catch (ex: Exception) {
+              Timber.d("Unable to open Github Link due to ${ex.message}")
+            }
+          }.padding(horizontal = 24.dp, vertical = 12.dp),
     ) {
-      Text(
-        text = stringResource(R.string.source_code_on_github_title),
-        style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.padding(bottom = 4.dp),
-      )
-      Text(
-        text = stringResource(R.string.source_code_on_github_subtitle),
-        style = typography.bodyMedium,
-        color = colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        modifier = Modifier.padding(bottom = 4.dp),
-        overflow = TextOverflow.Ellipsis,
-      )
+      Column(
+        modifier = Modifier.weight(1f),
+      ) {
+        Text(
+          text = stringResource(R.string.source_code_on_github_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier = Modifier.padding(bottom = 4.dp),
+        )
+        Text(
+          text = stringResource(R.string.source_code_on_github_subtitle),
+          style = typography.bodyMedium,
+          color = colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          modifier = Modifier.padding(bottom = 4.dp),
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .clickable {
+            try {
+              uriHandler.openUri("https://github.com/GrakovNe/lissen-android")
+            } catch (ex: Exception) {
+              Timber.d("Unable to open upstream Github Link due to ${ex.message}")
+            }
+          }.padding(horizontal = 24.dp, vertical = 12.dp),
+    ) {
+      Column(
+        modifier = Modifier.weight(1f),
+      ) {
+        Text(
+          text = stringResource(R.string.upstream_project_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier = Modifier.padding(bottom = 4.dp),
+        )
+        Text(
+          text = stringResource(R.string.upstream_project_subtitle),
+          style = typography.bodyMedium,
+          color = colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          modifier = Modifier.padding(bottom = 4.dp),
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
     }
   }
 }

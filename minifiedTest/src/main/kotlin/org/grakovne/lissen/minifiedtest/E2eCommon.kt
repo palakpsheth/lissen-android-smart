@@ -200,7 +200,7 @@ fun UiAutomatorTestScope.scrollUntilVisible(
   return found.getOrThrow()
 }
 
-const val TARGET_PACKAGE = "org.grakovne.lissen.minified"
+const val TARGET_PACKAGE = "com.triplicatebio.lissen.minified"
 
 private fun e2eArgument(name: String, fallback: String): String =
   androidx.test.platform.app.InstrumentationRegistry.getArguments().getString(name) ?: fallback

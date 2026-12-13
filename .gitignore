@@ -23,9 +23,18 @@ deploymentTargetDropDown.xml
 render.experimental.xml
 .kotlin
 
-# Keystore files
+# Keystore & signing artifacts
 *.jks
 *.keystore
+*.aab
+*.pepk
+keystore.env
+keystore.properties
+
+# Worktree & local tooling scratch
+.gradle-wt/
+.gradle-user-home/
+.superpowers/
 
 # Google Services (e.g. APIs or Firebase)
 google-services.json

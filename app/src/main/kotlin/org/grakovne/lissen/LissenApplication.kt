@@ -31,7 +31,7 @@ class LissenApplication : Application() {
   override fun attachBaseContext(base: Context) {
     super.attachBaseContext(base)
 
-    if (BuildConfig.DEBUG.not()) {
+    if (BuildConfig.DEBUG.not() && BuildConfig.ACRA_URI.isNotBlank()) {
       initCrashReporting()
     }
   }
@@ -77,9 +77,7 @@ class LissenApplication : Application() {
       reportFormat = StringFormat.JSON
 
       httpSender {
-        uri = "https://acrarium.grakovne.org/report"
-        basicAuthLogin = "M44DCNA0c1ikg3PA"
-        basicAuthPassword = "AbEG6y3mIwp5Yn9K"
+        uri = BuildConfig.ACRA_URI
         httpMethod = HttpSender.Method.POST
         dropReportsOnTimeout = false
         tlsProtocols = listOf(TLS.V1_3, TLS.V1_2)

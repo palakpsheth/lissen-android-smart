@@ -3,4 +3,10 @@
     <exclude
         domain="sharedpref"
         path="secure_prefs.xml" />
+    <exclude
+        domain="file"
+        path="smart_sleep_telemetry" />
+    <exclude
+        domain="root"
+        path="no_backup" />
 </full-backup-content>

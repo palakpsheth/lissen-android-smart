@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">Lissen</string>
+    <string name="app_name" translatable="false">Lissen Smart</string>
     <string name="a11y_back">Back</string>
     <string name="a11y_menu">Menu</string>
     <string name="a11y_search">Search</string>
@@ -181,7 +181,10 @@
     <string name="login_error_lissen_not_found">URL is not found. Check your Server settings</string>
     <string name="login_screen_open_id_button">Connect with OpenID</string>
     <string name="source_code_on_github_title">Source code on GitHub</string>
-    <string name="source_code_on_github_subtitle">Report issues or suggest improvements</string>
+    <string name="source_code_on_github_subtitle">palakpsheth/lissen-android-smart · Fork of GrakovNe/lissen-android</string>
+    <string name="upstream_project_title">Upstream project (Fork of Lissen)</string>
+    <string name="upstream_project_subtitle">GrakovNe/lissen-android by Max Grakov (MIT License)</string>
+    <string name="fork_attribution_footer" translatable="false">Fork of GrakovNe/lissen-android</string>
     <string name="settings_screen_library_ordering_title_option">Title</string>
     <string name="settings_screen_library_ordering_author_option">Author</string>
     <string name="settings_screen_library_ordering_creation_date_option">Date of creation</string>
@@ -306,4 +309,7 @@
     <string name="import_config_title">Import configuration</string>
     <string name="import_config_description">Restore app preferences from a file</string>
     <string name="import_config_failed_toast">Unable to import configuration, file may be invalid</string>
+    <string name="ambient_tail_title_brown_noise">Brown noise</string>
+    <string name="ambient_tail_title_soft_rain">Soft rain</string>
+    <string name="smart_sleep_export_telemetry_chooser_title">Export local sleep telemetry</string>
 </resources>
