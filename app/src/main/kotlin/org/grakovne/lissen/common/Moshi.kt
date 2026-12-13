@@ -6,7 +6,29 @@ import com.squareup.moshi.JsonReader
 import com.squareup.moshi.JsonWriter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.ToJson
+import org.grakovne.lissen.domain.AmbientSoundMode
+import org.grakovne.lissen.domain.AudioOutputRoute
+import org.grakovne.lissen.domain.NetworkTransport
+import org.grakovne.lissen.domain.SmartSleepEventType
+import org.grakovne.lissen.domain.SmartSleepOutcomeType
+import org.grakovne.lissen.domain.SmartSleepPhase
+import org.grakovne.lissen.domain.SmartSleepSurface
+import org.grakovne.lissen.domain.TimerActivationSource
 import java.util.UUID
+
+private inline fun <reified T : Enum<T>> enumAdapterWithFallback(fallback: T): JsonAdapter<T> {
+  val byName = enumValues<T>().associateBy { it.name }
+  return object : JsonAdapter<T>() {
+    override fun fromJson(reader: JsonReader): T = byName[reader.nextString()] ?: fallback
+
+    override fun toJson(
+      writer: JsonWriter,
+      value: T?,
+    ) {
+      writer.value(value?.name)
+    }
+  }.nullSafe()
+}
 
 val moshi: Moshi =
   Moshi
@@ -25,4 +47,12 @@ val moshi: Moshi =
           writer.value(value?.toString())
         }
       },
-    ).build()
+    ).add(AmbientSoundMode::class.java, enumAdapterWithFallback(AmbientSoundMode.OFF))
+    .add(SmartSleepSurface::class.java, enumAdapterWithFallback(SmartSleepSurface.UNKNOWN))
+    .add(SmartSleepPhase::class.java, enumAdapterWithFallback(SmartSleepPhase.INACTIVE))
+    .add(TimerActivationSource::class.java, enumAdapterWithFallback(TimerActivationSource.MANUAL))
+    .add(AudioOutputRoute::class.java, enumAdapterWithFallback(AudioOutputRoute.UNKNOWN))
+    .add(NetworkTransport::class.java, enumAdapterWithFallback(NetworkTransport.OTHER))
+    .add(SmartSleepEventType::class.java, enumAdapterWithFallback(SmartSleepEventType.SURFACE_CLASSIFIED))
+    .add(SmartSleepOutcomeType::class.java, enumAdapterWithFallback(SmartSleepOutcomeType.UNLABELED))
+    .build()

@@ -12,6 +12,7 @@ import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.LibraryType.LIBRARY
 import org.grakovne.lissen.domain.LibraryType.PODCAST
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import kotlin.math.roundToInt
 
@@ -38,7 +39,7 @@ fun SleepTimerSlider(
 
 private fun TimerOption?.toInternalValue(): Int =
   when (this) {
-    null -> INTERNAL_DISABLED
+    null, SmartTimerOption -> INTERNAL_DISABLED
     is DurationTimerOption -> duration.coerceIn(1, INTERNAL_MAX_VALUE)
     CurrentEpisodeTimerOption -> INTERNAL_CHAPTER_END
   }

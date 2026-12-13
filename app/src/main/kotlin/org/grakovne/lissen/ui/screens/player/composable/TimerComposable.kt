@@ -33,6 +33,7 @@ import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.components.slider.SleepTimerSlider
@@ -142,6 +143,7 @@ private fun TimerOption?.isSame(that: TimerOption?) =
   when (this) {
     CurrentEpisodeTimerOption -> that == CurrentEpisodeTimerOption
     is DurationTimerOption -> that is DurationTimerOption && that.duration == this.duration
+    SmartTimerOption -> that == SmartTimerOption
     null -> that == null
   }
 

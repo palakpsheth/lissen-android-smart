@@ -4,13 +4,13 @@ import com.squareup.moshi.Types
 import kotlinx.coroutines.flow.Flow
 import org.grakovne.lissen.common.AudioFocusLossPolicy
 import org.grakovne.lissen.common.moshi
-import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DetailedItem
-import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.TimerOption
 import timber.log.Timber
 import javax.inject.Inject
@@ -32,6 +32,9 @@ class PlaybackPreferences
     val audioFocusLossPolicyFlow: Flow<AudioFocusLossPolicy> = store.asFlow(KEY_AUDIO_FOCUS_LOSS_POLICY, ::getAudioFocusLossPolicy)
     val seekTimeFlow: Flow<SeekTime> = store.asFlow(KEY_PREFERRED_SEEK_TIME, ::getSeekTime)
     val equalizerFlow: Flow<EqualizerSettings> = store.asFlow(KEY_EQUALIZER, ::getEqualizer)
+    val sleepTimerSettingsFlow: Flow<SleepTimerSettings> = store.asFlow(KEY_SLEEP_TIMER_SETTINGS, ::getSleepTimerSettings)
+    val smartSleepLearnedStateFlow: Flow<SmartSleepLearnedState> =
+      store.asFlow(KEY_SMART_SLEEP_LEARNED_STATE, ::getSmartSleepLearnedState)
 
     fun getPlaybackVolumeBoost(): Int =
       try {
@@ -109,7 +112,7 @@ class PlaybackPreferences
       val json = store.getString(KEY_PREFERRED_SEEK_TIME) ?: return SeekTime.Default
       return try {
         moshi.adapter(SeekTime::class.java).fromJson(json) ?: SeekTime.Default
-      } catch (e: com.squareup.moshi.JsonDataException) {
+      } catch (e: Exception) {
         Timber.w("Stored seek time is malformed, resetting due to: ${e.message}")
         store.remove(KEY_PREFERRED_SEEK_TIME, commit = true)
         SeekTime.Default
@@ -125,7 +128,7 @@ class PlaybackPreferences
       val json = store.getString(KEY_EQUALIZER) ?: return EqualizerSettings.Default
       return try {
         moshi.adapter(EqualizerSettings::class.java).fromJson(json) ?: EqualizerSettings.Default
-      } catch (e: com.squareup.moshi.JsonDataException) {
+      } catch (e: Exception) {
         Timber.w("Stored equalizer is malformed, resetting due to: ${e.message}")
         store.remove(KEY_EQUALIZER, commit = true)
         EqualizerSettings.Default
@@ -158,7 +161,7 @@ class PlaybackPreferences
       val json = store.getString(KEY_SLEEP_TIMER_SETTINGS) ?: return SleepTimerSettings.Default
       return try {
         moshi.adapter(SleepTimerSettings::class.java).fromJson(json)?.clamped() ?: SleepTimerSettings.Default
-      } catch (e: com.squareup.moshi.JsonDataException) {
+      } catch (e: Exception) {
         Timber.w("Stored sleep timer settings are malformed, resetting due to: ${e.message}")
         store.remove(KEY_SLEEP_TIMER_SETTINGS, commit = true)
         SleepTimerSettings.Default
@@ -170,11 +173,39 @@ class PlaybackPreferences
       store.putString(KEY_SLEEP_TIMER_SETTINGS, json, commit = true)
     }
 
+    fun getSmartSleepLearnedState(): SmartSleepLearnedState {
+      val json = store.getString(KEY_SMART_SLEEP_LEARNED_STATE) ?: return SmartSleepLearnedState.Empty
+      return try {
+        moshi.adapter(SmartSleepLearnedState::class.java).fromJson(json)?.clamped() ?: SmartSleepLearnedState.Empty
+      } catch (e: Exception) {
+        Timber.w("Stored smart sleep learned state is malformed, resetting due to: ${e.message}")
+        store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
+        SmartSleepLearnedState.Empty
+      }
+    }
+
+    fun saveSmartSleepLearnedState(state: SmartSleepLearnedState) {
+      val json = moshi.adapter(SmartSleepLearnedState::class.java).toJson(state.clamped())
+      store.putString(KEY_SMART_SLEEP_LEARNED_STATE, json, commit = true)
+    }
+
+    fun resetLearnedThreshold(key: SmartSleepThresholdKey) {
+      saveSmartSleepLearnedState(getSmartSleepLearnedState().clearKey(key))
+    }
+
+    fun resetAllLearnedThresholds() {
+      store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
+    }
+
+    fun wasSmartSleepPermissionsPromptedOnce(): Boolean = store.getBoolean(KEY_SMART_SLEEP_PERMISSIONS_PROMPTED, false)
+
+    fun setSmartSleepPermissionsPromptedOnce(value: Boolean) = store.putBoolean(KEY_SMART_SLEEP_PERMISSIONS_PROMPTED, value)
+
     fun getRewindOnPause(): RewindOnPauseSettings {
       val json = store.getString(KEY_REWIND_ON_PAUSE) ?: return RewindOnPauseSettings.Default
       return try {
         moshi.adapter(RewindOnPauseSettings::class.java).fromJson(json)?.clamped() ?: RewindOnPauseSettings.Default
-      } catch (e: com.squareup.moshi.JsonDataException) {
+      } catch (e: Exception) {
         Timber.w("Stored rewind on pause settings are malformed, resetting due to: ${e.message}")
         store.remove(KEY_REWIND_ON_PAUSE, commit = true)
         RewindOnPauseSettings.Default
@@ -223,19 +254,6 @@ class PlaybackPreferences
         emptyMap()
       }
 
-    private fun TimerOption.toDto() =
-      when (this) {
-        CurrentEpisodeTimerOption -> TimerOptionDto(type = "episode")
-        is DurationTimerOption -> TimerOptionDto(type = "duration", minutes = duration)
-      }
-
-    private fun TimerOptionDto.toTimerOption(): TimerOption? =
-      when (type) {
-        "episode" -> CurrentEpisodeTimerOption
-        "duration" -> minutes?.let { DurationTimerOption(it) }
-        else -> null
-      }
-
     companion object {
       private const val KEY_PLAYING_ITEM = "playing_item"
       private const val KEY_LAST_PLAYING_LIBRARY_ID = "last_playing_library_id"
@@ -247,6 +265,8 @@ class PlaybackPreferences
       private const val KEY_EQUALIZER = "equalizer"
       private const val KEY_DEFAULT_SLEEP_TIMER = "default_sleep_timer"
       private const val KEY_SLEEP_TIMER_SETTINGS = "sleep_timer_settings"
+      private const val KEY_SMART_SLEEP_LEARNED_STATE = "smart_sleep_learned_state"
+      private const val KEY_SMART_SLEEP_PERMISSIONS_PROMPTED = "smart_sleep_permissions_prompted"
 
       // 1.4.5 to 1.6.0 left {"enabled":…,"time":"SEEK_5"} under "rewind_on_pause", which would load as enabled
       private const val KEY_REWIND_ON_PAUSE = "rewind_on_pause_settings"

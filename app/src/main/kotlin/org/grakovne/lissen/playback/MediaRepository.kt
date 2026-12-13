@@ -25,6 +25,7 @@ import org.grakovne.lissen.domain.DetailedItem.Companion.same
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.autoskip.AutoSkipPreferences
@@ -228,6 +229,10 @@ class MediaRepository
             ) ?: return
 
           scheduleServiceTimer(delay, timerOption)
+        }
+
+        SmartTimerOption -> {
+          cancelServiceTimer()
         }
 
         null -> {
@@ -584,7 +589,7 @@ class MediaRepository
           updateTimer(timerOption = option, position = position)
         }
 
-        is DurationTimerOption, null -> {}
+        is DurationTimerOption, SmartTimerOption, null -> {}
       }
     }
 

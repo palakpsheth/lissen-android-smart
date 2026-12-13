@@ -41,6 +41,7 @@ import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.downloadableSeries
 import org.grakovne.lissen.playback.service.calculateChapterIndex
 import org.grakovne.lissen.ui.extensions.formatPlaybackSpeed
@@ -193,6 +194,15 @@ fun NavigationBarComposable(
                     ?.toInt()
                     ?.formatTime(false)
                     ?: stringResource(R.string.player_screen_timer_navigation),
+                style = labelStyle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+
+            SmartTimerOption -> {
+              Text(
+                text = stringResource(R.string.timer_option_smart_short),
                 style = labelStyle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

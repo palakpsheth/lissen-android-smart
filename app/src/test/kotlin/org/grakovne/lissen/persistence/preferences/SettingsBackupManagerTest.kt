@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.squareup.moshi.Types
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.verify
 import org.grakovne.lissen.channel.common.DEFAULT_USER_AGENT
 import org.grakovne.lissen.common.AudioFocusLossPolicy
@@ -21,6 +22,7 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.domain.makeId
@@ -190,6 +192,30 @@ class SettingsBackupManagerTest {
 
       assertEquals("duration", backup.defaultSleepTimerType)
       assertEquals(20, backup.defaultSleepTimerMinutes)
+    }
+
+    @Test
+    fun `maps default sleep timer smart option`() {
+      every { sharedPreferences.getString("default_sleep_timer", null) } returns
+        """{"type":"smart"}"""
+
+      val backup = preferences.exportSettings()
+
+      assertEquals("smart", backup.defaultSleepTimerType)
+      assertNull(backup.defaultSleepTimerMinutes)
+    }
+
+    @Test
+    fun `maps smart sleep learned state when stored and omits when empty`() {
+      assertNull(preferences.exportSettings().smartSleepLearnedState)
+
+      val learned = SmartSleepLearnedState(nightstandBaseMinutes = 28, trainedSessionsCount = 4)
+      every { sharedPreferences.getString("smart_sleep_learned_state", null) } returns
+        moshi.adapter(SmartSleepLearnedState::class.java).toJson(learned)
+
+      val backup = preferences.exportSettings()
+
+      assertEquals(learned, backup.smartSleepLearnedState)
     }
 
     @Test
@@ -491,6 +517,15 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `saves default sleep timer smart option`() {
+      preferences.importSettings(SettingsBackup(defaultSleepTimerType = "smart"))
+
+      verify {
+        editor.putString("default_sleep_timer", """{"type":"smart"}""")
+      }
+    }
+
+    @Test
     fun `skips default sleep timer when type is absent`() {
       preferences.importSettings(SettingsBackup(defaultSleepTimerType = null))
       verify(exactly = 0) { editor.putString("default_sleep_timer", any()) }
@@ -513,9 +548,46 @@ class SettingsBackupManagerTest {
 
     @Test
     fun `saves sleep timer settings`() {
-      preferences.importSettings(SettingsBackup(sleepTimerSettings = SleepTimerSettings(fadeEnabled = true, fadeSeconds = 45)))
+      val jsonSlot = slot<String>()
+      val expected = SleepTimerSettings(fadeEnabled = true, fadeSeconds = 45)
 
-      verify { editor.putString("sleep_timer_settings", """{"fadeEnabled":true,"fadeSeconds":45}""") }
+      preferences.importSettings(SettingsBackup(sleepTimerSettings = expected))
+
+      verify { editor.putString("sleep_timer_settings", capture(jsonSlot)) }
+      assertEquals(expected, moshi.adapter(SleepTimerSettings::class.java).fromJson(jsonSlot.captured))
+    }
+
+    @Test
+    fun `saves clamped smart sleep learned state when present`() {
+      val jsonSlot = slot<String>()
+      preferences.importSettings(
+        SettingsBackup(
+          smartSleepLearnedState =
+            SmartSleepLearnedState(
+              nightstandBaseMinutes = 200,
+              darkLuxBoost = 3.5f,
+            ),
+        ),
+      )
+
+      verify { editor.putString("smart_sleep_learned_state", capture(jsonSlot)) }
+      val written = moshi.adapter(SmartSleepLearnedState::class.java).fromJson(jsonSlot.captured)
+      assertEquals(90, written?.nightstandBaseMinutes)
+      assertEquals(2.0f, written?.darkLuxBoost)
+    }
+
+    @Test
+    fun `imports legacy stock Lissen backup json without smart sleep fields`() {
+      val legacyJson =
+        """{"schemaVersion":1,"colorScheme":"DARK","defaultSleepTimerType":"duration","defaultSleepTimerMinutes":30,"sleepTimerSettings":{"fadeEnabled":true,"fadeSeconds":30}}"""
+      val backup = moshi.adapter(SettingsBackup::class.java).fromJson(legacyJson)!!
+
+      preferences.importSettings(backup)
+
+      assertNull(backup.smartSleepLearnedState)
+      assertEquals(SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30), backup.sleepTimerSettings)
+      verify { editor.putString("preferred_color_scheme", "DARK") }
+      verify(exactly = 0) { editor.putString("smart_sleep_learned_state", any()) }
     }
 
     @Test
