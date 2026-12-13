@@ -518,16 +518,19 @@ class PlaybackSettingsViewModel internal constructor(
               nowEpochMs = clock.millis(),
             )
           }
-        val persisted =
-          playback.updateSmartSleepLearnedState { latest ->
-            result.updatedState.copy(lastUnrescuedExpiry = latest.lastUnrescuedExpiry)
-          }
+        val latestSettings = playback.getSleepTimerSettings()
+        val committed =
+          playback.commitOptimizedLearnedState(
+            baseline = learned,
+            optimized = result.updatedState,
+            latestSettings = latestSettings,
+          )
         _telemetryStats.value =
           withContext(ioDispatcher) {
             telemetryStore.getStorageStats(
-              maxStorageMb = settings.localTelemetryMaxStorageMb,
-              lastOptimizedAtEpochMs = persisted.lastOptimizedAtEpochMs,
-              lastReplayLoss = persisted.lastReplayLoss,
+              maxStorageMb = latestSettings.localTelemetryMaxStorageMb,
+              lastOptimizedAtEpochMs = committed.lastOptimizedAtEpochMs,
+              lastReplayLoss = committed.lastReplayLoss,
             )
           }
         _lastOptimizationStatus.value =

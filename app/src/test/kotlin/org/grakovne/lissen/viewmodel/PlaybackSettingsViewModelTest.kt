@@ -1,5 +1,6 @@
 package org.grakovne.lissen.viewmodel
 
+import android.content.Context
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -28,7 +29,10 @@ import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TelemetryStorageStats
+import org.grakovne.lissen.persistence.preferences.FakeSharedPreferences
+import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
 import org.grakovne.lissen.playback.smart.ReplayOptimizationResult
@@ -76,6 +80,31 @@ class PlaybackSettingsViewModelTest {
       computeDispatcher = testDispatcher,
     )
 
+  private fun buildRealPreferencesViewModel(
+    initialSettings: SleepTimerSettings = SleepTimerSettings.Default,
+    initialLearned: SmartSleepLearnedState = SmartSleepLearnedState.Empty,
+  ): Pair<PlaybackPreferences, PlaybackSettingsViewModel> {
+    val fakePrefs = FakeSharedPreferences()
+    val fakeContext = mockk<Context>(relaxed = true)
+    every { fakeContext.getSharedPreferences(any(), any()) } returns fakePrefs
+    val store = SecurePreferenceStore(fakeContext)
+    val realPlayback = PlaybackPreferences(store, LibraryPreferences(store))
+    realPlayback.saveSleepTimerSettings(initialSettings)
+    realPlayback.saveSmartSleepLearnedState(initialLearned)
+    val realViewModel =
+      PlaybackSettingsViewModel(
+        playback = realPlayback,
+        equalizerBandProvider = equalizerBandProvider,
+        telemetryStore = telemetryStore,
+        replayOptimizer = replayOptimizer,
+        travelContextProvider = travelContextProvider,
+        clock = fixedClock,
+        ioDispatcher = testDispatcher,
+        computeDispatcher = testDispatcher,
+      )
+    return realPlayback to realViewModel
+  }
+
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(testDispatcher)
@@ -100,6 +129,20 @@ class PlaybackSettingsViewModelTest {
       val updated = transform(learnedStateFlow.value).clamped()
       learnedStateFlow.value = updated
       updated
+    }
+    every { playback.commitOptimizedLearnedState(any(), any(), any()) } answers {
+      val optimized = secondArg<SmartSleepLearnedState>()
+      val latest = learnedStateFlow.value
+      val merged =
+        optimized
+          .copy(
+            trainedSessionsCount = maxOf(latest.trainedSessionsCount, optimized.trainedSessionsCount),
+            lastOptimizedAtEpochMs = optimized.lastOptimizedAtEpochMs ?: latest.lastOptimizedAtEpochMs,
+            lastReplayLoss = optimized.lastReplayLoss ?: latest.lastReplayLoss,
+            lastUnrescuedExpiry = latest.lastUnrescuedExpiry,
+          ).clamped()
+      learnedStateFlow.value = merged
+      merged
     }
     every { playback.resetLearnedThresholds(any()) } answers {
       val keys = firstArg<Iterable<SmartSleepThresholdKey>>()
@@ -647,7 +690,13 @@ class PlaybackSettingsViewModelTest {
 
       viewModel.optimizeAllKnobsNow()
 
-      verify { playback.updateSmartSleepLearnedState(any()) }
+      verify {
+        playback.commitOptimizedLearnedState(
+          baseline = SmartSleepLearnedState.Empty,
+          optimized = optimizedState,
+          latestSettings = SleepTimerSettings.Default,
+        )
+      }
       assertEquals(optimizedState.copy(lastUnrescuedExpiry = concurrentExpiry), viewModel.smartSleepLearnedState.value)
       assertFalse(viewModel.isOptimizingKnobs.value)
       assertEquals(6, viewModel.telemetryStats.value.sessionCount)
@@ -691,6 +740,7 @@ class PlaybackSettingsViewModelTest {
 
       assertFalse(viewModel.isOptimizingKnobs.value)
       assertEquals(SmartSleepOptimizationStatus.Idle, viewModel.lastOptimizationStatus.value)
+      verify(exactly = 0) { playback.commitOptimizedLearnedState(any(), any(), any()) }
       verify(exactly = 0) { playback.updateSmartSleepLearnedState(any()) }
     }
 
@@ -758,6 +808,235 @@ class PlaybackSettingsViewModelTest {
 
       assertEquals(SleepTimerSettings.Default, hiltVm.sleepTimerSettings.value)
       assertEquals(SmartSleepLearnedState.Empty, hiltVm.smartSleepLearnedState.value)
+    }
+
+    @Test
+    fun `optimizeAllKnobsNow does not overwrite a knob reset by the user mid-optimization`() {
+      val baseline =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 25,
+          mattressStillnessMinutes = 18,
+          darkLuxBoost = 1.30f,
+          trainedSessionsCount = 4,
+        )
+      val (realPlayback, realViewModel) = buildRealPreferencesViewModel(initialLearned = baseline)
+      val optimizedState =
+        baseline.copy(
+          nightstandBaseMinutes = 31,
+          mattressStillnessMinutes = 21,
+          darkLuxBoost = 1.42f,
+          trainedSessionsCount = 6,
+          lastOptimizedAtEpochMs = fixedClock.millis(),
+          lastReplayLoss = 1.1f,
+        )
+
+      every { telemetryStore.loadReplayableSessions(any()) } returns emptyList()
+      every {
+        replayOptimizer.optimize(
+          settings = any(),
+          currentLearned = baseline,
+          sessions = emptyList(),
+          nowEpochMs = fixedClock.millis(),
+        )
+      } answers {
+        // User resets nightstandBaseMinutes while background optimization is in flight.
+        realViewModel.resetLearnedThreshold(SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES)
+        ReplayOptimizationResult(
+          updatedState = optimizedState,
+          initialLoss = 2.8f,
+          finalLoss = 1.1f,
+          sessionsEvaluated = 6,
+          optimizedKnobsCount = 3,
+        )
+      }
+
+      realViewModel.optimizeAllKnobsNow()
+
+      val persisted = realPlayback.getSmartSleepLearnedState()
+      assertNull(persisted.nightstandBaseMinutes)
+      assertEquals(21, persisted.mattressStillnessMinutes)
+      assertEquals(1.42f, persisted.darkLuxBoost)
+      assertEquals(persisted, realViewModel.smartSleepLearnedState.value)
+      assertEquals(fixedClock.millis(), realViewModel.telemetryStats.value.lastOptimizedAtEpochMs)
+      assertEquals(1.1f, realViewModel.telemetryStats.value.lastReplayLoss)
+      assertEquals(
+        SmartSleepOptimizationStatus.Success(sessions = 6, knobs = 3),
+        realViewModel.lastOptimizationStatus.value,
+      )
+      assertFalse(realViewModel.isOptimizingKnobs.value)
+    }
+
+    @Test
+    fun `optimizeAllKnobsNow skips committing knobs toggled to learnEnabled false mid-optimization`() {
+      val baseline =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 25,
+          darkLuxBoost = 1.30f,
+          canaryFadeSeconds = 35,
+          trainedSessionsCount = 5,
+        )
+      val (realPlayback, realViewModel) = buildRealPreferencesViewModel(initialLearned = baseline)
+      val optimizedState =
+        baseline.copy(
+          nightstandBaseMinutes = 33,
+          darkLuxBoost = 1.48f,
+          canaryFadeSeconds = 45,
+          trainedSessionsCount = 7,
+          lastOptimizedAtEpochMs = fixedClock.millis(),
+          lastReplayLoss = 0.95f,
+        )
+
+      every { telemetryStore.loadReplayableSessions(any()) } returns emptyList()
+      every {
+        replayOptimizer.optimize(
+          settings = any(),
+          currentLearned = baseline,
+          sessions = emptyList(),
+          nowEpochMs = fixedClock.millis(),
+        )
+      } answers {
+        // User disables learning on two knobs while background optimization is running.
+        realViewModel.updateLearnableInt(
+          key = SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES,
+          learnEnabled = false,
+        )
+        realViewModel.updateLearnableFloat(
+          key = SmartSleepThresholdKey.DARK_LUX_BOOST,
+          learnEnabled = false,
+        )
+        ReplayOptimizationResult(
+          updatedState = optimizedState,
+          initialLoss = 2.4f,
+          finalLoss = 0.95f,
+          sessionsEvaluated = 7,
+          optimizedKnobsCount = 3,
+        )
+      }
+
+      realViewModel.optimizeAllKnobsNow()
+
+      val persisted = realPlayback.getSmartSleepLearnedState()
+      assertEquals(25, persisted.nightstandBaseMinutes)
+      assertEquals(1.30f, persisted.darkLuxBoost)
+      assertEquals(45, persisted.canaryFadeSeconds)
+      assertEquals(persisted, realViewModel.smartSleepLearnedState.value)
+      assertEquals(fixedClock.millis(), realViewModel.telemetryStats.value.lastOptimizedAtEpochMs)
+      assertEquals(0.95f, realViewModel.telemetryStats.value.lastReplayLoss)
+      assertFalse(realViewModel.isOptimizingKnobs.value)
+    }
+
+    @Test
+    fun `optimizeAllKnobsNow preserves concurrent online learning updates while committing unchanged learnEnabled knobs`() {
+      val baseline =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 25,
+          mattressStillnessMinutes = 18,
+          canaryFadeSeconds = 35,
+          darkLuxBoost = 1.30f,
+          trainedSessionsCount = 5,
+        )
+      val concurrentExpiry =
+        LastUnrescuedExpiry(
+          bookId = "book-42",
+          expiryEpochMs = fixedClock.millis() - 3_000L,
+          rewoundToBookSeconds = 600.0,
+          appliedExtraRewindMinutes = 3,
+          surface = SmartSleepSurface.MATTRESS,
+        )
+      val (realPlayback, realViewModel) = buildRealPreferencesViewModel(initialLearned = baseline)
+      val optimizedState =
+        baseline.copy(
+          nightstandBaseMinutes = 30,
+          mattressStillnessMinutes = 22,
+          canaryFadeSeconds = 45,
+          darkLuxBoost = 1.44f,
+          trainedSessionsCount = 6,
+          lastOptimizedAtEpochMs = fixedClock.millis(),
+          lastReplayLoss = 1.05f,
+          lastUnrescuedExpiry = null,
+        )
+
+      every { telemetryStore.loadReplayableSessions(any()) } returns emptyList()
+      every {
+        replayOptimizer.optimize(
+          settings = any(),
+          currentLearned = baseline,
+          sessions = emptyList(),
+          nowEpochMs = fixedClock.millis(),
+        )
+      } answers {
+        // Simulate concurrent online learning updating two knobs and recording a new expiry.
+        realPlayback.updateSmartSleepLearnedState { latest ->
+          latest.copy(
+            mattressStillnessMinutes = 14,
+            darkLuxBoost = 1.22f,
+            trainedSessionsCount = 8,
+            lastUnrescuedExpiry = concurrentExpiry,
+          )
+        }
+        ReplayOptimizationResult(
+          updatedState = optimizedState,
+          initialLoss = 3.1f,
+          finalLoss = 1.05f,
+          sessionsEvaluated = 6,
+          optimizedKnobsCount = 4,
+        )
+      }
+
+      realViewModel.optimizeAllKnobsNow()
+
+      val persisted = realPlayback.getSmartSleepLearnedState()
+      assertEquals(30, persisted.nightstandBaseMinutes)
+      assertEquals(45, persisted.canaryFadeSeconds)
+      assertEquals(14, persisted.mattressStillnessMinutes)
+      assertEquals(1.22f, persisted.darkLuxBoost)
+      assertEquals(8, persisted.trainedSessionsCount)
+      assertEquals(concurrentExpiry, persisted.lastUnrescuedExpiry)
+      assertEquals(fixedClock.millis(), persisted.lastOptimizedAtEpochMs)
+      assertEquals(1.05f, persisted.lastReplayLoss)
+      assertEquals(persisted, realViewModel.smartSleepLearnedState.value)
+      assertEquals(fixedClock.millis(), realViewModel.telemetryStats.value.lastOptimizedAtEpochMs)
+      assertEquals(1.05f, realViewModel.telemetryStats.value.lastReplayLoss)
+      assertFalse(realViewModel.isOptimizingKnobs.value)
+    }
+
+    @Test
+    fun `optimizeAllKnobsNow refreshes telemetryStats from committed state when optimizer returns null metadata`() {
+      val previousOptimizedAt = fixedClock.millis() - 86_400_000L
+      val baseline =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 25,
+          trainedSessionsCount = 5,
+          lastOptimizedAtEpochMs = previousOptimizedAt,
+          lastReplayLoss = 1.75f,
+        )
+      val (realPlayback, realViewModel) = buildRealPreferencesViewModel(initialLearned = baseline)
+
+      every { telemetryStore.loadReplayableSessions(any()) } returns emptyList()
+      every {
+        replayOptimizer.optimize(
+          settings = any(),
+          currentLearned = baseline,
+          sessions = emptyList(),
+          nowEpochMs = fixedClock.millis(),
+        )
+      } returns
+        ReplayOptimizationResult(
+          updatedState = SmartSleepLearnedState.Empty,
+          initialLoss = 0f,
+          finalLoss = 0f,
+          sessionsEvaluated = 0,
+          optimizedKnobsCount = 0,
+        )
+
+      realViewModel.optimizeAllKnobsNow()
+
+      val persisted = realPlayback.getSmartSleepLearnedState()
+      assertEquals(previousOptimizedAt, persisted.lastOptimizedAtEpochMs)
+      assertEquals(1.75f, persisted.lastReplayLoss)
+      assertEquals(previousOptimizedAt, realViewModel.telemetryStats.value.lastOptimizedAtEpochMs)
+      assertEquals(1.75f, realViewModel.telemetryStats.value.lastReplayLoss)
+      assertEquals(SmartSleepOptimizationStatus.InsufficientSessions, realViewModel.lastOptimizationStatus.value)
     }
   }
 }
