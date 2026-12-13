@@ -886,6 +886,10 @@ class SmartSleepScoreEngine(
         if (stepsToTrigger <= steadySteps.toLong()) {
           val hitSteps = stepsToTrigger.coerceAtLeast(1L)
           val triggerMs = lastElapsedMs + hitSteps * stepDtMs
+          flatScreenOffSeconds += hitSteps * stepDtSec
+          if (hasLux && committedLightZone != pendingLightZone) {
+            pendingLightSeconds += hitSteps * stepDtSec
+          }
           readinessDouble = 1.0
           isCanaryFading = true
           lastShakeHitMs = Long.MIN_VALUE

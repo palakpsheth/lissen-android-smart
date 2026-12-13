@@ -95,6 +95,8 @@ class SmartSleepUxVisualAndroidTest {
       }
       Thread.sleep(100L)
     }
+    val actual = targetContext.resources.configuration.fontScale
+    assertTrue("Expected system font_scale $scale within 5s, got $actual", abs(actual - scale) < 0.05f)
   }
 
   private fun withThemedActivity(
@@ -116,15 +118,16 @@ class SmartSleepUxVisualAndroidTest {
       scenario.onActivity { activity ->
         activity.requestedOrientation = orientation
       }
+      var matched = false
       val deadline = System.currentTimeMillis() + 5_000L
       while (System.currentTimeMillis() < deadline) {
-        var matched = false
         scenario.onActivity { activity ->
           matched = activity.resources.configuration.orientation == expectedOrientation
         }
         if (matched) break
         Thread.sleep(100L)
       }
+      assertTrue("Expected orientation $expectedOrientation within 5s", matched)
       scenario.onActivity { activity ->
         activity.setContent {
           LissenTheme(

@@ -36,6 +36,6 @@ Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build
 
 ## Security, Review & Merge Hygiene (`.agents/skills/lissen-smart-pr/SKILL.md`)
 - [ ] Zero `Co-Authored-By` trailers in commit messages and squash-merge description.
-- [ ] Multi-skill review completed and findings fixed via Red-Green TDD (`/adversarial-review` 4-lens gate + `/ponytail-review`).
+- [ ] Multi-skill review completed and findings fixed via Red-Green TDD (`/adversarial-review` 4-lens gate + `/ponytail-review` + `/caveman-review` + Independent Visual Screenshot Auditor).
 - [ ] Waited for `copilot-pull-request-reviewer[bot]` review to finish (or verified repository review status); every review comment fixed or refuted with an inline reply and every thread resolved via `resolveReviewThread`.
 - [ ] All GitHub Actions CI check-runs green on `HEAD` prior to squash-merge.

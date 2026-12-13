@@ -110,7 +110,7 @@ cleanup() {
     sleep 2
     kill -0 "$EMU_PID" 2>/dev/null && kill -9 "$EMU_PID" 2>/dev/null || true
   fi
-  pkill -f "avd ${AVD_NAME}" 2>/dev/null || true
+  pkill -f "avd ${AVD_NAME}([[:space:]]|$)" 2>/dev/null || true
   exit "$rc"
 }
 trap 'exit 130' INT
@@ -157,7 +157,11 @@ if [ ! -f "$AVD_DIR/${AVD_NAME}.ini" ]; then
 fi
 run_adb start-server >/dev/null
 timeout 10 env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1 || true
-pkill -f "avd ${AVD_NAME}" 2>/dev/null || true
+pkill -f "avd ${AVD_NAME}([[:space:]]|$)" 2>/dev/null || true
+for _ in $(seq 1 10); do
+  pgrep -f "avd ${AVD_NAME}([[:space:]]|$)" >/dev/null 2>&1 || break
+  sleep 0.5
+done
 CFG="$AVD_DIR/${AVD_NAME}.avd/config.ini"
 rm -f "$AVD_DIR/${AVD_NAME}.avd/multiinstance.lock" "$AVD_DIR/${AVD_NAME}.avd/"*.lock
 set_cfg() {
@@ -267,9 +271,12 @@ echo "=== $(ts) [ui_emulator] Pulling Compose visual audit screenshots ==="
 REMOTE_COMPOSE_DIR="/sdcard/Android/data/com.triplicatebio.lissen.debug/files/ui-audit/screenshots"
 if run_adb -s "$SERIAL" shell "test -d '$REMOTE_COMPOSE_DIR'" 2>/dev/null; then
   while IFS= read -r f; do
-    [ -n "$f" ] && run_adb -s "$SERIAL" pull "$REMOTE_COMPOSE_DIR/$f" "$SCREENSHOTS_DIR/$f" >/dev/null
+    [ -n "$f" ] || continue
+    run_adb -s "$SERIAL" pull "$REMOTE_COMPOSE_DIR/$f" "$SCREENSHOTS_DIR/$f" >/dev/null
   done < <(run_adb -s "$SERIAL" shell "ls -1 '$REMOTE_COMPOSE_DIR'" | tr -d '\r')
 fi
+run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug >/dev/null 2>&1 || true
+run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug.test >/dev/null 2>&1 || true
 
 echo "=== $(ts) [ui_emulator] Installing R8 minified + minifiedTest APKs ==="
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.minified >/dev/null 2>&1 || true
@@ -283,9 +290,11 @@ pull_r8_screenshots() {
   local remote_e2e_dir="/sdcard/Android/data/org.grakovne.lissen.minifiedtest/files"
   if run_adb -s "$SERIAL" shell "test -d '$remote_e2e_dir'" 2>/dev/null; then
     while IFS= read -r f; do
+      [ -n "$f" ] || continue
       local base
       base="$(basename "$f")"
-      [ -n "$base" ] && run_adb -s "$SERIAL" pull "$f" "$SCREENSHOTS_DIR/$base" >/dev/null
+      [ -n "$base" ] || continue
+      run_adb -s "$SERIAL" pull "$f" "$SCREENSHOTS_DIR/$base" >/dev/null
     done < <(run_adb -s "$SERIAL" shell "ls -1 '$remote_e2e_dir'/*.png 2>/dev/null || true" | tr -d '\r')
   fi
 }
@@ -318,8 +327,13 @@ run_instrumentation \
 echo "=== $(ts) [ui_emulator] Pulling R8 E2E screenshots ==="
 pull_r8_screenshots
 
+COMPOSE_PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '[0-9][0-9]_*.png' -size +1024c | wc -l)"
 PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '*.png' -size +1024c | wc -l)"
-echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots in ${SCREENSHOTS_DIR} ==="
+echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots (${COMPOSE_PNG_COUNT} Compose + R8 E2E) in ${SCREENSHOTS_DIR} ==="
+if [ "$COMPOSE_PNG_COUNT" -lt 24 ]; then
+  echo "FAIL: Expected at least 24 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
+  exit 1
+fi
 if [ "$PNG_COUNT" -lt 32 ]; then
   echo "FAIL: Expected at least 32 valid PNG screenshots, found ${PNG_COUNT}" >&2
   exit 1

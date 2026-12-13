@@ -805,6 +805,12 @@ class SmartSleepCombinatorialFuzzTest {
           }
         }
         fullNow = segStart + (seg.stepCount - 1) * seg.stepDtMs
+        assertEquals(
+          liveFullTriggerCount,
+          rleFullTriggerCount,
+          "Full-trace trigger count mismatch on trace #$traceIdx after segment #$segIdx",
+        )
+        assertEngineStateParity(liveFull, rleFull, "Pass B full-continuation trace #$traceIdx after segment #$segIdx")
       }
 
       if (sawRescue) rescuedContinuingTraces++
@@ -823,7 +829,7 @@ class SmartSleepCombinatorialFuzzTest {
       val lockedKeys = allKeys.filter { rng.nextDouble() < 0.25 }.toSet()
       var settings = SleepTimerSettings.Default
       for (k in lockedKeys) {
-        settings = lockKnob(settings, k)
+        settings = withOnlyKnobLocked(settings, k)
       }
       val initialLearned =
         SmartSleepLearnedState(
@@ -870,6 +876,7 @@ class SmartSleepCombinatorialFuzzTest {
               null
             }
           val isMattress = rng.nextBoolean()
+          val faceDown = rng.nextBoolean()
           val net = if (rng.nextBoolean()) NetworkTransport.WIFI else NetworkTransport.CELLULAR
           val frames =
             List(durationSec) { sec ->
@@ -884,7 +891,7 @@ class SmartSleepCombinatorialFuzzTest {
                 gyroRms1s = 0.002f,
                 gyroRms3s = 0.002f,
                 gravityZ = 9.81f,
-                isFaceDown = rng.nextBoolean() && sec == 0,
+                isFaceDown = faceDown,
                 chargingTypeOrdinal = if (sIdx % 2 == 0) ChargingType.AC.ordinal else ChargingType.NONE.ordinal,
                 batteryPercent = 80,
                 batteryTempDeciC = 280,
@@ -1005,6 +1012,85 @@ class SmartSleepCombinatorialFuzzTest {
     }
   }
 
+  @Test
+  fun `evaluateConstantRun mid-run trigger preserves light hysteresis and flat stillness timers after rescue`() {
+    val resolved =
+      SleepTimerSettings.Default
+        .copy(
+          nightstandBaseMinutes = LearnableInt(manualValue = 5, learnEnabled = true),
+          darkLuxThreshold = LearnableFloat(manualValue = 4.0f, learnEnabled = true),
+          darkLuxBoost = LearnableFloat(manualValue = 1.25f, learnEnabled = true),
+          daytimeSlowdown = LearnableFloat(manualValue = 1.0f, learnEnabled = false),
+        ).resolve(SmartSleepLearnedState.Empty)
+
+    val live = SmartSleepScoreEngine(resolved, TimerActivationSource.MANUAL, 1013.25f)
+    val rle = SmartSleepScoreEngine(resolved, TimerActivationSource.MANUAL, 1013.25f)
+
+    // 296 neutral-light ticks (0..295s, readiness = 295/300), then 12 dark ticks (296..307s) where
+    // trigger hits mid-run at t=300s (hitSteps=5 dark ticks before light hysteresis commits at 10s),
+    // followed by 6 more dark ticks + step rescue and 1 post-rescue dark tick so LIGHT_DARK commits at 10s.
+    val baseSeg =
+      FuzzSegment(
+        stepCount = 296,
+        stepDtMs = 1_000L,
+        localMinuteOfDay = 20 * 60,
+        screenInteractive = false,
+        linearAccelRms3s = 0.01f,
+        linearAccelP9560s = 0.01f,
+        linearAccelPeak = 0.02f,
+        mattressTossSustained = false,
+        gyroRms3sRadS = null,
+        lux = 10f,
+        chargingType = ChargingType.NONE,
+        isDndActive = false,
+        hoursUntilNextWakeAlarm = null,
+        isFaceDown = false,
+        volumeFraction = 0.5f,
+        screenBrightness = null,
+        minutesSinceLastUnlock = 0f,
+        networkTransport = NetworkTransport.OTHER,
+        airplaneMode = false,
+        pressureHpa = null,
+        inCarMode = false,
+        hasLocationPermission = false,
+        speedKmh = null,
+        audioRoute = AudioOutputRoute.UNKNOWN,
+        stepsInLast10s = 0,
+        hardwareStationary = false,
+      )
+    val darkTriggerSeg = baseSeg.copy(stepCount = 12, lux = 1.0f)
+    val darkRescueSeg = baseSeg.copy(stepCount = 1, lux = 1.0f, stepsInLast10s = 2)
+    val darkPostRescueSeg = baseSeg.copy(stepCount = 2, lux = 1.0f)
+    val segments = listOf(baseSeg, darkTriggerSeg, darkRescueSeg, darkPostRescueSeg)
+
+    var nowMs = 0L
+    for ((segIdx, seg) in segments.withIndex()) {
+      val segStart = if (segIdx == 0) 0L else nowMs + seg.stepDtMs
+      var t = segStart
+      for (k in 0 until seg.stepCount) {
+        live.onSignal(seg.toSnapshot(t))
+        if (k + 1 < seg.stepCount) t += seg.stepDtMs
+      }
+
+      var curStart = segStart
+      var stepsLeft = seg.stepCount
+      while (stepsLeft > 0) {
+        val trig = runRleSegment(rle, curStart, seg.stepDtMs, stepsLeft, seg)
+        if (trig != Long.MIN_VALUE) {
+          val consumed = (((trig - curStart) / seg.stepDtMs) + 1L).toInt()
+          stepsLeft -= consumed
+          curStart = trig + seg.stepDtMs
+        } else {
+          stepsLeft = 0
+        }
+      }
+      nowMs = segStart + (seg.stepCount - 1) * seg.stepDtMs
+      assertEngineStateParity(live, rle, "mid-run hysteresis segment #$segIdx")
+    }
+    assertEquals(resolved.darkLuxBoost, live.lastMultiplier, 1e-5f, "Expected LIGHT_DARK committed after 10s dark")
+    assertEquals(live.lastMultiplier, rle.lastMultiplier, 1e-5f, "RLE must commit LIGHT_DARK identically to onSignal()")
+  }
+
   private fun runRleSegment(
     engine: SmartSleepScoreEngine,
     startElapsedMs: Long,
@@ -1060,213 +1146,6 @@ class SmartSleepCombinatorialFuzzTest {
       assertTrue(abs(liveRem - rleRem) <= 1L, "$label: projectedRemainingSeconds $liveRem vs $rleRem")
     }
   }
-
-  private fun readKnob(
-    state: SmartSleepLearnedState,
-    key: SmartSleepThresholdKey,
-  ): Float? =
-    when (key) {
-      SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> state.scheduleStartMinutes?.toFloat()
-      SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> state.scheduleEndMinutes?.toFloat()
-      SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> state.nightstandBaseMinutes?.toFloat()
-      SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> state.mattressStillnessMinutes?.toFloat()
-      SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> state.mattressTossThresholdMs2
-      SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> state.handheldTremorRmsMs2
-      SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> state.gyroHandheldThresholdRadS
-      SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> state.darkLuxThreshold
-      SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> state.brightLuxThreshold
-      SmartSleepThresholdKey.CANARY_FADE_SECONDS -> state.canaryFadeSeconds?.toFloat()
-      SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> state.shakeThresholdMs2
-      SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> state.extraPreFadeRewindMinutes?.toFloat()
-      SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> state.quietVolumeThreshold
-      SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> state.dimScreenThreshold
-      SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> state.alarmProximityMaxHours?.toFloat()
-      SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> state.lockDurationRampMinutes?.toFloat()
-      SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> state.speedThresholdKmh
-      SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> state.cabinPressureThresholdHpa
-      SmartSleepThresholdKey.DARK_LUX_BOOST -> state.darkLuxBoost
-      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> state.brightLuxSlowdown
-      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> state.circadianNightBoost
-      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> state.daytimeSlowdown
-      SmartSleepThresholdKey.CHARGING_BOOST -> state.chargingBoost
-      SmartSleepThresholdKey.DND_BOOST -> state.dndBoost
-      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> state.nextAlarmBoost
-      SmartSleepThresholdKey.FACE_DOWN_BOOST -> state.faceDownBoost
-      SmartSleepThresholdKey.QUIET_DIM_BOOST -> state.quietDimBoost
-      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> state.lockDurationBoost
-      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> state.wifiFlightBoost
-      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> state.cellularSlowdown
-      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> state.bluetoothAudioBoost
-      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> state.speakerLoudSlowdown
-    }
-
-  private fun lockKnob(
-    settings: SleepTimerSettings,
-    key: SmartSleepThresholdKey,
-  ): SleepTimerSettings =
-    when (key) {
-      SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> {
-        settings.copy(
-          scheduleStartMinutes = settings.scheduleStartMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> {
-        settings.copy(
-          scheduleEndMinutes = settings.scheduleEndMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> {
-        settings.copy(
-          nightstandBaseMinutes = settings.nightstandBaseMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> {
-        settings.copy(
-          mattressStillnessMinutes = settings.mattressStillnessMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> {
-        settings.copy(
-          mattressTossThresholdMs2 = settings.mattressTossThresholdMs2.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> {
-        settings.copy(
-          handheldTremorRmsMs2 = settings.handheldTremorRmsMs2.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> {
-        settings.copy(
-          gyroHandheldThresholdRadS = settings.gyroHandheldThresholdRadS.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> {
-        settings.copy(darkLuxThreshold = settings.darkLuxThreshold.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> {
-        settings.copy(
-          brightLuxThreshold = settings.brightLuxThreshold.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.CANARY_FADE_SECONDS -> {
-        settings.copy(canaryFadeSeconds = settings.canaryFadeSeconds.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> {
-        settings.copy(shakeThresholdMs2 = settings.shakeThresholdMs2.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> {
-        settings.copy(
-          extraPreFadeRewindMinutes = settings.extraPreFadeRewindMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> {
-        settings.copy(
-          quietVolumeThreshold = settings.quietVolumeThreshold.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> {
-        settings.copy(
-          dimScreenThreshold = settings.dimScreenThreshold.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> {
-        settings.copy(
-          alarmProximityMaxHours = settings.alarmProximityMaxHours.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> {
-        settings.copy(
-          lockDurationRampMinutes = settings.lockDurationRampMinutes.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> {
-        settings.copy(speedThresholdKmh = settings.speedThresholdKmh.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> {
-        settings.copy(
-          cabinPressureThresholdHpa = settings.cabinPressureThresholdHpa.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.DARK_LUX_BOOST -> {
-        settings.copy(darkLuxBoost = settings.darkLuxBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> {
-        settings.copy(brightLuxSlowdown = settings.brightLuxSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> {
-        settings.copy(
-          circadianNightBoost = settings.circadianNightBoost.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> {
-        settings.copy(daytimeSlowdown = settings.daytimeSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CHARGING_BOOST -> {
-        settings.copy(chargingBoost = settings.chargingBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DND_BOOST -> {
-        settings.copy(dndBoost = settings.dndBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> {
-        settings.copy(nextAlarmBoost = settings.nextAlarmBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.FACE_DOWN_BOOST -> {
-        settings.copy(faceDownBoost = settings.faceDownBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.QUIET_DIM_BOOST -> {
-        settings.copy(quietDimBoost = settings.quietDimBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> {
-        settings.copy(lockDurationBoost = settings.lockDurationBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> {
-        settings.copy(wifiFlightBoost = settings.wifiFlightBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> {
-        settings.copy(cellularSlowdown = settings.cellularSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> {
-        settings.copy(
-          bluetoothAudioBoost = settings.bluetoothAudioBoost.copy(learnEnabled = false),
-        )
-      }
-
-      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> {
-        settings.copy(
-          speakerLoudSlowdown = settings.speakerLoudSlowdown.copy(learnEnabled = false),
-        )
-      }
-    }
 
   private companion object {
     const val GYRO_STILL_BOOST = 1.05f

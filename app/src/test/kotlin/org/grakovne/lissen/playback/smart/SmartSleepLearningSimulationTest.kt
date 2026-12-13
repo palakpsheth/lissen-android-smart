@@ -1161,181 +1161,181 @@ class SmartSleepLearningSimulationTest {
       SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> settings.speakerLoudSlowdown.manualValue
     }
 
-  private fun readKnob(
-    state: SmartSleepLearnedState,
-    key: SmartSleepThresholdKey,
-  ): Float? =
-    when (key) {
-      SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> state.scheduleStartMinutes?.toFloat()
-      SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> state.scheduleEndMinutes?.toFloat()
-      SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> state.nightstandBaseMinutes?.toFloat()
-      SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> state.mattressStillnessMinutes?.toFloat()
-      SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> state.mattressTossThresholdMs2
-      SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> state.handheldTremorRmsMs2
-      SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> state.gyroHandheldThresholdRadS
-      SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> state.darkLuxThreshold
-      SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> state.brightLuxThreshold
-      SmartSleepThresholdKey.CANARY_FADE_SECONDS -> state.canaryFadeSeconds?.toFloat()
-      SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> state.shakeThresholdMs2
-      SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> state.extraPreFadeRewindMinutes?.toFloat()
-      SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> state.quietVolumeThreshold
-      SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> state.dimScreenThreshold
-      SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> state.alarmProximityMaxHours?.toFloat()
-      SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> state.lockDurationRampMinutes?.toFloat()
-      SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> state.speedThresholdKmh
-      SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> state.cabinPressureThresholdHpa
-      SmartSleepThresholdKey.DARK_LUX_BOOST -> state.darkLuxBoost
-      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> state.brightLuxSlowdown
-      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> state.circadianNightBoost
-      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> state.daytimeSlowdown
-      SmartSleepThresholdKey.CHARGING_BOOST -> state.chargingBoost
-      SmartSleepThresholdKey.DND_BOOST -> state.dndBoost
-      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> state.nextAlarmBoost
-      SmartSleepThresholdKey.FACE_DOWN_BOOST -> state.faceDownBoost
-      SmartSleepThresholdKey.QUIET_DIM_BOOST -> state.quietDimBoost
-      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> state.lockDurationBoost
-      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> state.wifiFlightBoost
-      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> state.cellularSlowdown
-      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> state.bluetoothAudioBoost
-      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> state.speakerLoudSlowdown
-    }
-
-  private fun withOnlyKnobLocked(
-    settings: SleepTimerSettings,
-    key: SmartSleepThresholdKey,
-  ): SleepTimerSettings =
-    when (key) {
-      SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> {
-        settings.copy(scheduleStartMinutes = settings.scheduleStartMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> {
-        settings.copy(scheduleEndMinutes = settings.scheduleEndMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> {
-        settings.copy(nightstandBaseMinutes = settings.nightstandBaseMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> {
-        settings.copy(mattressStillnessMinutes = settings.mattressStillnessMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> {
-        settings.copy(mattressTossThresholdMs2 = settings.mattressTossThresholdMs2.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> {
-        settings.copy(handheldTremorRmsMs2 = settings.handheldTremorRmsMs2.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> {
-        settings.copy(gyroHandheldThresholdRadS = settings.gyroHandheldThresholdRadS.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> {
-        settings.copy(darkLuxThreshold = settings.darkLuxThreshold.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> {
-        settings.copy(brightLuxThreshold = settings.brightLuxThreshold.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CANARY_FADE_SECONDS -> {
-        settings.copy(canaryFadeSeconds = settings.canaryFadeSeconds.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> {
-        settings.copy(shakeThresholdMs2 = settings.shakeThresholdMs2.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> {
-        settings.copy(extraPreFadeRewindMinutes = settings.extraPreFadeRewindMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> {
-        settings.copy(quietVolumeThreshold = settings.quietVolumeThreshold.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> {
-        settings.copy(dimScreenThreshold = settings.dimScreenThreshold.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> {
-        settings.copy(alarmProximityMaxHours = settings.alarmProximityMaxHours.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> {
-        settings.copy(lockDurationRampMinutes = settings.lockDurationRampMinutes.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> {
-        settings.copy(speedThresholdKmh = settings.speedThresholdKmh.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> {
-        settings.copy(cabinPressureThresholdHpa = settings.cabinPressureThresholdHpa.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DARK_LUX_BOOST -> {
-        settings.copy(darkLuxBoost = settings.darkLuxBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> {
-        settings.copy(brightLuxSlowdown = settings.brightLuxSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> {
-        settings.copy(circadianNightBoost = settings.circadianNightBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> {
-        settings.copy(daytimeSlowdown = settings.daytimeSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CHARGING_BOOST -> {
-        settings.copy(chargingBoost = settings.chargingBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.DND_BOOST -> {
-        settings.copy(dndBoost = settings.dndBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> {
-        settings.copy(nextAlarmBoost = settings.nextAlarmBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.FACE_DOWN_BOOST -> {
-        settings.copy(faceDownBoost = settings.faceDownBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.QUIET_DIM_BOOST -> {
-        settings.copy(quietDimBoost = settings.quietDimBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> {
-        settings.copy(lockDurationBoost = settings.lockDurationBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> {
-        settings.copy(wifiFlightBoost = settings.wifiFlightBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> {
-        settings.copy(cellularSlowdown = settings.cellularSlowdown.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> {
-        settings.copy(bluetoothAudioBoost = settings.bluetoothAudioBoost.copy(learnEnabled = false))
-      }
-
-      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> {
-        settings.copy(speakerLoudSlowdown = settings.speakerLoudSlowdown.copy(learnEnabled = false))
-      }
-    }
-
   private companion object {
     const val TEN_GB = 10L * 1024L * 1024L * 1024L
     const val DAY_MS = 86_400_000L
   }
 }
+
+internal fun readKnob(
+  state: SmartSleepLearnedState,
+  key: SmartSleepThresholdKey,
+): Float? =
+  when (key) {
+    SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> state.scheduleStartMinutes?.toFloat()
+    SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> state.scheduleEndMinutes?.toFloat()
+    SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> state.nightstandBaseMinutes?.toFloat()
+    SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> state.mattressStillnessMinutes?.toFloat()
+    SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> state.mattressTossThresholdMs2
+    SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> state.handheldTremorRmsMs2
+    SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> state.gyroHandheldThresholdRadS
+    SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> state.darkLuxThreshold
+    SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> state.brightLuxThreshold
+    SmartSleepThresholdKey.CANARY_FADE_SECONDS -> state.canaryFadeSeconds?.toFloat()
+    SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> state.shakeThresholdMs2
+    SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> state.extraPreFadeRewindMinutes?.toFloat()
+    SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> state.quietVolumeThreshold
+    SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> state.dimScreenThreshold
+    SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> state.alarmProximityMaxHours?.toFloat()
+    SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> state.lockDurationRampMinutes?.toFloat()
+    SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> state.speedThresholdKmh
+    SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> state.cabinPressureThresholdHpa
+    SmartSleepThresholdKey.DARK_LUX_BOOST -> state.darkLuxBoost
+    SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> state.brightLuxSlowdown
+    SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> state.circadianNightBoost
+    SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> state.daytimeSlowdown
+    SmartSleepThresholdKey.CHARGING_BOOST -> state.chargingBoost
+    SmartSleepThresholdKey.DND_BOOST -> state.dndBoost
+    SmartSleepThresholdKey.NEXT_ALARM_BOOST -> state.nextAlarmBoost
+    SmartSleepThresholdKey.FACE_DOWN_BOOST -> state.faceDownBoost
+    SmartSleepThresholdKey.QUIET_DIM_BOOST -> state.quietDimBoost
+    SmartSleepThresholdKey.LOCK_DURATION_BOOST -> state.lockDurationBoost
+    SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> state.wifiFlightBoost
+    SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> state.cellularSlowdown
+    SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> state.bluetoothAudioBoost
+    SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> state.speakerLoudSlowdown
+  }
+
+internal fun withOnlyKnobLocked(
+  settings: SleepTimerSettings,
+  key: SmartSleepThresholdKey,
+): SleepTimerSettings =
+  when (key) {
+    SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> {
+      settings.copy(scheduleStartMinutes = settings.scheduleStartMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> {
+      settings.copy(scheduleEndMinutes = settings.scheduleEndMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> {
+      settings.copy(nightstandBaseMinutes = settings.nightstandBaseMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> {
+      settings.copy(mattressStillnessMinutes = settings.mattressStillnessMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> {
+      settings.copy(mattressTossThresholdMs2 = settings.mattressTossThresholdMs2.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> {
+      settings.copy(handheldTremorRmsMs2 = settings.handheldTremorRmsMs2.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> {
+      settings.copy(gyroHandheldThresholdRadS = settings.gyroHandheldThresholdRadS.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> {
+      settings.copy(darkLuxThreshold = settings.darkLuxThreshold.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> {
+      settings.copy(brightLuxThreshold = settings.brightLuxThreshold.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.CANARY_FADE_SECONDS -> {
+      settings.copy(canaryFadeSeconds = settings.canaryFadeSeconds.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> {
+      settings.copy(shakeThresholdMs2 = settings.shakeThresholdMs2.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> {
+      settings.copy(extraPreFadeRewindMinutes = settings.extraPreFadeRewindMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> {
+      settings.copy(quietVolumeThreshold = settings.quietVolumeThreshold.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> {
+      settings.copy(dimScreenThreshold = settings.dimScreenThreshold.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> {
+      settings.copy(alarmProximityMaxHours = settings.alarmProximityMaxHours.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> {
+      settings.copy(lockDurationRampMinutes = settings.lockDurationRampMinutes.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> {
+      settings.copy(speedThresholdKmh = settings.speedThresholdKmh.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> {
+      settings.copy(cabinPressureThresholdHpa = settings.cabinPressureThresholdHpa.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.DARK_LUX_BOOST -> {
+      settings.copy(darkLuxBoost = settings.darkLuxBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> {
+      settings.copy(brightLuxSlowdown = settings.brightLuxSlowdown.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> {
+      settings.copy(circadianNightBoost = settings.circadianNightBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> {
+      settings.copy(daytimeSlowdown = settings.daytimeSlowdown.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.CHARGING_BOOST -> {
+      settings.copy(chargingBoost = settings.chargingBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.DND_BOOST -> {
+      settings.copy(dndBoost = settings.dndBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.NEXT_ALARM_BOOST -> {
+      settings.copy(nextAlarmBoost = settings.nextAlarmBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.FACE_DOWN_BOOST -> {
+      settings.copy(faceDownBoost = settings.faceDownBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.QUIET_DIM_BOOST -> {
+      settings.copy(quietDimBoost = settings.quietDimBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.LOCK_DURATION_BOOST -> {
+      settings.copy(lockDurationBoost = settings.lockDurationBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> {
+      settings.copy(wifiFlightBoost = settings.wifiFlightBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> {
+      settings.copy(cellularSlowdown = settings.cellularSlowdown.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> {
+      settings.copy(bluetoothAudioBoost = settings.bluetoothAudioBoost.copy(learnEnabled = false))
+    }
+
+    SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> {
+      settings.copy(speakerLoudSlowdown = settings.speakerLoudSlowdown.copy(learnEnabled = false))
+    }
+  }

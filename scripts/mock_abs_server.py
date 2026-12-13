@@ -406,19 +406,19 @@ def make_handler(state: MockAbsState):
 
             if path == "/api/me":
                 with state.lock:
-                    self._send_json(
-                        {
-                            "mediaProgress": list(state.progress.values()),
-                            "bookmarks": list(state.bookmarks),
-                        }
-                    )
+                    me_payload = {
+                        "mediaProgress": [dict(v) for v in state.progress.values()],
+                        "bookmarks": [dict(b) for b in state.bookmarks],
+                    }
+                self._send_json(me_payload)
                 return
 
             m = re.match(r"^/api/me/progress/([^/]+)$", path)
             if m:
                 item_id = m.group(1)
                 with state.lock:
-                    entry = state.progress.get(item_id)
+                    raw_entry = state.progress.get(item_id)
+                    entry = dict(raw_entry) if raw_entry is not None else None
                 if entry is None:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 else:
@@ -732,6 +732,7 @@ def run_selftest() -> None:
         assert st == 200 and len(detail["media"]["chapters"]) == 2 and detail["media"]["chapters"][1]["end"] == 300.0
         st, raw, _ = req("POST", "/api/items/book-1/play", {"deviceInfo": {}})
         sid = json.loads(raw)["id"]
+        assert st == 200 and sid
         st, _, _ = req("POST", f"/api/session/{sid}/sync", {"currentTime": 12.5, "timeListened": 5.0})
         assert st == 200
         st, raw, _ = req("GET", "/api/me/progress/book-1")

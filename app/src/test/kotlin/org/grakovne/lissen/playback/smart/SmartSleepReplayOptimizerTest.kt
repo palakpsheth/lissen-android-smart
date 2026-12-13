@@ -755,6 +755,84 @@ class SmartSleepReplayOptimizerTest {
     assertEquals(0, second.optimizedKnobsCount, "Repeated optimize on static sessions must be idempotent")
     assertEquals(first.finalLoss, second.initialLoss, 1e-4f)
     assertEquals(first.finalLoss, second.finalLoss, 1e-4f)
+
+    // Repeated optimize when burst DSP targets lie outside the initial trust radius must stay anchored
+    // to manual settings and remain strictly idempotent across toss, handheld, gyro, shake, and canary fade.
+    val wideBurstSettings =
+      SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        mattressTossThresholdMs2 = LearnableFloat(manualValue = 0.20f, learnEnabled = true),
+        handheldTremorRmsMs2 = LearnableFloat(manualValue = 0.20f, learnEnabled = true),
+        gyroHandheldThresholdRadS = LearnableFloat(manualValue = 0.04f, learnEnabled = true),
+        shakeThresholdMs2 = LearnableFloat(manualValue = 3.5f, learnEnabled = true),
+        canaryFadeSeconds = LearnableInt(manualValue = 20, learnEnabled = true),
+      )
+    val wideBurstSessions =
+      (1..4).map { i ->
+        syntheticNightstandSession(
+          id = "wide-burst-$i",
+          ageDays = i,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          bursts =
+            listOf(
+              syntheticTossBurst(peakMs2 = 1.00f), // target = 0.70 > 0.20 + 0.35 trust radius
+              syntheticMotionBurst(accelMs2 = 0.90f, gyroRadS = 0.22f), // targets > initial trust radii
+              syntheticShakeBurst(peakMs2 = 10.0f), // target = 8.0 > 3.5 + 2.0 trust radius
+            ),
+          events =
+            listOf(
+              TelemetryDiscreteEvent(elapsedMs = 600_000L, epochMs = nowEpochMs - 60_000L, type = SmartSleepEventType.CANARY_FADE_START),
+              TelemetryDiscreteEvent(elapsedMs = 660_000L, epochMs = nowEpochMs, type = SmartSleepEventType.SHAKE_RESCUE),
+            ),
+        )
+      }
+    val wideFirst = optimizer.optimize(wideBurstSettings, SmartSleepLearnedState.Empty, wideBurstSessions, nowEpochMs)
+    assertEquals(0.55f, wideFirst.updatedState.mattressTossThresholdMs2!!, 1e-3f)
+    assertEquals(0.60f, wideFirst.updatedState.handheldTremorRmsMs2!!, 1e-3f)
+    assertEquals(0.14f, wideFirst.updatedState.gyroHandheldThresholdRadS!!, 1e-3f)
+    assertEquals(5.5f, wideFirst.updatedState.shakeThresholdMs2!!, 1e-3f)
+    assertEquals(50, wideFirst.updatedState.canaryFadeSeconds)
+
+    val wideSecond = optimizer.optimize(wideBurstSettings, wideFirst.updatedState, wideBurstSessions, nowEpochMs)
+    assertEquals(0, wideSecond.optimizedKnobsCount, "Repeated optimize with out-of-radius bursts must be idempotent")
+    assertEquals(wideFirst.updatedState, wideSecond.updatedState)
+  }
+
+  @Test
+  fun `DARK_LUX_THRESHOLD re-evaluates bright-only sessions via MASK_BRIGHT_LUX coupling`() {
+    // darkLuxThreshold (10f) and brightLuxThreshold (25f) are both learnable; nightstandBaseMinutes is locked.
+    // All sessions sit at lux=31f (> MAX_DARK_LUX_THRESHOLD=30f so MASK_DARK_LUX is 0; only MASK_BRIGHT_LUX is set).
+    // Because DARK_LUX_THRESHOLD runs before BRIGHT_LUX_THRESHOLD, its first step (+3f -> 13f) pushes
+    // coupled resolvedBrightLux = max(25f, 13 * 2.5 = 32.5f) > 31f, clearing brightLuxSlowdown on step 1.
+    val settings =
+      SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        darkLuxThreshold = LearnableFloat(manualValue = 10f, learnEnabled = true),
+        brightLuxThreshold = LearnableFloat(manualValue = 25f, learnEnabled = true),
+        brightLuxSlowdown = LearnableFloat(manualValue = 0.70f, learnEnabled = false),
+      )
+    val brightOnlySessions =
+      (1..5).map { i ->
+        syntheticNightstandSession(
+          id = "bright-coupled-$i",
+          ageDays = i,
+          durationSeconds = 2_400,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          lux = 31f,
+          localMinuteOfDay = 20 * 60, // outside core night so circadianNightBoost does not shift trigger
+        )
+      }
+
+    val opt1 = optimizer.optimize(settings, SmartSleepLearnedState.Empty, brightOnlySessions, nowEpochMs)
+    assertNotNull(opt1.updatedState.darkLuxThreshold, "Expected darkLuxThreshold to update on bright-only sessions")
+    assertTrue(
+      opt1.updatedState.darkLuxThreshold!! >= 12.5f,
+      "Expected darkLuxThreshold >= 12.5f so coupled bright threshold exceeds 31 lux, got ${opt1.updatedState.darkLuxThreshold}",
+    )
+    assertTrue(opt1.finalLoss < opt1.initialLoss, "Expected loss drop (${opt1.initialLoss} -> ${opt1.finalLoss})")
+
+    // Fresh evaluation from opt1.updatedState must agree exactly with opt1.finalLoss (no stale cached losses).
+    val opt2 = optimizer.optimize(settings, opt1.updatedState, brightOnlySessions, nowEpochMs)
+    assertEquals(opt1.finalLoss, opt2.initialLoss, 1e-4f)
   }
 
   @Test

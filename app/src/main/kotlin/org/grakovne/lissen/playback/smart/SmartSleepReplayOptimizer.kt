@@ -213,16 +213,11 @@ class SmartSleepReplayOptimizer
           settings = cleanSettings,
           original = cleanLearned,
           updated =
-            capCoupledDarkLux(
+            applyBurstDspUpdates(
               settings = cleanSettings,
-              state =
-                applyBurstDspUpdates(
-                  settings = cleanSettings,
-                  baselineLearned = cleanLearned,
-                  currentState = preBurstState,
-                  sessions = sessions,
-                  allowMotionThresholds = sessionsCount >= MIN_SESSIONS_FOR_THRESHOLDS,
-                ),
+              currentState = preBurstState,
+              sessions = sessions,
+              allowMotionThresholds = sessionsCount >= MIN_SESSIONS_FOR_THRESHOLDS,
             ),
         )
 
@@ -265,7 +260,6 @@ class SmartSleepReplayOptimizer
             if (trialLoss < bestLoss) {
               bestLoss = trialLoss
             }
-            trialLosses.copyInto(sessionLosses)
           }
         }
       }
@@ -468,7 +462,6 @@ class SmartSleepReplayOptimizer
 
     private fun applyBurstDspUpdates(
       settings: SleepTimerSettings,
-      baselineLearned: SmartSleepLearnedState,
       currentState: SmartSleepLearnedState,
       sessions: List<ReplayableSessionRecord>,
       allowMotionThresholds: Boolean,
@@ -476,7 +469,7 @@ class SmartSleepReplayOptimizer
       var updated = currentState
       val allBursts = sessions.flatMap { it.bursts20Hz }
 
-      // 1. Shake rescue bursts (N_min = 2 bursts)
+      // 1. Shake rescue bursts (N_min = 2 bursts; anchored to manual value for strict idempotency)
       val shakeBursts = allBursts.filter { it.triggerEvent == SmartSleepEventType.SHAKE_RESCUE && it.samples.isNotEmpty() }
       if (settings.shakeThresholdMs2.learnEnabled && shakeBursts.size >= MIN_BURSTS_FOR_SHAKE_FADE) {
         val secondPeaks = shakeBursts.mapNotNull(::extractSecondHighestPeakIn600ms)
@@ -487,13 +480,14 @@ class SmartSleepReplayOptimizer
               SleepTimerSettings.MIN_SHAKE_THRESHOLD_MS2,
               SleepTimerSettings.MAX_SHAKE_THRESHOLD_MS2,
             )
-          val anchor = baselineLearned.shakeThresholdMs2 ?: settings.shakeThresholdMs2.manualValue
+          val anchor = settings.shakeThresholdMs2.manualValue
+          val current = currentState.shakeThresholdMs2 ?: anchor
           val bounded =
             target.coerceIn(
               anchor - SHAKE_TRUST_RADIUS_MS2,
               anchor + SHAKE_TRUST_RADIUS_MS2,
             )
-          if (abs(bounded - anchor) >= 0.05f) {
+          if (abs(bounded - current) >= 0.05f) {
             updated = updated.copy(shakeThresholdMs2 = bounded)
           }
         }
@@ -509,15 +503,16 @@ class SmartSleepReplayOptimizer
             (p90 + CANARY_FADE_HEADROOM_SECONDS)
               .roundToInt()
               .coerceIn(SleepTimerSettings.MIN_CANARY_FADE_SECONDS, SleepTimerSettings.MAX_CANARY_FADE_SECONDS)
-          val anchor = baselineLearned.canaryFadeSeconds ?: settings.canaryFadeSeconds.manualValue
+          val anchor = settings.canaryFadeSeconds.manualValue
+          val current = currentState.canaryFadeSeconds ?: anchor
           val bounded = targetSec.coerceIn(anchor - CANARY_FADE_TRUST_RADIUS_SEC, anchor + CANARY_FADE_TRUST_RADIUS_SEC)
-          if (bounded != anchor) {
+          if (bounded != current) {
             updated = updated.copy(canaryFadeSeconds = bounded)
           }
         }
       }
 
-      // 3. Mattress toss & handheld/gyro burst DSP refinement (trust-region bounded around baselineLearned for idempotency)
+      // 3. Mattress toss & handheld/gyro burst DSP refinement (trust-region anchored to manual value for strict idempotency)
       if (allowMotionThresholds) {
         val tossBursts = allBursts.filter { it.triggerEvent == SmartSleepEventType.MATTRESS_TOSS_RESET && it.samples.isNotEmpty() }
         if (settings.mattressTossThresholdMs2.learnEnabled && tossBursts.size >= MIN_BURSTS_FOR_SHAKE_FADE) {
@@ -527,13 +522,14 @@ class SmartSleepReplayOptimizer
               SleepTimerSettings.MIN_MATTRESS_TOSS_THRESHOLD_MS2,
               SleepTimerSettings.MAX_MATTRESS_TOSS_THRESHOLD_MS2,
             )
-          val anchor = baselineLearned.mattressTossThresholdMs2 ?: settings.mattressTossThresholdMs2.manualValue
+          val anchor = settings.mattressTossThresholdMs2.manualValue
+          val current = currentState.mattressTossThresholdMs2 ?: anchor
           val bounded =
             target.coerceIn(
               anchor - TOSS_TRUST_RADIUS_MS2,
               anchor + TOSS_TRUST_RADIUS_MS2,
             )
-          if (abs(bounded - anchor) >= 0.01f) {
+          if (abs(bounded - current) >= 0.01f) {
             updated = updated.copy(mattressTossThresholdMs2 = bounded)
           }
         }
@@ -555,13 +551,14 @@ class SmartSleepReplayOptimizer
                   SleepTimerSettings.MIN_HANDHELD_TREMOR_RMS_MS2,
                   SleepTimerSettings.MAX_HANDHELD_TREMOR_RMS_MS2,
                 )
-              val anchor = baselineLearned.handheldTremorRmsMs2 ?: settings.handheldTremorRmsMs2.manualValue
+              val anchor = settings.handheldTremorRmsMs2.manualValue
+              val current = currentState.handheldTremorRmsMs2 ?: anchor
               val bounded =
                 target.coerceIn(
                   anchor - HANDHELD_TRUST_RADIUS_MS2,
                   anchor + HANDHELD_TRUST_RADIUS_MS2,
                 )
-              if (abs(bounded - anchor) >= 0.01f) {
+              if (abs(bounded - current) >= 0.01f) {
                 updated = updated.copy(handheldTremorRmsMs2 = bounded)
               }
             }
@@ -574,13 +571,14 @@ class SmartSleepReplayOptimizer
                   SleepTimerSettings.MIN_GYRO_HANDHELD_THRESHOLD_RAD_S,
                   SleepTimerSettings.MAX_GYRO_HANDHELD_THRESHOLD_RAD_S,
                 )
-              val anchor = baselineLearned.gyroHandheldThresholdRadS ?: settings.gyroHandheldThresholdRadS.manualValue
+              val anchor = settings.gyroHandheldThresholdRadS.manualValue
+              val current = currentState.gyroHandheldThresholdRadS ?: anchor
               val bounded =
                 target.coerceIn(
                   anchor - GYRO_TRUST_RADIUS_RAD_S,
                   anchor + GYRO_TRUST_RADIUS_RAD_S,
                 )
-              if (abs(bounded - anchor) >= 0.002f) {
+              if (abs(bounded - current) >= 0.002f) {
                 updated = updated.copy(gyroHandheldThresholdRadS = bounded)
               }
             }
@@ -837,6 +835,7 @@ class SmartSleepReplayOptimizer
         outcomeType = session.outcomeType,
         inferredTrueSleepElapsedMs = session.inferredTrueSleepElapsedMs,
         awakeRescueElapsedMsList = session.awakeRescueElapsedMsList,
+        maxAwakeRescueMs = session.maxAwakeRescueMs,
       )
     }
 
@@ -846,18 +845,17 @@ class SmartSleepReplayOptimizer
       outcomeType: SmartSleepOutcomeType,
       inferredTrueSleepElapsedMs: Long?,
       awakeRescueElapsedMsList: LongArray,
+      maxAwakeRescueMs: Long,
     ): Double {
       var loss = 0.0
 
       // 3.0x premature-trigger penalty whenever simulated fade fires at or before any confirmed-awake
       // rescue timestamp. The latest rescue receives a 3-minute safety buffer capped strictly below
       // inferred sleep onset (when sleep occurs after the rescue) and never shrunk below rescueMs.
-      if (triggeredElapsedMs != null) {
-        val uniqueRescues = awakeRescueElapsedMsList.distinct()
-        val maxRescueMs = uniqueRescues.maxOrNull()
-        for (rescueMs in uniqueRescues) {
+      if (triggeredElapsedMs != null && awakeRescueElapsedMsList.isNotEmpty()) {
+        for (rescueMs in awakeRescueElapsedMsList) {
           val rescueFloorMs =
-            if (rescueMs == maxRescueMs) {
+            if (rescueMs == maxAwakeRescueMs) {
               when {
                 inferredTrueSleepElapsedMs == null -> {
                   rescueMs + AWAKE_RESCUE_MARGIN_MS
@@ -1209,13 +1207,17 @@ class SmartSleepReplayOptimizer
       val ageDays = ((nowEpochMs - sessionEpochMs).coerceAtLeast(0L) / MILLIS_PER_DAY).coerceAtMost(MAX_AGE_DAYS)
       val recencyWeight = RECENCY_DECAY.pow(ageDays)
 
+      val uniqueRescues = label.awakeRescueElapsedMsList.distinct().toLongArray()
+      val maxRescueMs = uniqueRescues.maxOrNull() ?: Long.MIN_VALUE
+
       return PreparedSession(
         segmentCount = segCount,
         activationSource = record.manifest.activationSource ?: TimerActivationSource.MANUAL,
         recencyWeight = recencyWeight,
         outcomeType = label.outcomeType,
         inferredTrueSleepElapsedMs = label.inferredTrueSleepElapsedMs,
-        awakeRescueElapsedMsList = label.awakeRescueElapsedMsList.toLongArray(),
+        awakeRescueElapsedMsList = uniqueRescues,
+        maxAwakeRescueMs = maxRescueMs,
         endElapsedMs = frames[n - 1].elapsedMs,
         signalMask = signalMask,
         elapsedMs = elapsedMs,
@@ -1836,6 +1838,7 @@ class SmartSleepReplayOptimizer
       val outcomeType: SmartSleepOutcomeType,
       val inferredTrueSleepElapsedMs: Long?,
       val awakeRescueElapsedMsList: LongArray,
+      val maxAwakeRescueMs: Long,
       val endElapsedMs: Long,
       val signalMask: Long,
       val elapsedMs: LongArray,

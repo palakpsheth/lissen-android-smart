@@ -60,8 +60,8 @@ GH_PROMPT_DISABLED=1 GH_PAGER=cat gh pr create --repo palakpsheth/lissen-android
 
 ### 4. Mandatory Multi-Skill Review, Copilot Review Wait & Thread Resolution
 Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skill review and automated/Copilot review thread resolution before merging:
-1. **Run Multi-Skill Review (`/adversarial-review` 4-lens gate + `/ponytail-review` + Independent Visual Screenshot Auditor):**
-   Audit `git diff origin/main...HEAD` through `/adversarial-review` (using `references/lissen-android-smart.md`) and `/ponytail-review`, AND have a fresh-context `Independent Visual Screenshot Auditor` subagent inspect **every** PNG in `build/ui-audit/screenshots/*.png` (all Compose themes/orientations/font-scales + R8 E2E flows) for clipping, overlap, contrast, or layout defects. Fix all BLOCKER/MAJOR findings via Red-Green TDD before merging.
+1. **Run Multi-Skill Review (`/adversarial-review` 4-lens gate + `/ponytail-review` + `/caveman-review` + Independent Visual Screenshot Auditor):**
+   Audit `git diff origin/main...HEAD` through `/adversarial-review` (using `references/lissen-android-smart.md`), `/ponytail-review`, and `/caveman-review`, AND have a fresh-context `Independent Visual Screenshot Auditor` subagent inspect **every** PNG in `build/ui-audit/screenshots/*.png` (all Compose themes/orientations/font-scales + R8 E2E flows) for clipping, overlap, contrast, or layout defects. Fix all BLOCKER/MAJOR/`Must fix`/`🔴 bug`/`🟡 risk` findings via Red-Green TDD before merging.
 2. **Wait for `copilot-pull-request-reviewer[bot]` Review Completion:**
    Request Copilot review if not auto-assigned (`gh api -X POST repos/palakpsheth/lissen-android-smart/pulls/<PR>/requested_reviewers -f 'reviewers[]=copilot-pull-request-reviewer[bot]'`). **Never** merge while `copilot-pull-request-reviewer[bot]` review is still pending. Poll non-interactively (`GH_PROMPT_DISABLED=1 GH_PAGER=cat`, never `gh pr view` or `gh pr checks --watch`):
    ```bash

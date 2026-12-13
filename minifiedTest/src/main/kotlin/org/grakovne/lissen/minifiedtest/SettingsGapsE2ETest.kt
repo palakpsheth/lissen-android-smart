@@ -220,6 +220,7 @@ class SettingsGapsE2ETest {
       Thread.sleep(2_000)
       startApp(TARGET_PACKAGE)
       waitForAppToBeVisible(TARGET_PACKAGE)
+      waitForElement(By.res("libraryScreen"), 60_000)
       openSettings()
       clickElement(By.text("Playback"))
       waitForElement(By.text("Timer settings"))
@@ -277,7 +278,10 @@ class SettingsGapsE2ETest {
       // Overview must omit "Steps on" and speed gate when permissions are denied.
       waitForElement(By.text("Driving, flight & steps"))
       assertTrue("Overview must not claim 'Steps on' without activity permission", !elementExists(By.textContains("Steps on"), 2_000))
-      assertTrue("Overview must omit speed gate when location denied", !elementExists(By.textContains("> 16 mph"), 2_000))
+      assertTrue(
+        "Overview must omit speed gate when location denied",
+        !elementExists(By.text(Pattern.compile(".*> \\d+ (mph|km/h).*")), 2_000),
+      )
 
       // Re-entering Travel sheet must not re-nag permissions.
       scrollUntilVisible(By.text("Driving, flight & steps"))
