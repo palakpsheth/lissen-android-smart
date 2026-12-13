@@ -62,7 +62,7 @@
 - ❌ **Never leak PII or cloud-backup local telemetry:** Never log GPS lat/lon/altitude, Wi-Fi SSID/BSSID/IP, Bluetooth MAC/names, or ABS tokens in telemetry (use scalar `speedKmh`, anonymized enums, and salted 8-byte SHA-256 `bookFingerprint`); never transmit telemetry off-device automatically.
 - ❌ **Never commit secrets or build scratch:** Block `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-wt/`, `.gradle-user-home/`, and `.superpowers/`.
 - ❌ **Never weaken tests or `@Suppress` lint/compiler warnings** without explicit justification.
-- ❌ **Never push directly to `main` or add `Co-Authored-By` trailers:** Every change lands via a feature branch PR following `.agents/skills/lissen-smart-pr/SKILL.md` (`bash scripts/pr_check.sh`, `.githooks/pre-push`, `.github/pull_request_template.md`, `/adversarial-review` + `/ponytail-review`, Copilot review thread resolution, explicit squash-merge).
+- ❌ **Never push directly to `main` or add `Co-Authored-By` trailers:** Every change lands via a feature branch PR following `.agents/skills/lissen-smart-pr/SKILL.md` (`bash scripts/pr_check.sh`, `.githooks/pre-push`, `.github/pull_request_template.md`, `/adversarial-review` + `/ponytail-review`, Copilot review thread resolution, explicit squash-merge; upstream-sync PRs per §1 merge with a merge commit instead).
 - ❌ **Never change OAuth schemes** without syncing Audiobookshelf `authOpenIDMobileRedirectURIs` (`lissensmart://oauth`).
 
 ## 7. Deep Docs & Self-Updating Rule

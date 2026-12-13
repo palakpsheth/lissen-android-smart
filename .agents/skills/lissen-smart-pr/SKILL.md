@@ -96,7 +96,7 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
        }
      }' -f threadId="<THREAD_NODE_ID>"
    ```
-4. **Confirm All CI Check-Runs Green & Zero Unresolved Threads Before Explicit Squash-Merge:**
+4. **Confirm All CI Check-Runs Green & Zero Unresolved Threads Before Explicit Squash-Merge (upstream-sync PRs: merge commit instead):**
    Always pass `--subject` and `--body-file` (containing the validation receipt and **zero** `Co-Authored-By` trailers):
    ```bash
    gh api --paginate repos/palakpsheth/lissen-android-smart/commits/<HEAD_SHA>/check-runs \
@@ -110,6 +110,8 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
    #   -f commit_title="<type>(<scope>): <concise summary> (#<PR>)" \
    #   -F commit_message=@/tmp/squash_body.md
    ```
+
+   Upstream-sync PRs (the head branch contains `upstream/main`) use `--merge` / `merge_method=merge` instead of squash, so upstream commits stay ancestors of fork `main` (AGENTS.md §1).
 
 ---
 
