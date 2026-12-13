@@ -27,6 +27,7 @@ import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 @Singleton
 class SmartSleepTelemetryStore
@@ -37,7 +38,8 @@ class SmartSleepTelemetryStore
   ) {
     private val lock = Any()
     private val sessionDirs = mutableMapOf<String, File>()
-    private val openSessionDirs = mutableSetOf<File>()
+    private val openSessionDirs = mutableMapOf<String, File>()
+    private var bytesWrittenSinceLastPrune: Long = 0L
     private var cachedSalt: ByteArray? = null
     private var lastExportedZipFile: File? = null
 
@@ -96,13 +98,68 @@ class SmartSleepTelemetryStore
             bookFingerprint = hashBookId(bookId),
             smartTimerActive = smartTimerActive,
             activationSource = activationSource,
+            smartTimerActivatedElapsedMs = if (smartTimerActive) 0L else null,
             finalSurface = SmartSleepSurface.UNKNOWN,
             outcomeLabel = null,
           )
         writeManifestAtomic(dir, manifest)
         sessionDirs[sessionId] = dir
-        openSessionDirs.add(dir)
+        openSessionDirs[sessionId] = dir
         sessionId
+      }
+
+    fun updateSessionActivation(
+      sessionId: String,
+      smartTimerActive: Boolean,
+      activationSource: TimerActivationSource?,
+      activatedElapsedMs: Long? = null,
+    ): Boolean =
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return false
+        val existing = readManifest(dir) ?: return false
+        val nextActive = existing.smartTimerActive || smartTimerActive
+        val nextSource = existing.activationSource ?: activationSource
+        val nextActivatedElapsedMs =
+          existing.smartTimerActivatedElapsedMs
+            ?: if (smartTimerActive) activatedElapsedMs?.coerceAtLeast(0L) else null
+        if (
+          nextActive == existing.smartTimerActive &&
+          nextSource == existing.activationSource &&
+          nextActivatedElapsedMs == existing.smartTimerActivatedElapsedMs
+        ) {
+          return false
+        }
+        writeManifestAtomic(
+          dir,
+          existing.copy(
+            smartTimerActive = nextActive,
+            activationSource = nextSource,
+            smartTimerActivatedElapsedMs = nextActivatedElapsedMs,
+          ),
+        )
+        true
+      }
+
+    fun markUnrescuedExpiry(
+      sessionId: String,
+      appliedExtraRewindMinutes: Int = 0,
+    ): Boolean =
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return false
+        val existing = readManifest(dir) ?: return false
+        val clampedExtraRewind =
+          appliedExtraRewindMinutes.coerceIn(
+            SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES,
+            SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
+          )
+        writeManifestAtomic(
+          dir,
+          existing.copy(
+            hadUnrescuedExpiry = true,
+            appliedExtraRewindMinutes = clampedExtraRewind,
+          ),
+        )
+        true
       }
 
     fun appendFrames1Hz(
@@ -114,7 +171,11 @@ class SmartSleepTelemetryStore
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
         if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
-        SmartSleepBinaryCodec.appendFrames1HzChunk(File(dir, FRAMES_1HZ_FILE_NAME), frames)
+        val file = File(dir, FRAMES_1HZ_FILE_NAME)
+        val sizeBefore = if (file.isFile) file.length() else 0L
+        SmartSleepBinaryCodec.appendFrames1HzChunk(file, frames)
+        val written = (file.length() - sizeBefore).coerceAtLeast(0L)
+        recordBytesWrittenAndMaybePruneLocked(written, maxStorageMb, protectedImuDir = dir)
       }
     }
 
@@ -129,7 +190,16 @@ class SmartSleepTelemetryStore
         if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) {
           return false
         }
-        SmartSleepBinaryCodec.appendImu20HzChunk(File(dir, IMU_20HZ_FILE_NAME), samples)
+        val budgetBytes = resolveBudgetBytes(maxStorageMb)
+        val tierBBudgetBytes = budgetBytes - (budgetBytes * TIER_A_BUDGET_PERCENT) / 100L
+        val imuFile = File(dir, IMU_20HZ_FILE_NAME)
+        val sizeBefore = if (imuFile.isFile) imuFile.length() else 0L
+        if (sizeBefore >= tierBBudgetBytes) {
+          return false
+        }
+        SmartSleepBinaryCodec.appendImu20HzChunk(imuFile, samples)
+        val written = (imuFile.length() - sizeBefore).coerceAtLeast(0L)
+        recordBytesWrittenAndMaybePruneLocked(written, maxStorageMb, protectedImuDir = dir)
         true
       }
     }
@@ -142,7 +212,11 @@ class SmartSleepTelemetryStore
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
         if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
-        SmartSleepBinaryCodec.appendBurstWindow(File(dir, BURSTS_20HZ_FILE_NAME), burst)
+        val file = File(dir, BURSTS_20HZ_FILE_NAME)
+        val sizeBefore = if (file.isFile) file.length() else 0L
+        SmartSleepBinaryCodec.appendBurstWindow(file, burst)
+        val written = (file.length() - sizeBefore).coerceAtLeast(0L)
+        recordBytesWrittenAndMaybePruneLocked(written, maxStorageMb, protectedImuDir = dir)
       }
     }
 
@@ -154,11 +228,12 @@ class SmartSleepTelemetryStore
       synchronized(lock) {
         val dir = resolveSessionDir(sessionId) ?: return
         if (!ensureFreeDiskFloorLocked(maxStorageMb) || !dir.isDirectory) return
-        val line = "${eventAdapter.toJson(event)}\n"
+        val bytes = "${eventAdapter.toJson(event)}\n".toByteArray(Charsets.UTF_8)
         FileOutputStream(File(dir, EVENTS_JSONL_FILE_NAME), true).use { fos ->
-          fos.write(line.toByteArray(Charsets.UTF_8))
+          fos.write(bytes)
           fos.flush()
         }
+        recordBytesWrittenAndMaybePruneLocked(bytes.size.toLong(), maxStorageMb, protectedImuDir = dir)
       }
     }
 
@@ -183,7 +258,8 @@ class SmartSleepTelemetryStore
             outcomeLabel = updatedLabel,
           ),
         )
-        openSessionDirs.remove(dir)
+        openSessionDirs.remove(sessionId)
+        openSessionDirs.entries.removeIf { it.value == dir }
         pruneToBudgetLocked(maxStorageMb)
       }
     }
@@ -194,7 +270,8 @@ class SmartSleepTelemetryStore
           listSessionsNewestFirst()
             .firstOrNull { (_, manifest) ->
               val endedAt = manifest.endedAtEpochMs ?: return@firstOrNull false
-              (unlockEpochMs - endedAt) in MORNING_UNLOCK_MIN_DELAY_MS..OUTCOME_WINDOW_MS
+              manifest.hadUnrescuedExpiry &&
+                (unlockEpochMs - endedAt) in MORNING_UNLOCK_MIN_DELAY_MS..OUTCOME_WINDOW_MS
             } ?: return false
 
         val (dir, manifest) = candidate
@@ -227,7 +304,8 @@ class SmartSleepTelemetryStore
           listSessionsNewestFirst()
             .firstOrNull { (_, manifest) ->
               val endedAt = manifest.endedAtEpochMs ?: return@firstOrNull false
-              manifest.bookFingerprint == targetFingerprint &&
+              manifest.hadUnrescuedExpiry &&
+                manifest.bookFingerprint == targetFingerprint &&
                 (resumeEpochMs - endedAt) in 0L..OUTCOME_WINDOW_MS
             } ?: return false
 
@@ -237,23 +315,17 @@ class SmartSleepTelemetryStore
         val sessionDurationMs = (endedAt - manifest.startedAtEpochMs).coerceAtLeast(0L)
         val safeAlreadyRewound =
           if (alreadyRewoundSeconds.isFinite()) alreadyRewoundSeconds.coerceAtLeast(0.0) else 0.0
+        val frames = SmartSleepBinaryCodec.readFrames1Hz(File(dir, FRAMES_1HZ_FILE_NAME))
+        val alreadyRewoundWallMs = (safeAlreadyRewound * 1000.0).roundToLong()
+        val signedSeekWallMs = mediaSeekSecondsToWallClockMs(frames, sessionDurationMs, netSeekSecondsWithin3Min)
+        val netRewindWallMs = (alreadyRewoundWallMs - signedSeekWallMs).coerceAtLeast(0L)
+        val inferredSleepMs = maxOf(0L, sessionDurationMs - netRewindWallMs)
 
-        val (outcomeType, inferredSleepMs) =
+        val outcomeType =
           when {
-            netSeekSecondsWithin3Min < OVERRUN_SEEK_THRESHOLD_SEC -> {
-              val rewindTotalMs = ((safeAlreadyRewound + abs(netSeekSecondsWithin3Min)) * 1000.0).toLong()
-              SmartSleepOutcomeType.OVERRUN_MORNING_REWIND to maxOf(0L, sessionDurationMs - rewindTotalMs)
-            }
-
-            netSeekSecondsWithin3Min > OVER_REWIND_SEEK_THRESHOLD_SEC -> {
-              val netRewindMs = ((safeAlreadyRewound - netSeekSecondsWithin3Min).coerceAtLeast(0.0) * 1000.0).toLong()
-              SmartSleepOutcomeType.OVER_REWIND_MORNING_SKIP to maxOf(0L, sessionDurationMs - netRewindMs)
-            }
-
-            else -> {
-              val rewindMs = (safeAlreadyRewound * 1000.0).toLong()
-              SmartSleepOutcomeType.EXACT_HIT to maxOf(0L, sessionDurationMs - rewindMs)
-            }
+            netSeekSecondsWithin3Min < OVERRUN_SEEK_THRESHOLD_SEC -> SmartSleepOutcomeType.OVERRUN_MORNING_REWIND
+            netSeekSecondsWithin3Min > OVER_REWIND_SEEK_THRESHOLD_SEC -> SmartSleepOutcomeType.OVER_REWIND_MORNING_SKIP
+            else -> SmartSleepOutcomeType.EXACT_HIT
           }
 
         val existingLabel = manifest.outcomeLabel
@@ -293,7 +365,14 @@ class SmartSleepTelemetryStore
             awakeRescueElapsedMsList = (existing?.awakeRescueElapsedMsList ?: emptyList()) + rescueElapsedMs,
             closedAtEpochMs = existing?.closedAtEpochMs ?: (manifest.endedAtEpochMs ?: 0L),
           )
-        writeManifestAtomic(dir, manifest.copy(outcomeLabel = updatedLabel))
+        writeManifestAtomic(
+          dir,
+          manifest.copy(
+            hadUnrescuedExpiry = false,
+            appliedExtraRewindMinutes = 0,
+            outcomeLabel = updatedLabel,
+          ),
+        )
         true
       }
 
@@ -422,6 +501,7 @@ class SmartSleepTelemetryStore
       synchronized(lock) {
         sessionDirs.clear()
         openSessionDirs.clear()
+        bytesWrittenSinceLastPrune = 0L
         lastExportedZipFile?.delete()
         lastExportedZipFile = null
         saltFile.delete()
@@ -434,6 +514,80 @@ class SmartSleepTelemetryStore
       }
     }
 
+    private fun recordBytesWrittenAndMaybePruneLocked(
+      bytesWritten: Long,
+      maxStorageMb: Int,
+      protectedImuDir: File? = null,
+    ) {
+      if (bytesWritten <= 0L) return
+      bytesWrittenSinceLastPrune += bytesWritten
+      if (bytesWrittenSinceLastPrune >= PRUNE_WRITE_THRESHOLD_BYTES) {
+        pruneToBudgetLocked(maxStorageMb, protectedImuDir = protectedImuDir)
+      }
+    }
+
+    private fun sanitizePlaybackSpeed(speed: Float?): Double =
+      speed?.takeIf { it.isFinite() && it >= MIN_VALID_PLAYBACK_SPEED }?.toDouble() ?: DEFAULT_PLAYBACK_SPEED
+
+    private fun mediaSeekSecondsToWallClockMs(
+      frames: List<TelemetryFrame1Hz>,
+      sessionDurationMs: Long,
+      netSeekSeconds: Double,
+    ): Long {
+      if (!netSeekSeconds.isFinite() || netSeekSeconds == 0.0) return 0L
+      if (netSeekSeconds > 0.0) {
+        val trailingSpeed = sanitizePlaybackSpeed(frames.lastOrNull()?.playbackSpeed)
+        return ((netSeekSeconds / trailingSpeed) * 1000.0).roundToLong()
+      }
+      return -rewindMediaSecondsToWallClockMs(frames, sessionDurationMs, abs(netSeekSeconds))
+    }
+
+    private fun rewindMediaSecondsToWallClockMs(
+      frames: List<TelemetryFrame1Hz>,
+      sessionDurationMs: Long,
+      mediaSecondsToWalk: Double,
+    ): Long {
+      if (mediaSecondsToWalk <= 0.0) return 0L
+      if (frames.isEmpty()) {
+        return (mediaSecondsToWalk * 1000.0).roundToLong()
+      }
+      var remainingMediaSec = mediaSecondsToWalk
+      var wallMs = 0.0
+
+      val lastFrame = frames.last()
+      val trailingGapMs = (sessionDurationMs - lastFrame.elapsedMs).coerceAtLeast(0L)
+      if (trailingGapMs > 0L) {
+        val trailingSpeed = sanitizePlaybackSpeed(lastFrame.playbackSpeed)
+        val trailingMediaSec = (trailingGapMs / 1000.0) * trailingSpeed
+        if (trailingMediaSec >= remainingMediaSec) {
+          return ((remainingMediaSec / trailingSpeed) * 1000.0).roundToLong()
+        }
+        wallMs += trailingGapMs.toDouble()
+        remainingMediaSec -= trailingMediaSec
+      }
+
+      for (i in frames.lastIndex downTo 1) {
+        val dtMs = (frames[i].elapsedMs - frames[i - 1].elapsedMs).coerceAtLeast(0L)
+        if (dtMs == 0L) continue
+        val speed = sanitizePlaybackSpeed(frames[i - 1].playbackSpeed)
+        val segmentMediaSec = (dtMs / 1000.0) * speed
+        if (segmentMediaSec >= remainingMediaSec) {
+          wallMs += (remainingMediaSec / speed) * 1000.0
+          remainingMediaSec = 0.0
+          break
+        }
+        wallMs += dtMs.toDouble()
+        remainingMediaSec -= segmentMediaSec
+      }
+
+      if (remainingMediaSec > 0.0) {
+        val firstSpeed = sanitizePlaybackSpeed(frames.first().playbackSpeed)
+        wallMs += (remainingMediaSec / firstSpeed) * 1000.0
+      }
+
+      return wallMs.roundToLong()
+    }
+
     private fun ensureFreeDiskFloorLocked(maxStorageMb: Int): Boolean {
       if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
         pruneToBudgetLocked(maxStorageMb)
@@ -444,7 +598,11 @@ class SmartSleepTelemetryStore
       return true
     }
 
-    private fun pruneToBudgetLocked(maxStorageMb: Int) {
+    private fun pruneToBudgetLocked(
+      maxStorageMb: Int,
+      protectedImuDir: File? = null,
+    ) {
+      bytesWrittenSinceLastPrune = 0L
       val budgetBytes = resolveBudgetBytes(maxStorageMb)
       val tierABudgetBytes = (budgetBytes * TIER_A_BUDGET_PERCENT) / 100L
       val tierBBudgetBytes = budgetBytes - tierABudgetBytes
@@ -463,11 +621,12 @@ class SmartSleepTelemetryStore
 
       // Phase 1: Evict oldest Tier B (imu_20hz.bin) files FIRST before touching Tier A sessions
       for (entry in entries) {
-        val needsEviction =
-          totalTierB > tierBBudgetBytes ||
-            totalTierA + totalTierB > budgetBytes ||
+        val hardPressure =
+          totalTierA + totalTierB > budgetBytes ||
             freeBytesProvider() < MIN_FREE_DISK_BYTES
+        val needsEviction = totalTierB > tierBBudgetBytes || hardPressure
         if (!needsEviction) break
+        if (entry.dir == protectedImuDir && !hardPressure) continue
         if (entry.tierBBytes > 0L && entry.imuFile.exists()) {
           if (entry.imuFile.delete()) {
             totalTierB -= entry.tierBBytes
@@ -476,7 +635,8 @@ class SmartSleepTelemetryStore
         }
       }
 
-      // Phase 2: Enforce Tier A <= 30% budget, <= 730 sessions FIFO, and >= 1 GB free disk (skipping active open sessions)
+      // Phase 2: Enforce Tier A <= 30% budget, <= 730 sessions FIFO, and >= 1 GB free disk
+      // (protecting ONLY live open sessions tracked by this store instance)
       var remainingCount = entries.size
       val iter = entries.iterator()
       while (iter.hasNext()) {
@@ -488,22 +648,17 @@ class SmartSleepTelemetryStore
         if (!needsTierAEviction) break
 
         val oldest = iter.next()
-        val manifest = readManifest(oldest.dir)
-        val isOpenSession =
-          if (manifest != null) {
-            manifest.endedAtEpochMs == null
-          } else {
-            oldest.dir in openSessionDirs
-          }
-        if (isOpenSession) continue
+        if (oldest.dir in openSessionDirs.values) continue
 
+        val manifest = readManifest(oldest.dir)
         oldest.dir.deleteRecursively()
         val manifestSessionId = manifest?.sessionId
         if (manifestSessionId != null) {
           sessionDirs.remove(manifestSessionId)
+          openSessionDirs.remove(manifestSessionId)
         }
         sessionDirs.entries.removeIf { it.value == oldest.dir }
-        openSessionDirs.remove(oldest.dir)
+        openSessionDirs.entries.removeIf { it.value == oldest.dir }
         totalTierA -= oldest.tierABytes
         totalTierB -= oldest.tierBBytes
         remainingCount -= 1
@@ -646,9 +801,13 @@ class SmartSleepTelemetryStore
 
     companion object {
       const val MIN_FREE_DISK_BYTES = 1L * 1024L * 1024L * 1024L
+      const val PRUNE_WRITE_THRESHOLD_BYTES = 512L * 1024L
       const val MAX_TIER_A_SESSIONS = 730
       const val TIER_A_BUDGET_PERCENT = 30L
       const val DEFAULT_REPLAY_MAX_SESSIONS = 90
+
+      private const val MIN_VALID_PLAYBACK_SPEED = 0.1f
+      private const val DEFAULT_PLAYBACK_SPEED = 1.0
 
       private const val SESSIONS_DIR_NAME = "sessions"
       private const val LOCAL_SALT_FILE_NAME = ".local_salt"

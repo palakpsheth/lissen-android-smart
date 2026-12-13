@@ -696,6 +696,258 @@ class SmartSleepReplayOptimizerTest {
     assertNull(regressResult.updatedState.handheldTremorRmsMs2)
   }
 
+  @Test
+  fun `learns scheduleEndMinutes via midnight-wrap-safe circular mean respecting burn-in and learnEnabled`() {
+    val onlyScheduleEndSettings =
+      SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        scheduleEndMinutes = LearnableInt(manualValue = 6 * 60, learnEnabled = true),
+      )
+
+    // Base UTC midnight: 2025-06-01T00:00:00Z = 1_748_736_000_000L
+    val baseMidnightUtc = 1_748_736_000_000L
+    // UTC-7 (-420 min): local 07:30 = 14:30 UTC; 07:45 = 14:45 UTC; 08:00 = 15:00 UTC -> mean = 07:45 (465)
+    val wakeLocalMinutes = listOf(7 * 60 + 30, 7 * 60 + 45, 8 * 60)
+    val morningSessions =
+      wakeLocalMinutes.mapIndexed { idx, localMin ->
+        val dayStartUtc = baseMidnightUtc + idx * 86_400_000L
+        val utcOffsetMin = -420
+        val unlockUtc = dayStartUtc + (localMin - utcOffsetMin) * 60_000L
+        syntheticNightstandSession(
+          id = "wake-$idx",
+          ageDays = idx + 1,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          outcomeType = SmartSleepOutcomeType.EXACT_HIT,
+          utcOffsetMinutes = utcOffsetMin,
+          morningUnlockEpochMs = unlockUtc,
+          closedAtEpochMs = unlockUtc - 8L * 3_600_000L,
+        )
+      }
+
+    // Cold-start burn-in: 2 sessions -> unchanged
+    val cold = optimizer.optimize(onlyScheduleEndSettings, SmartSleepLearnedState.Empty, morningSessions.take(2), nowEpochMs)
+    assertNull(cold.updatedState.scheduleEndMinutes)
+    assertEquals(0, cold.optimizedKnobsCount)
+
+    // 3 sessions -> learns 07:45 (465) and increments optimizedKnobsCount
+    val learned = optimizer.optimize(onlyScheduleEndSettings, SmartSleepLearnedState.Empty, morningSessions, nowEpochMs)
+    assertEquals(465, learned.updatedState.scheduleEndMinutes)
+    assertEquals(1, learned.optimizedKnobsCount)
+
+    // Disabled knob stays immutable
+    val disabledSettings = onlyScheduleEndSettings.copy(scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false))
+    val disabled = optimizer.optimize(disabledSettings, SmartSleepLearnedState(scheduleEndMinutes = 390), morningSessions, nowEpochMs)
+    assertEquals(390, disabled.updatedState.scheduleEndMinutes)
+    assertEquals(0, disabled.optimizedKnobsCount)
+
+    // Midnight wrap-safe circular mean: 23:50, 00:05, 00:15 (post-expiry wakes ~8h after close) -> 00:03 (3)
+    val wrapMinutes = listOf(23 * 60 + 50, 5, 15)
+    val wrapSessions =
+      wrapMinutes.mapIndexed { idx, localMin ->
+        val dayStartUtc = baseMidnightUtc + idx * 86_400_000L
+        val unlockUtc = dayStartUtc + localMin * 60_000L
+        syntheticNightstandSession(
+          id = "wrap-$idx",
+          ageDays = idx + 1,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          outcomeType = SmartSleepOutcomeType.EXACT_HIT,
+          utcOffsetMinutes = 0,
+          morningUnlockEpochMs = unlockUtc,
+          closedAtEpochMs = unlockUtc - 8L * 3_600_000L,
+        )
+      }
+    val wrapped = optimizer.optimize(onlyScheduleEndSettings, SmartSleepLearnedState.Empty, wrapSessions, nowEpochMs)
+    assertEquals(3, wrapped.updatedState.scheduleEndMinutes)
+    assertEquals(1, wrapped.optimizedKnobsCount)
+
+    // Fallback to closedAtEpochMs when morningUnlockEpochMs is null (05:30, 06:00, 06:30 -> 06:00? use 07:00, 07:15, 07:30 -> 07:15)
+    // and ignore DAYTIME_AWAKE_CALIBRATION + bedtime 23:00 outliers
+    val closedFallbackSessions =
+      listOf(7 * 60, 7 * 60 + 15, 7 * 60 + 30).mapIndexed { idx, localMin ->
+        val dayStartUtc = baseMidnightUtc + idx * 86_400_000L
+        syntheticNightstandSession(
+          id = "closed-wake-$idx",
+          ageDays = idx + 1,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          outcomeType = SmartSleepOutcomeType.EXACT_HIT,
+          utcOffsetMinutes = 0,
+          morningUnlockEpochMs = null,
+          closedAtEpochMs = dayStartUtc + localMin * 60_000L,
+        )
+      } +
+        listOf(
+          syntheticNightstandSession(
+            id = "daytime-ignore",
+            ageDays = 4,
+            durationSeconds = 1_800,
+            inferredTrueSleepElapsedMs = null,
+            outcomeType = SmartSleepOutcomeType.DAYTIME_AWAKE_CALIBRATION,
+            utcOffsetMinutes = 0,
+            morningUnlockEpochMs = baseMidnightUtc + 11 * 60 * 60_000L,
+            closedAtEpochMs = baseMidnightUtc + 10 * 60 * 60_000L,
+          ),
+          syntheticNightstandSession(
+            id = "bedtime-closed-ignore",
+            ageDays = 5,
+            durationSeconds = 1_800,
+            inferredTrueSleepElapsedMs = 20 * 60_000L,
+            outcomeType = SmartSleepOutcomeType.OVERRUN_MORNING_REWIND,
+            utcOffsetMinutes = 0,
+            morningUnlockEpochMs = null,
+            closedAtEpochMs = baseMidnightUtc + 23 * 60 * 60_000L,
+          ),
+        )
+    val fallbackResult =
+      optimizer.optimize(onlyScheduleEndSettings, SmartSleepLearnedState.Empty, closedFallbackSessions, nowEpochMs)
+    assertEquals(7 * 60 + 15, fallbackResult.updatedState.scheduleEndMinutes)
+    assertEquals(1, fallbackResult.optimizedKnobsCount)
+  }
+
+  @Test
+  fun `learns extraPreFadeRewindMinutes minimizing L1 error using applied rewind and trailing speed`() {
+    val onlyRewindSettings =
+      SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        extraPreFadeRewindMinutes = LearnableInt(manualValue = 0, learnEnabled = true),
+      )
+
+    // At 2.0x playback speed: applied=1m, netSeek=-240s media (-120s wall = -2m) -> ideal = 1 - (-2) = 3 min
+    val sessions =
+      listOf(-240.0, -240.0, -360.0).mapIndexed { idx, netSeek ->
+        syntheticNightstandSession(
+          id = "rewind-$idx",
+          ageDays = idx + 1,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          outcomeType = SmartSleepOutcomeType.OVERRUN_MORNING_REWIND,
+          playbackSpeed = 2.0f,
+          appliedExtraRewindMinutes = 1,
+          netMorningSeekSeconds = netSeek,
+        )
+      }
+
+    // Burn-in guard (N < 3)
+    val cold = optimizer.optimize(onlyRewindSettings, SmartSleepLearnedState.Empty, sessions.take(2), nowEpochMs)
+    assertNull(cold.updatedState.extraPreFadeRewindMinutes)
+    assertEquals(0, cold.optimizedKnobsCount)
+
+    // Ideal targets = [3, 3, 4] -> L1 minimum at 3 min
+    val result = optimizer.optimize(onlyRewindSettings, SmartSleepLearnedState.Empty, sessions, nowEpochMs)
+    assertEquals(3, result.updatedState.extraPreFadeRewindMinutes)
+    assertEquals(1, result.optimizedKnobsCount)
+
+    // Over-rewind sessions pull learned value back down (applied=5m, +180s media @ 1.0x -> ideal = 2 min)
+    val overRewindSessions =
+      (1..3).map { idx ->
+        syntheticNightstandSession(
+          id = "over-rewind-$idx",
+          ageDays = idx,
+          durationSeconds = 1_800,
+          inferredTrueSleepElapsedMs = 20 * 60_000L,
+          outcomeType = SmartSleepOutcomeType.OVER_REWIND_MORNING_SKIP,
+          playbackSpeed = 1.0f,
+          appliedExtraRewindMinutes = 5,
+          netMorningSeekSeconds = 180.0,
+        )
+      }
+    val reduced =
+      optimizer.optimize(
+        onlyRewindSettings,
+        SmartSleepLearnedState(extraPreFadeRewindMinutes = 5),
+        overRewindSessions,
+        nowEpochMs,
+      )
+    assertEquals(2, reduced.updatedState.extraPreFadeRewindMinutes)
+    assertEquals(1, reduced.optimizedKnobsCount)
+
+    // Disabled knob stays immutable
+    val locked =
+      optimizer.optimize(
+        onlyRewindSettings.copy(extraPreFadeRewindMinutes = LearnableInt(0, learnEnabled = false)),
+        SmartSleepLearnedState(extraPreFadeRewindMinutes = 4),
+        sessions,
+        nowEpochMs,
+      )
+    assertEquals(4, locked.updatedState.extraPreFadeRewindMinutes)
+    assertEquals(0, locked.optimizedKnobsCount)
+  }
+
+  @Test
+  fun `prepareSession slices frames from smartTimerActivatedElapsedMs and preserves activationSource`() {
+    val onlyNightstandSettings =
+      SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        nightstandBaseMinutes = LearnableInt(manualValue = 20, learnEnabled = true),
+      )
+
+    // 45 min total session: first 15 min unarmed stillness, timer armed at t=15m, true sleep at t=35m (20m AFTER arming)
+    val midArmedSessions =
+      (1..6).map { idx ->
+        syntheticNightstandSession(
+          id = "mid-arm-$idx",
+          ageDays = idx,
+          durationSeconds = 2_700,
+          inferredTrueSleepElapsedMs = 35 * 60_000L,
+          smartTimerActive = true,
+          smartTimerActivatedElapsedMs = 15 * 60_000L,
+          activationSource = TimerActivationSource.MANUAL,
+        )
+      }
+
+    // With slicing from 15m, baseline 20m nightstand fires right at 35m (near-zero initial loss!)
+    val res = optimizer.optimize(onlyNightstandSettings, SmartSleepLearnedState.Empty, midArmedSessions, nowEpochMs)
+    assertEquals(6, res.sessionsEvaluated)
+    assertTrue(res.initialLoss < 0.05f, "Expected near-zero initial loss when sliced at 15m, got ${res.initialLoss}")
+    val effectiveNightstand = res.updatedState.nightstandBaseMinutes ?: 20
+    assertTrue(abs(effectiveNightstand - 20) <= 1, "Expected nightstandBaseMinutes ~20, got $effectiveNightstand")
+
+    // Activation source preserved: SCHEDULED suppresses driving (never triggers), whereas MANUAL triggers at 20m
+    val drivingScheduled =
+      syntheticNightstandSession(
+        id = "drive-sched",
+        ageDays = 1,
+        durationSeconds = 1_800,
+        inferredTrueSleepElapsedMs = 20 * 60_000L,
+        activationSource = TimerActivationSource.SCHEDULED,
+        inCarMode = true,
+      )
+    val drivingManual =
+      syntheticNightstandSession(
+        id = "drive-manual",
+        ageDays = 1,
+        durationSeconds = 1_800,
+        inferredTrueSleepElapsedMs = 20 * 60_000L,
+        activationSource = TimerActivationSource.MANUAL,
+        inCarMode = true,
+      )
+    val schedLoss =
+      optimizer
+        .optimize(onlyNightstandSettings, SmartSleepLearnedState.Empty, listOf(drivingScheduled), nowEpochMs)
+        .initialLoss
+    val manualLoss =
+      optimizer
+        .optimize(onlyNightstandSettings, SmartSleepLearnedState.Empty, listOf(drivingManual), nowEpochMs)
+        .initialLoss
+    assertTrue(
+      schedLoss > manualLoss + 10f,
+      "Expected SCHEDULED driving session to be suppressed (high untriggered loss $schedLoss vs MANUAL $manualLoss)",
+    )
+
+    // Session whose frames all precede smartTimerActivatedElapsedMs is skipped cleanly without crashing
+    val emptyAfterSlice =
+      syntheticNightstandSession(
+        id = "empty-after-slice",
+        ageDays = 1,
+        durationSeconds = 60,
+        inferredTrueSleepElapsedMs = 120_000L,
+        smartTimerActive = true,
+        smartTimerActivatedElapsedMs = 120_000L,
+      )
+    val emptySliceResult =
+      optimizer.optimize(onlyNightstandSettings, SmartSleepLearnedState.Empty, listOf(emptyAfterSlice), nowEpochMs)
+    assertEquals(0, emptySliceResult.sessionsEvaluated)
+  }
+
   private fun syntheticNightstandSession(
     id: String,
     ageDays: Int,
@@ -707,15 +959,25 @@ class SmartSleepReplayOptimizerTest {
     lux: Float? = null,
     audioRoute: AudioOutputRoute = AudioOutputRoute.UNKNOWN,
     localMinuteOfDay: Int = 23 * 60,
+    utcOffsetMinutes: Int = 0,
     networkTransport: NetworkTransport = NetworkTransport.OTHER,
     pressureHpa: Float? = null,
     speedKmh: Float? = null,
+    inCarMode: Boolean = false,
+    playbackSpeed: Float = 1.0f,
     linearAccelRms3s: Float = 0.01f,
+    smartTimerActive: Boolean = true,
+    activationSource: TimerActivationSource? = TimerActivationSource.MANUAL,
+    smartTimerActivatedElapsedMs: Long? = null,
+    appliedExtraRewindMinutes: Int = 0,
+    morningUnlockEpochMs: Long? = null,
+    netMorningSeekSeconds: Double? = null,
+    closedAtEpochMs: Long? = null,
     bursts: List<ImuBurstWindow> = emptyList(),
     events: List<TelemetryDiscreteEvent> = emptyList(),
   ): ReplayableSessionRecord {
     val startEpoch = nowEpochMs - ageDays * 86_400_000L
-    val endEpoch = startEpoch + durationSeconds * 1_000L
+    val endEpoch = closedAtEpochMs ?: (startEpoch + durationSeconds * 1_000L)
     val frames =
       ArrayList<TelemetryFrame1Hz>(durationSeconds).apply {
         for (sec in 0 until durationSeconds) {
@@ -738,7 +1000,7 @@ class SmartSleepReplayOptimizerTest {
               minutesToNextAlarm = null,
               localMinuteOfDay = localMinuteOfDay,
               dayOfWeek = 1,
-              utcOffsetMinutes = 0,
+              utcOffsetMinutes = utcOffsetMinutes,
               volumeFraction = 0.5f,
               audioRoute = audioRoute,
               screenInteractive = false,
@@ -748,9 +1010,9 @@ class SmartSleepReplayOptimizerTest {
               networkTransport = networkTransport,
               airplaneMode = false,
               pressureHpa = pressureHpa,
-              inCarMode = false,
+              inCarMode = inCarMode,
               speedKmh = speedKmh,
-              playbackSpeed = 1.0f,
+              playbackSpeed = playbackSpeed,
               stepCountDelta = 0,
               readiness = 0f,
               phase = SmartSleepPhase.CALIBRATING,
@@ -767,13 +1029,17 @@ class SmartSleepReplayOptimizerTest {
           startedAtEpochMs = startEpoch,
           endedAtEpochMs = endEpoch,
           bookFingerprint = "0123456789abcdef",
-          smartTimerActive = true,
-          activationSource = TimerActivationSource.MANUAL,
+          smartTimerActive = smartTimerActive,
+          activationSource = activationSource,
+          smartTimerActivatedElapsedMs = smartTimerActivatedElapsedMs,
+          appliedExtraRewindMinutes = appliedExtraRewindMinutes,
           finalSurface = SmartSleepSurface.NIGHTSTAND,
           outcomeLabel =
             SessionOutcomeLabel(
               outcomeType = outcomeType,
               inferredTrueSleepElapsedMs = inferredTrueSleepElapsedMs,
+              morningUnlockEpochMs = morningUnlockEpochMs,
+              netMorningSeekSeconds = netMorningSeekSeconds,
               awakeRescueElapsedMsList = awakeRescueElapsedMsList,
               closedAtEpochMs = endEpoch,
             ),

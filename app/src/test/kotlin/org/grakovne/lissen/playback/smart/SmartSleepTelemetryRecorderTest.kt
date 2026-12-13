@@ -20,12 +20,14 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LastUnrescuedExpiry
+import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepOutcomeType
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
+import org.grakovne.lissen.domain.TimerActivationSource
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.podcast
 import org.grakovne.lissen.playback.service.SyncStateStore
@@ -34,6 +36,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -104,6 +107,11 @@ class SmartSleepTelemetryRecorderTest {
     every { preferences.updateSmartSleepLearnedState(any()) } answers {
       val transform = firstArg<(SmartSleepLearnedState) -> SmartSleepLearnedState>()
       currentLearned = transform(currentLearned).clamped()
+      currentLearned
+    }
+    every { preferences.commitOptimizedLearnedState(any(), any(), any()) } answers {
+      val optimized = secondArg<SmartSleepLearnedState>()
+      currentLearned = optimized.copy(lastUnrescuedExpiry = currentLearned.lastUnrescuedExpiry).clamped()
       currentLearned
     }
 
@@ -271,7 +279,7 @@ class SmartSleepTelemetryRecorderTest {
   @Test
   fun `morning unlock and post-resume manual seek within 3 min label outcome and trigger auto replay optimization`() =
     runTest(scheduler) {
-      // Session 1: overnight playback closes at currentEpochMs
+      // Session 1: overnight playback expires unrescued via CANARY_EXPIRED and closes at currentEpochMs
       playerListeners.forEach { it.onIsPlayingChanged(true) }
       currentElapsedMs += 5_000L
       currentEpochMs += 5_000L
@@ -280,6 +288,7 @@ class SmartSleepTelemetryRecorderTest {
 
       every { exoPlayer.isPlaying } returns false
       playerListeners.forEach { it.onIsPlayingChanged(false) }
+      recorder.recordDiscreteEvent(SmartSleepEventType.CANARY_EXPIRED, valueFloat = 1f, bookPositionSec = 600.0)
       advanceUntilIdle()
       recorder.flushPendingWrites()
 
@@ -326,10 +335,220 @@ class SmartSleepTelemetryRecorderTest {
       assertEquals(SmartSleepOutcomeType.OVERRUN_MORNING_REWIND, outcome.outcomeType)
       assertNotNull(outcome.morningUnlockEpochMs)
 
-      // Replay optimizer ran on Default dispatcher and persisted updated learned state atomically
+      // Replay optimizer ran on Default dispatcher and committed via commitOptimizedLearnedState
       verify(atLeast = 1) { replayOptimizer.optimize(any(), any(), any(), any()) }
-      verify(atLeast = 1) { preferences.updateSmartSleepLearnedState(any()) }
+      verify(atLeast = 1) { preferences.commitOptimizedLearnedState(any(), any(), any()) }
       assertNotNull(currentLearned.lastUnrescuedExpiry)
+    }
+
+  @Test
+  fun `replay optimization commits via commitOptimizedLearnedState using baseline and latestSettings`() =
+    runTest(scheduler) {
+      val baselineLearned = SmartSleepLearnedState(nightstandBaseMinutes = 20)
+      currentLearned = baselineLearned
+      val updatedSettingsDuringOpt =
+        currentSettings.copy(
+          nightstandBaseMinutes = LearnableInt(manualValue = 25, learnEnabled = false),
+        )
+      val optimizedState = baselineLearned.copy(nightstandBaseMinutes = 32, trainedSessionsCount = 4)
+
+      every { replayOptimizer.optimize(any(), any(), any(), any()) } answers {
+        // Simulate user editing settings concurrently while replay optimization runs on defaultDispatcher
+        currentSettings = updatedSettingsDuringOpt
+        ReplayOptimizationResult(
+          updatedState = optimizedState,
+          initialLoss = 2.0f,
+          finalLoss = 0.4f,
+          sessionsEvaluated = 4,
+          optimizedKnobsCount = 1,
+        )
+      }
+
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      advanceTimeBy(2_000L)
+      currentElapsedMs += 2_000L
+      currentEpochMs += 2_000L
+      runCurrent()
+
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      verify(exactly = 1) {
+        preferences.commitOptimizedLearnedState(
+          baseline = baselineLearned,
+          optimized = optimizedState,
+          latestSettings = updatedSettingsDuringOpt,
+        )
+      }
+      verify(exactly = 0) { preferences.updateSmartSleepLearnedState(any()) }
+    }
+
+  @Test
+  fun `updateSmartTimerState mid-session persists activation metadata and first-arming elapsed ms`() =
+    runTest(scheduler) {
+      currentSettings = currentSettings.copy(autoReplayOptimizationEnabled = false)
+
+      // Start playback unarmed
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      runCurrent()
+
+      // Advance 120s unarmed
+      currentElapsedMs += 120_000L
+      currentEpochMs += 120_000L
+
+      // Arm smart timer mid-session
+      recorder.updateSmartTimerState(
+        active = true,
+        source = TimerActivationSource.SCHEDULED,
+        readiness = 0.0f,
+        phase = SmartSleepPhase.CALIBRATING,
+        surface = SmartSleepSurface.UNKNOWN,
+      )
+
+      // Subsequent ticks update readiness/phase without overwriting first-arming elapsed ms
+      currentElapsedMs += 60_000L
+      currentEpochMs += 60_000L
+      recorder.updateSmartTimerState(
+        active = true,
+        source = TimerActivationSource.SCHEDULED,
+        readiness = 0.5f,
+        phase = SmartSleepPhase.ARMED_NIGHTSTAND,
+        surface = SmartSleepSurface.NIGHTSTAND,
+      )
+
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      val manifest = store.loadReplayableSessions().single().manifest
+      assertTrue(manifest.smartTimerActive)
+      assertEquals(TimerActivationSource.SCHEDULED, manifest.activationSource)
+      assertEquals(120_000L, manifest.smartTimerActivatedElapsedMs)
+    }
+
+  @Test
+  fun `unarmed daytime pause without CANARY_EXPIRED never gets labeled as EXACT_HIT on resume`() =
+    runTest(scheduler) {
+      currentSettings = currentSettings.copy(autoReplayOptimizationEnabled = false)
+
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      currentElapsedMs += 5_000L
+      currentEpochMs += 5_000L
+      advanceTimeBy(5_000L)
+      runCurrent()
+
+      // Ordinary daytime pause (no CANARY_EXPIRED)
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      // Unlock + resume 6h later without seeking
+      currentEpochMs += 6L * 3_600_000L
+      currentElapsedMs += 6L * 3_600_000L
+      recorder.onMorningUnlock(currentEpochMs)
+
+      every { exoPlayer.isPlaying } returns true
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      currentEpochMs += 185_000L
+      currentElapsedMs += 185_000L
+      advanceTimeBy(185_000L)
+      runCurrent()
+
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      val firstSession = store.loadReplayableSessions().last()
+      assertFalse(firstSession.manifest.hadUnrescuedExpiry)
+      assertNull(firstSession.manifest.outcomeLabel)
+    }
+
+  @Test
+  fun `CANARY_EXPIRED marks unrescued expiry and awake rescue clears it`() =
+    runTest(scheduler) {
+      currentSettings = currentSettings.copy(autoReplayOptimizationEnabled = false)
+
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      currentElapsedMs += 3_000L
+      currentEpochMs += 3_000L
+      runCurrent()
+
+      recorder.recordDiscreteEvent(SmartSleepEventType.CANARY_EXPIRED, valueFloat = 4f, bookPositionSec = 300.0)
+      recorder.flushPendingWrites()
+      val marked = store.loadReplayableSessions().single().manifest
+      assertTrue(marked.hadUnrescuedExpiry)
+      assertEquals(4, marked.appliedExtraRewindMinutes)
+
+      // Awake rescue clears unrescued expiry flag
+      recorder.recordAwakeRescue(SmartSleepEventType.SHAKE_RESCUE, bookPositionSec = 300.0)
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      val afterRescue = store.loadReplayableSessions().single().manifest
+      assertFalse(afterRescue.hadUnrescuedExpiry)
+      assertEquals(0, afterRescue.appliedExtraRewindMinutes)
+    }
+
+  @Test
+  fun `forwards localTelemetryMaxStorageMb into store appends during active session`() =
+    runTest(scheduler) {
+      currentSettings =
+        currentSettings.copy(
+          autoReplayOptimizationEnabled = false,
+          localTelemetryMaxStorageMb = 42,
+        )
+      val spyStore = mockk<SmartSleepTelemetryStore>(relaxed = true)
+      val spyRecorder =
+        SmartSleepTelemetryRecorder(
+          context = context,
+          exoPlayer = exoPlayer,
+          preferences = preferences,
+          syncState = syncState,
+          signalCollector = signalCollector,
+          telemetryStore = spyStore,
+          replayOptimizer = replayOptimizer,
+          clock = mutableClock,
+        ).apply {
+          mainDispatcher = testDispatcher
+          ioDispatcher = testDispatcher
+          defaultDispatcher = testDispatcher
+          elapsedRealtimeProvider = { currentElapsedMs }
+        }
+      spyRecorder.onCreate()
+      runCurrent()
+
+      playerListeners.last().onIsPlayingChanged(true)
+      runCurrent()
+
+      repeat(20) { sub ->
+        val sample = ImuSample20Hz(50, 100, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.last().onRawImuSample(currentElapsedMs + sub * 50L, sample, 0.1f)
+      }
+      spyRecorder.recordDiscreteEvent(SmartSleepEventType.SHAKE_RESCUE, captureBurst = true)
+      currentElapsedMs += 2_000L
+      currentEpochMs += 2_000L
+      advanceTimeBy(2_000L)
+      runCurrent()
+
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.last().onIsPlayingChanged(false)
+      advanceUntilIdle()
+      spyRecorder.flushPendingWrites()
+
+      verify(atLeast = 1) { spyStore.openSession(any(), any(), any(), any(), any(), 42) }
+      verify(atLeast = 1) { spyStore.appendFrames1Hz(any(), any(), 42) }
+      verify(atLeast = 1) { spyStore.appendImu20Hz(any(), any(), 42) }
+      verify(atLeast = 1) { spyStore.appendBurst20Hz(any(), any(), 42) }
+      verify(atLeast = 1) { spyStore.appendEvent(any(), any(), 42) }
+      verify(atLeast = 1) { spyStore.closeSession(any(), any(), any(), 42) }
+      spyRecorder.destroy()
     }
 
   @Test
