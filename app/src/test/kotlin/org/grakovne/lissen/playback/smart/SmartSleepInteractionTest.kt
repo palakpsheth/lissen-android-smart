@@ -2,11 +2,13 @@ package org.grakovne.lissen.playback.smart
 
 import android.content.Context
 import android.hardware.Sensor
+import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.Uri
 import android.os.PowerManager
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import io.mockk.Runs
@@ -18,9 +20,9 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -33,7 +35,9 @@ import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.ImuSample20Hz
+import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
+import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -66,6 +70,7 @@ import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -75,6 +80,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -173,14 +180,20 @@ class SmartSleepInteractionTest {
       playerPosMs = secondArg()
     }
 
+    every { preferences.getPlaybackSpeed() } returns 1.5f
     every { preferences.getSleepTimerSettings() } answers { currentSettings }
     every { preferences.getSmartSleepLearnedState() } answers { currentLearned }
     every { preferences.saveSmartSleepLearnedState(any()) } answers { currentLearned = firstArg() }
+    every { preferences.updateSmartSleepLearnedState(any()) } answers {
+      val transform = firstArg<(SmartSleepLearnedState) -> SmartSleepLearnedState>()
+      currentLearned = transform(currentLearned).clamped()
+      currentLearned
+    }
     every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
     every { signalCollector.addListener(any()) } answers { signalListeners.add(firstArg()) }
     every { signalCollector.removeListener(any()) } answers { signalListeners.remove(firstArg()) }
-    every { signalCollector.collectSignals(any(), any(), any()) } answers {
+    every { signalCollector.collectSignals(any(), any(), any(), any()) } answers {
       currentSignals.copy(snapshot = currentSignals.snapshot.copy(elapsedRealtimeMs = firstArg()))
     }
 
@@ -200,7 +213,7 @@ class SmartSleepInteractionTest {
       }
 
     ambientTailController =
-      AmbientTailController(context, exoPlayer, defaultTimerActivator, eventBus).apply {
+      AmbientTailController(context, exoPlayer, defaultTimerActivator, eventBus, preferences).apply {
         uriParser = { uriStr ->
           mockk<Uri> {
             every { this@mockk.toString() } returns uriStr
@@ -415,6 +428,8 @@ class SmartSleepInteractionTest {
 
         // Mandatory paused progress flush occurred BEFORE ambient tail took over
         coVerifyOrder {
+          syncService.suspendSyncForExpirySeek()
+          exoPlayer.seekTo(0, 15_000L)
           syncService.flushPausedProgressAndSuspendSync(book, 15.0, 15.0)
           exoPlayer.setMediaItem(match { it.mediaId == "${AMBIENT_MEDIA_ID_PREFIX}BROWN_NOISE" })
         }
@@ -651,7 +666,500 @@ class SmartSleepInteractionTest {
       assertFalse(collector.isRunning)
       verify(atLeast = 1) { sensorManager.unregisterListener(any<SensorEventListener>()) }
     }
+
+    @Test
+    fun `signal collector skips step sensors when ACTIVITY_RECOGNITION is denied`() {
+      val collectorContext = mockk<Context>(relaxed = true)
+      val sensorManager = mockk<SensorManager>(relaxed = true)
+      val stepDetector = mockk<Sensor>(relaxed = true)
+      val stepCounter = mockk<Sensor>(relaxed = true)
+      val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+
+      every { collectorContext.getSystemService(Context.SENSOR_SERVICE) } returns sensorManager
+      every { sensorManager.getDefaultSensor(any()) } returns null
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) } returns stepDetector
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) } returns stepCounter
+      every { travelProvider.hasActivityRecognitionPermission() } returns false
+
+      val collector = SmartSleepSignalCollector(collectorContext, travelProvider)
+      collector.start("client-denied")
+
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(stepDetector), any<Int>(), any<Int>()) }
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(stepDetector), any<Int>()) }
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(stepCounter), any<Int>(), any<Int>()) }
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(stepCounter), any<Int>()) }
+
+      collector.stop("client-denied")
+    }
+
+    @Test
+    fun `signal collector gates passive GPS speed strictly on foreground state`() {
+      val collectorContext = mockk<Context>(relaxed = true)
+      val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+      var inForeground = false
+
+      every { travelProvider.hasLocationPermission() } returns true
+      every { travelProvider.readPassiveSpeedKmh() } returns 75f
+
+      val collector =
+        SmartSleepSignalCollector(collectorContext, travelProvider).apply {
+          elapsedRealtimeProvider = { 5_000L }
+          isAppInForegroundProvider = { inForeground }
+        }
+
+      val backgroundSignals =
+        collector.collectSignals(
+          elapsedRealtimeMs = 5_000L,
+          resolved = SleepTimerSettings.Default.resolve(),
+          nowZoned = ZonedDateTime.of(2026, 12, 13, 23, 0, 0, 0, utcZone),
+        )
+      assertNull(backgroundSignals.snapshot.speedKmh)
+      verify(exactly = 0) { travelProvider.readPassiveSpeedKmh() }
+
+      inForeground = true
+      val foregroundSignals =
+        collector.collectSignals(
+          elapsedRealtimeMs = 6_000L,
+          resolved = SleepTimerSettings.Default.resolve(),
+          nowZoned = ZonedDateTime.of(2026, 12, 13, 23, 0, 1, 0, utcZone),
+        )
+      assertEquals(75f, foregroundSignals.snapshot.speedKmh!!, 0.01f)
+      verify(exactly = 1) { travelProvider.readPassiveSpeedKmh() }
+    }
+
+    @Test
+    fun `signal collector skips raw accelerometer when linear and gravity exist and falls back when linear is null`() {
+      val collectorContext = mockk<Context>(relaxed = true)
+      val sensorManager = mockk<SensorManager>(relaxed = true)
+      val linearSensor = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_LINEAR_ACCELERATION }
+      val gravitySensor = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_GRAVITY }
+      val accelSensor = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_ACCELEROMETER }
+      val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+
+      every { collectorContext.getSystemService(Context.SENSOR_SERVICE) } returns sensorManager
+      every { sensorManager.getDefaultSensor(any()) } returns null
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) } returns linearSensor
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY) } returns gravitySensor
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) } returns accelSensor
+
+      val collector =
+        SmartSleepSignalCollector(collectorContext, travelProvider).apply {
+          elapsedRealtimeProvider = { 10_000L }
+        }
+      collector.start("client-hw")
+
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(accelSensor), any<Int>(), any<Int>()) }
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(accelSensor), any<Int>()) }
+      verify(exactly = 1) {
+        sensorManager.registerListener(
+          any<SensorEventListener>(),
+          eq(linearSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          SmartSleepSignalCollector.BATCH_LATENCY_US,
+        )
+      }
+
+      collector.setHighRateShakeMode(true)
+      verify(exactly = 1) {
+        sensorManager.registerListener(
+          any<SensorEventListener>(),
+          eq(linearSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          0,
+        )
+      }
+      verify(exactly = 0) { sensorManager.registerListener(any<SensorEventListener>(), eq(accelSensor), any<Int>(), any<Int>()) }
+      collector.stop("client-hw")
+
+      // Now simulate device without TYPE_LINEAR_ACCELERATION -> must fall back to TYPE_ACCELEROMETER high-pass filter
+      val fallbackManager = mockk<SensorManager>(relaxed = true)
+      val listenerSlot = slot<SensorEventListener>()
+      every { collectorContext.getSystemService(Context.SENSOR_SERVICE) } returns fallbackManager
+      every { fallbackManager.getDefaultSensor(any()) } returns null
+      every { fallbackManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) } returns accelSensor
+      every {
+        fallbackManager.registerListener(
+          capture(listenerSlot),
+          eq(accelSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          SmartSleepSignalCollector.BATCH_LATENCY_US,
+        )
+      } returns true
+
+      var nowMs = 20_000L
+      val fallbackCollector =
+        SmartSleepSignalCollector(collectorContext, travelProvider).apply {
+          elapsedRealtimeProvider = { nowMs }
+        }
+      fallbackCollector.start("client-fallback")
+      verify(exactly = 1) {
+        fallbackManager.registerListener(
+          any<SensorEventListener>(),
+          eq(accelSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          SmartSleepSignalCollector.BATCH_LATENCY_US,
+        )
+      }
+
+      // First sample initializes gravity (~9.81 m/s^2 on -Z), second sample introduces lateral acceleration
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(0f, 0f, -9.81f)))
+      nowMs += 50L
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(2.5f, 0f, -9.81f)))
+
+      val collected =
+        fallbackCollector.collectSignals(
+          elapsedRealtimeMs = nowMs,
+          resolved = SleepTimerSettings.Default.resolve(),
+          nowZoned = ZonedDateTime.of(2026, 12, 13, 23, 0, 0, 0, utcZone),
+        )
+      assertTrue(collected.snapshot.isFaceDown)
+      assertTrue(collected.snapshot.linearAccelPeak > 0.5f)
+
+      fallbackCollector.setHighRateShakeMode(true)
+      verify(exactly = 1) {
+        fallbackManager.registerListener(
+          any<SensorEventListener>(),
+          eq(accelSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          0,
+        )
+      }
+      fallbackCollector.stop("client-fallback")
+    }
+
+    @Test
+    fun `starting smart timer while paused registers zero sensors and pauses sensors on onIsPlayingChanged false`() =
+      runTest(scheduler) {
+        playerIsPlaying = false
+        playerPlayWhenReady = false
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        advanceTimeBy(5_000L)
+        runCurrent()
+
+        verify(exactly = 0) { signalCollector.start(any()) }
+        verify(exactly = 0) { signalCollector.addListener(any()) }
+
+        // Resume playback -> sensors start and ticks begin
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        playerListeners.toList().forEach { it.onIsPlayingChanged(true) }
+        advanceTimeBy(2_000L)
+        runCurrent()
+
+        verify(exactly = 1) { signalCollector.start(any()) }
+
+        // Pause playback -> sensors stop and tick loop cancels
+        playerIsPlaying = false
+        playerPlayWhenReady = false
+        playerListeners.toList().forEach { it.onIsPlayingChanged(false) }
+        advanceTimeBy(5_000L)
+        runCurrent()
+
+        verify(atLeast = 1) { signalCollector.stop(any()) }
+        verify(atMost = 3) { signalCollector.collectSignals(any(), any(), any(), any()) }
+        service.stopSmartTimer()
+      }
+
+    @Test
+    fun `dual consumers on SmartSleepSignalCollector read independent step deltas without starving each other`() {
+      val collectorContext = mockk<Context>(relaxed = true)
+      val sensorManager = mockk<SensorManager>(relaxed = true)
+      val stepDetector = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_STEP_DETECTOR }
+      val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+      val listenerSlot = slot<SensorEventListener>()
+
+      every { collectorContext.getSystemService(Context.SENSOR_SERVICE) } returns sensorManager
+      every { sensorManager.getDefaultSensor(any()) } returns null
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) } returns stepDetector
+      every { travelProvider.hasActivityRecognitionPermission() } returns true
+      every {
+        sensorManager.registerListener(capture(listenerSlot), eq(stepDetector), any<Int>(), any<Int>())
+      } returns true
+
+      var nowMs = 1_000L
+      val collector =
+        SmartSleepSignalCollector(collectorContext, travelProvider).apply {
+          elapsedRealtimeProvider = { nowMs }
+        }
+      collector.start("smart_sleep_timer")
+      collector.start("telemetry_recorder")
+
+      repeat(3) {
+        nowMs += 500L
+        listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f)))
+      }
+
+      val resolved = SleepTimerSettings.Default.resolve()
+      val nowZoned = ZonedDateTime.of(2026, 12, 13, 23, 0, 0, 0, utcZone)
+      val timerRead1 = collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "smart_sleep_timer")
+      val recorderRead1 = collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "telemetry_recorder")
+      assertEquals(3, timerRead1.stepCountDelta)
+      assertEquals(3, recorderRead1.stepCountDelta)
+
+      // Late-joining consumer initializes cursor at current totalStepsObserved
+      collector.start("late_client")
+      assertEquals(0, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "late_client").stepCountDelta)
+
+      // One additional step is observed independently by all three consumers
+      nowMs += 500L
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f)))
+      assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "smart_sleep_timer").stepCountDelta)
+      assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "telemetry_recorder").stepCountDelta)
+      assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "late_client").stepCountDelta)
+      assertEquals(0, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "smart_sleep_timer").stepCountDelta)
+
+      collector.stop("smart_sleep_timer")
+      collector.stop("telemetry_recorder")
+      collector.stop("late_client")
+      assertFalse(collector.isRunning)
+    }
+
+    @Test
+    fun `expiryJob skips ambient tail when active book changed during paused progress flush`() =
+      runTest(scheduler) {
+        val book =
+          podcast(
+            id = "book-orig",
+            chapters = listOf(chapter(id = "c0", index = 0, duration = 120.0, publishedAt = 1L)),
+            progress = progress(60.0),
+          )
+        val otherBook =
+          podcast(
+            id = "book-other",
+            chapters = listOf(chapter(id = "c0", index = 0, duration = 120.0, publishedAt = 1L)),
+            progress = progress(10.0),
+          )
+        syncState.update { it.start(book) }
+        playerIndex = 0
+        playerPosMs = 60_000L
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            ambientSoundMinutes = 10,
+            createLastAwakeBookmark = false,
+          )
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val allowFlushToFinish = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          allowFlushToFinish.await()
+        }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        assertEquals(PlaybackCommand.StartCanaryFade(45), eventBus.commands.first())
+
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        runCurrent()
+        assertTrue(flushStarted.isCompleted)
+
+        // Another book became active while flush was in flight -> ambient tail must NOT overwrite it
+        syncState.update { it.start(otherBook) }
+        allowFlushToFinish.complete(Unit)
+        advanceUntilIdle()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        assertEquals(SmartSleepPhase.INACTIVE, service.smartSleepPhase.value)
+      }
+
+    @Test
+    fun `rescueFade returns false when smart timer is inactive even while standard fadeService is fading`() =
+      runTest(scheduler) {
+        fadeService.startCanaryFade(fadeSeconds = 10)
+        assertTrue(fadeService.isFading.value)
+        assertFalse(service.isActive)
+
+        assertFalse(service.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP))
+        assertTrue(fadeService.isFading.value)
+        fadeService.cancelFadeAndRestore()
+      }
+
+    @Test
+    fun `Z-axis shake rescue selects dominant axis for onlineLearner and propagates latest pressure context`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-z-shake", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+            shakeThresholdMs2 = LearnableFloat(6.0f, learnEnabled = true),
+          )
+        currentSignals =
+          stillNightSignals(elapsedMs = currentElapsedMs).let { base ->
+            base.copy(
+              snapshot =
+                base.snapshot.copy(
+                  pressureHpa = 1012.5f,
+                  networkTransport = NetworkTransport.WIFI,
+                  airplaneMode = false,
+                  speedKmh = 0f,
+                ),
+            )
+          }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        assertEquals(PlaybackCommand.StartCanaryFade(45), eventBus.commands.first())
+
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+
+        // Oscillating shake strictly along Z axis (ax=0, ay=0)
+        val zPattern = listOf(4.0f, -4.5f, 5.0f, -6.5f, 7.0f)
+        zPattern.forEachIndexed { idx, az ->
+          val sample = ImuSample20Hz(50, 0, 0, (az * 1000f).toInt().toShort(), 0, 0, 0, 9800, 0)
+          signalListeners.forEach {
+            it.onRawImuSample(currentElapsedMs + (idx + 1) * 100L, sample, kotlin.math.abs(az))
+          }
+        }
+        runCurrent()
+
+        assertNotNull(currentLearned.shakeThresholdMs2, "Dominant Z-axis oscillatory shake must train shakeThresholdMs2")
+        assertEquals(1012.5f, currentLearned.localGroundPressureHpa!!, 0.1f)
+        service.stopSmartTimer()
+      }
+
+    @Test
+    fun `stopping smart timer or resuming non-ambient playback cancels in-flight expiryJob before ambient tail starts`() =
+      runTest(scheduler) {
+        val book =
+          podcast(
+            id = "book-cancel-expiry",
+            chapters = listOf(chapter(id = "c0", index = 0, duration = 120.0, publishedAt = 1L)),
+            progress = progress(60.0),
+          )
+        syncState.update { it.start(book) }
+        playerIndex = 0
+        playerPosMs = 60_000L
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            ambientSoundMinutes = 10,
+            createLastAwakeBookmark = false,
+          )
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val allowFlushToFinish = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          allowFlushToFinish.await()
+        }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        assertEquals(PlaybackCommand.StartCanaryFade(45), eventBus.commands.first())
+
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        runCurrent()
+        assertTrue(flushStarted.isCompleted)
+
+        // User resumes playback while expiry flush is still in flight -> must cancel expiryJob!
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        playerListeners.toList().forEach { it.onIsPlayingChanged(true) }
+        allowFlushToFinish.complete(Unit)
+        advanceUntilIdle()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+      }
+
+    @Test
+    fun `telemetry recorder persists AMBIENT_TAIL_START and AMBIENT_TAIL_EARLY_STOP on expired closed session`(
+      @TempDir tempDir: File,
+    ) = runTest(scheduler) {
+      val recPlayer = mockk<ExoPlayer>(relaxed = true)
+      val recPlayerListeners = CopyOnWriteArrayList<Player.Listener>()
+      every { recPlayer.addListener(any()) } answers { recPlayerListeners.add(firstArg()) }
+      every { recPlayer.removeListener(any()) } answers { recPlayerListeners.remove(firstArg()) }
+      every { recPlayer.playbackParameters } returns PlaybackParameters.DEFAULT
+      every { recPlayer.currentMediaItem } returns MediaItem.Builder().setMediaId("chapter:book-ambient:0").build()
+      every { recPlayer.isPlaying } returns true
+
+      val recPrefs = mockk<PlaybackPreferences>(relaxed = true)
+      every { recPrefs.getSleepTimerSettings() } returns
+        SleepTimerSettings(localTelemetryEnabled = true, autoReplayOptimizationEnabled = false)
+      every { recPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
+
+      val recSyncState = SyncStateStore().apply { update { it.start(podcast(id = "book-ambient")) } }
+      val store = SmartSleepTelemetryStore(tempDir) { 10L * 1024L * 1024L * 1024L }
+      val recorder =
+        SmartSleepTelemetryRecorder(
+          context = context,
+          exoPlayer = recPlayer,
+          preferences = recPrefs,
+          syncState = recSyncState,
+          signalCollector = signalCollector,
+          telemetryStore = store,
+          replayOptimizer = mockk(relaxed = true),
+          clock = mutableClock,
+        ).apply {
+          mainDispatcher = testDispatcher
+          ioDispatcher = testDispatcher
+          defaultDispatcher = testDispatcher
+          elapsedRealtimeProvider = { currentElapsedMs }
+        }
+      recorder.onCreate()
+      runCurrent()
+
+      recPlayerListeners.forEach { it.onIsPlayingChanged(true) }
+      advanceTimeBy(1_000L)
+      currentElapsedMs += 1_000L
+      runCurrent()
+
+      // Playback stops on canary expiry (closes active session)
+      every { recPlayer.isPlaying } returns false
+      recPlayerListeners.forEach { it.onIsPlayingChanged(false) }
+      runCurrent()
+
+      // SmartSleepTimerService records AMBIENT_TAIL_START and later AMBIENT_TAIL_EARLY_STOP after session closed
+      recorder.recordDiscreteEvent(SmartSleepEventType.AMBIENT_TAIL_START, bookPositionSec = 42.0)
+      recorder.recordDiscreteEvent(SmartSleepEventType.AMBIENT_TAIL_EARLY_STOP, bookPositionSec = 42.0)
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      val events =
+        store
+          .loadReplayableSessions()
+          .single()
+          .events
+          .map { it.type }
+      assertTrue(SmartSleepEventType.AMBIENT_TAIL_START in events, "AMBIENT_TAIL_START must attach to expired session")
+      assertTrue(SmartSleepEventType.AMBIENT_TAIL_EARLY_STOP in events, "AMBIENT_TAIL_EARLY_STOP must attach to expired session")
+      recorder.destroy()
+    }
   }
+
+  private fun fakeSensorEvent(
+    sensor: Sensor,
+    values: FloatArray,
+  ): SensorEvent =
+    mockk<SensorEvent>(relaxed = true).also { event ->
+      event.sensor = sensor
+      val field = SensorEvent::class.java.getField("values")
+      field.isAccessible = true
+      field.set(event, values)
+    }
 
   private fun stillNightSignals(elapsedMs: Long): SmartSleepSignalCollector.CollectedSignals =
     SmartSleepSignalCollector.CollectedSignals(
@@ -684,7 +1192,6 @@ class SmartSleepInteractionTest {
       minutesToNextAlarm = 420,
       stepCountDelta = 0,
       isPowerSaveMode = false,
-      thermalStatus = 0,
     )
 
   private class ManualCountdown(

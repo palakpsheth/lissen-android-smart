@@ -39,6 +39,7 @@ class RewindOnPauseServiceTest {
   private val seeks = mutableListOf<Long>()
 
   private val book = podcast()
+  private val ambientTailPlaying = MutableStateFlow(false)
   private var settings = RewindOnPauseSettings(enabled = true, seconds = 3)
   private var autoSkip = AutoSkipConfiguration.disabled
   private var episodeTimerExpiring = false
@@ -65,7 +66,7 @@ class RewindOnPauseServiceTest {
     every { autoSkipPreferences.get(any()) } answers { autoSkip }
     every { playbackTimer.isEpisodeTimerExpiring } answers { episodeTimerExpiring }
     every { playbackTimer.isSmartTimerExpiring } returns false
-    every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
+    every { ambientTailController.isAmbientTailPlaying } returns ambientTailPlaying
 
     syncState.update { it.start(book) }
     RewindOnPauseService(player, preferences, autoSkipPreferences, syncState, playbackTimer, ambientTailController).onCreate()
@@ -188,6 +189,15 @@ class RewindOnPauseServiceTest {
     @Test
     fun `the pause of an expiring episode timer keeps the position`() {
       episodeTimerExpiring = true
+      playbackRuns()
+      pause()
+
+      assertTrue(seeks.isEmpty())
+    }
+
+    @Test
+    fun `a pause while the ambient tail is playing keeps the position`() {
+      ambientTailPlaying.value = true
       playbackRuns()
       pause()
 

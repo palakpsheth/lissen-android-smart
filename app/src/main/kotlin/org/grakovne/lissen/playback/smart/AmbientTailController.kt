@@ -17,6 +17,7 @@ import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepPhase
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackEventBus
 import org.grakovne.lissen.playback.SmartSleepProjectionState
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
@@ -33,6 +34,7 @@ class AmbientTailController
     private val exoPlayer: ExoPlayer,
     private val defaultTimerActivator: DefaultTimerActivator,
     private val playbackEventBus: PlaybackEventBus,
+    private val sharedPreferences: PlaybackPreferences,
   ) {
     private val _isAmbientTailPlaying = MutableStateFlow(false)
     val isAmbientTailPlaying: StateFlow<Boolean> = _isAmbientTailPlaying.asStateFlow()
@@ -127,6 +129,7 @@ class AmbientTailController
       Timber.d("Starting ambient tail: mode=$mode, minutes=$clampedMinutes, volume=$clampedVolume")
       exoPlayer.setMediaItem(mediaItem)
       exoPlayer.volume = clampedVolume
+      exoPlayer.setPlaybackSpeed(1f)
       exoPlayer.prepare()
       exoPlayer.playWhenReady = true
       attachListener()
@@ -147,6 +150,7 @@ class AmbientTailController
         exoPlayer.stop()
         if (snapshot != null) {
           exoPlayer.volume = snapshot.originalVolume
+          exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
           if (snapshot.items.isNotEmpty()) {
             val safeIndex = snapshot.index.coerceIn(0, snapshot.items.lastIndex)
             exoPlayer.setMediaItems(snapshot.items, safeIndex, snapshot.positionMs)
@@ -178,6 +182,7 @@ class AmbientTailController
       detachListener()
       if (snapshot != null) {
         exoPlayer.volume = snapshot.originalVolume
+        exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
       }
       _isAmbientTailPlaying.value = false
       playbackEventBus.updateSmartSleepProjection(

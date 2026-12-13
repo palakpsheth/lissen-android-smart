@@ -11,6 +11,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.grakovne.lissen.domain.ResolvedSmartSleepThresholds
 import org.grakovne.lissen.domain.TravelContextRules
@@ -29,6 +31,16 @@ class TravelContextProvider
 
     @VisibleForTesting
     internal var nowEpochMsProvider: () -> Long = System::currentTimeMillis
+
+    @VisibleForTesting
+    internal var isAppInForegroundProvider: () -> Boolean = {
+      runCatching {
+        ProcessLifecycleOwner
+          .get()
+          .lifecycle.currentState
+          .isAtLeast(Lifecycle.State.STARTED)
+      }.getOrDefault(false)
+    }
 
     fun isInCarMode(): Boolean {
       val uiModeManager =
@@ -107,7 +119,7 @@ class TravelContextProvider
         when {
           speedKmh != null -> speedKmh
           resolved.suppressInAndroidAuto && inCarMode -> null
-          resolved.suppressAboveSpeedEnabled && hasLocation -> readPassiveSpeedKmh()
+          resolved.suppressAboveSpeedEnabled && hasLocation && isAppInForegroundProvider() -> readPassiveSpeedKmh()
           else -> null
         }
 

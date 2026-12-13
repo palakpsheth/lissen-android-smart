@@ -16,7 +16,7 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.service.SyncStateStore
-import org.grakovne.lissen.playback.smart.AMBIENT_MEDIA_ID_PREFIX
+import org.grakovne.lissen.playback.smart.isAmbientMediaActive
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -239,7 +239,7 @@ class AutoSkipService
     // the queue items have neither the item nor an id (the source factory rebuilds them), so the
     // synced item is matched only by its chapter count
     private fun currentBook(): DetailedItem? {
-      if (player.currentMediaItem?.mediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true) return null
+      if (player.isAmbientMediaActive()) return null
       return syncState.value.item?.takeIf { it.chapters.size == player.mediaItemCount }
     }
 

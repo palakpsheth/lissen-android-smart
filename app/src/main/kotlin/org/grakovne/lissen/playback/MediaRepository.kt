@@ -76,9 +76,6 @@ class MediaRepository
     private val _timerRemaining = MutableStateFlow<Long?>(null)
     val timerRemaining: StateFlow<Long?> = _timerRemaining.asStateFlow()
 
-    val smartSleepPhase: StateFlow<SmartSleepPhase> = smartSleepTimerService.smartSleepPhase
-    val isAmbientTailPlaying: StateFlow<Boolean> = ambientTailController.isAmbientTailPlaying
-
     private var playWhenReady = false
     private val _isPlaybackReady = MutableStateFlow(false)
     val isPlaybackReady: StateFlow<Boolean> = _isPlaybackReady.asStateFlow()

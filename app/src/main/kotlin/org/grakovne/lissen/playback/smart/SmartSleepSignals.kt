@@ -3,7 +3,6 @@ package org.grakovne.lissen.playback.smart
 import org.grakovne.lissen.domain.AudioOutputRoute
 import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.SmartSleepEventType
-import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import kotlin.math.sqrt
@@ -67,10 +66,6 @@ sealed interface SmartSleepAction {
   data class RescueFade(
     val reason: SmartSleepEventType,
   ) : SmartSleepAction
-
-  data class PersistLearnedState(
-    val state: SmartSleepLearnedState,
-  ) : SmartSleepAction
 }
 
 data class LinearAcceleration(
@@ -83,7 +78,7 @@ data class LinearAcceleration(
 }
 
 class HighPassGravityFilter(
-  private val alpha: Float = DEFAULT_ALPHA,
+  alpha: Float = DEFAULT_ALPHA,
 ) {
   private val clampedAlpha: Float = alpha.takeIf { it.isFinite() }?.coerceIn(0f, MAX_ALPHA) ?: DEFAULT_ALPHA
   private var initialized: Boolean = false
