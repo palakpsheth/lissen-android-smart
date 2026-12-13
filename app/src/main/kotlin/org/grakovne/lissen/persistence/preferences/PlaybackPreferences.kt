@@ -24,6 +24,7 @@ class PlaybackPreferences
     private val libraryPreferences: LibraryPreferences,
   ) {
     private val playingItemLock = Any()
+    private val learnedStateLock = Any()
     private val playingItems = CachedValue { readPlayingItems() }
 
     val hasLastPlayingItemFlow: Flow<Boolean> = store.asFlow(KEY_PLAYING_ITEM) { getLastPlayingItem() != null }
@@ -173,28 +174,44 @@ class PlaybackPreferences
       store.putString(KEY_SLEEP_TIMER_SETTINGS, json, commit = true)
     }
 
-    fun getSmartSleepLearnedState(): SmartSleepLearnedState {
-      val json = store.getString(KEY_SMART_SLEEP_LEARNED_STATE) ?: return SmartSleepLearnedState.Empty
-      return try {
-        moshi.adapter(SmartSleepLearnedState::class.java).fromJson(json)?.clamped() ?: SmartSleepLearnedState.Empty
-      } catch (e: Exception) {
-        Timber.w("Stored smart sleep learned state is malformed, resetting due to: ${e.message}")
-        store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
-        SmartSleepLearnedState.Empty
+    fun getSmartSleepLearnedState(): SmartSleepLearnedState =
+      synchronized(learnedStateLock) {
+        val json = store.getString(KEY_SMART_SLEEP_LEARNED_STATE) ?: return@synchronized SmartSleepLearnedState.Empty
+        try {
+          moshi.adapter(SmartSleepLearnedState::class.java).fromJson(json)?.clamped() ?: SmartSleepLearnedState.Empty
+        } catch (e: Exception) {
+          Timber.w("Stored smart sleep learned state is malformed, resetting due to: ${e.message}")
+          store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
+          SmartSleepLearnedState.Empty
+        }
+      }
+
+    fun saveSmartSleepLearnedState(state: SmartSleepLearnedState) {
+      synchronized(learnedStateLock) {
+        val json = moshi.adapter(SmartSleepLearnedState::class.java).toJson(state.clamped())
+        store.putString(KEY_SMART_SLEEP_LEARNED_STATE, json, commit = true)
       }
     }
 
-    fun saveSmartSleepLearnedState(state: SmartSleepLearnedState) {
-      val json = moshi.adapter(SmartSleepLearnedState::class.java).toJson(state.clamped())
-      store.putString(KEY_SMART_SLEEP_LEARNED_STATE, json, commit = true)
-    }
+    fun updateSmartSleepLearnedState(transform: (SmartSleepLearnedState) -> SmartSleepLearnedState): SmartSleepLearnedState =
+      synchronized(learnedStateLock) {
+        val updated = transform(getSmartSleepLearnedState()).clamped()
+        saveSmartSleepLearnedState(updated)
+        updated
+      }
 
     fun resetLearnedThreshold(key: SmartSleepThresholdKey) {
-      saveSmartSleepLearnedState(getSmartSleepLearnedState().clearKey(key))
+      updateSmartSleepLearnedState { it.clearKey(key) }
+    }
+
+    fun resetLearnedThresholds(keys: Iterable<SmartSleepThresholdKey>) {
+      updateSmartSleepLearnedState { state -> keys.fold(state) { acc, key -> acc.clearKey(key) } }
     }
 
     fun resetAllLearnedThresholds() {
-      store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
+      synchronized(learnedStateLock) {
+        store.remove(KEY_SMART_SLEEP_LEARNED_STATE, commit = true)
+      }
     }
 
     fun wasSmartSleepPermissionsPromptedOnce(): Boolean = store.getBoolean(KEY_SMART_SLEEP_PERMISSIONS_PROMPTED, false)
