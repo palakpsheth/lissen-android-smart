@@ -7,6 +7,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.podcast
@@ -14,6 +15,7 @@ import org.grakovne.lissen.playback.autoskip.AutoSkipConfiguration
 import org.grakovne.lissen.playback.autoskip.AutoSkipPreferences
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -30,6 +32,7 @@ class RewindOnPauseServiceTest {
   private val preferences = mockk<PlaybackPreferences>()
   private val autoSkipPreferences = mockk<AutoSkipPreferences>()
   private val playbackTimer = mockk<PlaybackTimer>()
+  private val ambientTailController = mockk<AmbientTailController>()
   private val syncState = SyncStateStore()
 
   private val listener = slot<Player.Listener>()
@@ -61,9 +64,11 @@ class RewindOnPauseServiceTest {
     every { preferences.getRewindOnPause() } answers { settings }
     every { autoSkipPreferences.get(any()) } answers { autoSkip }
     every { playbackTimer.isEpisodeTimerExpiring } answers { episodeTimerExpiring }
+    every { playbackTimer.isSmartTimerExpiring } returns false
+    every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
 
     syncState.update { it.start(book) }
-    RewindOnPauseService(player, preferences, autoSkipPreferences, syncState, playbackTimer).onCreate()
+    RewindOnPauseService(player, preferences, autoSkipPreferences, syncState, playbackTimer, ambientTailController).onCreate()
   }
 
   @Nested

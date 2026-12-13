@@ -5,11 +5,16 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
+import android.os.SystemClock
 import android.util.LruCache
 import android.view.KeyEvent
+import android.view.KeyEvent.KEYCODE_HEADSETHOOK
 import android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+import android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+import android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
 import android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
 import androidx.annotation.OptIn
+import androidx.annotation.VisibleForTesting
 import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -40,9 +45,14 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.PlaybackService
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import org.grakovne.lissen.playback.smart.ActiveMediaControllers
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.grakovne.lissen.util.listenableFuture
 import timber.log.Timber
 import javax.inject.Inject
@@ -61,9 +71,22 @@ class MediaLibrarySessionCallback
     private val lissenMediaProvider: LissenMediaProvider,
     private val libraryTree: MediaLibraryTree,
     private val playbackSynchronizationService: PlaybackSynchronizationService,
+    private val activeMediaControllers: ActiveMediaControllers,
+    private val sleepTimerFadeService: SleepTimerFadeService,
+    private val ambientTailController: AmbientTailController,
+    private val smartSleepTimerService: SmartSleepTimerService,
+    private val smartSleepTelemetryRecorder: SmartSleepTelemetryRecorder,
   ) : MediaLibraryService.MediaLibrarySession.Callback {
     @OptIn(DelicateCoroutinesApi::class)
     private val futureScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    @VisibleForTesting
+    internal var elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime
+
+    private val defaultRescueScope by lazy { CoroutineScope(Dispatchers.Main + SupervisorJob()) }
+    private var deferredRescueCommitJob: Job? = null
+    private var lastRescueTapElapsedMs: Long = Long.MIN_VALUE
+    private var consumedDownKeyCode: Int? = null
 
     internal var searchCache = LruCache<String, ListenableFuture<List<MediaItem>>>(5)
 
@@ -136,6 +159,10 @@ class MediaLibrarySessionCallback
 
       Timber.d("Got media key event: $keyEvent")
 
+      if (isEarbudPauseKey(keyEvent.keyCode)) {
+        handleEarbudPauseKey(session, keyEvent)?.let { return it }
+      }
+
       if (keyEvent.action != KeyEvent.ACTION_DOWN) {
         return super.onMediaButtonEvent(session, controllerInfo, intent)
       }
@@ -157,12 +184,83 @@ class MediaLibrarySessionCallback
       }
     }
 
-    private val prevChapterCommand = SessionCommand(PREV_CHAPTER_COMMAND, Bundle.EMPTY)
-    private val rewindCommand = SessionCommand(REWIND_COMMAND, Bundle.EMPTY)
-    private val forwardCommand = SessionCommand(FORWARD_COMMAND, Bundle.EMPTY)
-    private val nextChapterCommand = SessionCommand(NEXT_CHAPTER_COMMAND, Bundle.EMPTY)
-    private val speedCommand = SessionCommand(SPEED_COMMAND, Bundle.EMPTY)
-    private val bookmarkCommand = SessionCommand(BOOKMARK_COMMAND, Bundle.EMPTY)
+    private fun isEarbudPauseKey(keyCode: Int): Boolean =
+      keyCode == KEYCODE_MEDIA_PAUSE ||
+        keyCode == KEYCODE_MEDIA_PLAY_PAUSE ||
+        keyCode == KEYCODE_HEADSETHOOK
+
+    private fun handleEarbudPauseKey(
+      session: MediaSession,
+      keyEvent: KeyEvent,
+    ): Boolean? {
+      if (keyEvent.action == KeyEvent.ACTION_UP) {
+        if (consumedDownKeyCode == keyEvent.keyCode) {
+          consumedDownKeyCode = null
+          return true
+        }
+        return null
+      }
+
+      if (keyEvent.action != KeyEvent.ACTION_DOWN) return null
+
+      val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
+      val inDoubleTapWindow =
+        lastRescueTapElapsedMs != Long.MIN_VALUE &&
+          (nowMs - lastRescueTapElapsedMs) in 0L..DOUBLE_TAP_PAUSE_WINDOW_MS
+      val ambientActive = ambientTailController.isAmbientTailPlaying.value
+      val fadingActive = sleepTimerFadeService.isFading.value
+
+      if (keyEvent.repeatCount > 0) {
+        return if (ambientActive || fadingActive || inDoubleTapWindow || consumedDownKeyCode == keyEvent.keyCode) {
+          true
+        } else {
+          null
+        }
+      }
+
+      if (ambientActive) {
+        consumedDownKeyCode = keyEvent.keyCode
+        ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+        return true
+      }
+
+      if (inDoubleTapWindow) {
+        consumedDownKeyCode = keyEvent.keyCode
+        deferredRescueCommitJob?.cancel()
+        deferredRescueCommitJob = null
+        lastRescueTapElapsedMs = Long.MIN_VALUE
+        smartSleepTelemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE)
+        session.player.pause()
+        return true
+      }
+
+      if (fadingActive) {
+        consumedDownKeyCode = keyEvent.keyCode
+        lastRescueTapElapsedMs = nowMs
+        val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false)
+        if (!rescued) {
+          sleepTimerFadeService.cancelFadeAndRestore()
+        }
+        val rescueScope = if (::feedbackScope.isInitialized) feedbackScope else defaultRescueScope
+        deferredRescueCommitJob?.cancel()
+        deferredRescueCommitJob =
+          rescueScope.launch(Dispatchers.Main) {
+            delay(DEFERRED_RESCUE_COMMIT_MS)
+            lastRescueTapElapsedMs = Long.MIN_VALUE
+            smartSleepTimerService.commitDeferredEarbudRescue()
+          }
+        return true
+      }
+
+      return null
+    }
+
+    private val prevChapterCommand by lazy { SessionCommand(PREV_CHAPTER_COMMAND, Bundle.EMPTY) }
+    private val rewindCommand by lazy { SessionCommand(REWIND_COMMAND, Bundle.EMPTY) }
+    private val forwardCommand by lazy { SessionCommand(FORWARD_COMMAND, Bundle.EMPTY) }
+    private val nextChapterCommand by lazy { SessionCommand(NEXT_CHAPTER_COMMAND, Bundle.EMPTY) }
+    private val speedCommand by lazy { SessionCommand(SPEED_COMMAND, Bundle.EMPTY) }
+    private val bookmarkCommand by lazy { SessionCommand(BOOKMARK_COMMAND, Bundle.EMPTY) }
 
     private data class MediaButtonSpec(
       val icon: Icon,
@@ -238,6 +336,7 @@ class MediaLibrarySessionCallback
       session: MediaSession,
       controller: MediaSession.ControllerInfo,
     ): MediaSession.ConnectionResult {
+      activeMediaControllers.onConnected(controller.packageName)
       grantCoverPermission(controller.packageName)
 
       val sessionCommands =
@@ -259,6 +358,14 @@ class MediaLibrarySessionCallback
         .setAvailableSessionCommands(sessionCommands)
         .setMediaButtonPreferences(mediaButtons())
         .build()
+    }
+
+    override fun onDisconnected(
+      session: MediaSession,
+      controller: MediaSession.ControllerInfo,
+    ) {
+      activeMediaControllers.onDisconnected(controller.packageName)
+      super.onDisconnected(session, controller)
     }
 
     override fun onCustomCommand(
@@ -513,6 +620,8 @@ class MediaLibrarySessionCallback
 
       private val REFRESH_TIMEOUT = 2_000.milliseconds
       private val BUTTON_FEEDBACK_DURATION = 3_000.milliseconds
+      private const val DOUBLE_TAP_PAUSE_WINDOW_MS = 600L
+      private const val DEFERRED_RESCUE_COMMIT_MS = 700L
 
       sealed interface Icon {
         val id: Int

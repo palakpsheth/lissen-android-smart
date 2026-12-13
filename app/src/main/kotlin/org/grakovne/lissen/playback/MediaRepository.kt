@@ -6,7 +6,9 @@ import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,13 +27,22 @@ import org.grakovne.lissen.domain.DetailedItem.Companion.same
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
+import org.grakovne.lissen.domain.SmartSleepEventType
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.TimerActivationSource
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.autoskip.AutoSkipPreferences
 import org.grakovne.lissen.playback.autoskip.PlaybackSteps
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
+import org.grakovne.lissen.playback.smart.AMBIENT_MEDIA_ID_PREFIX
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import timber.log.Timber
+import java.time.Clock
+import java.time.ZonedDateTime
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -48,8 +59,13 @@ class MediaRepository
     private val player: PlayerConnection,
     private val mainThread: MainThread,
     private val steps: PlaybackSteps,
+    private val clock: Clock,
+    private val smartSleepTimerService: SmartSleepTimerService,
+    private val smartSleepTelemetryRecorder: SmartSleepTelemetryRecorder,
+    private val ambientTailController: AmbientTailController,
   ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var scheduleBoundaryJob: Job? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -59,6 +75,9 @@ class MediaRepository
 
     private val _timerRemaining = MutableStateFlow<Long?>(null)
     val timerRemaining: StateFlow<Long?> = _timerRemaining.asStateFlow()
+
+    val smartSleepPhase: StateFlow<SmartSleepPhase> = smartSleepTimerService.smartSleepPhase
+    val isAmbientTailPlaying: StateFlow<Boolean> = ambientTailController.isAmbientTailPlaying
 
     private var playWhenReady = false
     private val _isPlaybackReady = MutableStateFlow(false)
@@ -119,15 +138,18 @@ class MediaRepository
     private val playerListener =
       object : PlayerConnection.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+          if (isAmbientTailActive()) return
           _isPlaying.value = isPlaying
 
           when (isPlaying) {
             true -> {
               progressPoller.start()
-              defaultTimerActivator.onPlaybackStarted { updateTimer(it) }
+              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              scheduleDefaultTimerBoundaryCheck()
             }
 
             false -> {
+              cancelScheduleBoundaryCheck()
               progressPoller.stop()
               updateProgressWhenReady()
             }
@@ -135,7 +157,7 @@ class MediaRepository
         }
 
         override fun onPositionDiscontinuity(byPlayback: Boolean) {
-          if (queueRebuildInFlight) return
+          if (queueRebuildInFlight || isAmbientTailActive()) return
 
           updateProgressWhenReady()
 
@@ -143,6 +165,7 @@ class MediaRepository
         }
 
         override fun onEnded() {
+          if (isAmbientTailActive()) return
           _finishedBook.value = _playingBook.value
           player.seekTo(0, 0)
           player.pause()
@@ -150,6 +173,7 @@ class MediaRepository
 
         override fun onError(error: PlaybackException) {
           Timber.e(error, "Playback error: ${error.errorCodeName}")
+          cancelScheduleBoundaryCheck()
           queueRebuildInFlight = false
           progressPoller.stop()
           _isPlaying.value = false
@@ -162,6 +186,13 @@ class MediaRepository
     init {
       player.connect(playerListener) {
         scope.launch { eventBus.events.collect(::onPlaybackEvent) }
+        scope.launch {
+          eventBus.smartSleepProjection.collect { projection ->
+            if (_timerOption.value == SmartTimerOption && projection.phase != SmartSleepPhase.CANARY_FADING) {
+              _timerRemaining.value = projection.projectedRemainingSeconds
+            }
+          }
+        }
       }
     }
 
@@ -172,9 +203,13 @@ class MediaRepository
         }
 
         is PlaybackEvent.TimerExpired -> {
+          val wasSmart = _timerOption.value == SmartTimerOption
           defaultTimerActivator.onTimerExpired()
           _timerOption.value = null
-          pause()
+          _timerRemaining.value = null
+          if (!wasSmart && !ambientTailController.isAmbientTailPlaying.value) {
+            pause()
+          }
         }
 
         is PlaybackEvent.TimerCancelled -> {}
@@ -211,7 +246,22 @@ class MediaRepository
       position: Double? = null,
     ) {
       defaultTimerActivator.onTimerManuallySet()
+      cancelScheduleBoundaryCheck()
+      applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
+    }
+
+    private fun applyTimer(
+      timerOption: TimerOption?,
+      position: Double? = null,
+      activationSource: TimerActivationSource = TimerActivationSource.MANUAL,
+    ) {
+      val previous = _timerOption.value
       _timerOption.value = timerOption
+
+      if (previous == SmartTimerOption && timerOption != SmartTimerOption) {
+        eventBus.send(PlaybackCommand.StopSmartTimer)
+        _timerRemaining.value = null
+      }
 
       when (timerOption) {
         is DurationTimerOption -> {
@@ -232,13 +282,24 @@ class MediaRepository
         }
 
         SmartTimerOption -> {
-          cancelServiceTimer()
+          eventBus.send(PlaybackCommand.StartSmartTimer(activationSource))
+          val projection = eventBus.smartSleepProjection.value
+          if (projection.phase != SmartSleepPhase.CANARY_FADING) {
+            _timerRemaining.value = projection.projectedRemainingSeconds
+          }
         }
 
         null -> {
-          cancelServiceTimer()
+          _timerRemaining.value = null
+          if (previous != SmartTimerOption) {
+            cancelServiceTimer()
+          }
         }
       }
+    }
+
+    fun stopAmbientTail() {
+      eventBus.send(PlaybackCommand.AmbientTailStopRequested)
     }
 
     fun rewind() {
@@ -306,6 +367,10 @@ class MediaRepository
     }
 
     fun togglePlayPause() {
+      if (isAmbientTailActive()) {
+        stopAmbientTail()
+        return
+      }
       if (currentChapterIndex.value == -1) {
         Timber.w("Tried to toggle play/pause in the empty book. Skipping")
         return
@@ -337,6 +402,7 @@ class MediaRepository
       _playbackSpeed.value = speed
       preferences.savePlaybackSpeed(speed)
 
+      smartSleepTimerService.onUserInteraction()
       adjustTimer(totalPosition.value)
     }
 
@@ -437,9 +503,16 @@ class MediaRepository
     }
 
     fun clearPreparedItem() {
+      cancelScheduleBoundaryCheck()
       if (timerOption.value != null) {
+        val wasSmart = timerOption.value == SmartTimerOption
         _timerOption.value = null
-        cancelServiceTimer()
+        _timerRemaining.value = null
+        if (wasSmart) {
+          eventBus.send(PlaybackCommand.StopSmartTimer)
+        } else {
+          cancelServiceTimer()
+        }
       }
 
       defaultTimerActivator.onNewBookPrepared()
@@ -483,6 +556,7 @@ class MediaRepository
 
     @VisibleForTesting
     fun release() {
+      cancelScheduleBoundaryCheck()
       progressPoller.stop()
       player.release()
     }
@@ -528,7 +602,7 @@ class MediaRepository
     }
 
     private fun updateProgress(book: DetailedItem) {
-      if (player.isConnected.not()) return
+      if (player.isConnected.not() || isAmbientTailActive()) return
 
       _totalPosition.value =
         PlaybackGeometry.totalPosition(
@@ -568,7 +642,8 @@ class MediaRepository
         return
       }
 
-      val target = PlaybackGeometry.resolveSeek(book, from = totalPosition.value, to = position)
+      val previousPosition = totalPosition.value
+      val target = PlaybackGeometry.resolveSeek(book, from = previousPosition, to = position)
       if (target == null) {
         Timber.d("Tried to seek on the empty book")
         return
@@ -578,8 +653,45 @@ class MediaRepository
         if (step) steps.expect(target.chapterIndex, target.chapterPositionMs)
         player.seekTo(target.chapterIndex, target.chapterPositionMs)
         updateProgressWhenReady()
+        smartSleepTimerService.onUserInteraction(SmartSleepEventType.MANUAL_SEEK)
       }
+
+      smartSleepTelemetryRecorder.recordManualSeek(
+        bookId = book.id,
+        fromSeconds = previousPosition,
+        toSeconds = target.totalPosition,
+      )
     }
+
+    private fun scheduleDefaultTimerBoundaryCheck() {
+      cancelScheduleBoundaryCheck()
+      if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
+      if (preferences.getDefaultTimerOption() == null) return
+
+      val delayMs =
+        defaultTimerActivator.millisUntilScheduleStart(
+          now = ZonedDateTime.now(clock),
+          settings = preferences.getSleepTimerSettings(),
+          learned = preferences.getSmartSleepLearnedState(),
+        ) ?: return
+
+      scheduleBoundaryJob =
+        scope.launch {
+          delay(delayMs)
+          if (_isPlaying.value && !isAmbientTailActive() && _timerOption.value == null) {
+            defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+          }
+        }
+    }
+
+    private fun cancelScheduleBoundaryCheck() {
+      scheduleBoundaryJob?.cancel()
+      scheduleBoundaryJob = null
+    }
+
+    private fun isAmbientTailActive(): Boolean =
+      player.currentMediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true ||
+        ambientTailController.isAmbientTailPlaying.value
 
     fun refreshTimer() = adjustTimer(totalPosition.value)
 

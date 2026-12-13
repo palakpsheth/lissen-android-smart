@@ -1,0 +1,892 @@
+package org.grakovne.lissen.playback.smart
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.annotation.VisibleForTesting
+import androidx.core.content.ContextCompat
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import org.grakovne.lissen.common.RunningComponent
+import org.grakovne.lissen.domain.ImuBurstWindow
+import org.grakovne.lissen.domain.ImuSample20Hz
+import org.grakovne.lissen.domain.SmartSleepEventType
+import org.grakovne.lissen.domain.SmartSleepPhase
+import org.grakovne.lissen.domain.SmartSleepSurface
+import org.grakovne.lissen.domain.TelemetryDiscreteEvent
+import org.grakovne.lissen.domain.TelemetryFrame1Hz
+import org.grakovne.lissen.domain.TimerActivationSource
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
+import timber.log.Timber
+import java.time.Clock
+import java.time.ZonedDateTime
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.abs
+
+/**
+ * Records local-only 1 Hz signal frames, discrete sleep events, ±15 s 20 Hz IMU bursts, and
+ * continuous 20 Hz IMU chunks across ALL active playback (including unarmed / fixed-timer
+ * listening) to feed [SmartSleepReplayOptimizer]. Unregisters 100% of sensors on pause/expiry.
+ */
+@Singleton
+@OptIn(UnstableApi::class)
+class SmartSleepTelemetryRecorder
+  @Inject
+  constructor(
+    @param:ApplicationContext private val context: Context,
+    private val exoPlayer: ExoPlayer,
+    private val preferences: PlaybackPreferences,
+    private val syncState: SyncStateStore,
+    private val signalCollector: SmartSleepSignalCollector,
+    private val telemetryStore: SmartSleepTelemetryStore,
+    private val replayOptimizer: SmartSleepReplayOptimizer,
+    private val clock: Clock,
+  ) : RunningComponent {
+    @VisibleForTesting
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
+
+    @VisibleForTesting
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+
+    @VisibleForTesting
+    internal var defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+
+    @VisibleForTesting
+    internal var elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime
+
+    private var scope: CoroutineScope? = null
+    private var writerJob: Job? = null
+    private var tickJob: Job? = null
+    private var postResumeSeekJob: Job? = null
+    private var unlockReceiverRegistered = false
+
+    private val writeChannel =
+      Channel<WriteOp>(
+        capacity = WRITE_CHANNEL_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+      )
+    private val optimizerMutex = Mutex()
+    private val burstLock = Any()
+
+    // Current session state (accessed on mainDispatcher / guarded by burstLock for 20 Hz callbacks)
+    @Volatile
+    private var activeSessionId: String? = null
+
+    @Volatile
+    private var activeSessionStartElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastThrottledImu: Boolean = false
+
+    @Volatile
+    private var currentSmartTimerActive: Boolean = false
+
+    @Volatile
+    private var currentActivationSource: TimerActivationSource? = null
+
+    @Volatile
+    private var currentReadiness: Float = 0f
+
+    @Volatile
+    private var currentSmartPhase: SmartSleepPhase = SmartSleepPhase.INACTIVE
+
+    @Volatile
+    private var currentSmartSurface: SmartSleepSurface = SmartSleepSurface.UNKNOWN
+
+    // 20 Hz pre-trigger ring buffer (±15s = 300 pre + 300 post samples) & 1s continuous batch
+    private val preBurstRing = ArrayDeque<Pair<Long, ImuSample20Hz>>(PRE_BURST_SAMPLES)
+    private val pendingBursts = ArrayList<PendingBurst>()
+    private val pendingContinuousImuBatch = ArrayList<ImuSample20Hz>(IMU_BATCH_SIZE)
+
+    private var postResumeTracker: PostResumeSeekTracker? = null
+
+    private val playerListener =
+      object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+          if (isAmbientMediaActive()) return
+          if (isPlaying) {
+            onPlaybackStarted()
+          } else {
+            onPlaybackStopped()
+          }
+        }
+      }
+
+    private val signalListener =
+      object : SmartSleepSignalCollector.SignalListener {
+        override fun onRawImuSample(
+          elapsedMs: Long,
+          sample: ImuSample20Hz,
+          linearAccelMag: Float,
+        ) {
+          handleRawImuSample(elapsedMs, sample)
+        }
+
+        override fun onDiscreteSignal(
+          type: SmartSleepEventType,
+          valueFloat: Float,
+        ) {
+          val captureBurst = type == SmartSleepEventType.HARDWARE_MOTION || type == SmartSleepEventType.SCREEN_WAKE_RESCUE
+          recordDiscreteEvent(type = type, valueFloat = valueFloat, captureBurst = captureBurst)
+        }
+      }
+
+    private val morningUnlockReceiver =
+      object : BroadcastReceiver() {
+        override fun onReceive(
+          context: Context?,
+          intent: Intent?,
+        ) {
+          if (intent?.action == Intent.ACTION_USER_PRESENT) {
+            onMorningUnlock(clock.millis())
+          }
+        }
+      }
+
+    override fun onCreate() {
+      val serviceScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+      scope = serviceScope
+      exoPlayer.addListener(playerListener)
+      startWriterLoop(serviceScope)
+      registerMorningUnlockReceiver()
+    }
+
+    fun destroy() {
+      onPlaybackStopped()
+      exoPlayer.removeListener(playerListener)
+      if (unlockReceiverRegistered) {
+        unlockReceiverRegistered = false
+        try {
+          context.unregisterReceiver(morningUnlockReceiver)
+        } catch (_: Exception) {
+          Unit
+        }
+      }
+      postResumeSeekJob?.cancel()
+      postResumeSeekJob = null
+      writerJob?.cancel()
+      writerJob = null
+      scope?.cancel()
+      scope = null
+    }
+
+    fun updateSmartTimerState(
+      active: Boolean,
+      source: TimerActivationSource?,
+      readiness: Float,
+      phase: SmartSleepPhase,
+      surface: SmartSleepSurface,
+    ) {
+      currentSmartTimerActive = active
+      currentActivationSource = source
+      currentReadiness = readiness
+      currentSmartPhase = phase
+      currentSmartSurface = surface
+    }
+
+    fun recordDiscreteEvent(
+      type: SmartSleepEventType,
+      valueFloat: Float = 0f,
+      bookPositionSec: Double = 0.0,
+      captureBurst: Boolean = false,
+    ) {
+      val sessionId = activeSessionId ?: return
+      val nowElapsed = safeElapsedRealtime()
+      val relElapsed = (nowElapsed - activeSessionStartElapsedMs).coerceAtLeast(0L)
+      val event =
+        TelemetryDiscreteEvent(
+          elapsedMs = relElapsed,
+          epochMs = clock.millis(),
+          type = type,
+          valueFloat = valueFloat,
+          bookPositionSec = bookPositionSec,
+        )
+      writeChannel.trySend(WriteOp.DiscreteEvent(sessionId, event))
+
+      if (captureBurst) {
+        startBurstWindow(sessionId = sessionId, triggerEvent = type, fallbackRelElapsedMs = relElapsed)
+      }
+    }
+
+    fun recordAwakeRescue(
+      type: SmartSleepEventType,
+      bookPositionSec: Double = 0.0,
+    ) {
+      val sessionId = activeSessionId ?: return
+      val nowElapsed = safeElapsedRealtime()
+      val relElapsed = (nowElapsed - activeSessionStartElapsedMs).coerceAtLeast(0L)
+      recordDiscreteEvent(type = type, bookPositionSec = bookPositionSec, captureBurst = true)
+      writeChannel.trySend(WriteOp.AwakeRescue(sessionId, relElapsed))
+    }
+
+    fun recordManualSeek(
+      bookId: String,
+      fromSeconds: Double,
+      toSeconds: Double,
+    ) {
+      if (!fromSeconds.isFinite() || !toSeconds.isFinite()) return
+      val delta = toSeconds - fromSeconds
+      recordDiscreteEvent(
+        type = SmartSleepEventType.MANUAL_SEEK,
+        valueFloat = delta.toFloat(),
+        bookPositionSec = toSeconds,
+      )
+
+      val tracker = postResumeTracker ?: return
+      if (tracker.committed || tracker.bookId != bookId) return
+      val nowElapsed = safeElapsedRealtime()
+      if (nowElapsed <= tracker.windowEndElapsedMs) {
+        tracker.netSeekSeconds += delta
+        tracker.sawSeek = true
+      }
+    }
+
+    fun onMorningUnlock(unlockEpochMs: Long = clock.millis()) {
+      if (!preferences.getSleepTimerSettings().localTelemetryEnabled) return
+      writeChannel.trySend(WriteOp.MorningUnlock(unlockEpochMs))
+    }
+
+    @VisibleForTesting
+    internal suspend fun flushPendingWrites() {
+      val barrier = CompletableDeferred<Unit>()
+      writeChannel.send(WriteOp.FlushBarrier(barrier))
+      barrier.await()
+    }
+
+    private fun onPlaybackStarted() {
+      val settings = preferences.getSleepTimerSettings()
+      if (!settings.localTelemetryEnabled) return
+
+      val bookId = currentBookId()
+      startPostResumeSeekWindow(bookId, settings)
+
+      if (activeSessionId != null) return
+
+      val sessionId = UUID.randomUUID().toString()
+      val startElapsed = safeElapsedRealtime()
+      activeSessionId = sessionId
+      activeSessionStartElapsedMs = startElapsed
+      synchronized(burstLock) {
+        preBurstRing.clear()
+        pendingBursts.clear()
+        pendingContinuousImuBatch.clear()
+      }
+
+      signalCollector.addListener(signalListener)
+      signalCollector.start(COLLECTOR_CLIENT_ID)
+
+      writeChannel.trySend(
+        WriteOp.OpenSession(
+          sessionId = sessionId,
+          startedAtEpochMs = clock.millis(),
+          bookId = bookId,
+          smartTimerActive = currentSmartTimerActive,
+          activationSource = currentActivationSource,
+        ),
+      )
+      recordDiscreteEvent(SmartSleepEventType.SESSION_START)
+
+      val serviceScope = scope ?: return
+      tickJob?.cancel()
+      tickJob =
+        serviceScope.launch(mainDispatcher) {
+          try {
+            while (isActive && activeSessionId == sessionId) {
+              sampleFrame1Hz(sessionId)
+              delay(TICK_INTERVAL_MS)
+            }
+          } finally {
+            if (activeSessionId == sessionId) {
+              releaseSignalCollector()
+            }
+          }
+        }
+    }
+
+    private fun onPlaybackStopped() {
+      val tracker = postResumeTracker
+      if (tracker != null && !tracker.committed && tracker.sawSeek) {
+        commitPostResumeSeekTracker(tracker)
+      }
+      postResumeSeekJob?.cancel()
+      postResumeSeekJob = null
+
+      val sessionId = activeSessionId ?: return
+      activeSessionId = null
+
+      try {
+        tickJob?.cancel()
+        tickJob = null
+      } finally {
+        releaseSignalCollector()
+      }
+
+      val settings = preferences.getSleepTimerSettings()
+      flushBurstAndImuBuffersToChannel(sessionId, settings.localTelemetryMaxStorageMb)
+
+      val endElapsed = (safeElapsedRealtime() - activeSessionStartElapsedMs).coerceAtLeast(0L)
+      writeChannel.trySend(
+        WriteOp.DiscreteEvent(
+          sessionId = sessionId,
+          event =
+            TelemetryDiscreteEvent(
+              elapsedMs = endElapsed,
+              epochMs = clock.millis(),
+              type = SmartSleepEventType.SESSION_END,
+            ),
+        ),
+      )
+      writeChannel.trySend(
+        WriteOp.CloseSession(
+          sessionId = sessionId,
+          endedAtEpochMs = clock.millis(),
+          finalSurface = currentSmartSurface,
+          maxStorageMb = settings.localTelemetryMaxStorageMb,
+        ),
+      )
+    }
+
+    private fun releaseSignalCollector() {
+      try {
+        signalCollector.removeListener(signalListener)
+      } finally {
+        signalCollector.stop(COLLECTOR_CLIENT_ID)
+      }
+    }
+
+    private fun sampleFrame1Hz(sessionId: String) {
+      val settings = preferences.getSleepTimerSettings()
+      if (!settings.localTelemetryEnabled) {
+        onPlaybackStopped()
+        return
+      }
+      val learned = preferences.getSmartSleepLearnedState()
+      val resolved = settings.resolve(learned)
+      val nowElapsed = safeElapsedRealtime()
+      val nowZoned = ZonedDateTime.now(clock)
+      val collected = signalCollector.collectSignals(nowElapsed, resolved, nowZoned)
+
+      lastThrottledImu =
+        shouldThrottleContinuousImu(
+          isPowerSaveMode = collected.isPowerSaveMode,
+          batteryPercent = collected.batteryPercent,
+          isCharging = collected.snapshot.chargingType.isPlugged,
+        )
+
+      val playbackSpeed = runCatching { exoPlayer.playbackParameters.speed }.getOrDefault(1.0f)
+      val snap = collected.snapshot
+      val frame =
+        TelemetryFrame1Hz(
+          elapsedMs = (nowElapsed - activeSessionStartElapsedMs).coerceAtLeast(0L),
+          lux = snap.lux,
+          linearAccelRms1s = collected.linearAccelRms1s,
+          linearAccelRms3s = snap.linearAccelRms3s,
+          linearAccelP9560s = snap.linearAccelP9560s,
+          linearAccelPeak = snap.linearAccelPeak,
+          gyroRms1s = collected.gyroRms1sRadS,
+          gyroRms3s = snap.gyroRms3sRadS,
+          gravityZ = collected.gravityZ,
+          isFaceDown = snap.isFaceDown,
+          chargingTypeOrdinal = snap.chargingType.ordinal,
+          batteryPercent = collected.batteryPercent,
+          batteryTempDeciC = collected.batteryTempDeciC,
+          dndActive = snap.isDndActive,
+          minutesToNextAlarm = collected.minutesToNextAlarm,
+          localMinuteOfDay = snap.localMinuteOfDay,
+          dayOfWeek = nowZoned.dayOfWeek.value,
+          utcOffsetMinutes = nowZoned.offset.totalSeconds / 60,
+          volumeFraction = snap.volumeFraction,
+          audioRoute = snap.audioRoute,
+          screenInteractive = snap.screenInteractive,
+          deviceLocked = collected.deviceLocked,
+          screenBrightness = snap.screenBrightness,
+          secondsSinceUnlock = collected.secondsSinceUnlock,
+          networkTransport = snap.networkTransport,
+          airplaneMode = snap.airplaneMode,
+          pressureHpa = snap.pressureHpa,
+          inCarMode = snap.inCarMode,
+          speedKmh = snap.speedKmh,
+          playbackSpeed = playbackSpeed,
+          stepCountDelta = collected.stepCountDelta,
+          readiness = currentReadiness,
+          phase = currentSmartPhase,
+          surface = currentSmartSurface,
+        )
+      writeChannel.trySend(WriteOp.Frame1Hz(sessionId, frame))
+    }
+
+    private fun handleRawImuSample(
+      elapsedMs: Long,
+      sample: ImuSample20Hz,
+    ) {
+      val sessionId = activeSessionId ?: return
+      val settings = preferences.getSleepTimerSettings()
+      val relElapsed = (elapsedMs - activeSessionStartElapsedMs).coerceAtLeast(0L)
+      var completedBursts: MutableList<Pair<String, ImuBurstWindow>>? = null
+      var continuousBatchToEmit: List<ImuSample20Hz>? = null
+
+      synchronized(burstLock) {
+        if (preBurstRing.size >= PRE_BURST_SAMPLES) {
+          preBurstRing.removeFirst()
+        }
+        preBurstRing.addLast(relElapsed to sample)
+
+        if (pendingBursts.isNotEmpty()) {
+          val iterator = pendingBursts.iterator()
+          while (iterator.hasNext()) {
+            val burst = iterator.next()
+            burst.samples.add(sample)
+            burst.remainingPostSamples -= 1
+            if (burst.remainingPostSamples <= 0) {
+              if (completedBursts == null) completedBursts = ArrayList(2)
+              completedBursts!!.add(
+                burst.sessionId to
+                  ImuBurstWindow(
+                    triggerEvent = burst.triggerEvent,
+                    startElapsedMs = burst.startElapsedMs,
+                    samples = burst.samples.toList(),
+                  ),
+              )
+              iterator.remove()
+            }
+          }
+        }
+
+        if (settings.rawWaveformFlightRecorderEnabled && !lastThrottledImu) {
+          pendingContinuousImuBatch.add(sample)
+          if (pendingContinuousImuBatch.size >= IMU_BATCH_SIZE) {
+            continuousBatchToEmit = pendingContinuousImuBatch.toList()
+            pendingContinuousImuBatch.clear()
+          }
+        }
+      }
+
+      completedBursts?.forEach { (sid, window) ->
+        writeChannel.trySend(WriteOp.Burst20Hz(sid, window))
+      }
+      continuousBatchToEmit?.let { batch ->
+        writeChannel.trySend(WriteOp.Imu20HzChunk(sessionId, batch, settings.localTelemetryMaxStorageMb))
+      }
+    }
+
+    private fun startBurstWindow(
+      sessionId: String,
+      triggerEvent: SmartSleepEventType,
+      fallbackRelElapsedMs: Long,
+    ) {
+      synchronized(burstLock) {
+        if (pendingBursts.size >= MAX_CONCURRENT_BURSTS) {
+          val oldest = pendingBursts.removeAt(0)
+          writeChannel.trySend(
+            WriteOp.Burst20Hz(
+              oldest.sessionId,
+              ImuBurstWindow(oldest.triggerEvent, oldest.startElapsedMs, oldest.samples.toList()),
+            ),
+          )
+        }
+        val startMs = preBurstRing.firstOrNull()?.first ?: fallbackRelElapsedMs
+        val samples = ArrayList<ImuSample20Hz>(PRE_BURST_SAMPLES + POST_BURST_SAMPLES)
+        preBurstRing.forEach { (_, sample) -> samples.add(sample) }
+        pendingBursts.add(
+          PendingBurst(
+            sessionId = sessionId,
+            triggerEvent = triggerEvent,
+            startElapsedMs = startMs,
+            samples = samples,
+            remainingPostSamples = POST_BURST_SAMPLES,
+          ),
+        )
+      }
+    }
+
+    private fun flushBurstAndImuBuffersToChannel(
+      sessionId: String,
+      maxStorageMb: Int,
+    ) {
+      val burstsToFlush: List<Pair<String, ImuBurstWindow>>
+      val imuToFlush: List<ImuSample20Hz>
+      synchronized(burstLock) {
+        burstsToFlush =
+          pendingBursts
+            .filter { it.samples.isNotEmpty() }
+            .map { burst ->
+              burst.sessionId to
+                ImuBurstWindow(
+                  triggerEvent = burst.triggerEvent,
+                  startElapsedMs = burst.startElapsedMs,
+                  samples = burst.samples.toList(),
+                )
+            }
+        pendingBursts.clear()
+        imuToFlush = pendingContinuousImuBatch.toList()
+        pendingContinuousImuBatch.clear()
+      }
+
+      burstsToFlush.forEach { (sid, burst) ->
+        writeChannel.trySend(WriteOp.Burst20Hz(sid, burst))
+      }
+      if (imuToFlush.isNotEmpty()) {
+        writeChannel.trySend(WriteOp.Imu20HzChunk(sessionId, imuToFlush, maxStorageMb))
+      }
+    }
+
+    private fun startPostResumeSeekWindow(
+      bookId: String,
+      settings: org.grakovne.lissen.domain.SleepTimerSettings,
+    ) {
+      postResumeSeekJob?.cancel()
+      val learned = preferences.getSmartSleepLearnedState()
+      val resolved = settings.resolve(learned)
+      val lastExpiry = learned.lastUnrescuedExpiry
+      val alreadyRewoundSec =
+        if (lastExpiry != null && lastExpiry.bookId == bookId) {
+          lastExpiry.appliedExtraRewindMinutes * 60.0 + resolved.canaryFadeSeconds.toDouble()
+        } else {
+          0.0
+        }
+
+      val nowElapsed = safeElapsedRealtime()
+      val tracker =
+        PostResumeSeekTracker(
+          bookId = bookId,
+          resumeEpochMs = clock.millis(),
+          windowEndElapsedMs = nowElapsed + POST_RESUME_SEEK_WINDOW_MS,
+          alreadyRewoundSeconds = alreadyRewoundSec,
+        )
+      postResumeTracker = tracker
+
+      postResumeSeekJob =
+        scope?.launch(mainDispatcher) {
+          delay(POST_RESUME_SEEK_WINDOW_MS)
+          if (postResumeTracker === tracker && !tracker.committed) {
+            commitPostResumeSeekTracker(tracker)
+          }
+        }
+    }
+
+    private fun commitPostResumeSeekTracker(tracker: PostResumeSeekTracker) {
+      if (tracker.committed) return
+      tracker.committed = true
+      writeChannel.trySend(
+        WriteOp.PostResumeManualSeek(
+          bookId = tracker.bookId,
+          resumeEpochMs = tracker.resumeEpochMs,
+          netSeekSecondsWithin3Min = tracker.netSeekSeconds,
+          alreadyRewoundSeconds = tracker.alreadyRewoundSeconds,
+        ),
+      )
+    }
+
+    private fun startWriterLoop(serviceScope: CoroutineScope) {
+      writerJob?.cancel()
+      writerJob =
+        serviceScope.launch(ioDispatcher) {
+          val framesBuffer = ArrayList<TelemetryFrame1Hz>(FLUSH_FRAMES_THRESHOLD)
+          val imuBuffer = ArrayList<ImuSample20Hz>(FLUSH_IMU_THRESHOLD)
+          var bufferedSessionId: String? = null
+          var bufferedMaxStorageMb = org.grakovne.lissen.domain.SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB
+          var lastFlushElapsedMs = safeElapsedRealtime()
+
+          fun flushBuffers() {
+            val sid = bufferedSessionId
+            if (sid != null) {
+              if (framesBuffer.isNotEmpty()) {
+                try {
+                  telemetryStore.appendFrames1Hz(sid, framesBuffer.toList())
+                } catch (e: Exception) {
+                  Timber.w(e, "Failed to flush 1 Hz telemetry frames")
+                }
+                framesBuffer.clear()
+              }
+              if (imuBuffer.isNotEmpty()) {
+                try {
+                  telemetryStore.appendImu20Hz(sid, imuBuffer.toList(), bufferedMaxStorageMb)
+                } catch (e: Exception) {
+                  Timber.w(e, "Failed to flush 20 Hz IMU samples")
+                }
+                imuBuffer.clear()
+              }
+            } else {
+              framesBuffer.clear()
+              imuBuffer.clear()
+            }
+            lastFlushElapsedMs = safeElapsedRealtime()
+          }
+
+          for (op in writeChannel) {
+            try {
+              when (op) {
+                is WriteOp.OpenSession -> {
+                  flushBuffers()
+                  bufferedSessionId = op.sessionId
+                  telemetryStore.openSession(
+                    sessionId = op.sessionId,
+                    startedAtEpochMs = op.startedAtEpochMs,
+                    bookId = op.bookId,
+                    smartTimerActive = op.smartTimerActive,
+                    activationSource = op.activationSource,
+                  )
+                }
+
+                is WriteOp.Frame1Hz -> {
+                  if (bufferedSessionId != op.sessionId) {
+                    flushBuffers()
+                    bufferedSessionId = op.sessionId
+                  }
+                  framesBuffer.add(op.frame)
+                  val nowMs = safeElapsedRealtime()
+                  if (framesBuffer.size >= FLUSH_FRAMES_THRESHOLD || nowMs - lastFlushElapsedMs >= FLUSH_INTERVAL_MS) {
+                    flushBuffers()
+                  }
+                }
+
+                is WriteOp.Imu20HzChunk -> {
+                  if (bufferedSessionId != op.sessionId) {
+                    flushBuffers()
+                    bufferedSessionId = op.sessionId
+                  }
+                  bufferedMaxStorageMb = op.maxStorageMb
+                  imuBuffer.addAll(op.samples)
+                  val nowMs = safeElapsedRealtime()
+                  if (imuBuffer.size >= FLUSH_IMU_THRESHOLD || nowMs - lastFlushElapsedMs >= FLUSH_INTERVAL_MS) {
+                    flushBuffers()
+                  }
+                }
+
+                is WriteOp.Burst20Hz -> {
+                  telemetryStore.appendBurst20Hz(op.sessionId, op.burst)
+                }
+
+                is WriteOp.DiscreteEvent -> {
+                  telemetryStore.appendEvent(op.sessionId, op.event)
+                }
+
+                is WriteOp.AwakeRescue -> {
+                  telemetryStore.recordAwakeRescue(op.sessionId, op.rescueElapsedMs)
+                }
+
+                is WriteOp.CloseSession -> {
+                  flushBuffers()
+                  telemetryStore.closeSession(
+                    sessionId = op.sessionId,
+                    endedAtEpochMs = op.endedAtEpochMs,
+                    finalSurface = op.finalSurface,
+                    maxStorageMb = op.maxStorageMb,
+                  )
+                  bufferedSessionId = null
+                  maybeRunReplayOptimization(op.endedAtEpochMs)
+                }
+
+                is WriteOp.MorningUnlock -> {
+                  val recorded = telemetryStore.recordMorningUnlock(op.unlockEpochMs)
+                  if (recorded) {
+                    maybeRunReplayOptimization(op.unlockEpochMs)
+                  }
+                }
+
+                is WriteOp.PostResumeManualSeek -> {
+                  val recorded =
+                    telemetryStore.recordPostResumeManualSeek(
+                      bookId = op.bookId,
+                      resumeEpochMs = op.resumeEpochMs,
+                      netSeekSecondsWithin3Min = op.netSeekSecondsWithin3Min,
+                      alreadyRewoundSeconds = op.alreadyRewoundSeconds,
+                    )
+                  if (recorded) {
+                    maybeRunReplayOptimization(op.resumeEpochMs)
+                  }
+                }
+
+                is WriteOp.FlushBarrier -> {
+                  flushBuffers()
+                  op.deferred.complete(Unit)
+                }
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              Timber.w(e, "Telemetry writer operation failed: ${op::class.simpleName}")
+              if (op is WriteOp.FlushBarrier) {
+                op.deferred.complete(Unit)
+              }
+            }
+          }
+        }
+    }
+
+    private suspend fun maybeRunReplayOptimization(nowEpochMs: Long) {
+      if (currentSmartPhase == SmartSleepPhase.CANARY_FADING) return
+      val settings = preferences.getSleepTimerSettings()
+      if (!settings.autoReplayOptimizationEnabled) return
+      if (!optimizerMutex.tryLock()) return
+
+      try {
+        val currentLearned = preferences.getSmartSleepLearnedState()
+        val sessions = telemetryStore.loadReplayableSessions()
+        if (sessions.isEmpty()) return
+
+        val result =
+          withContext(defaultDispatcher) {
+            replayOptimizer.optimize(
+              settings = settings,
+              currentLearned = currentLearned,
+              sessions = sessions,
+              nowEpochMs = nowEpochMs,
+            )
+          }
+        if (result.updatedState != currentLearned) {
+          preferences.saveSmartSleepLearnedState(result.updatedState)
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Timber.w(e, "Smart sleep replay optimization failed")
+      } finally {
+        optimizerMutex.unlock()
+      }
+    }
+
+    private fun registerMorningUnlockReceiver() {
+      try {
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        ContextCompat.registerReceiver(context, morningUnlockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        unlockReceiverRegistered = true
+      } catch (e: Exception) {
+        Timber.w(e, "Unable to register morning unlock receiver")
+      }
+    }
+
+    private fun isAmbientMediaActive(): Boolean =
+      runCatching {
+        exoPlayer.currentMediaItem?.mediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true
+      }.getOrDefault(false)
+
+    private fun currentBookId(): String =
+      syncState.value.item?.id
+        ?: preferences.getPlayingItem()?.id
+        ?: UNKNOWN_BOOK_ID
+
+    private fun safeElapsedRealtime(): Long = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
+
+    private class PendingBurst(
+      val sessionId: String,
+      val triggerEvent: SmartSleepEventType,
+      val startElapsedMs: Long,
+      val samples: ArrayList<ImuSample20Hz>,
+      var remainingPostSamples: Int,
+    )
+
+    private class PostResumeSeekTracker(
+      val bookId: String,
+      val resumeEpochMs: Long,
+      val windowEndElapsedMs: Long,
+      val alreadyRewoundSeconds: Double,
+      var netSeekSeconds: Double = 0.0,
+      var sawSeek: Boolean = false,
+      var committed: Boolean = false,
+    )
+
+    private sealed interface WriteOp {
+      data class OpenSession(
+        val sessionId: String,
+        val startedAtEpochMs: Long,
+        val bookId: String,
+        val smartTimerActive: Boolean,
+        val activationSource: TimerActivationSource?,
+      ) : WriteOp
+
+      data class Frame1Hz(
+        val sessionId: String,
+        val frame: TelemetryFrame1Hz,
+      ) : WriteOp
+
+      data class Imu20HzChunk(
+        val sessionId: String,
+        val samples: List<ImuSample20Hz>,
+        val maxStorageMb: Int,
+      ) : WriteOp
+
+      data class Burst20Hz(
+        val sessionId: String,
+        val burst: ImuBurstWindow,
+      ) : WriteOp
+
+      data class DiscreteEvent(
+        val sessionId: String,
+        val event: TelemetryDiscreteEvent,
+      ) : WriteOp
+
+      data class AwakeRescue(
+        val sessionId: String,
+        val rescueElapsedMs: Long,
+      ) : WriteOp
+
+      data class CloseSession(
+        val sessionId: String,
+        val endedAtEpochMs: Long,
+        val finalSurface: SmartSleepSurface,
+        val maxStorageMb: Int,
+      ) : WriteOp
+
+      data class MorningUnlock(
+        val unlockEpochMs: Long,
+      ) : WriteOp
+
+      data class PostResumeManualSeek(
+        val bookId: String,
+        val resumeEpochMs: Long,
+        val netSeekSecondsWithin3Min: Double,
+        val alreadyRewoundSeconds: Double,
+      ) : WriteOp
+
+      data class FlushBarrier(
+        val deferred: CompletableDeferred<Unit>,
+      ) : WriteOp
+    }
+
+    companion object {
+      private const val COLLECTOR_CLIENT_ID = "telemetry_recorder"
+      private const val WRITE_CHANNEL_CAPACITY = 256
+      private const val TICK_INTERVAL_MS = 1_000L
+      private const val FLUSH_INTERVAL_MS = 10_000L
+      private const val FLUSH_FRAMES_THRESHOLD = 10
+      private const val FLUSH_IMU_THRESHOLD = 200
+      private const val IMU_BATCH_SIZE = 20
+      private const val PRE_BURST_SAMPLES = 300
+      private const val POST_BURST_SAMPLES = 300
+      private const val MAX_CONCURRENT_BURSTS = 4
+      private const val POST_RESUME_SEEK_WINDOW_MS = 180_000L
+      private const val THROTTLE_BATTERY_PERCENT = 15
+      private const val UNKNOWN_BOOK_ID = "unknown"
+
+      fun shouldThrottleContinuousImu(
+        isPowerSaveMode: Boolean,
+        batteryPercent: Int,
+        isCharging: Boolean,
+      ): Boolean = isPowerSaveMode && batteryPercent <= THROTTLE_BATTERY_PERCENT && !isCharging
+    }
+  }

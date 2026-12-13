@@ -12,6 +12,8 @@ interface PlayerConnection {
   val isPlaying: Boolean
   val currentMediaItemIndex: Int
   val currentPositionMs: Long
+  val currentMediaId: String?
+    get() = null
 
   fun connect(
     listener: Listener,
