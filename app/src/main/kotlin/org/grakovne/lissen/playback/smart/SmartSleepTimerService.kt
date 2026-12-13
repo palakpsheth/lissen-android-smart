@@ -400,6 +400,10 @@ class SmartSleepTimerService
           is SmartSleepAction.RescueFade -> {
             rescueFade(action.reason)
           }
+
+          SmartSleepAction.CancelCanaryFade -> {
+            cancelCanaryFadeForSuppression()
+          }
         }
       }
     }
@@ -456,6 +460,15 @@ class SmartSleepTimerService
       playbackEventBus.send(PlaybackCommand.StartCanaryFade(clampedFadeSeconds))
     }
 
+    private fun cancelCanaryFadeForSuppression() {
+      inCanaryFade = false
+      awaitingCanaryExpiry = false
+      signalCollector.setHighRateShakeMode(false)
+      releaseCanaryWakeLock()
+      sleepTimerFadeService.cancelFadeAndRestore()
+      playbackTimer.stopTimer()
+    }
+
     private fun cancelCanaryFadeStateOnly() {
       inCanaryFade = false
       awaitingCanaryExpiry = false
@@ -498,39 +511,47 @@ class SmartSleepTimerService
       val extraRewindSec = resolved.extraPreFadeRewindMinutes * 60.0
       val rawTargetSec = (startBookSec - extraRewindSec).coerceAtLeast(0.0)
 
+      var targetChapterIndex = fadeStartChapterIndex
+      var targetOffsetMs = fadeStartPositionMs
+      var targetBookSec = rawTargetSec
+
+      if (book != null && book.chapters.isNotEmpty()) {
+        val resolvedSeek = PlaybackGeometry.resolveSeek(book, from = startBookSec, to = rawTargetSec)
+        if (resolvedSeek != null) {
+          targetChapterIndex = resolvedSeek.chapterIndex
+          targetOffsetMs = resolvedSeek.chapterPositionMs
+          targetBookSec = resolvedSeek.totalPosition
+
+          // Apply explicit chapter.introEndMs floor — NEVER forward-clamp on outroStartMs!
+          val targetChapter = book.chapters.getOrNull(targetChapterIndex)
+          if (targetChapter != null) {
+            val introEndMs =
+              autoSkipPreferences
+                .get(book.id)
+                .skippable(targetChapter.durationMs)
+                ?.introEndMs
+                ?: 0L
+            if (introEndMs > 0L && targetOffsetMs < introEndMs) {
+              val clampedMs = introEndMs.coerceAtMost(targetChapter.durationMs)
+              targetOffsetMs = clampedMs
+              targetBookSec = PlaybackGeometry.totalPosition(book, targetChapterIndex, clampedMs / 1000.0)
+            }
+          }
+        }
+      }
+
+      telemetryRecorder.recordDiscreteEvent(
+        type = SmartSleepEventType.CANARY_EXPIRED,
+        valueFloat = resolved.extraPreFadeRewindMinutes.toFloat(),
+        bookPositionSec = targetBookSec,
+      )
+
       val serviceScope = scope ?: return
       cancelPendingExpiry()
       expiryJob =
         serviceScope.launch(mainDispatcher) {
           try {
-            var targetChapterIndex = fadeStartChapterIndex
-            var targetOffsetMs = fadeStartPositionMs
-            var targetBookSec = rawTargetSec
-
             if (book != null && book.chapters.isNotEmpty()) {
-              val resolvedSeek = PlaybackGeometry.resolveSeek(book, from = startBookSec, to = rawTargetSec)
-              if (resolvedSeek != null) {
-                targetChapterIndex = resolvedSeek.chapterIndex
-                targetOffsetMs = resolvedSeek.chapterPositionMs
-                targetBookSec = resolvedSeek.totalPosition
-
-                // Apply explicit chapter.introEndMs floor — NEVER forward-clamp on outroStartMs!
-                val targetChapter = book.chapters.getOrNull(targetChapterIndex)
-                if (targetChapter != null) {
-                  val introEndMs =
-                    autoSkipPreferences
-                      .get(book.id)
-                      .skippable(targetChapter.durationMs)
-                      ?.introEndMs
-                      ?: 0L
-                  if (introEndMs > 0L && targetOffsetMs < introEndMs) {
-                    val clampedMs = introEndMs.coerceAtMost(targetChapter.durationMs)
-                    targetOffsetMs = clampedMs
-                    targetBookSec = PlaybackGeometry.totalPosition(book, targetChapterIndex, clampedMs / 1000.0)
-                  }
-                }
-              }
-
               if (exoPlayer.mediaItemCount > 0) {
                 val safeIndex = targetChapterIndex.coerceIn(0, exoPlayer.mediaItemCount - 1)
                 playbackSynchronizationService.suspendSyncForExpirySeek()

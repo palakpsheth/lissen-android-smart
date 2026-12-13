@@ -87,6 +87,104 @@ class SmartSleepScoreEngineTest {
     }
 
     @Test
+    fun `driving suppression during active canary fade emits CancelCanaryFade before DRIVING_SUPPRESSED projection`() {
+      val settings =
+        SleepTimerSettings(
+          nightstandBaseMinutes = LearnableInt(5),
+          canaryFadeSeconds = LearnableInt(45),
+        )
+      val engine =
+        SmartSleepScoreEngine(
+          settings = settings,
+          learned = SmartSleepLearnedState.Empty,
+          activationSource = TimerActivationSource.SCHEDULED,
+        )
+
+      var t = 0L
+      while (!engine.isCanaryFading && t < 600_000L) {
+        engine.onSignal(quietStillSnapshot(elapsedMs = t))
+        t += 30_000L
+      }
+      assertTrue(engine.isCanaryFading)
+      assertEquals(SmartSleepPhase.CANARY_FADING, engine.phase)
+
+      val actions =
+        engine.onSignal(
+          quietStillSnapshot(
+            elapsedMs = t,
+            inCarMode = true,
+          ),
+        )
+      assertEquals(2, actions.size)
+      assertEquals(SmartSleepAction.CancelCanaryFade, actions[0])
+      val projection = actions[1] as SmartSleepAction.UpdateProjection
+      assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, projection.phase)
+      assertEquals(0f, projection.readiness, 1e-6f)
+      assertNull(projection.projectedRemainingSeconds)
+      assertFalse(engine.isCanaryFading)
+
+      // Subsequent driving-suppressed tick does NOT re-emit CancelCanaryFade
+      val nextActions =
+        engine.onSignal(
+          quietStillSnapshot(
+            elapsedMs = t + 1_000L,
+            inCarMode = true,
+          ),
+        )
+      assertEquals(1, nextActions.size)
+      assertTrue(nextActions[0] is SmartSleepAction.UpdateProjection)
+      assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, (nextActions[0] as SmartSleepAction.UpdateProjection).phase)
+
+      // evaluateConstantRun while in canary fade also clears fade when driving suppression engages
+      val replayEngine =
+        SmartSleepScoreEngine(
+          settings = settings,
+          learned = SmartSleepLearnedState.Empty,
+          activationSource = TimerActivationSource.SCHEDULED,
+        )
+      var rt = 0L
+      while (!replayEngine.isCanaryFading && rt < 600_000L) {
+        replayEngine.onSignal(quietStillSnapshot(elapsedMs = rt))
+        rt += 30_000L
+      }
+      assertTrue(replayEngine.isCanaryFading)
+      val triggerMs =
+        replayEngine.evaluateConstantRun(
+          startElapsedMs = rt,
+          stepDtMs = 1_000L,
+          stepCount = 10,
+          localMinuteOfDay = 23 * 60,
+          screenInteractive = false,
+          linearAccelRms3s = 0.01f,
+          linearAccelP9560s = 0.02f,
+          linearAccelPeak = 0.02f,
+          mattressTossSustained = false,
+          gyroRms3sRadS = Float.NaN,
+          lux = Float.NaN,
+          chargingTypeOrdinal = ChargingType.NONE.ordinal,
+          isDndActive = false,
+          hoursUntilNextWakeAlarm = Float.NaN,
+          isFaceDown = false,
+          volumeFraction = 0.5f,
+          screenBrightness = Float.NaN,
+          minutesSinceLastUnlock = 0f,
+          networkTransportOrdinal = NetworkTransport.OTHER.ordinal,
+          airplaneMode = false,
+          pressureHpa = Float.NaN,
+          inCarMode = true,
+          hasLocationPermission = false,
+          speedKmh = Float.NaN,
+          audioRouteOrdinal = AudioOutputRoute.UNKNOWN.ordinal,
+          stepsInLast10s = 0,
+          hardwareStationary = false,
+        )
+      assertEquals(Long.MIN_VALUE, triggerMs)
+      assertFalse(replayEngine.isCanaryFading)
+      assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, replayEngine.phase)
+      assertEquals(0f, replayEngine.readiness, 1e-6f)
+    }
+
+    @Test
     fun `MANUAL activation is not suppressed by driving and flights are never suppressed`() {
       val manualEngine =
         SmartSleepScoreEngine(

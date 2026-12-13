@@ -139,8 +139,13 @@ class SmartSleepSignalCollector
     private val sensorEventListener =
       object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
-          val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
-          handleSensorEvent(event, nowMs)
+          val sampleElapsedMs =
+            if (event.timestamp > 0L) {
+              event.timestamp / NANOS_PER_MILLISECOND
+            } else {
+              runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
+            }
+          handleSensorEvent(event, sampleElapsedMs)
         }
 
         override fun onAccuracyChanged(
@@ -1090,6 +1095,7 @@ class SmartSleepSignalCollector
       private const val WINDOW_3S_MS = 3_000L
       private const val WINDOW_60S_MS = 60_000L
       private const val STEP_WINDOW_MS = 10_000L
+      private const val NANOS_PER_MILLISECOND = 1_000_000L
       private const val MAX_STEP_DELTA_PER_EVENT = 200
       private const val DEFAULT_IMU_DT_MS = 50
       private const val MAX_IMU_DT_MS = 5_000

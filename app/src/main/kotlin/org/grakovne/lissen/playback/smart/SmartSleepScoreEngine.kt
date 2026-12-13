@@ -233,6 +233,13 @@ class SmartSleepScoreEngine(
         )
       }
 
+      STEP_CANCEL_CANARY_FADE -> {
+        listOf(
+          SmartSleepAction.CancelCanaryFade,
+          projection,
+        )
+      }
+
       else -> {
         listOf(projection)
       }
@@ -314,6 +321,7 @@ class SmartSleepScoreEngine(
         )
 
     if (drivingSuppressed) {
+      val wasFading = isCanaryFading
       isCanaryFading = false
       lastShakeHitMs = Long.MIN_VALUE
       readinessDouble = 0.0
@@ -321,7 +329,7 @@ class SmartSleepScoreEngine(
       handheldSeconds = 0f
       phase = SmartSleepPhase.DRIVING_SUPPRESSED
       projectedRemainingSeconds = null
-      return STEP_PROJECTION
+      return if (wasFading) STEP_CANCEL_CANARY_FADE else STEP_PROJECTION
     }
 
     val stepAwake = resolved.stepDetectorEnabled && stepsInLast10s >= MIN_AWAKE_STEPS_10S
@@ -736,6 +744,52 @@ class SmartSleepScoreEngine(
       return Long.MIN_VALUE
     }
 
+    if (isCanaryFading) {
+      if (lastShakeHitMs == Long.MIN_VALUE) {
+        updateLightHysteresis(hasLux, lux, remainingSteps * stepDtSec)
+        lastElapsedMs += remainingSteps * stepDtMs
+        return Long.MIN_VALUE
+      }
+      while (remainingSteps > 0 && isCanaryFading) {
+        val nextMs = lastElapsedMs + stepDtMs
+        val outcome =
+          evaluateStep(
+            elapsedRealtimeMs = nextMs,
+            localMinuteOfDay = localMinuteOfDay,
+            screenInteractive = screenInteractive,
+            linearAccelRms3s = linearAccelRms3s,
+            linearAccelP9560s = linearAccelP9560s,
+            linearAccelPeak = linearAccelPeak,
+            mattressTossSustained = mattressTossSustained,
+            gyroRms3sRadS = gyroRms3sRadS,
+            lux = lux,
+            chargingTypeOrdinal = chargingTypeOrdinal,
+            isDndActive = isDndActive,
+            hoursUntilNextWakeAlarm = hoursUntilNextWakeAlarm,
+            isFaceDown = isFaceDown,
+            volumeFraction = volumeFraction,
+            screenBrightness = screenBrightness,
+            minutesSinceLastUnlock = minutesSinceLastUnlock,
+            networkTransportOrdinal = networkTransportOrdinal,
+            airplaneMode = airplaneMode,
+            pressureHpa = pressureHpa,
+            inCarMode = inCarMode,
+            hasLocationPermission = hasLocationPermission,
+            speedKmh = speedKmh,
+            audioRouteOrdinal = audioRouteOrdinal,
+            stepsInLast10s = stepsInLast10s,
+            hardwareStationary = hardwareStationary,
+          )
+        remainingSteps--
+        if (outcome == STEP_START_CANARY_FADE) {
+          return nextMs
+        }
+      }
+      if (remainingSteps <= 0) {
+        return Long.MIN_VALUE
+      }
+    }
+
     if (phase == SmartSleepPhase.HANDHELD_ACTIVE) {
       val totalDt = remainingSteps * stepDtSec
       updateLightHysteresis(hasLux, lux, totalDt)
@@ -910,5 +964,6 @@ class SmartSleepScoreEngine(
     internal const val STEP_RESCUE_STEP = 4
     internal const val STEP_RESCUE_MATTRESS_TOSS = 5
     internal const val STEP_RESCUE_UNPLUG = 6
+    internal const val STEP_CANCEL_CANARY_FADE = 7
   }
 }

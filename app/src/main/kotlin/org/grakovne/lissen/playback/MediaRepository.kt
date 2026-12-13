@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.common.EpisodeOrderingConfiguration
@@ -665,18 +666,40 @@ class MediaRepository
       if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
       if (preferences.getDefaultTimerOption() == null) return
 
-      val delayMs =
-        defaultTimerActivator.millisUntilScheduleStart(
-          now = ZonedDateTime.now(clock),
-          settings = preferences.getSleepTimerSettings(),
-          learned = preferences.getSmartSleepLearnedState(),
-        ) ?: return
-
       scheduleBoundaryJob =
         scope.launch {
-          delay(delayMs)
-          if (_isPlaying.value && !isAmbientTailActive() && _timerOption.value == null) {
-            defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+          var retryCount = 0
+          while (
+            isActive &&
+            _isPlaying.value &&
+            !isAmbientTailActive() &&
+            _timerOption.value == null &&
+            defaultTimerActivator.isPending()
+          ) {
+            if (preferences.getDefaultTimerOption() == null) break
+            val delayMs =
+              defaultTimerActivator.millisUntilScheduleStart(
+                now = ZonedDateTime.now(clock),
+                settings = preferences.getSleepTimerSettings(),
+                learned = preferences.getSmartSleepLearnedState(),
+              )
+            if (delayMs != null) {
+              retryCount = 0
+              delay(delayMs)
+            } else {
+              if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
+              retryCount++
+              delay(SUPPRESSION_RETRY_INTERVAL_MS)
+            }
+            if (
+              isActive &&
+              _isPlaying.value &&
+              !isAmbientTailActive() &&
+              _timerOption.value == null &&
+              defaultTimerActivator.isPending()
+            ) {
+              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+            }
           }
         }
     }
@@ -704,6 +727,8 @@ class MediaRepository
 
     private companion object {
       private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
+      private const val SUPPRESSION_RETRY_INTERVAL_MS = 30_000L
+      private const val MAX_SUPPRESSION_RETRY_ATTEMPTS = 2_880
 
       private fun getSeekTime(seconds: Int?): Long = seconds?.toLong() ?: 30L
     }

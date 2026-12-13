@@ -439,6 +439,13 @@ class SmartSleepInteractionTest {
         coVerify(exactly = 1) { mediaProvider.createBookmark("Last Awake · 23:30", "book-1", 16.0) }
 
         // Sensors & wake lock released; ambient tail playing at 0.15f
+        verify(exactly = 1) {
+          telemetryRecorder.recordDiscreteEvent(
+            type = SmartSleepEventType.CANARY_EXPIRED,
+            valueFloat = 2f,
+            bookPositionSec = 15.0,
+          )
+        }
         verify { signalCollector.stop(any()) }
         verify { wakeLock.release() }
         assertTrue(ambientTailController.isAmbientTailPlaying.value)
@@ -492,6 +499,13 @@ class SmartSleepInteractionTest {
         advanceUntilIdle()
 
         verify { exoPlayer.seekTo(0, 110_000L) }
+        verify(exactly = 1) {
+          telemetryRecorder.recordDiscreteEvent(
+            type = SmartSleepEventType.CANARY_EXPIRED,
+            valueFloat = 1f,
+            bookPositionSec = 110.0,
+          )
+        }
         // Same-second Last Awake match -> MUST skip dropBookmark and overwrite in place via createBookmark!
         coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
         coVerify(exactly = 1) { mediaProvider.createBookmark("Last Awake · 23:30", "book-2", 110.0) }
@@ -534,6 +548,59 @@ class SmartSleepInteractionTest {
         assertTrue(service.smartSleepPhase.value != SmartSleepPhase.CANARY_FADING)
         verify { wakeLock.release() }
         verify { telemetryRecorder.recordAwakeRescue(SmartSleepEventType.SHAKE_RESCUE, any()) }
+        service.stopSmartTimer()
+      }
+
+    @Test
+    fun `driving suppression during canary fade cancels fade, restores volume, and stops PlaybackTimer without pausing or rewinding`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-drive-cancel", progress = progress(80.0))
+        syncState.update { it.start(book) }
+        playerVolume = 0.85f
+        currentSettings = currentSettings.copy(canaryFadeSeconds = LearnableInt(45, learnEnabled = false))
+
+        service.startSmartTimer(TimerActivationSource.SCHEDULED)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        assertEquals(PlaybackCommand.StartCanaryFade(45), eventBus.commands.first())
+
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertTrue(playerVolume < 0.85f)
+        assertTrue(playbackTimer.isSmartTimerRunning)
+
+        // Driving suppression kicks in mid-fade -> must cancel fade, restore volume, stop PlaybackTimer, and never pause/rewind
+        currentSignals =
+          currentSignals.copy(
+            snapshot = currentSignals.snapshot.copy(inCarMode = true),
+          )
+        currentElapsedMs += 1_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, service.smartSleepPhase.value)
+        assertFalse(fadeService.isFading.value)
+        assertFalse(playbackTimer.isSmartTimerRunning)
+        assertEquals(0.85f, playerVolume, 0.001f)
+        verify { signalCollector.setHighRateShakeMode(false) }
+        verify { wakeLock.release() }
+        verify(exactly = 0) { exoPlayer.pause() }
+        verify(exactly = 0) { exoPlayer.seekTo(any<Int>(), any<Long>()) }
+        verify(exactly = 0) { telemetryRecorder.recordAwakeRescue(any(), any()) }
+        verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.CANARY_EXPIRED, any(), any(), any()) }
+
+        // Even if a stale TimerExpired arrived later, awaitingCanaryExpiry was cleared so expiry never runs
+        eventBus.emit(PlaybackEvent.TimerExpired)
+        runCurrent()
+        verify(exactly = 0) { exoPlayer.seekTo(any<Int>(), any<Long>()) }
+        verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.CANARY_EXPIRED, any(), any(), any()) }
+
         service.stopSmartTimer()
       }
   }
@@ -615,6 +682,180 @@ class SmartSleepInteractionTest {
         assertEquals(SmartTimerOption, repo.timerOption.value)
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
         assertEquals(900L, repo.timerRemaining.value)
+
+        repo.release()
+      }
+
+    @Test
+    fun `playback inside bedtime window while driving retries periodically and auto-arms once parked`() =
+      runTest(scheduler) {
+        val start2230 = ZonedDateTime.of(2026, 12, 13, 22, 30, 0, 0, utcZone).toInstant()
+        val drivingClock =
+          object : Clock() {
+            override fun getZone(): ZoneId = utcZone
+
+            override fun withZone(zone: ZoneId): Clock = this
+
+            override fun instant(): Instant = start2230.plusMillis(scheduler.currentTime)
+          }
+
+        val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
+        every { repoPrefs.getPlaybackSpeed() } returns 1f
+        every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
+        every { repoPrefs.getSleepTimerSettings() } returns
+          SleepTimerSettings(
+            scheduleEnabled = true,
+            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
+            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
+          )
+        every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
+
+        var driving = true
+        val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+        every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
+
+        val activator = DefaultTimerActivator(repoPrefs, drivingClock, travelProvider)
+        val bus = PlaybackEventBus()
+        val fakePlayer = SimpleFakePlayer()
+        val repo =
+          MediaRepository(
+            preferences = repoPrefs,
+            autoSkipPreferences = autoSkipPreferences,
+            mediaChannel = mediaProvider,
+            eventBus = bus,
+            defaultTimerActivator = activator,
+            player = fakePlayer,
+            mainThread = InlineMainThread(),
+            steps = PlaybackSteps(),
+            clock = drivingClock,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+            ambientTailController = ambientTailController,
+          ).apply { ioDispatcher = testDispatcher }
+
+        val book = podcast(id = "book-driving-window", progress = progress(10.0))
+        repo.registerPlayingBook(book)
+        fakePlayer.isPlaying = true
+        fakePlayer.listener.onIsPlayingChanged(true)
+        runCurrent()
+
+        // Started at 22:30 inside schedule while driving -> blocked and still pending
+        assertNull(repo.timerOption.value)
+        assertTrue(activator.isPending())
+
+        // Still driving at 22:30:30 -> stays unarmed
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+        assertTrue(activator.isPending())
+
+        // User parks -> next retry tick auto-arms SmartTimerOption as SCHEDULED
+        driving = false
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(SmartTimerOption, repo.timerOption.value)
+        assertFalse(activator.isPending())
+        assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
+
+        repo.release()
+      }
+
+    @Test
+    fun `driving blocking schedule boundary retries until parked and cancels retry cleanly on pause`() =
+      runTest(scheduler) {
+        val start2145 = ZonedDateTime.of(2026, 12, 13, 21, 45, 0, 0, utcZone).toInstant()
+        val boundaryClock =
+          object : Clock() {
+            override fun getZone(): ZoneId = utcZone
+
+            override fun withZone(zone: ZoneId): Clock = this
+
+            override fun instant(): Instant = start2145.plusMillis(scheduler.currentTime)
+          }
+
+        val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
+        every { repoPrefs.getPlaybackSpeed() } returns 1f
+        every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
+        every { repoPrefs.getSleepTimerSettings() } returns
+          SleepTimerSettings(
+            scheduleEnabled = true,
+            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
+            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
+          )
+        every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
+
+        var driving = true
+        val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+        every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
+
+        val activator = DefaultTimerActivator(repoPrefs, boundaryClock, travelProvider)
+        val bus = PlaybackEventBus()
+        val fakePlayer = SimpleFakePlayer()
+        val repo =
+          MediaRepository(
+            preferences = repoPrefs,
+            autoSkipPreferences = autoSkipPreferences,
+            mediaChannel = mediaProvider,
+            eventBus = bus,
+            defaultTimerActivator = activator,
+            player = fakePlayer,
+            mainThread = InlineMainThread(),
+            steps = PlaybackSteps(),
+            clock = boundaryClock,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+            ambientTailController = ambientTailController,
+          ).apply { ioDispatcher = testDispatcher }
+
+        val book = podcast(id = "book-driving-boundary", progress = progress(10.0))
+        repo.registerPlayingBook(book)
+        fakePlayer.isPlaying = true
+        fakePlayer.listener.onIsPlayingChanged(true)
+        runCurrent()
+
+        // Cross 22:00 boundary while still driving -> blocked, remains pending
+        advanceTimeBy(15L * 60_000L)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+        assertTrue(activator.isPending())
+
+        // Still driving at 22:00:30 -> still pending
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+
+        // Park before 22:01:00 -> retry loop arms SmartTimerOption as SCHEDULED
+        driving = false
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(SmartTimerOption, repo.timerOption.value)
+        assertFalse(activator.isPending())
+        assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
+
+        // Reset pending via TimerExpired and verify pause cancels the retry loop cleanly
+        bus.emit(PlaybackEvent.TimerExpired)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+        assertTrue(activator.isPending())
+
+        driving = true
+        fakePlayer.isPlaying = true
+        fakePlayer.listener.onIsPlayingChanged(true)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+
+        // Pause before driving ends -> retry loop must cancel and NOT arm later when parked
+        fakePlayer.isPlaying = false
+        fakePlayer.listener.onIsPlayingChanged(false)
+        runCurrent()
+
+        driving = false
+        advanceTimeBy(90_000L)
+        runCurrent()
+        assertNull(repo.timerOption.value)
+        assertTrue(activator.isPending())
 
         repo.release()
       }
@@ -802,9 +1043,9 @@ class SmartSleepInteractionTest {
       }
 
       // First sample initializes gravity (~9.81 m/s^2 on -Z), second sample introduces lateral acceleration
-      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(0f, 0f, -9.81f)))
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(0f, 0f, -9.81f), timestampNs = nowMs * 1_000_000L))
       nowMs += 50L
-      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(2.5f, 0f, -9.81f)))
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(accelSensor, floatArrayOf(2.5f, 0f, -9.81f), timestampNs = nowMs * 1_000_000L))
 
       val collected =
         fallbackCollector.collectSignals(
@@ -825,6 +1066,96 @@ class SmartSleepInteractionTest {
         )
       }
       fallbackCollector.stop("client-fallback")
+    }
+
+    @Test
+    fun `signal collector preserves hardware SensorEvent timestamps for 500ms batched 20Hz IMU events and falls back on zero timestamp`() {
+      val collectorContext = mockk<Context>(relaxed = true)
+      val sensorManager = mockk<SensorManager>(relaxed = true)
+      val linearSensor = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_LINEAR_ACCELERATION }
+      val gravitySensor = mockk<Sensor>(relaxed = true) { every { type } returns Sensor.TYPE_GRAVITY }
+      val travelProvider = mockk<TravelContextProvider>(relaxed = true)
+      val listenerSlot = slot<SensorEventListener>()
+
+      every { collectorContext.getSystemService(Context.SENSOR_SERVICE) } returns sensorManager
+      every { sensorManager.getDefaultSensor(any()) } returns null
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) } returns linearSensor
+      every { sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY) } returns gravitySensor
+      every {
+        sensorManager.registerListener(
+          capture(listenerSlot),
+          eq(linearSensor),
+          SmartSleepSignalCollector.SAMPLING_PERIOD_20HZ_US,
+          SmartSleepSignalCollector.BATCH_LATENCY_US,
+        )
+      } returns true
+
+      var wallElapsedMs = 25_000L
+      val collector =
+        SmartSleepSignalCollector(collectorContext, travelProvider).apply {
+          elapsedRealtimeProvider = { wallElapsedMs }
+        }
+      val recordedElapsedMs = mutableListOf<Long>()
+      val recordedDtMs = mutableListOf<Int>()
+      collector.addListener(
+        object : SmartSleepSignalCollector.SignalListener {
+          override fun onRawImuSample(
+            elapsedMs: Long,
+            sample: ImuSample20Hz,
+            linearAccelMag: Float,
+          ) {
+            recordedElapsedMs.add(elapsedMs)
+            recordedDtMs.add(sample.dtMs)
+          }
+        },
+      )
+
+      collector.start("client-batch")
+
+      // Deliver 10 hardware-batched 20Hz samples all arriving at wallElapsedMs = 25_000ms
+      val expectedBatchMs = (0 until 10).map { 24_550L + it * 50L }
+      expectedBatchMs.forEach { sampleMs ->
+        listenerSlot.captured.onSensorChanged(
+          fakeSensorEvent(
+            sensor = linearSensor,
+            values = floatArrayOf(0.2f, 0f, 0f),
+            timestampNs = sampleMs * 1_000_000L,
+          ),
+        )
+      }
+
+      assertEquals(expectedBatchMs, recordedElapsedMs)
+      assertEquals(List(10) { 50 }, recordedDtMs)
+
+      // Zero timestamp falls back to elapsedRealtimeProvider()
+      wallElapsedMs = 25_050L
+      listenerSlot.captured.onSensorChanged(
+        fakeSensorEvent(
+          sensor = linearSensor,
+          values = floatArrayOf(0.2f, 0f, 0f),
+          timestampNs = 0L,
+        ),
+      )
+      assertEquals(25_050L, recordedElapsedMs.last())
+      assertEquals(50, recordedDtMs.last())
+
+      // A stale batched spike older than 1s (by hardware timestamp) must not contaminate the 1s peak window
+      listenerSlot.captured.onSensorChanged(
+        fakeSensorEvent(
+          sensor = linearSensor,
+          values = floatArrayOf(9.0f, 0f, 0f),
+          timestampNs = (wallElapsedMs - 1_500L) * 1_000_000L,
+        ),
+      )
+      val collected =
+        collector.collectSignals(
+          elapsedRealtimeMs = wallElapsedMs,
+          resolved = SleepTimerSettings.Default.resolve(),
+          nowZoned = ZonedDateTime.of(2026, 12, 13, 23, 0, 0, 0, utcZone),
+        )
+      assertTrue(collected.snapshot.linearAccelPeak < 1.0f)
+
+      collector.stop("client-batch")
     }
 
     @Test
@@ -887,7 +1218,7 @@ class SmartSleepInteractionTest {
 
       repeat(3) {
         nowMs += 500L
-        listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f)))
+        listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f), timestampNs = nowMs * 1_000_000L))
       }
 
       val resolved = SleepTimerSettings.Default.resolve()
@@ -903,7 +1234,7 @@ class SmartSleepInteractionTest {
 
       // One additional step is observed independently by all three consumers
       nowMs += 500L
-      listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f)))
+      listenerSlot.captured.onSensorChanged(fakeSensorEvent(stepDetector, floatArrayOf(1f), timestampNs = nowMs * 1_000_000L))
       assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "smart_sleep_timer").stepCountDelta)
       assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "telemetry_recorder").stepCountDelta)
       assertEquals(1, collector.collectSignals(nowMs, resolved, nowZoned, consumerId = "late_client").stepCountDelta)
@@ -1153,9 +1484,11 @@ class SmartSleepInteractionTest {
   private fun fakeSensorEvent(
     sensor: Sensor,
     values: FloatArray,
+    timestampNs: Long = 0L,
   ): SensorEvent =
     mockk<SensorEvent>(relaxed = true).also { event ->
       event.sensor = sensor
+      event.timestamp = timestampNs
       val field = SensorEvent::class.java.getField("values")
       field.isAccessible = true
       field.set(event, values)

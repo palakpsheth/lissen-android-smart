@@ -66,6 +66,8 @@ sealed interface SmartSleepAction {
   data class RescueFade(
     val reason: SmartSleepEventType,
   ) : SmartSleepAction
+
+  data object CancelCanaryFade : SmartSleepAction
 }
 
 data class LinearAcceleration(
