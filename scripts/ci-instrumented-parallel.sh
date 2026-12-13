@@ -94,19 +94,21 @@ set_avd_config() {
 
 create_avds() {
   local avdmanager="$SDK/cmdline-tools/latest/bin/avdmanager"
+  local avd_dir="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
   [ -x "$avdmanager" ] || avdmanager="$(command -v avdmanager)"
+  mkdir -p "$avd_dir"
   for slot in $SLOTS; do
     local name="$AVD_PREFIX-$slot" ram="$E2E_RAM"
     [ "$slot" = "0" ] && ram="$CONNECTED_RAM"
-    if [ ! -f "$HOME/.android/avd/$name.ini" ]; then
+    if [ ! -f "$avd_dir/$name.ini" ]; then
       log "creating AVD $name"
       echo no | "$avdmanager" create avd -n "$name" \
         -k "system-images;android-34;google_apis;x86_64" -d pixel_6 --force >/dev/null
     fi
-    local cfg="$HOME/.android/avd/$name.avd/config.ini"
+    local cfg="$avd_dir/$name.avd/config.ini"
     # A killed emulator leaves this lock behind and the next boot aborts with
     # "Running multiple emulators with the same AVD is an experimental feature".
-    rm -f "$HOME/.android/avd/$name.avd/multiinstance.lock"
+    rm -f "$avd_dir/$name.avd/multiinstance.lock"
     set_avd_config "$cfg" hw.ramSize "$ram"
     # 512 MB dalvik heap: the old emulator-runner action set heap-size 512M and
     # CoverOomReproTest asserts the 16 MB/stream behaviour of a 512 MB heap.

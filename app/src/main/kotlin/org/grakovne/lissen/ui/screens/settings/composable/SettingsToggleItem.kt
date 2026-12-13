@@ -36,7 +36,10 @@ fun SettingsToggleItem(
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Column(
-      modifier = Modifier.weight(1f),
+      modifier =
+        Modifier
+          .weight(1f)
+          .padding(end = 16.dp),
     ) {
       Text(
         text = title,

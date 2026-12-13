@@ -34,7 +34,12 @@ import javax.inject.Inject
 class SleepTimerSettingsE2ETest {
   @get:Rule(order = 0)
   val grantPermissionsRule: GrantPermissionRule =
-    GrantPermissionRule.grant(android.Manifest.permission.POST_NOTIFICATIONS)
+    GrantPermissionRule.grant(
+      android.Manifest.permission.POST_NOTIFICATIONS,
+      android.Manifest.permission.ACCESS_FINE_LOCATION,
+      android.Manifest.permission.ACCESS_COARSE_LOCATION,
+      android.Manifest.permission.ACTIVITY_RECOGNITION,
+    )
 
   @get:Rule(order = 1)
   val hiltRule = HiltAndroidRule(this)

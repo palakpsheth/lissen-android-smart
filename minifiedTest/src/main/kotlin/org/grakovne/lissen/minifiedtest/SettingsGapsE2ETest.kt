@@ -163,28 +163,188 @@ class SettingsGapsE2ETest {
   }
 
   @Test
-  fun settings_smartSleepSettings_opensTuningMultipliersAndTelemetrySheets() = loggedInApp {
-    openSettings()
-    clickElement(By.text("Playback"))
-    waitForElement(By.text("Timer settings"))
-    clickElement(By.text("Timer settings"))
-    waitForElement(By.text("Fade out"))
+  fun settings_smartSleepSettings_opensTuningMultipliersAndTelemetrySheets() =
+    withSmartSleepCleanApp {
+      openSettings()
+      clickElement(By.text("Playback"))
+      waitForElement(By.text("Timer settings"))
+      clickElement(By.text("Timer settings"))
+      waitForElement(By.text("Fade out"))
+      dumpScreen("e2e_01_timer_settings")
 
-    scrollUntilVisible(By.text("Bedtime schedule & Smart sleep"))
-    clickUntil(By.text("Bedtime schedule & Smart sleep"), By.text("Learn all"))
-    assertTrue(elementExists(By.text("Manual all")))
-    assertTrue(elementExists(By.text("Reset learned")))
-    pressBack()
+      scrollUntilVisible(By.text("Bedtime schedule & Smart sleep"))
+      clickUntil(By.text("Bedtime schedule & Smart sleep"), By.text("Learn all"))
+      assertTrue(elementExists(By.text("Manual all")))
+      assertTrue(elementExists(By.text("Reset learned")))
+      dumpScreen("e2e_02_tuning_sheet")
+      pressBack()
 
-    scrollUntilVisible(By.text("Signal multipliers"))
-    assertTrue(elementExists(By.textContains("14 multipliers")))
-    clickUntil(By.text("Signal multipliers"), By.text("Dark room boost"))
-    pressBack()
+      scrollUntilVisible(By.text("Signal multipliers"))
+      assertTrue(elementExists(By.textContains("14 multipliers")))
+      clickUntil(By.text("Signal multipliers"), By.text("Dark room boost"))
+      dumpScreen("e2e_03_multipliers_sheet")
+      pressBack()
 
-    scrollUntilVisible(By.text("On-device telemetry & optimizer"))
-    clickUntil(By.text("On-device telemetry & optimizer"), By.text("Optimize Now"))
-    assertTrue(elementExists(By.text("Wipe Local Telemetry")))
-    pressBack()
+      scrollUntilVisible(By.text("Ambient tail"))
+      clickUntil(By.text("Ambient tail"), By.text("Brown noise"))
+      clickElement(By.text("Brown noise"))
+      dumpScreen("e2e_04_ambient_sheet")
+      pressBack()
+
+      waitForElement(By.text("Driving, flight & steps"))
+      scrollUntilVisible(By.text("Driving, flight & steps"))
+      clickElement(By.text("Driving, flight & steps"))
+      val acceptedCount = acceptPendingPermissionDialogs(expectDialog = true, waitMs = 15_000L)
+      assertTrue("Expected Smart sleep permission prompt on first Travel sheet entry", acceptedCount >= 1)
+      waitForElement(By.text("Suppress in Android Auto"))
+      dumpScreen("e2e_05_travel_sheet")
+      pressBack()
+
+      waitForElement(By.text("On-device telemetry & optimizer"))
+      scrollUntilVisible(By.text("On-device telemetry & optimizer"))
+      clickUntil(By.text("On-device telemetry & optimizer"), By.text("Optimize Now"))
+      assertTrue(elementExists(By.text("Wipe Local Telemetry")))
+      clickElement(By.text("Optimize Now"))
+      waitForElement(By.textContains("at least 3 nights"), 15_000)
+      dumpScreen("e2e_06_telemetry_sheet")
+      pressBack()
+
+      backToLibrary()
+      openFirstBook()
+      clickUntil(By.text("Timer"), By.text("Smart sleep"))
+      clickElement(By.text("Smart sleep"))
+      dumpScreen("e2e_07_player_smart_timer")
+      pressBack()
+      assertAppAlive(" after arming Smart sleep timer on player")
+    }
+
+  @Test
+  fun settings_smartSleep_permissionDeniedGracefulFallbackAndNoReNag() =
+    withSmartSleepCleanApp {
+      openSettings()
+      clickElement(By.text("Playback"))
+      waitForElement(By.text("Timer settings"))
+      clickElement(By.text("Timer settings"))
+      waitForElement(By.text("Fade out"))
+
+      // First Travel sheet entry triggers the one-time Smart Sleep permission prompt; deny all dialogs.
+      scrollUntilVisible(By.text("Driving, flight & steps"))
+      clickElement(By.text("Driving, flight & steps"))
+      val deniedCount = denyPendingPermissionDialogs(expectDialog = true, waitMs = 15_000L)
+      assertTrue("Expected one-time Smart sleep permission prompt to appear at least once", deniedCount >= 1)
+      waitForElement(By.text("Suppress in Android Auto"))
+      assertTrue("Location missing prompt button must remain visible when denied", elementExists(By.text("Grant location permission")))
+      assertTrue("Activity missing prompt button must remain visible when denied", elementExists(By.text("Grant activity permission")))
+      assertEquals(
+        "No additional permission dialogs should appear after denial",
+        0,
+        denyPendingPermissionDialogs(expectDialog = false, waitMs = 1_500L),
+      )
+      dumpScreen("e2e_08_travel_denied")
+      pressBack()
+
+      // Overview must omit "Steps on" when activity permission is denied.
+      waitForElement(By.text("Driving, flight & steps"))
+      assertTrue("Overview must not claim 'Steps on' without activity permission", !elementExists(By.textContains("Steps on"), 2_000))
+
+      // Re-entering Travel sheet must not re-nag permissions.
+      scrollUntilVisible(By.text("Driving, flight & steps"))
+      clickUntil(By.text("Driving, flight & steps"), By.text("Suppress in Android Auto"))
+      assertEquals(
+        "Re-entering Travel sheet must not re-nag permissions",
+        0,
+        denyPendingPermissionDialogs(expectDialog = false, waitMs = 1_500L),
+      )
+      pressBack()
+
+      // Arming Smart sleep on player must not re-nag permissions and must stay alive.
+      backToLibrary()
+      openFirstBook()
+      clickUntil(By.text("Timer"), By.text("Smart sleep"))
+      clickElement(By.text("Smart sleep"))
+      assertEquals(
+        "Arming Smart sleep after denial must not re-nag permissions",
+        0,
+        denyPendingPermissionDialogs(expectDialog = false, waitMs = 1_500L),
+      )
+      pressBack()
+      assertAppAlive(" after denying Smart sleep permissions and arming Smart sleep")
+    }
+
+  private fun withSmartSleepCleanApp(block: UiAutomatorTestScope.() -> Unit) =
+    androidx.test.uiautomator.uiAutomator {
+      device.executeShellCommand("settings put global hide_error_dialogs 1")
+      clearApp()
+      Thread.sleep(3_000)
+      // Pre-grant POST_NOTIFICATIONS so only Smart Sleep's Location & Activity prompts are tested,
+      // and omit watchFor(PermissionDialog) so Android 14's 2-step dialog transitions never race.
+      device.executeShellCommand("pm grant $TARGET_PACKAGE android.permission.POST_NOTIFICATIONS")
+      startApp(TARGET_PACKAGE)
+      waitForAppToBeVisible(TARGET_PACKAGE)
+      ensureLoginScreen()
+      loginToLibrary()
+      block()
+    }
+
+  private fun UiAutomatorTestScope.acceptPendingPermissionDialogs(
+    expectDialog: Boolean,
+    waitMs: Long = 15_000L,
+  ): Int {
+    val deadline = System.currentTimeMillis() + waitMs
+    var accepted = 0
+    var settledTicks = 0
+    while (System.currentTimeMillis() < deadline) {
+      val allowBtn =
+        device.findObject(By.res("com.android.permissioncontroller:id/permission_allow_foreground_only_button"))
+          ?: device.findObject(By.res("com.android.permissioncontroller:id/permission_allow_button"))
+          ?: device.findObject(By.text("While using the app"))
+          ?: device.findObject(By.text("Allow"))
+      if (allowBtn != null) {
+        if (runCatching { allowBtn.click() }.isSuccess) {
+          accepted += 1
+        }
+        settledTicks = 0
+        Thread.sleep(800)
+      } else if (device.currentPackageName == TARGET_PACKAGE && (accepted > 0 || !expectDialog)) {
+        settledTicks += 1
+        if (settledTicks >= 5) return accepted
+        Thread.sleep(300)
+      } else {
+        settledTicks = 0
+        Thread.sleep(300)
+      }
+    }
+    return accepted
+  }
+
+  private fun UiAutomatorTestScope.denyPendingPermissionDialogs(
+    expectDialog: Boolean,
+    waitMs: Long = 15_000L,
+  ): Int {
+    val deadline = System.currentTimeMillis() + waitMs
+    var denied = 0
+    var settledTicks = 0
+    while (System.currentTimeMillis() < deadline) {
+      val denyBtn =
+        device.findObject(By.res("com.android.permissioncontroller:id/permission_deny_button"))
+          ?: device.findObject(By.text("Don't allow"))
+          ?: device.findObject(By.text("Don’t allow"))
+      if (denyBtn != null) {
+        if (runCatching { denyBtn.click() }.isSuccess) {
+          denied += 1
+        }
+        settledTicks = 0
+        Thread.sleep(800)
+      } else if (device.currentPackageName == TARGET_PACKAGE && (denied > 0 || !expectDialog)) {
+        settledTicks += 1
+        if (settledTicks >= 5) return denied
+        Thread.sleep(300)
+      } else {
+        settledTicks = 0
+        Thread.sleep(300)
+      }
+    }
+    return denied
   }
 
   @Test

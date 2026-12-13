@@ -209,7 +209,13 @@ class SmartSleepReplayOptimizer
 
       // 20 Hz IMU burst DSP evaluation (shakeThresholdMs2, canaryFadeSeconds, mattress/handheld/gyro refinement)
       val preBurstState = bestState
-      bestState =
+      var currentDataLoss =
+        if (sessionsCount > 0) {
+          (bestLoss - computeL2PriorLoss(cleanSettings, preBurstState, totalWeight)).coerceAtLeast(0.0)
+        } else {
+          0.0
+        }
+      val burstProposedState =
         enforceImmutableDisabledKnobs(
           settings = cleanSettings,
           original = cleanLearned,
@@ -220,36 +226,73 @@ class SmartSleepReplayOptimizer
                 applyBurstDspUpdates(
                   settings = cleanSettings,
                   baselineLearned = cleanLearned,
-                  currentState = bestState,
+                  currentState = preBurstState,
                   sessions = sessions,
                   allowMotionThresholds = sessionsCount >= MIN_SESSIONS_FOR_THRESHOLDS,
                 ),
             ),
         )
 
-      // Recompute final replay loss if burst DSP changed any replay-relevant knob; revert on regression
-      if (sessionsCount > 0) {
-        val finalResolved = cleanSettings.resolve(bestState)
-        if (finalResolved != bestResolved) {
-          val recomputed =
-            evaluateAllSessions(
+      // Shake & canary fade burst updates do not participate in 1 Hz replay; keep unconditionally.
+      var acceptedBurstState =
+        preBurstState.copy(
+          shakeThresholdMs2 = burstProposedState.shakeThresholdMs2,
+          canaryFadeSeconds = burstProposedState.canaryFadeSeconds,
+        )
+
+      // Validate each 1 Hz replay-relevant motion burst refinement against replay data loss only
+      // (excluding L2 prior so valid 20 Hz DSP updates are not reverted when 1 Hz timing is unchanged).
+      val motionBurstTrials =
+        listOf(
+          Triple(
+            burstProposedState.mattressTossThresholdMs2 != acceptedBurstState.mattressTossThresholdMs2,
+            { s: SmartSleepLearnedState -> s.copy(mattressTossThresholdMs2 = burstProposedState.mattressTossThresholdMs2) },
+            "mattressToss",
+          ),
+          Triple(
+            burstProposedState.handheldTremorRmsMs2 != acceptedBurstState.handheldTremorRmsMs2,
+            { s: SmartSleepLearnedState -> s.copy(handheldTremorRmsMs2 = burstProposedState.handheldTremorRmsMs2) },
+            "handheldTremor",
+          ),
+          Triple(
+            burstProposedState.gyroHandheldThresholdRadS != acceptedBurstState.gyroHandheldThresholdRadS,
+            { s: SmartSleepLearnedState -> s.copy(gyroHandheldThresholdRadS = burstProposedState.gyroHandheldThresholdRadS) },
+            "gyroHandheld",
+          ),
+        )
+      for ((changed, applyTrial, _) in motionBurstTrials) {
+        if (!changed) continue
+        val trialState =
+          enforceImmutableDisabledKnobs(
+            settings = cleanSettings,
+            original = cleanLearned,
+            updated = capCoupledDarkLux(cleanSettings, applyTrial(acceptedBurstState)),
+          )
+        if (sessionsCount == 0) {
+          acceptedBurstState = trialState
+        } else {
+          val trialDataLoss =
+            evaluateDataLossOnly(
               engine = engine,
               prepared = prepared,
-              resolved = finalResolved,
+              resolved = cleanSettings.resolve(trialState),
               localGroundPressureHpa = localGroundPressureHpa,
-              sessionLossesOut = sessionLosses,
               totalWeight = totalWeight,
-              settings = cleanSettings,
-              candidateState = bestState,
             )
-          if (recomputed <= bestLoss + IMPROVEMENT_EPSILON) {
-            bestLoss = recomputed
-            bestResolved = finalResolved
-          } else {
-            bestState = preBurstState
+          if (trialDataLoss <= currentDataLoss + IMPROVEMENT_EPSILON) {
+            acceptedBurstState = trialState
+            bestLoss = (bestLoss - (currentDataLoss - trialDataLoss)).coerceAtLeast(0.0)
+            currentDataLoss = trialDataLoss
           }
         }
       }
+      bestState =
+        enforceImmutableDisabledKnobs(
+          settings = cleanSettings,
+          original = cleanLearned,
+          updated = capCoupledDarkLux(cleanSettings, acceptedBurstState),
+        )
+      bestResolved = cleanSettings.resolve(bestState)
 
       // Post-replay scheduleEndMinutes & extraPreFadeRewindMinutes learning (completes 32/32 knobs)
       bestState =
@@ -680,6 +723,21 @@ class SmartSleepReplayOptimizer
       return rawMags
     }
 
+    private fun evaluateDataLossOnly(
+      engine: SmartSleepScoreEngine,
+      prepared: List<PreparedSession>,
+      resolved: ResolvedSmartSleepThresholds,
+      localGroundPressureHpa: Float?,
+      totalWeight: Double,
+    ): Double {
+      var weightedSum = 0.0
+      for (i in prepared.indices) {
+        val s = prepared[i]
+        weightedSum += s.recencyWeight * simulateSessionLoss(engine, s, resolved, localGroundPressureHpa)
+      }
+      return weightedSum / totalWeight
+    }
+
     private fun evaluateAllSessions(
       engine: SmartSleepScoreEngine,
       prepared: List<PreparedSession>,
@@ -816,11 +874,15 @@ class SmartSleepReplayOptimizer
     ): Double {
       var loss = 0.0
 
-      // 3.0x premature-trigger penalty whenever simulated fade fires at or before any awake rescue timestamp
+      // 3.0x premature-trigger penalty whenever simulated fade fires at or before any awake rescue
+      // floor (confirmed-awake rescue timestamp plus a 3-minute safety buffer, capped at inferred sleep onset).
       if (triggeredElapsedMs != null) {
         for (rescueMs in awakeRescueElapsedMsList) {
-          if (triggeredElapsedMs <= rescueMs) {
-            val earlyMinutes = (rescueMs - triggeredElapsedMs) / MILLIS_PER_MINUTE
+          val rescueFloorMs =
+            inferredTrueSleepElapsedMs?.let { minOf(rescueMs + AWAKE_RESCUE_MARGIN_MS, it) }
+              ?: (rescueMs + AWAKE_RESCUE_MARGIN_MS)
+          if (triggeredElapsedMs <= rescueFloorMs) {
+            val earlyMinutes = (rescueFloorMs - triggeredElapsedMs) / MILLIS_PER_MINUTE
             loss += PREMATURE_ASYMMETRY_WEIGHT * (huberLoss(earlyMinutes) + PREMATURE_RESCUE_BASE_PENALTY)
           }
         }
@@ -1880,6 +1942,7 @@ class SmartSleepReplayOptimizer
       const val L2_PRIOR_LAMBDA = 0.15
 
       private const val PREMATURE_RESCUE_BASE_PENALTY = 1.0
+      private const val AWAKE_RESCUE_MARGIN_MS = 3L * 60_000L
       private const val UNTRIGGERED_PENALTY_MS = 15L * 60_000L
       private const val MILLIS_PER_MINUTE = 60_000.0
       private const val MILLIS_PER_DAY = 86_400_000.0

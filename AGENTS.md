@@ -24,17 +24,17 @@
   ```bash
   ./gradlew formatKotlin lintKotlin 2>&1 | tail -c 4000
   ```
-- **Pre-Commit Verification Gate:**
+- **Pre-PR & Release 7-Stage Compound Gate (Mandatory for all code PRs & releases):**
   ```bash
-  ./gradlew lintKotlin :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleMinified :minifiedTest:assembleMinified 2>&1 | tail -c 4000
+  bash scripts/pr_check.sh
   ```
-- **Parallel Worktree / Offline Hermetic Mode (avoids `GRADLE_USER_HOME` locks & 24 GB daemon OOM):**
+  Runs Stages 1–7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite (`SmartSleepLearningSimulationTest`), debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution invariants, `gitleaks` + forbidden-artifact scan, and Stage 7 live headless KVM Android 14 emulator UX/UI + combinatorial + live learning (`SmartSleepLiveLearningAndroidTest`) + stock old-settings/playback + R8 E2E (`scripts/ui_emulator_check.sh` against offline `scripts/mock_abs_server.py`) producing `build/ui-audit/screenshots/*.png` for mandatory visual audit across Light/Dark/OLED Black themes, Portrait/Landscape, and real OS `1.3x` font scale.
+- **Standalone Live KVM Emulator UX/UI & Visual Gate:** `bash scripts/ui_emulator_check.sh` (pass `--skip-build` when APKs are already assembled).
+- **Parallel Worktree / Offline Hermetic Mode (ALWAYS pass `$GRADLE_OFFLINE_FLAGS` — avoids read-only `$HOME/.kotlin/daemon` hangs & 24 GB OOM):**
   ```bash
-  GRADLE_RO_DEP_CACHE="$ENV_DIR/gradle-home/caches" GRADLE_USER_HOME="$PWD/.gradle-user-home" \
-  ./gradlew --offline --no-daemon -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.workers.max=4 \
-    -Duser.home="$PWD/.gradle-user-home/user-home" -Pkotlin.compiler.execution.strategy=in-process \
-    -Porg.gradle.java.installations.paths="$JAVA_HOME" -Porg.gradle.java.installations.auto-download=false \
-    lintKotlin :app:testDebugUnitTest 2>&1 | tail -c 4000
+  source /home/palak/Documents/.android-worktrees/env/activate-env.sh
+  init_wt_gradle_home "$PWD/.gradle-user-home"
+  ./gradlew $GRADLE_OFFLINE_FLAGS lintKotlin :app:testDebugUnitTest 2>&1 | tail -c 4000
   ```
 - **Signed Release Build (BYOK Play Internal Testing + APK):** Pass secrets strictly via `ORG_GRADLE_PROJECT_RELEASE_*` env vars + `--no-configuration-cache` (never `-PRELEASE_STORE_PASSWORD` CLI args), then verify with `apksigner verify --print-certs`.
 
@@ -54,7 +54,7 @@
 - **`PlaybackEventBus._events` (`replay = 1`):** Never emit imperative one-shot commands onto `_events` (they evict `PlaybackReady` and replay to late collectors); use `PlaybackCommand` (`Channel.BUFFERED`) or `StateFlow` for sticky UI state.
 - **Android 14–16 FGS & Sensor Hygiene:** Keep `PlaybackService` strictly `android:foregroundServiceType="mediaPlayback"` — never add `FOREGROUND_SERVICE_LOCATION` (crashes background starts with `SecurityException`) or `RECORD_AUDIO` (downgrades Bluetooth stereo A2DP to mono SCO and lights privacy dot). Declare optional hardware `<uses-feature ... android:required="false" />` (`location.gps`, `sensor.stepdetector`, `sensor.stepcounter`), gate `LocationManager` & `TYPE_STEP_DETECTOR`/`TYPE_STEP_COUNTER` behind runtime permission checks + `try/catch (SecurityException)`, register dynamic receivers via `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)`, guard null sensors (`getDefaultSensor(...) == null`), and unregister all listeners in `try/finally` on pause/expiry.
 - **Samsung One UI (`SM-N986U`) Quirks:** Compute elapsed timers via `SystemClock.elapsedRealtime()` (screen-off `delay()` stalls); intercept `KEYCODE_MEDIA_PAUSE` alongside `PLAY_PAUSE`/`HEADSETHOOK` (`repeatCount == 0`); normalize `SCREEN_BRIGHTNESS` via `config_screenBrightnessSettingMaximum`.
-- **Gradle & KSP Pins:** Define all dependency versions strictly in `gradle/libs.versions.toml` (never inline). Preserve the `hiltJavaCompile` `moshi-kotlin-codegen` filter and `kotlin-metadata-jvm:2.5.0` force pin in `app/build.gradle.kts`, keep Room schema exports under `app/schemas/`, never set `-Dorg.gradle.workers.max` below `4`, and pass `-Duser.home="$GRADLE_USER_HOME/user-home" -Pkotlin.compiler.execution.strategy=in-process` in sandboxes/worktrees (avoids read-only `$HOME/.kotlin/daemon` hangs).
+- **Gradle, KSP & KVM Emulator Pins:** Define all dependency versions strictly in `gradle/libs.versions.toml` (never inline). Preserve the `hiltJavaCompile` `moshi-kotlin-codegen` filter and `kotlin-metadata-jvm:2.5.0` force pin in `app/build.gradle.kts`, keep Room schema exports under `app/schemas/`, never set `-Dorg.gradle.workers.max` below `4`, always pass `$GRADLE_OFFLINE_FLAGS` (`-Duser.home=... -Pkotlin.compiler.execution.strategy=in-process`) in sandboxes/worktrees, clear `app/build/kspCaches/debugAndroidTest` if KSP reports `Number of loaded files in snapshots differs` after adding a new `@HiltAndroidTest`, and set OS `font_scale` *before* launching `ActivityScenario` in Compose `ModalBottomSheet` screenshot tests (`LocalDensity` does not propagate into modal dialogs).
 - **On-Device Telemetry Store (`noBackupFilesDir`):** Keep local sleep telemetry (`SmartSleepBinaryCodec` chunk-framed CRC32 Deflate + `SmartSleepTelemetryStore`) strictly in pure Kotlin under `File(context.noBackupFilesDir, "smart_sleep_telemetry")` (100% JUnit 5 `@TempDir` testable without Robolectric, zero upstream `LocalCacheStorage` migrations, excluded in `backup_rules.xml` & `data_extraction_rules.xml`, two-tier ring-buffer pruned with `1 GB` free-disk floor).
 
 ## 6. Security, Privacy & Git Hygiene Deny-List

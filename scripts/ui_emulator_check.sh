@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Lissen Smart Hermetic KVM Emulator UX/UI, R8 E2E & Visual Screenshot Gate
+# Runs Compose androidTest UI/visual tests + R8 minifiedTest UiAutomator E2E
+# against a deterministic local mock Audiobookshelf server (zero external network).
+set -euo pipefail
+
+ts() { date '+[%H:%M:%S]'; }
+T0=$SECONDS
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+SKIP_BUILD=false
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build) SKIP_BUILD=true ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
+if [ -f "$ENV_ACTIVATE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_ACTIVATE"
+  init_wt_gradle_home "$ROOT_DIR/.gradle-user-home"
+  init_emulator_home "$LISSEN_ENV_DIR/user-home"
+fi
+
+SDK="${ANDROID_HOME:?ANDROID_HOME must be set}"
+EMULATOR="$SDK/emulator/emulator"
+ADB="$SDK/platform-tools/adb"
+AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
+SYSIMG="system-images;android-34;google_apis;x86_64"
+AVD_NAME="lissen-smart-ui-34"
+EMU_PORT="${UI_EMU_PORT:-5584}"
+SERIAL="emulator-${EMU_PORT}"
+RESULTS_DIR="${UI_AUDIT_DIR:-$ROOT_DIR/build/ui-audit}"
+SCREENSHOTS_DIR="$RESULTS_DIR/screenshots"
+BOOT_TIMEOUT="${BOOT_TIMEOUT:-240}"
+
+if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+  echo "FAIL: /dev/kvm is not readable/writable — hardware KVM acceleration required for UI gate." >&2
+  exit 1
+fi
+if [ ! -x "$EMULATOR" ] || [ ! -d "$SDK/system-images/android-34/google_apis/x86_64" ]; then
+  echo "FAIL: Android emulator or $SYSIMG missing under $SDK." >&2
+  exit 1
+fi
+
+if [ "$SKIP_BUILD" = false ]; then
+  echo "=== $(ts) [ui_emulator] Building debug, androidTest, minified, and minifiedTest APKs ==="
+  rm -rf "$ROOT_DIR/app/build/kspCaches/debugAndroidTest"
+  # shellcheck disable=SC2206
+  GRADLE_ARGS=(${GRADLE_OFFLINE_FLAGS:---no-daemon})
+  ./gradlew "${GRADLE_ARGS[@]}" :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleMinified :minifiedTest:assembleMinified
+fi
+
+DEBUG_APP_APK="app/build/outputs/apk/debug/app-debug.apk"
+DEBUG_TEST_APK="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+MINIFIED_APP_APK="app/build/outputs/apk/minified/app-minified.apk"
+MINIFIED_TEST_APK="minifiedTest/build/outputs/apk/minified/minifiedTest-minified.apk"
+
+for apk in "$DEBUG_APP_APK" "$DEBUG_TEST_APK" "$MINIFIED_APP_APK" "$MINIFIED_TEST_APK"; do
+  if [ ! -f "$apk" ]; then
+    echo "FAIL: Missing APK $apk" >&2
+    exit 1
+  fi
+done
+
+rm -rf "$RESULTS_DIR"
+mkdir -p "$SCREENSHOTS_DIR"
+
+EMU_RUN_HOME="${EMU_HOME:-$HOME}"
+AVD_DIR="${ANDROID_AVD_HOME:-$EMU_RUN_HOME/.android/avd}"
+mkdir -p "$AVD_DIR" "$EMU_RUN_HOME/.android"
+
+MOCK_PID=""
+EMU_PID=""
+LOGCAT_PID=""
+
+run_adb() {
+  HOME="$EMU_RUN_HOME" "$ADB" "$@"
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  [ -n "$LOGCAT_PID" ] && kill "$LOGCAT_PID" 2>/dev/null || true
+  [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
+  if [ -n "$EMU_PID" ]; then
+    timeout 15 env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1 || true
+    for _ in $(seq 1 15); do
+      kill -0 "$EMU_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill "$EMU_PID" 2>/dev/null || true
+  fi
+  pkill -f "avd ${AVD_NAME}" 2>/dev/null || true
+  exit "$rc"
+}
+trap cleanup EXIT
+
+echo "=== $(ts) [ui_emulator] Starting deterministic local mock Audiobookshelf server ==="
+PORT_FILE="$RESULTS_DIR/mock_abs.port"
+python3 "$ROOT_DIR/scripts/mock_abs_server.py" --host 127.0.0.1 --port 0 --port-file "$PORT_FILE" >"$RESULTS_DIR/mock_abs.log" 2>&1 &
+MOCK_PID=$!
+for _ in $(seq 1 30); do
+  [ -s "$PORT_FILE" ] && break
+  sleep 0.2
+done
+MOCK_PORT="$(tr -d '\r\n' < "$PORT_FILE")"
+if [ -z "$MOCK_PORT" ]; then
+  echo "FAIL: Mock ABS server failed to bind port" >&2
+  cat "$RESULTS_DIR/mock_abs.log" >&2 || true
+  exit 1
+fi
+E2E_HOST="${E2E_HOST_OVERRIDE:-http://10.0.2.2:${MOCK_PORT}}"
+echo "[ui_emulator] Mock ABS listening on 127.0.0.1:${MOCK_PORT} (guest URL: ${E2E_HOST})"
+
+if [ ! -f "$AVD_DIR/${AVD_NAME}.ini" ]; then
+  echo "=== $(ts) [ui_emulator] Creating AVD ${AVD_NAME} (pixel_6, API 34) ==="
+  HOME="$EMU_RUN_HOME" ANDROID_AVD_HOME="$AVD_DIR" bash -c "echo no | '$AVDMANAGER' create avd -n '$AVD_NAME' -k '$SYSIMG' -d pixel_6 --force" >/dev/null
+fi
+CFG="$AVD_DIR/${AVD_NAME}.avd/config.ini"
+rm -f "$AVD_DIR/${AVD_NAME}.avd/multiinstance.lock" "$AVD_DIR/${AVD_NAME}.avd/"*.lock
+set_cfg() {
+  if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$CFG"; then
+    sed -i -E "s|^[[:space:]]*$1[[:space:]]*=.*|$1=$2|" "$CFG"
+  else
+    echo "$1=$2" >> "$CFG"
+  fi
+}
+set_cfg hw.ramSize "4096"
+set_cfg vm.heapSize "512M"
+set_cfg disk.dataPartition.size "4096M"
+set_cfg hw.keyboard "yes"
+
+echo "=== $(ts) [ui_emulator] Booting headless KVM emulator ${SERIAL} ==="
+run_adb start-server >/dev/null
+HOME="$EMU_RUN_HOME" ANDROID_AVD_HOME="$AVD_DIR" "$EMULATOR" \
+  -avd "$AVD_NAME" \
+  -port "$EMU_PORT" \
+  -memory 4096 \
+  -cores 4 \
+  -accel on \
+  -no-window \
+  -no-audio \
+  -no-boot-anim \
+  -no-snapshot \
+  -gpu swiftshader_indirect \
+  >"$RESULTS_DIR/emulator.log" 2>&1 &
+EMU_PID=$!
+
+DEADLINE=$((SECONDS + BOOT_TIMEOUT))
+SEEN=0
+while [ $SECONDS -lt $DEADLINE ]; do
+  if [ "$(run_adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+    SEEN=$((SEEN + 1))
+    if [ "$SEEN" -ge 2 ]; then
+      echo "[ui_emulator] ${SERIAL} booted in $((SECONDS - T0))s"
+      break
+    fi
+  else
+    SEEN=0
+  fi
+  if ! kill -0 "$EMU_PID" 2>/dev/null; then
+    echo "FAIL: Emulator exited during boot; tail:" >&2
+    tail -n 40 "$RESULTS_DIR/emulator.log" >&2 || true
+    exit 1
+  fi
+  sleep 3
+done
+if [ "$SEEN" -lt 2 ]; then
+  echo "FAIL: Emulator boot timed out after ${BOOT_TIMEOUT}s" >&2
+  tail -n 40 "$RESULTS_DIR/emulator.log" >&2 || true
+  exit 1
+fi
+
+prepare_device() {
+  run_adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP || true
+  run_adb -s "$SERIAL" shell wm dismiss-keyguard || true
+  run_adb -s "$SERIAL" shell settings put global hide_error_dialogs 1
+  run_adb -s "$SERIAL" shell settings put global window_animation_scale 0
+  run_adb -s "$SERIAL" shell settings put global transition_animation_scale 0
+  run_adb -s "$SERIAL" shell settings put global animator_duration_scale 0
+}
+
+run_instrumentation() {
+  local label="$1" instr="$2" outfile="$3"
+  shift 3
+  echo "=== $(ts) [ui_emulator] Running ${label} ==="
+  set +e
+  timeout 900 env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" shell am instrument -w "$@" "$instr" >"$outfile" 2>&1
+  local rc=$?
+  set -e
+  tail -n 20 "$outfile"
+  if [ "$rc" -ne 0 ] || grep -q "FAILURES!!!" "$outfile" || ! grep -qE "^OK \([1-9][0-9]* tests?\)" "$outfile"; then
+    echo "FAIL: ${label} failed (rc=${rc}). Full output: $outfile" >&2
+    cat "$outfile" >&2
+    exit 1
+  fi
+}
+
+prepare_device
+run_adb -s "$SERIAL" logcat -c || true
+run_adb -s "$SERIAL" logcat -v time >"$RESULTS_DIR/logcat.txt" 2>&1 &
+LOGCAT_PID=$!
+
+echo "=== $(ts) [ui_emulator] Installing debug + androidTest APKs ==="
+run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug >/dev/null 2>&1 || true
+run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug.test >/dev/null 2>&1 || true
+run_adb -s "$SERIAL" install -r "$DEBUG_APP_APK" >/dev/null
+run_adb -s "$SERIAL" install -r -t "$DEBUG_TEST_APK" >/dev/null
+run_adb -s "$SERIAL" shell cmd package compile -m speed -f com.triplicatebio.lissen.debug >/dev/null || true
+
+COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.settings.advanced.SleepTimerSettingsScreenTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepUxVisualAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepCombinatorialAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepPreferencesAndBackupAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepLiveLearningAndroidTest,org.grakovne.lissen.ui.components.LissenToggleTest,org.grakovne.lissen.ui.screens.settings.composable.EqualizerSettingsComposableTest,org.grakovne.lissen.ui.SettingsE2ETest,org.grakovne.lissen.ui.SleepTimerSettingsE2ETest,org.grakovne.lissen.ui.RewindOnPauseSettingsE2ETest,org.grakovne.lissen.ui.CacheSettingsE2ETest,org.grakovne.lissen.ui.ConfigBackupE2ETest,org.grakovne.lissen.ui.LandscapeE2ETest,org.grakovne.lissen.playback.MediaLibrarySessionCallbackTest,org.grakovne.lissen.playback.RewindOnPauseAcceptanceTest,org.grakovne.lissen.playback.RewindOnPauseAtTheEndAcceptanceTest"
+run_instrumentation \
+  "Compose UI, Combinatorial, Live Learning, Visual Screenshot, Old Settings & Playback androidTest" \
+  "com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner" \
+  "$RESULTS_DIR/android_test.txt" \
+  -e class "$COMPOSE_CLASSES" \
+  -e e2eHost "$E2E_HOST" \
+  -e e2eUsername "demo" \
+  -e e2ePassword "demo"
+
+echo "=== $(ts) [ui_emulator] Pulling Compose visual audit screenshots ==="
+REMOTE_COMPOSE_DIR="/sdcard/Android/data/com.triplicatebio.lissen.debug/files/ui-audit/screenshots"
+if run_adb -s "$SERIAL" shell "test -d '$REMOTE_COMPOSE_DIR'" 2>/dev/null; then
+  for f in $(run_adb -s "$SERIAL" shell "ls -1 '$REMOTE_COMPOSE_DIR'" | tr -d '\r'); do
+    [ -n "$f" ] && run_adb -s "$SERIAL" pull "$REMOTE_COMPOSE_DIR/$f" "$SCREENSHOTS_DIR/$f" >/dev/null
+  done
+fi
+
+echo "=== $(ts) [ui_emulator] Installing R8 minified + minifiedTest APKs ==="
+run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.minified >/dev/null 2>&1 || true
+run_adb -s "$SERIAL" uninstall org.grakovne.lissen.minifiedtest >/dev/null 2>&1 || true
+run_adb -s "$SERIAL" install "$MINIFIED_APP_APK" >/dev/null
+run_adb -s "$SERIAL" install -t "$MINIFIED_TEST_APK" >/dev/null
+run_adb -s "$SERIAL" shell cmd package compile -m speed -f com.triplicatebio.lissen.minified >/dev/null || true
+prepare_device
+
+pull_r8_screenshots() {
+  local remote_e2e_dir="/sdcard/Android/data/org.grakovne.lissen.minifiedtest/files"
+  if run_adb -s "$SERIAL" shell "test -d '$remote_e2e_dir'" 2>/dev/null; then
+    for f in $(run_adb -s "$SERIAL" shell "ls -1 '$remote_e2e_dir'/*.png 2>/dev/null || true" | tr -d '\r'); do
+      local base
+      base="$(basename "$f")"
+      [ -n "$base" ] && run_adb -s "$SERIAL" pull "$f" "$SCREENSHOTS_DIR/$base" >/dev/null
+    done
+  fi
+}
+
+MINIFIED_SETTINGS_CLASSES="org.grakovne.lissen.minifiedtest.SettingsFlowE2ETest,org.grakovne.lissen.minifiedtest.SettingsGapsE2ETest"
+run_instrumentation \
+  "R8 Minified Settings & Smart Sleep E2E" \
+  "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
+  "$RESULTS_DIR/minified_settings_e2e.txt" \
+  -e class "$MINIFIED_SETTINGS_CLASSES" \
+  -e e2eHost "$E2E_HOST" \
+  -e e2eUsername "demo" \
+  -e e2ePassword "demo"
+pull_r8_screenshots
+
+MINIFIED_CORE_CLASSES="org.grakovne.lissen.minifiedtest.LoginFlowE2ETest,org.grakovne.lissen.minifiedtest.LibraryFlowE2ETest,org.grakovne.lissen.minifiedtest.PlaybackFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerGapsE2ETest,org.grakovne.lissen.minifiedtest.PlayerTabsFlowE2ETest"
+run_instrumentation \
+  "R8 Minified Login, Library & Playback E2E" \
+  "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
+  "$RESULTS_DIR/minified_core_e2e.txt" \
+  -e class "$MINIFIED_CORE_CLASSES" \
+  -e e2eHost "$E2E_HOST" \
+  -e e2eUsername "demo" \
+  -e e2ePassword "demo"
+
+echo "=== $(ts) [ui_emulator] Pulling R8 E2E screenshots ==="
+pull_r8_screenshots
+
+PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '*.png' -size +1024c | wc -l)"
+echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots in ${SCREENSHOTS_DIR} ==="
+ls -lh "$SCREENSHOTS_DIR"/*.png
+if [ "$PNG_COUNT" -lt 25 ]; then
+  echo "FAIL: Expected at least 25 valid PNG screenshots, found ${PNG_COUNT}" >&2
+  exit 1
+fi
+
+echo "=== $(ts) [ui_emulator] LIVE KVM EMULATOR UX/UI & R8 E2E GATE PASSED ($((SECONDS - T0))s) ==="

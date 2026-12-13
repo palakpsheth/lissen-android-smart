@@ -22,8 +22,8 @@ Every change to `palakpsheth/lissen-android-smart` lands via a feature branch of
 | PR Scope | `.githooks/pre-push` Classification | Required Verification & PR Template Policy |
 | :--- | :--- | :--- |
 | Docs-only (`README.md`, `docs/`, `AGENTS.md`) | Docs-only (`CODE_CHANGES` empty) | `gitleaks detect --source . --no-git --config .gitleaks.toml --no-banner` and `gitleaks detect --source . --log-opts="origin/main..HEAD" --config .gitleaks.toml --no-banner` + attribution check. Android build checkboxes in `.github/pull_request_template.md` may be marked `N/A` with a 1-line justification. |
-| Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 6-Stage Pre-PR Gate:** Run `bash scripts/pr_check.sh` (6/6: `lintKotlin`, `:app:testDebugUnitTest`, `:app:assembleDebugAndroidTest`, `:app:assembleMinified :minifiedTest:assembleMinified`, manifest/privacy/attribution guard, and `gitleaks` + forbidden artifact check). |
-| Release Cut (`release/vX.Y.Z`) | `CODE_CHANGES` non-empty | All 6 `scripts/pr_check.sh` stages PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs`. |
+| Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 7-Stage Pre-PR Gate:** Run `bash scripts/pr_check.sh` (7/7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite, debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution guard, `gitleaks` + forbidden artifact check, and Stage 7 live KVM Android 14 emulator UX/UI + combinatorial old/new settings + live learning + R8 E2E via `scripts/ui_emulator_check.sh`) PLUS visual inspection of captured PNG screenshots (`build/ui-audit/screenshots/*.png`). |
+| Release Cut (`release/vX.Y.Z` / tag `v*`) | `CODE_CHANGES` non-empty | All 7 `scripts/pr_check.sh` stages + visual PNG screenshot audit PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs`. |
 
 ---
 
@@ -38,14 +38,14 @@ git checkout -b <type>/<slug> origin/main
 - Allowed `<type>` prefixes: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`, `ci`, `release`.
 - **Commit hygiene:** Atomic Conventional Commits (`git commit -m "<type>: <short desc>"`). **Never** include `Co-Authored-By` trailers in commits or squash-merge bodies.
 - **Validation statement:** Every code PR must include:
-  `validated on palakpsheth/lissen-android-smart, Zulu JDK 25 / compileSdk 37.1, cmd: bash scripts/pr_check.sh (6/6 PASS)`
+  `validated on palakpsheth/lissen-android-smart, Zulu JDK 25 / compileSdk 37.1 / KVM API 34, cmd: bash scripts/pr_check.sh (7/7 PASS)`
 
 ### 2. Pre-PR Verification Sequence
 Commit your changes first, then run:
 ```bash
 bash scripts/pr_check.sh
 ```
-Confirm all 6 stages exit `0` with zero lint warnings, zero skipped/disabled unit tests, zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-wt/`, `.superpowers/`).
+Confirm all 7 stages exit `0` with zero lint warnings, zero skipped/disabled unit or simulated-learning tests, 100% live KVM emulator `androidTest` + R8 `minifiedTest` pass, visual inspection of `build/ui-audit/screenshots/*.png` (Light/Dark/OLED Black, Portrait/Landscape, real OS `1.3x` font scale, R8 E2E flows), zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-wt/`, `.superpowers/`).
 
 ### 3. Push & Open Pull Request (`gh pr create`)
 Complete every section of `.github/pull_request_template.md` (store ephemeral PR/squash bodies outside the repo tree, e.g., `/tmp/pr_body.md`, and always set `GH_PROMPT_DISABLED=1 GH_PAGER=cat`):
@@ -60,8 +60,8 @@ GH_PROMPT_DISABLED=1 GH_PAGER=cat gh pr create --repo palakpsheth/lissen-android
 
 ### 4. Mandatory Multi-Skill Review, Copilot Review Wait & Thread Resolution
 Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skill review and automated/Copilot review thread resolution before merging:
-1. **Run Multi-Skill Review (`/adversarial-review` 4-lens gate + `/ponytail-review`):**
-   Audit `git diff origin/main...HEAD` through both `/adversarial-review` (using `references/lissen-android-smart.md`) and `/ponytail-review`, and fix all BLOCKER/MAJOR findings via Red-Green TDD before merging.
+1. **Run Multi-Skill Review (`/adversarial-review` 4-lens gate + `/ponytail-review` + Independent Visual Screenshot Auditor):**
+   Audit `git diff origin/main...HEAD` through `/adversarial-review` (using `references/lissen-android-smart.md`) and `/ponytail-review`, AND have a fresh-context `Independent Visual Screenshot Auditor` subagent inspect **every** PNG in `build/ui-audit/screenshots/*.png` (all Compose themes/orientations/font-scales + R8 E2E flows) for clipping, overlap, contrast, or layout defects. Fix all BLOCKER/MAJOR findings via Red-Green TDD before merging.
 2. **Wait for `copilot-pull-request-reviewer[bot]` Review Completion:**
    Request Copilot review if not auto-assigned (`gh api -X POST repos/palakpsheth/lissen-android-smart/pulls/<PR>/requested_reviewers -f 'reviewers[]=copilot-pull-request-reviewer[bot]'`). **Never** merge while `copilot-pull-request-reviewer[bot]` review is still pending. Poll non-interactively (`GH_PROMPT_DISABLED=1 GH_PAGER=cat`, never `gh pr view` or `gh pr checks --watch`):
    ```bash

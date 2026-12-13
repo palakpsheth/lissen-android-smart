@@ -672,10 +672,13 @@ class SmartSleepReplayOptimizerTest {
     assertNull(burnInResult.updatedState.gyroHandheldThresholdRadS)
 
     // 2. When burst-DSP lowers handheldTremorRmsMs2 below session's resting RMS (0.30 m/s^2),
-    // replay loss jumps (sessions never trigger) and optimizer MUST revert bestState.
+    // replay data loss jumps from ~0 (triggers at 20m) to untriggered and optimizer MUST revert
+    // handheldTremorRmsMs2 while preserving orthogonal shakeThresholdMs2 burst updates.
     val lockOtherSettings =
       SleepTimerSettings.Default.withAllLearnEnabled(false).copy(
+        mattressTossThresholdMs2 = LearnableFloat(manualValue = 0.50f, learnEnabled = false),
         handheldTremorRmsMs2 = LearnableFloat(manualValue = 0.35f, learnEnabled = true),
+        shakeThresholdMs2 = LearnableFloat(manualValue = 5.5f, learnEnabled = true),
       )
     val regressionSessions =
       (1..4).map { i ->
@@ -685,15 +688,24 @@ class SmartSleepReplayOptimizerTest {
           durationSeconds = 1_800,
           inferredTrueSleepElapsedMs = 20 * 60_000L,
           linearAccelRms3s = 0.30f,
-          bursts = listOf(syntheticMotionBurst(accelMs2 = 0.18f, gyroRadS = 0.0f)),
+          bursts =
+            listOf(
+              syntheticMotionBurst(accelMs2 = 0.18f, gyroRadS = 0.0f),
+              syntheticShakeBurst(peakMs2 = 4.6f),
+            ),
         )
       }
     val regressResult = optimizer.optimize(lockOtherSettings, SmartSleepLearnedState.Empty, regressionSessions, nowEpochMs)
+    assertTrue(
+      regressResult.initialLoss < 0.05f,
+      "Expected baseline resting RMS 0.30 to trigger near 20m, got initialLoss=${regressResult.initialLoss}",
+    )
     assertTrue(
       regressResult.finalLoss <= regressResult.initialLoss + 1e-5f,
       "Expected finalLoss (${regressResult.finalLoss}) <= initialLoss (${regressResult.initialLoss})",
     )
     assertNull(regressResult.updatedState.handheldTremorRmsMs2)
+    assertNotNull(regressResult.updatedState.shakeThresholdMs2)
   }
 
   @Test
