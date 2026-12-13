@@ -8,19 +8,23 @@ import javax.inject.Singleton
 class ActiveMediaControllers
   @Inject
   constructor() {
-    private val connectedPackages: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val connectedPackages = ConcurrentHashMap<String, Int>()
 
     fun onConnected(packageName: String) {
       if (packageName.isNotBlank()) {
-        connectedPackages.add(packageName)
+        connectedPackages.merge(packageName, 1, Int::plus)
       }
     }
 
     fun onDisconnected(packageName: String) {
-      connectedPackages.remove(packageName)
+      if (packageName.isNotBlank()) {
+        connectedPackages.computeIfPresent(packageName) { _, count ->
+          if (count > 1) count - 1 else null
+        }
+      }
     }
 
-    fun isAndroidAutoConnected(): Boolean = connectedPackages.any(::isAutomotivePackage)
+    fun isAndroidAutoConnected(): Boolean = connectedPackages.keys.any(::isAutomotivePackage)
 
     private companion object {
       private fun isAutomotivePackage(packageName: String): Boolean =

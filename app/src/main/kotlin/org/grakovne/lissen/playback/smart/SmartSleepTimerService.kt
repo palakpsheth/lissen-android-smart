@@ -21,12 +21,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LastUnrescuedExpiry
+import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepOutcomeType
 import org.grakovne.lissen.domain.SmartSleepPhase
@@ -56,6 +56,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 @Singleton
 @OptIn(UnstableApi::class)
@@ -87,14 +88,8 @@ class SmartSleepTimerService
     @VisibleForTesting
     internal var elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime
 
-    private val _projectedRemainingSeconds = MutableStateFlow<Long?>(null)
-    val projectedRemainingSeconds: StateFlow<Long?> = _projectedRemainingSeconds.asStateFlow()
-
     private val _smartSleepPhase = MutableStateFlow(SmartSleepPhase.INACTIVE)
     val smartSleepPhase: StateFlow<SmartSleepPhase> = _smartSleepPhase.asStateFlow()
-
-    private val _smartSleepSurface = MutableStateFlow(SmartSleepSurface.UNKNOWN)
-    val smartSleepSurface: StateFlow<SmartSleepSurface> = _smartSleepSurface.asStateFlow()
 
     @Volatile
     var isActive: Boolean = false
@@ -113,6 +108,7 @@ class SmartSleepTimerService
     private var previousSurface: SmartSleepSurface = SmartSleepSurface.UNKNOWN
     private var rescueSequence: Int = 0
 
+    @Volatile
     private var inCanaryFade: Boolean = false
     private var awaitingCanaryExpiry: Boolean = false
     private var fadeStartChapterIndex: Int = 0
@@ -121,16 +117,28 @@ class SmartSleepTimerService
     private var fadeStartOriginalVolume: Float = 1.0f
     private var fadeStartElapsedMs: Long? = null
     private var fadeStartBook: DetailedItem? = null
+    private var latestPressureHpa: Float? = null
+    private var latestNetworkTransport: NetworkTransport = NetworkTransport.WIFI
+    private var latestAirplaneMode: Boolean = false
+    private var latestGpsSpeedKmh: Float? = null
 
     private var canaryWakeLock: PowerManager.WakeLock? = null
-    private val shakeAxisBuffer = ArrayDeque<Float>(MAX_SHAKE_AXIS_SAMPLES)
+    private val shakeAxisXBuffer = ArrayDeque<Float>(MAX_SHAKE_AXIS_SAMPLES)
+    private val shakeAxisYBuffer = ArrayDeque<Float>(MAX_SHAKE_AXIS_SAMPLES)
+    private val shakeAxisZBuffer = ArrayDeque<Float>(MAX_SHAKE_AXIS_SAMPLES)
     private val shakeLock = Any()
 
     private val playerListener =
       object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-          if (!isActive || isAmbientPlaying()) return
+          if (isAmbientPlaying()) return
+          if (isPlaying) {
+            cancelPendingExpiry()
+          }
+          if (!isActive) return
           if (!isPlaying) {
+            tickJob?.cancel()
+            tickJob = null
             if (inCanaryFade && !playbackTimer.isSmartTimerExpiring) {
               // User manually paused during Canary Fade (e.g., earbud double-tap or UI pause).
               cancelCanaryFadeStateOnly()
@@ -141,9 +149,8 @@ class SmartSleepTimerService
             }
           } else {
             if (!inCanaryFade) {
-              signalCollector.addListener(signalListener)
-              signalCollector.start(COLLECTOR_CLIENT_ID)
               engine?.onUserInteraction()?.let(::applyActions)
+              startMonitoring()
             }
           }
         }
@@ -158,10 +165,14 @@ class SmartSleepTimerService
         ) {
           if (!inCanaryFade) return
           synchronized(shakeLock) {
-            if (shakeAxisBuffer.size >= MAX_SHAKE_AXIS_SAMPLES) {
-              shakeAxisBuffer.removeFirst()
+            if (shakeAxisXBuffer.size >= MAX_SHAKE_AXIS_SAMPLES) {
+              shakeAxisXBuffer.removeFirst()
+              shakeAxisYBuffer.removeFirst()
+              shakeAxisZBuffer.removeFirst()
             }
-            shakeAxisBuffer.addLast(sample.axMmS2 / 1000f)
+            shakeAxisXBuffer.addLast(sample.axMmS2 / 1000f)
+            shakeAxisYBuffer.addLast(sample.ayMmS2 / 1000f)
+            shakeAxisZBuffer.addLast(sample.azMmS2 / 1000f)
           }
           val rescue = engine?.onAccelSample(elapsedMs, linearAccelMag)
           if (rescue != null) {
@@ -188,9 +199,7 @@ class SmartSleepTimerService
               }
             }
 
-            else -> {
-              Unit
-            }
+            else -> {}
           }
         }
       }
@@ -214,19 +223,22 @@ class SmartSleepTimerService
       exoPlayer.removeListener(playerListener)
       busJob?.cancel()
       busJob = null
-      expiryJob?.cancel()
-      expiryJob = null
+      cancelPendingExpiry()
       bookmarkJob?.cancel()
       bookmarkJob = null
       scope?.cancel()
       scope = null
     }
 
+    fun cancelPendingExpiry() {
+      expiryJob?.cancel()
+      expiryJob = null
+    }
+
     fun startSmartTimer(source: TimerActivationSource) {
       tickJob?.cancel()
       tickJob = null
-      expiryJob?.cancel()
-      expiryJob = null
+      cancelPendingExpiry()
       releaseCanaryWakeLock()
 
       val settings = preferences.getSleepTimerSettings()
@@ -240,7 +252,11 @@ class SmartSleepTimerService
       inCanaryFade = false
       awaitingCanaryExpiry = false
       fadeStartElapsedMs = null
-      synchronized(shakeLock) { shakeAxisBuffer.clear() }
+      latestPressureHpa = null
+      latestNetworkTransport = NetworkTransport.WIFI
+      latestAirplaneMode = false
+      latestGpsSpeedKmh = null
+      synchronized(shakeLock) { clearShakeBuffersLocked() }
 
       engine = SmartSleepScoreEngine(settings = settings, learned = learned, activationSource = source)
       isActive = true
@@ -252,23 +268,9 @@ class SmartSleepTimerService
         readiness = 0f,
       )
 
-      signalCollector.addListener(signalListener)
-      signalCollector.start(COLLECTOR_CLIENT_ID)
-
-      val serviceScope = scope ?: CoroutineScope(SupervisorJob() + mainDispatcher).also { scope = it }
-      tickJob =
-        serviceScope.launch(mainDispatcher) {
-          try {
-            while (isActive && this@SmartSleepTimerService.isActive) {
-              if (exoPlayer.isPlaying && !isAmbientPlaying()) {
-                tickOnce()
-              }
-              delay(TICK_INTERVAL_MS)
-            }
-          } finally {
-            cleanupHardware()
-          }
-        }
+      if (exoPlayer.isPlaying && !isAmbientPlaying()) {
+        startMonitoring()
+      }
     }
 
     fun stopSmartTimer() {
@@ -280,6 +282,7 @@ class SmartSleepTimerService
 
       tickJob?.cancel()
       tickJob = null
+      cancelPendingExpiry()
 
       if (wasFading) {
         sleepTimerFadeService.cancelFadeAndRestore()
@@ -302,7 +305,7 @@ class SmartSleepTimerService
       reason: SmartSleepEventType,
       recordLearner: Boolean = true,
     ): Boolean {
-      if (!inCanaryFade && !sleepTimerFadeService.isFading.value) return false
+      if (!isActive || !inCanaryFade) return false
 
       inCanaryFade = false
       awaitingCanaryExpiry = false
@@ -337,6 +340,33 @@ class SmartSleepTimerService
       engine?.onUserInteraction(reason)?.let(::applyActions)
     }
 
+    private fun startMonitoring() {
+      if (!isActive || isAmbientPlaying()) return
+      signalCollector.addListener(signalListener)
+      signalCollector.start(COLLECTOR_CLIENT_ID)
+      if (tickJob?.isActive == true) return
+
+      val serviceScope = scope ?: CoroutineScope(SupervisorJob() + mainDispatcher).also { scope = it }
+      var launchedJob: Job? = null
+      launchedJob =
+        serviceScope.launch(mainDispatcher) {
+          try {
+            while (isActive && this@SmartSleepTimerService.isActive) {
+              if (exoPlayer.isPlaying && !isAmbientPlaying()) {
+                tickOnce()
+              }
+              delay(TICK_INTERVAL_MS)
+            }
+          } finally {
+            if (tickJob === launchedJob) {
+              tickJob = null
+              cleanupHardware()
+            }
+          }
+        }
+      tickJob = launchedJob
+    }
+
     private fun tickOnce() {
       val activeEngine = engine ?: return
       val settings = preferences.getSleepTimerSettings()
@@ -347,7 +377,11 @@ class SmartSleepTimerService
 
       val nowElapsed = safeElapsedRealtime()
       val nowZoned = ZonedDateTime.now(clock)
-      val collected = signalCollector.collectSignals(nowElapsed, resolved, nowZoned)
+      val collected = signalCollector.collectSignals(nowElapsed, resolved, nowZoned, consumerId = COLLECTOR_CLIENT_ID)
+      latestPressureHpa = collected.snapshot.pressureHpa
+      latestNetworkTransport = collected.snapshot.networkTransport
+      latestAirplaneMode = collected.snapshot.airplaneMode
+      latestGpsSpeedKmh = collected.snapshot.speedKmh
       val actions = activeEngine.onSignal(collected.snapshot)
       applyActions(actions)
     }
@@ -365,10 +399,6 @@ class SmartSleepTimerService
 
           is SmartSleepAction.RescueFade -> {
             rescueFade(action.reason)
-          }
-
-          is SmartSleepAction.PersistLearnedState -> {
-            preferences.saveSmartSleepLearnedState(action.state)
           }
         }
       }
@@ -397,7 +427,8 @@ class SmartSleepTimerService
       val clampedFadeSeconds = fadeSeconds.coerceAtLeast(1)
       inCanaryFade = true
       awaitingCanaryExpiry = true
-      synchronized(shakeLock) { shakeAxisBuffer.clear() }
+      _smartSleepPhase.value = SmartSleepPhase.CANARY_FADING
+      synchronized(shakeLock) { clearShakeBuffersLocked() }
 
       fadeStartChapterIndex = exoPlayer.currentMediaItemIndex.coerceAtLeast(0)
       fadeStartPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -432,6 +463,14 @@ class SmartSleepTimerService
       releaseCanaryWakeLock()
       sleepTimerFadeService.cancelFadeAndRestore()
       playbackTimer.stopTimer()
+      val actions = engine?.onUserInteraction()
+      if (actions != null) {
+        actions
+          .filterIsInstance<SmartSleepAction.UpdateProjection>()
+          .forEach(::applyProjection)
+      } else {
+        _smartSleepPhase.value = SmartSleepPhase.INACTIVE
+      }
     }
 
     private fun handleUnrescuedCanaryExpiry() {
@@ -439,6 +478,10 @@ class SmartSleepTimerService
       val startBookSec = fadeStartBookSec
       val origVolume = fadeStartOriginalVolume
       val surfaceAtExpiry = engine?.surface ?: SmartSleepSurface.UNKNOWN
+      val pressureAtExpiry = latestPressureHpa
+      val transportAtExpiry = latestNetworkTransport
+      val airplaneAtExpiry = latestAirplaneMode
+      val speedAtExpiry = latestGpsSpeedKmh
       val settings = preferences.getSleepTimerSettings()
       val learned = preferences.getSmartSleepLearnedState()
       val resolved = settings.resolve(learned)
@@ -456,7 +499,7 @@ class SmartSleepTimerService
       val rawTargetSec = (startBookSec - extraRewindSec).coerceAtLeast(0.0)
 
       val serviceScope = scope ?: return
-      expiryJob?.cancel()
+      cancelPendingExpiry()
       expiryJob =
         serviceScope.launch(mainDispatcher) {
           try {
@@ -490,6 +533,7 @@ class SmartSleepTimerService
 
               if (exoPlayer.mediaItemCount > 0) {
                 val safeIndex = targetChapterIndex.coerceIn(0, exoPlayer.mediaItemCount - 1)
+                playbackSynchronizationService.suspendSyncForExpirySeek()
                 exoPlayer.seekTo(safeIndex, targetOffsetMs.coerceAtLeast(0L))
               }
 
@@ -507,27 +551,37 @@ class SmartSleepTimerService
                   appliedExtraRewindMinutes = resolved.extraPreFadeRewindMinutes,
                   surface = surfaceAtExpiry,
                 )
-              val updatedLearned =
+              preferences.updateSmartSleepLearnedState { currentLearned ->
                 onlineLearner.learnFromSession(
                   settings = settings,
-                  currentLearned = preferences.getSmartSleepLearnedState(),
+                  currentLearned = currentLearned,
                   observation =
                     SmartSleepSessionObservation(
                       sessionId = "$sessionId-expiry",
                       sessionStartMinuteOfDay = sessionStartMinuteOfDay,
                       surface = surfaceAtExpiry,
                       outcomeType = SmartSleepOutcomeType.UNLABELED,
+                      pressureHpa = pressureAtExpiry,
+                      airplaneMode = airplaneAtExpiry,
+                      networkTransport = transportAtExpiry,
+                      gpsSpeedKmh = speedAtExpiry,
                       lastUnrescuedExpiry = expiryRecord,
                     ),
                 )
-              preferences.saveSmartSleepLearnedState(updatedLearned)
+              }
 
               if (resolved.createLastAwakeBookmark) {
                 launchLastAwakeBookmarkUpsert(book = book, targetBookSec = targetBookSec)
               }
             }
 
-            if (resolved.ambientSoundMode != AmbientSoundMode.OFF) {
+            val shouldStartAmbientTail =
+              resolved.ambientSoundMode != AmbientSoundMode.OFF &&
+                book != null &&
+                !exoPlayer.playWhenReady &&
+                currentBook()?.id == book.id &&
+                exoPlayer.mediaItemCount > 0
+            if (shouldStartAmbientTail) {
               val restoreItems = (0 until exoPlayer.mediaItemCount).map { idx -> exoPlayer.getMediaItemAt(idx) }
               telemetryRecorder.recordDiscreteEvent(
                 type = SmartSleepEventType.AMBIENT_TAIL_START,
@@ -616,32 +670,64 @@ class SmartSleepTimerService
       telemetryRecorder.recordAwakeRescue(reason, bookPosSec)
 
       val settings = preferences.getSleepTimerSettings()
-      val learned = preferences.getSmartSleepLearnedState()
       val reactionSec =
         fadeStartElapsedMs?.let { start ->
           ((safeElapsedRealtime() - start) / 1000f).coerceAtLeast(1f)
         }
       val shakeSamples =
         if (reason == SmartSleepEventType.SHAKE_RESCUE) {
-          synchronized(shakeLock) { shakeAxisBuffer.toList() }
+          selectDominantShakeAxisSamples()
         } else {
           emptyList()
         }
+      val rescueSessionId = "$sessionId-rescue-${++rescueSequence}"
+      val currentSurface = engine?.surface ?: SmartSleepSurface.UNKNOWN
 
-      val updated =
+      preferences.updateSmartSleepLearnedState { currentLearned ->
         onlineLearner.learnFromSession(
           settings = settings,
-          currentLearned = learned,
+          currentLearned = currentLearned,
           observation =
             SmartSleepSessionObservation(
-              sessionId = "$sessionId-rescue-${++rescueSequence}",
-              surface = engine?.surface ?: SmartSleepSurface.UNKNOWN,
+              sessionId = rescueSessionId,
+              surface = currentSurface,
               outcomeType = SmartSleepOutcomeType.CENSORED_AWAKE_RESCUE,
               observedCanaryFadeSeconds = reactionSec?.let { it + CANARY_REACTION_HEADROOM_SECONDS },
               shakeSamplesAxisMs2 = shakeSamples,
+              pressureHpa = latestPressureHpa,
+              airplaneMode = latestAirplaneMode,
+              networkTransport = latestNetworkTransport,
+              gpsSpeedKmh = latestGpsSpeedKmh,
             ),
         )
-      preferences.saveSmartSleepLearnedState(updated)
+      }
+    }
+
+    private fun clearShakeBuffersLocked() {
+      shakeAxisXBuffer.clear()
+      shakeAxisYBuffer.clear()
+      shakeAxisZBuffer.clear()
+    }
+
+    private fun selectDominantShakeAxisSamples(): List<Float> =
+      synchronized(shakeLock) {
+        if (shakeAxisXBuffer.isEmpty()) return emptyList()
+        listOf(
+          shakeAxisXBuffer.toList(),
+          shakeAxisYBuffer.toList(),
+          shakeAxisZBuffer.toList(),
+        ).maxByOrNull(::axisRms).orEmpty()
+      }
+
+    private fun axisRms(samples: List<Float>): Double {
+      if (samples.isEmpty()) return 0.0
+      var sumSq = 0.0
+      for (value in samples) {
+        if (value.isFinite()) {
+          sumSq += value.toDouble() * value.toDouble()
+        }
+      }
+      return sqrt(sumSq / samples.size)
     }
 
     private fun updateProjectionState(
@@ -650,9 +736,7 @@ class SmartSleepTimerService
       surface: SmartSleepSurface,
       readiness: Float,
     ) {
-      _projectedRemainingSeconds.value = projectedRemainingSeconds
       _smartSleepPhase.value = phase
-      _smartSleepSurface.value = surface
 
       playbackEventBus.updateSmartSleepProjection(
         SmartSleepProjectionState(
@@ -694,7 +778,6 @@ class SmartSleepTimerService
           lock.release()
         }
       } catch (_: Exception) {
-        Unit
       }
     }
 
@@ -729,7 +812,7 @@ class SmartSleepTimerService
 
     private fun isAmbientPlaying(): Boolean =
       ambientTailController.isAmbientTailPlaying.value ||
-        runCatching { exoPlayer.currentMediaItem?.mediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true }.getOrDefault(false)
+        runCatching { exoPlayer.isAmbientMediaActive() }.getOrDefault(false)
 
     private fun safeElapsedRealtime(): Long = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
 

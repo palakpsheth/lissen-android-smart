@@ -57,6 +57,7 @@ class TravelContextProviderTest {
       TravelContextProvider(context, activeMediaControllers).apply {
         nowEpochMsProvider = { NOW_MS }
         sdkIntProvider = { Build.VERSION_CODES.UPSIDE_DOWN_CAKE }
+        isAppInForegroundProvider = { true }
       }
   }
 
@@ -165,6 +166,27 @@ class TravelContextProviderTest {
           localGroundHpa = 1013f,
         ),
       )
+    }
+
+    @Test
+    fun `background app state gates passive GPS speed inside isDrivingSuppressed without touching LocationManager`() {
+      provider.isAppInForegroundProvider = { false }
+      every {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+      } returns PackageManager.PERMISSION_GRANTED
+      val gps = mockLocation(speedMs = 25f, timeMs = NOW_MS - 10_000L)
+      every { locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER) } returns gps
+
+      assertFalse(
+        provider.isDrivingSuppressed(
+          resolved = resolved,
+          onCellular = true,
+          pressureHpa = 1013f,
+          localGroundHpa = 1013f,
+        ),
+      )
+      verify(exactly = 0) { context.getSystemService(Context.LOCATION_SERVICE) }
+      verify { locationManager wasNot Called }
     }
 
     @Test

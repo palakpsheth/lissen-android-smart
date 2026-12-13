@@ -9,6 +9,7 @@ import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.smart.isAmbientMediaActive
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -32,7 +33,11 @@ class PlaybackNavigationService
             super.onPlayWhenReadyChanged(playWhenReady, reason)
 
             if (playWhenReady) {
-              exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+              if (exoPlayer.isAmbientMediaActive()) {
+                exoPlayer.setPlaybackSpeed(1f)
+              } else {
+                exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+              }
             }
           }
 

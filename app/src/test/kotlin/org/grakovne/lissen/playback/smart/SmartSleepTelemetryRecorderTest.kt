@@ -101,10 +101,15 @@ class SmartSleepTelemetryRecorderTest {
     every { preferences.getSleepTimerSettings() } answers { currentSettings }
     every { preferences.getSmartSleepLearnedState() } answers { currentLearned }
     every { preferences.saveSmartSleepLearnedState(any()) } answers { currentLearned = firstArg() }
+    every { preferences.updateSmartSleepLearnedState(any()) } answers {
+      val transform = firstArg<(SmartSleepLearnedState) -> SmartSleepLearnedState>()
+      currentLearned = transform(currentLearned).clamped()
+      currentLearned
+    }
 
     every { signalCollector.addListener(any()) } answers { signalListeners.add(firstArg()) }
     every { signalCollector.removeListener(any()) } answers { signalListeners.remove(firstArg()) }
-    every { signalCollector.collectSignals(any(), any(), any()) } answers {
+    every { signalCollector.collectSignals(any(), any(), any(), any()) } answers {
       SmartSleepSignalCollector.CollectedSignals(
         snapshot =
           SmartSleepSignalSnapshot(
@@ -126,7 +131,6 @@ class SmartSleepTelemetryRecorderTest {
         minutesToNextAlarm = 420,
         stepCountDelta = 0,
         isPowerSaveMode = isPowerSave,
-        thermalStatus = 0,
       )
     }
 
@@ -322,9 +326,37 @@ class SmartSleepTelemetryRecorderTest {
       assertEquals(SmartSleepOutcomeType.OVERRUN_MORNING_REWIND, outcome.outcomeType)
       assertNotNull(outcome.morningUnlockEpochMs)
 
-      // Replay optimizer ran on Default dispatcher and persisted updated learned state
+      // Replay optimizer ran on Default dispatcher and persisted updated learned state atomically
       verify(atLeast = 1) { replayOptimizer.optimize(any(), any(), any(), any()) }
-      verify(atLeast = 1) { preferences.saveSmartSleepLearnedState(any()) }
+      verify(atLeast = 1) { preferences.updateSmartSleepLearnedState(any()) }
+      assertNotNull(currentLearned.lastUnrescuedExpiry)
+    }
+
+  @Test
+  fun `raw 20Hz IMU callback uses cached settings without reparsing preferences and never drops control ops`() =
+    runTest(scheduler) {
+      currentSettings = currentSettings.copy(autoReplayOptimizationEnabled = false)
+
+      playerListeners.forEach { it.onIsPlayingChanged(true) }
+      runCurrent()
+
+      // Flood 300+ IMU chunks (> DATA_CHANNEL_CAPACITY=256) before writer drains
+      repeat(6_200) { idx ->
+        val sample = ImuSample20Hz(50, 100, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.forEach { it.onRawImuSample(currentElapsedMs + idx * 50L, sample, 0.1f) }
+      }
+      recorder.recordDiscreteEvent(SmartSleepEventType.SHAKE_RESCUE, valueFloat = 7.0f)
+
+      every { exoPlayer.isPlaying } returns false
+      playerListeners.forEach { it.onIsPlayingChanged(false) }
+      advanceUntilIdle()
+      recorder.flushPendingWrites()
+
+      // Settings should only be read at session start, 1 Hz ticks, and stop — NOT 6,200 times on sensor callback
+      verify(atMost = 5) { preferences.getSleepTimerSettings() }
+      val session = store.loadReplayableSessions().single()
+      assertNotNull(session.manifest.endedAtEpochMs)
+      assertTrue(session.events.any { it.type == SmartSleepEventType.SHAKE_RESCUE })
     }
 
   @Test

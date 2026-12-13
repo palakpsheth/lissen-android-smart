@@ -46,6 +46,7 @@ import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.SmartSleepEventType
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.PlaybackService
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
@@ -72,7 +73,6 @@ class MediaLibrarySessionCallback
     private val libraryTree: MediaLibraryTree,
     private val playbackSynchronizationService: PlaybackSynchronizationService,
     private val activeMediaControllers: ActiveMediaControllers,
-    private val sleepTimerFadeService: SleepTimerFadeService,
     private val ambientTailController: AmbientTailController,
     private val smartSleepTimerService: SmartSleepTimerService,
     private val smartSleepTelemetryRecorder: SmartSleepTelemetryRecorder,
@@ -208,10 +208,10 @@ class MediaLibrarySessionCallback
         lastRescueTapElapsedMs != Long.MIN_VALUE &&
           (nowMs - lastRescueTapElapsedMs) in 0L..DOUBLE_TAP_PAUSE_WINDOW_MS
       val ambientActive = ambientTailController.isAmbientTailPlaying.value
-      val fadingActive = sleepTimerFadeService.isFading.value
+      val canaryFadingActive = smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING
 
       if (keyEvent.repeatCount > 0) {
-        return if (ambientActive || fadingActive || inDoubleTapWindow || consumedDownKeyCode == keyEvent.keyCode) {
+        return if (ambientActive || canaryFadingActive || inDoubleTapWindow || consumedDownKeyCode == keyEvent.keyCode) {
           true
         } else {
           null
@@ -234,13 +234,13 @@ class MediaLibrarySessionCallback
         return true
       }
 
-      if (fadingActive) {
-        consumedDownKeyCode = keyEvent.keyCode
-        lastRescueTapElapsedMs = nowMs
+      if (canaryFadingActive) {
         val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false)
         if (!rescued) {
-          sleepTimerFadeService.cancelFadeAndRestore()
+          return null
         }
+        consumedDownKeyCode = keyEvent.keyCode
+        lastRescueTapElapsedMs = nowMs
         val rescueScope = if (::feedbackScope.isInitialized) feedbackScope else defaultRescueScope
         deferredRescueCommitJob?.cancel()
         deferredRescueCommitJob =

@@ -22,6 +22,7 @@ import org.grakovne.lissen.content.ExternalCoverProvider
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.playback.MediaLibrarySessionProvider
@@ -103,9 +104,13 @@ class PlaybackService : MediaLibraryService() {
           }
 
           is PlaybackCommand.StartCanaryFade -> {
-            Timber.d("Command received: START_CANARY_FADE fadeSeconds=${command.fadeSeconds}")
-            sleepTimerFadeService.startCanaryFade(command.fadeSeconds)
-            playbackTimer.startTimer(command.fadeSeconds.toDouble(), SmartTimerOption)
+            if (smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING) {
+              Timber.d("Command received: START_CANARY_FADE fadeSeconds=${command.fadeSeconds}")
+              sleepTimerFadeService.startCanaryFade(command.fadeSeconds)
+              playbackTimer.startTimer(command.fadeSeconds.toDouble(), SmartTimerOption)
+            } else {
+              Timber.d("Ignoring stale START_CANARY_FADE command (phase=${smartSleepTimerService.smartSleepPhase.value})")
+            }
           }
 
           PlaybackCommand.AmbientTailStopRequested -> {
@@ -143,6 +148,7 @@ class PlaybackService : MediaLibraryService() {
 
   override fun onDestroy() {
     Timber.d("PlaybackService destroyed")
+    smartSleepTimerService.cancelPendingExpiry()
     smartSleepTimerService.stopSmartTimer()
     ambientTailController.cancelWithoutRestore()
     playbackSynchronizationService.cancelSynchronization()
@@ -158,6 +164,7 @@ class PlaybackService : MediaLibraryService() {
 
   @OptIn(UnstableApi::class)
   private suspend fun preparePlayback(book: DetailedItem) {
+    smartSleepTimerService.cancelPendingExpiry()
     ambientTailController.cancelWithoutRestore()
     exoPlayer.playWhenReady = false
 

@@ -23,11 +23,11 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.SmartSleepEventType
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.MediaLibrarySessionCallback
 import org.grakovne.lissen.playback.MediaLibraryTree
 import org.grakovne.lissen.playback.MediaRepository
-import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -35,7 +35,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
-@OptIn(ExperimentalCoroutinesApi::class, UnstableApi::class)
+@OptIn(ExperimentalCoroutinesApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 class SmartSleepEarbudRescueTest {
   private val scheduler = TestCoroutineScheduler()
   private val testDispatcher = StandardTestDispatcher(scheduler)
@@ -47,7 +48,6 @@ class SmartSleepEarbudRescueTest {
   private val libraryTree = mockk<MediaLibraryTree>(relaxed = true)
   private val syncService = mockk<PlaybackSynchronizationService>(relaxed = true)
   private val activeMediaControllers = ActiveMediaControllers()
-  private val sleepTimerFadeService = mockk<SleepTimerFadeService>(relaxed = true)
   private val ambientTailController = mockk<AmbientTailController>(relaxed = true)
   private val smartSleepTimerService = mockk<SmartSleepTimerService>(relaxed = true)
   private val telemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
@@ -56,7 +56,7 @@ class SmartSleepEarbudRescueTest {
   private val sessionPlayer = mockk<Player>(relaxed = true)
   private val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
 
-  private val isFadingFlow = MutableStateFlow(false)
+  private val smartSleepPhaseFlow = MutableStateFlow(SmartSleepPhase.INACTIVE)
   private val isAmbientFlow = MutableStateFlow(false)
   private var elapsedMs = 10_000L
 
@@ -68,14 +68,10 @@ class SmartSleepEarbudRescueTest {
 
     every { session.player } returns sessionPlayer
     every { controller.packageName } returns "com.google.android.projection.gearhead"
-    every { sleepTimerFadeService.isFading } returns isFadingFlow
+    every { smartSleepTimerService.smartSleepPhase } returns smartSleepPhaseFlow
     every { ambientTailController.isAmbientTailPlaying } returns isAmbientFlow
     every { smartSleepTimerService.rescueFade(any(), any()) } answers {
-      isFadingFlow.value = false
-      true
-    }
-    every { sleepTimerFadeService.cancelFadeAndRestore() } answers {
-      isFadingFlow.value = false
+      smartSleepPhaseFlow.value = SmartSleepPhase.ARMED_NIGHTSTAND
       true
     }
     every { ambientTailController.stopAndRestorePausedBook(any()) } just Runs
@@ -89,7 +85,6 @@ class SmartSleepEarbudRescueTest {
         libraryTree = libraryTree,
         playbackSynchronizationService = syncService,
         activeMediaControllers = activeMediaControllers,
-        sleepTimerFadeService = sleepTimerFadeService,
         ambientTailController = ambientTailController,
         smartSleepTimerService = smartSleepTimerService,
         smartSleepTelemetryRecorder = telemetryRecorder,
@@ -104,14 +99,18 @@ class SmartSleepEarbudRescueTest {
   }
 
   @Test
-  fun `onConnect and onDisconnected track Android Auto controllers`() {
+  fun `onConnect and onDisconnected track Android Auto controllers with ref-counting`() {
     assertFalse(activeMediaControllers.isAndroidAutoConnected())
 
     callback.onDisconnected(session, controller)
     assertFalse(activeMediaControllers.isAndroidAutoConnected())
 
-    // Simulate connection tracking (onConnect registers controller package)
+    // Simulate two concurrent controllers from the same Android Auto package
     activeMediaControllers.onConnected("com.google.android.projection.gearhead")
+    activeMediaControllers.onConnected("com.google.android.projection.gearhead")
+    assertTrue(activeMediaControllers.isAndroidAutoConnected())
+
+    callback.onDisconnected(session, controller)
     assertTrue(activeMediaControllers.isAndroidAutoConnected())
 
     callback.onDisconnected(session, controller)
@@ -126,7 +125,7 @@ class SmartSleepEarbudRescueTest {
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
         KeyEvent.KEYCODE_HEADSETHOOK,
       ).forEachIndexed { idx, keyCode ->
-        isFadingFlow.value = true
+        smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
         elapsedMs += 5_000L
 
         val downHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, keyCode))
@@ -153,7 +152,7 @@ class SmartSleepEarbudRescueTest {
   @Test
   fun `second earbud tap within 600ms cancels deferred learner commit and pauses playback`() =
     runTest(scheduler) {
-      isFadingFlow.value = true
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
 
       // 1st tap rescues fade seamlessly
       assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
@@ -181,7 +180,7 @@ class SmartSleepEarbudRescueTest {
   @Test
   fun `key repeat events with repeatCount greater than 0 do not rescue or double-tap pause`() =
     runTest(scheduler) {
-      isFadingFlow.value = true
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
 
       val handled =
         callback.onMediaButtonEvent(
@@ -208,6 +207,44 @@ class SmartSleepEarbudRescueTest {
       verify(exactly = 1) { ambientTailController.stopAndRestorePausedBook(true) }
       verify(exactly = 0) { sessionPlayer.play() }
       verify(exactly = 0) { smartSleepTimerService.rescueFade(any(), any()) }
+    }
+
+  @Test
+  fun `standard sleep timer fade is not hijacked by earbud rescue`() =
+    runTest(scheduler) {
+      smartSleepPhaseFlow.value = SmartSleepPhase.INACTIVE
+
+      listOf(
+        KeyEvent.KEYCODE_MEDIA_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_HEADSETHOOK,
+      ).forEach { keyCode ->
+        val downHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, keyCode))
+        val upHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, keyCode))
+
+        assertFalse(downHandled, "Standard timer fade must not intercept keyCode=$keyCode")
+        assertFalse(upHandled)
+      }
+
+      advanceTimeBy(1_000L)
+      runCurrent()
+      verify(exactly = 0) { smartSleepTimerService.rescueFade(any(), any()) }
+      verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+    }
+
+  @Test
+  fun `earbud tap does not schedule deferred commit when rescueFade returns false`() =
+    runTest(scheduler) {
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
+      every { smartSleepTimerService.rescueFade(any(), any()) } returns false
+
+      val downHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+
+      assertFalse(downHandled)
+      advanceTimeBy(1_000L)
+      runCurrent()
+      verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, false) }
+      verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
     }
 
   @Suppress("DEPRECATION")

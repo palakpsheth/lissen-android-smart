@@ -64,7 +64,6 @@ class SmartSleepSignalCollector
       val minutesToNextAlarm: Int?,
       val stepCountDelta: Int,
       val isPowerSaveMode: Boolean,
-      val thermalStatus: Int,
     )
 
     interface SignalListener {
@@ -129,7 +128,8 @@ class SmartSleepSignalCollector
     private var hardwareStationary = false
     private var lastImuSampleElapsedMs: Long = Long.MIN_VALUE
     private var lastUnlockElapsedMs: Long = Long.MIN_VALUE
-    private var pendingStepDelta: Int = 0
+    private var totalStepsObserved: Long = 0L
+    private val consumerStepCursors = HashMap<String, Long>()
     private var lastStepCounterTotal: Float = Float.NaN
     private var lastReportedMusicVolume: Int = -1
 
@@ -161,7 +161,6 @@ class SmartSleepSignalCollector
           try {
             sensorManager?.unregisterListener(this)
           } catch (_: Exception) {
-            Unit
           }
         }
 
@@ -264,12 +263,16 @@ class SmartSleepSignalCollector
     fun start(clientId: String) {
       val shouldStart =
         synchronized(stateLock) {
-          activeClients.add(clientId)
+          val addedClient = activeClients.add(clientId)
           if (isRunning) {
+            if (addedClient) {
+              consumerStepCursors[clientId] = totalStepsObserved
+            }
             false
           } else {
             isRunning = true
             resetTransientStateLocked()
+            consumerStepCursors[clientId] = totalStepsObserved
             val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
             if (readPowerInteractive()) {
               lastUnlockElapsedMs = nowMs
@@ -287,6 +290,7 @@ class SmartSleepSignalCollector
       val shouldStop =
         synchronized(stateLock) {
           activeClients.remove(clientId)
+          consumerStepCursors.remove(clientId)
           if (activeClients.isNotEmpty() || !isRunning) {
             false
           } else {
@@ -300,23 +304,11 @@ class SmartSleepSignalCollector
       }
     }
 
-    fun stopAll() {
-      val shouldStop =
-        synchronized(stateLock) {
-          activeClients.clear()
-          val wasRunning = isRunning
-          isRunning = false
-          wasRunning
-        }
-
-      if (shouldStop) {
-        unregisterAllHardware()
-      }
-    }
-
     fun setHighRateShakeMode(enabled: Boolean) {
+      val useFallback: Boolean
       val changed =
         synchronized(stateLock) {
+          useFallback = useGravityHighPassFallback
           if (!isRunning || highRateShakeMode == enabled) {
             false
           } else {
@@ -327,22 +319,22 @@ class SmartSleepSignalCollector
       if (!changed) return
 
       val manager = sensorManager ?: return
-      val accel = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-      val linear = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-      val periodUs = if (enabled) SensorManager.SENSOR_DELAY_UI else SAMPLING_PERIOD_20HZ_US
+      val periodUs = SAMPLING_PERIOD_20HZ_US
       val latencyUs = if (enabled) 0 else BATCH_LATENCY_US
 
       try {
-        accel?.let {
-          manager.unregisterListener(sensorEventListener, it)
-          manager.registerListener(sensorEventListener, it, periodUs, latencyUs)
-        }
-        linear?.let {
-          manager.unregisterListener(sensorEventListener, it)
-          manager.registerListener(sensorEventListener, it, periodUs, latencyUs)
+        if (useFallback) {
+          manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            manager.unregisterListener(sensorEventListener, it)
+            manager.registerListener(sensorEventListener, it, periodUs, latencyUs)
+          }
+        } else {
+          manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+            manager.unregisterListener(sensorEventListener, it)
+            manager.registerListener(sensorEventListener, it, periodUs, latencyUs)
+          }
         }
       } catch (_: Exception) {
-        Unit
       }
     }
 
@@ -350,10 +342,10 @@ class SmartSleepSignalCollector
       elapsedRealtimeMs: Long,
       resolved: ResolvedSmartSleepThresholds,
       nowZoned: ZonedDateTime,
+      consumerId: String = DEFAULT_CONSUMER_ID,
     ): CollectedSignals {
       val screenInteractive = readPowerInteractive()
       val isPowerSaveMode = readPowerSaveMode()
-      val thermalStatus = readThermalStatus()
       val deviceLocked = readDeviceLocked()
       val isDndActive = readDndActive()
       val (chargingType, batteryPercent, batteryTempDeciC) = readBatteryInfo()
@@ -425,8 +417,14 @@ class SmartSleepSignalCollector
           stepTimestampsMs.removeFirst()
         }
         stepsIn10s = stepTimestampsMs.size
-        stepDelta = pendingStepDelta
-        pendingStepDelta = 0
+        val previousCursor = consumerStepCursors[consumerId]
+        stepDelta =
+          if (previousCursor == null) {
+            totalStepsObserved.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+          } else {
+            (totalStepsObserved - previousCursor).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+          }
+        consumerStepCursors[consumerId] = totalStepsObserved
         stationary = hardwareStationary
       }
 
@@ -478,7 +476,6 @@ class SmartSleepSignalCollector
         minutesToNextAlarm = minutesToNextAlarm,
         stepCountDelta = stepDelta,
         isPowerSaveMode = isPowerSaveMode,
-        thermalStatus = thermalStatus,
       )
     }
 
@@ -489,15 +486,19 @@ class SmartSleepSignalCollector
         val gravitySensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_GRAVITY) }.getOrNull()
         val accelSensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }.getOrNull()
 
+        val useFallback = linearSensor == null || gravitySensor == null
         synchronized(stateLock) {
-          useGravityHighPassFallback = (linearSensor == null || gravitySensor == null)
+          useGravityHighPassFallback = useFallback
         }
 
-        val periodUs = if (highRateShakeMode) SensorManager.SENSOR_DELAY_UI else SAMPLING_PERIOD_20HZ_US
+        val periodUs = SAMPLING_PERIOD_20HZ_US
         val latencyUs = if (highRateShakeMode) 0 else BATCH_LATENCY_US
 
-        registerSensorSafe(manager, accelSensor, periodUs, latencyUs)
-        registerSensorSafe(manager, linearSensor, periodUs, latencyUs)
+        if (useFallback) {
+          registerSensorSafe(manager, accelSensor, periodUs, latencyUs)
+        } else {
+          registerSensorSafe(manager, linearSensor, periodUs, latencyUs)
+        }
         registerSensorSafe(manager, gravitySensor, SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
         registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE), SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
         registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR), SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
@@ -510,7 +511,6 @@ class SmartSleepSignalCollector
             manager.registerListener(proximityEventListener, prox, SensorManager.SENSOR_DELAY_NORMAL)
           }
         } catch (_: Exception) {
-          Unit
         }
 
         // Hardware stationary/motion triggers (null-safe)
@@ -558,14 +558,12 @@ class SmartSleepSignalCollector
         try {
           manager?.unregisterListener(sensorEventListener)
         } catch (_: Exception) {
-          Unit
         }
       } finally {
         try {
           try {
             manager?.unregisterListener(proximityEventListener)
           } catch (_: Exception) {
-            Unit
           }
         } finally {
           try {
@@ -584,7 +582,6 @@ class SmartSleepSignalCollector
                 try {
                   context.unregisterReceiver(systemReceiver)
                 } catch (_: Exception) {
-                  Unit
                 }
               }
             } finally {
@@ -699,7 +696,7 @@ class SmartSleepSignalCollector
         Sensor.TYPE_STEP_DETECTOR -> {
           synchronized(stateLock) {
             stepTimestampsMs.addLast(nowMs)
-            pendingStepDelta += 1
+            totalStepsObserved += 1L
           }
           notifyDiscrete(SmartSleepEventType.STEP_AWAKE_RESET, 1f)
         }
@@ -712,7 +709,7 @@ class SmartSleepSignalCollector
             if (lastStepCounterTotal.isFinite() && total > lastStepCounterTotal) {
               added = (total - lastStepCounterTotal).roundToInt().coerceIn(0, MAX_STEP_DELTA_PER_EVENT)
               repeat(added) { stepTimestampsMs.addLast(nowMs) }
-              pendingStepDelta += added
+              totalStepsObserved += added.toLong()
             }
             lastStepCounterTotal = total
           }
@@ -771,7 +768,6 @@ class SmartSleepSignalCollector
         try {
           listener.onRawImuSample(elapsedMs, sample, linearAccelMag)
         } catch (_: Exception) {
-          Unit
         }
       }
     }
@@ -784,7 +780,6 @@ class SmartSleepSignalCollector
         try {
           listener.onDiscreteSignal(type, valueFloat)
         } catch (_: Exception) {
-          Unit
         }
       }
     }
@@ -808,7 +803,8 @@ class SmartSleepSignalCollector
       hardwareStationary = false
       lastImuSampleElapsedMs = Long.MIN_VALUE
       lastUnlockElapsedMs = Long.MIN_VALUE
-      pendingStepDelta = 0
+      totalStepsObserved = 0L
+      consumerStepCursors.clear()
       lastStepCounterTotal = Float.NaN
       lastReportedMusicVolume = -1
     }
@@ -827,7 +823,6 @@ class SmartSleepSignalCollector
           manager.registerListener(sensorEventListener, sensor, periodUs)
         }
       } catch (_: Exception) {
-        Unit
       }
     }
 
@@ -840,7 +835,6 @@ class SmartSleepSignalCollector
         val sensor = manager.getDefaultSensor(sensorType) ?: return
         manager.requestTriggerSensor(listener, sensor)
       } catch (_: Exception) {
-        Unit
       }
     }
 
@@ -853,7 +847,6 @@ class SmartSleepSignalCollector
         val sensor = manager.getDefaultSensor(sensorType) ?: return
         manager.cancelTriggerSensor(listener, sensor)
       } catch (_: Exception) {
-        Unit
       }
     }
 
@@ -866,15 +859,6 @@ class SmartSleepSignalCollector
       runCatching {
         (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode ?: false
       }.getOrDefault(false)
-
-    private fun readThermalStatus(): Int =
-      runCatching {
-        if (sdkIntProvider() >= Build.VERSION_CODES.Q) {
-          (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.currentThermalStatus ?: 0
-        } else {
-          0
-        }
-      }.getOrDefault(0)
 
     private fun readDeviceLocked(): Boolean =
       runCatching {
@@ -1092,6 +1076,7 @@ class SmartSleepSignalCollector
     }
 
     companion object {
+      const val DEFAULT_CONSUMER_ID = "default"
       const val SAMPLING_PERIOD_20HZ_US = 50_000
       const val BATCH_LATENCY_US = 500_000
       const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
