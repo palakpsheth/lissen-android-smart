@@ -10,6 +10,9 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: app-build-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -21,6 +24,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Verify forbidden tracked files and secret scan
+        run: |
+          FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "FAIL: Forbidden secret or local build artifact tracked in git:" >&2
+            echo "$FORBIDDEN" >&2
+            exit 1
+          fi
+          GITLEAKS_VERSION="8.30.1"
+          GITLEAKS_TAR="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TAR}" -o "$RUNNER_TEMP/${GITLEAKS_TAR}"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o "$RUNNER_TEMP/checksums.txt"
+          (cd "$RUNNER_TEMP" && grep -E "[[:space:]]${GITLEAKS_TAR}$" checksums.txt | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/${GITLEAKS_TAR}" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" detect --source . --no-git --config .gitleaks.toml --no-banner
+
       - name: Set Up Azul Zulu JDK 25
         uses: actions/setup-java@v6
         with:
@@ -30,14 +49,20 @@ jobs:
       - name: Install Android SDK 37.0 / 37.1 and Build-Tools 37.0.0
         run: |
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKM" ]; then
             SDKM="$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
           fi
           set +o pipefail
           yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
+          yes | "$SDKM" --sdk_root="$SDK" "cmdline-tools;latest"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1
           yes | "$SDKM" --sdk_root="$SDK" "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" "platforms;android-37.1"
           set -o pipefail
+          test -d "$SDK/platforms/android-37.0"
           test -d "$SDK/platforms/android-37.1"
           test -d "$SDK/build-tools/37.0.0"
 

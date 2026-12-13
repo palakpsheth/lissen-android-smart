@@ -78,7 +78,7 @@ internal fun SleepTimerSettingsScreenContent(
   val learned by viewModel.smartSleepLearnedState.collectAsState()
   val telemetryStats by viewModel.telemetryStats.collectAsState()
   val isOptimizingKnobs by viewModel.isOptimizingKnobs.collectAsState()
-  val lastOptimizationMessage by viewModel.lastOptimizationMessage.collectAsState()
+  val lastOptimizationStatus by viewModel.lastOptimizationStatus.collectAsState()
   val context = LocalContext.current
 
   var fadeExpanded by remember { mutableStateOf(false) }
@@ -95,7 +95,7 @@ internal fun SleepTimerSettingsScreenContent(
     remember(permissionRefreshTick) { viewModel.hasActivityRecognitionPermission() }
 
   SmartSleepPermissionPromptEffect(
-    trigger = defaultTimerOption == SmartTimerOption || activeSheet != null,
+    trigger = defaultTimerOption == SmartTimerOption || activeSheet == SmartSleepSettingsSheet.TRAVEL_CONTEXT,
     shouldPromptOnce = viewModel::shouldPromptSmartSleepPermissionsOnce,
     onPrompted = viewModel::markSmartSleepPermissionsPromptedOnce,
     onLocationPermissionResult = viewModel::onLocationPermissionResult,
@@ -163,7 +163,7 @@ internal fun SleepTimerSettingsScreenContent(
           ),
         )
       }
-      if (settings.stepDetectorEnabled) {
+      if (settings.stepDetectorEnabled && hasActivityRecognitionPermission) {
         add(stringResource(R.string.smart_sleep_travel_summary_steps_on))
       }
     }
@@ -290,9 +290,9 @@ internal fun SleepTimerSettingsScreenContent(
         onCreateBookmarkChange = viewModel::preferCreateLastAwakeBookmark,
         onUpdateInt = viewModel::updateLearnableInt,
         onUpdateFloat = viewModel::updateLearnableFloat,
-        onSetAllLearnEnabled = viewModel::setAllThresholdsLearnEnabled,
+        onSetThresholdsLearnEnabled = viewModel::setThresholdsLearnEnabled,
         onResetThreshold = viewModel::resetLearnedThreshold,
-        onResetAllLearned = viewModel::resetAllLearnedThresholds,
+        onResetThresholds = viewModel::resetLearnedThresholds,
         onDismissRequest = { activeSheet = null },
       )
     }
@@ -302,9 +302,9 @@ internal fun SleepTimerSettingsScreenContent(
         settings = settings,
         learned = learned,
         onUpdateFloat = viewModel::updateLearnableFloat,
-        onSetAllLearnEnabled = viewModel::setAllThresholdsLearnEnabled,
+        onSetThresholdsLearnEnabled = viewModel::setThresholdsLearnEnabled,
         onResetThreshold = viewModel::resetLearnedThreshold,
-        onResetAllLearned = viewModel::resetAllLearnedThresholds,
+        onResetThresholds = viewModel::resetLearnedThresholds,
         onDismissRequest = { activeSheet = null },
       )
     }
@@ -341,21 +341,19 @@ internal fun SleepTimerSettingsScreenContent(
         settings = settings,
         stats = telemetryStats,
         isOptimizing = isOptimizingKnobs,
-        lastOptimizationMessage = lastOptimizationMessage,
+        lastOptimizationStatus = lastOptimizationStatus,
         onLocalTelemetryEnabledChange = viewModel::preferLocalTelemetryEnabled,
         onRawImuEnabledChange = viewModel::preferRawWaveformFlightRecorderEnabled,
         onAutoOptimizeEnabledChange = viewModel::preferAutoReplayOptimizationEnabled,
         onMaxStorageMbChange = viewModel::preferLocalTelemetryMaxStorageMb,
         onOptimizeNow = viewModel::optimizeAllKnobsNow,
         onExportDataset = viewModel::exportLocalTelemetryZip,
-        onWipeTelemetry = viewModel::wipeLocalTelemetry,
+        onWipeTelemetry = { viewModel.wipeLocalTelemetry(it) },
         onDismissRequest = { activeSheet = null },
       )
     }
 
-    null -> {
-      Unit
-    }
+    null -> {}
   }
 }
 

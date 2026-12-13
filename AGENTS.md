@@ -15,7 +15,7 @@
 5. **Worktree Isolation:** Never implement directly on `main`. Isolate parallel tasks in separate `git worktree` checkouts with strictly disjoint file ownership per wave.
 
 ## 3. Commands & Toolchain (Byte-Cap Verbose Output)
-- **Pinned Toolchain:** **Azul Zulu JDK 25** (`JavaVersion.VERSION_25`), Android SDK `platforms;android-37`, `platforms;android-37.1`, `build-tools;37.0.0` (`compileSdk = 37.1`, `targetSdk = 37`, `minSdk = 28`). Never use host OpenJDK 21.
+- **Pinned Toolchain:** **Azul Zulu JDK 25** (`JavaVersion.VERSION_25`), Android SDK `platforms;android-37.0`, `platforms;android-37.1`, `build-tools;37.0.0` (`compileSdk = 37.1`, `targetSdk = 37`, `minSdk = 28`). Never use host OpenJDK 21.
 - **Single Unit Test (fast loop):**
   ```bash
   ./gradlew :app:testDebugUnitTest --tests "org.grakovne.lissen.path.MyTest" 2>&1 | tail -c 4000

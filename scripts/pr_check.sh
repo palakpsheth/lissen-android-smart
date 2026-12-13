@@ -8,9 +8,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 GRADLE_ARGS=(--no-daemon)
-if [ -f "/home/palak/Documents/.android-worktrees/env/activate-env.sh" ]; then
-  # shellcheck disable=SC1091
-  source "/home/palak/Documents/.android-worktrees/env/activate-env.sh"
+ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
+if [ -f "$ENV_ACTIVATE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_ACTIVATE"
   init_wt_gradle_home "$ROOT_DIR/.gradle-user-home"
   # shellcheck disable=SC2206
   GRADLE_ARGS=($GRADLE_OFFLINE_FLAGS)
@@ -47,7 +48,7 @@ grep -q 'smart_sleep_telemetry' app/src/main/res/xml/data_extraction_rules.xml
 echo "[pr_check 5/6] Invariants PASS"
 
 echo "=== $(ts) [pr_check 6/6] Secret & forbidden artifact scan ==="
-FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/' || true)
+FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
 if [ -n "$FORBIDDEN" ]; then
   echo "FAIL: Forbidden secret or local build artifact tracked in git:" >&2
   echo "$FORBIDDEN" >&2

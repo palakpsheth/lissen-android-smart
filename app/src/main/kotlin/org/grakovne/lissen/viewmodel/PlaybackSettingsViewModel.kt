@@ -3,6 +3,7 @@ package org.grakovne.lissen.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +36,21 @@ import timber.log.Timber
 import java.io.File
 import java.time.Clock
 import javax.inject.Inject
+
+sealed interface SmartSleepOptimizationStatus {
+  data object Idle : SmartSleepOptimizationStatus
+
+  data object InsufficientSessions : SmartSleepOptimizationStatus
+
+  data class Success(
+    val sessions: Int,
+    val knobs: Int,
+  ) : SmartSleepOptimizationStatus
+
+  data class Failed(
+    val detail: String?,
+  ) : SmartSleepOptimizationStatus
+}
 
 @HiltViewModel
 class PlaybackSettingsViewModel internal constructor(
@@ -107,8 +123,9 @@ class PlaybackSettingsViewModel internal constructor(
   private val _isOptimizingKnobs = MutableStateFlow(false)
   val isOptimizingKnobs: StateFlow<Boolean> = _isOptimizingKnobs.asStateFlow()
 
-  private val _lastOptimizationMessage = MutableStateFlow<String?>(null)
-  val lastOptimizationMessage: StateFlow<String?> = _lastOptimizationMessage.asStateFlow()
+  private val _lastOptimizationStatus =
+    MutableStateFlow<SmartSleepOptimizationStatus>(SmartSleepOptimizationStatus.Idle)
+  val lastOptimizationStatus: StateFlow<SmartSleepOptimizationStatus> = _lastOptimizationStatus.asStateFlow()
 
   private val _softwareCodecsEnabled = MutableStateFlow(playback.getSoftwareCodecsEnabled())
   val softwareCodecsEnabled: StateFlow<Boolean> = _softwareCodecsEnabled.asStateFlow()
@@ -424,6 +441,17 @@ class PlaybackSettingsViewModel internal constructor(
     }
   }
 
+  fun setThresholdsLearnEnabled(
+    keys: Set<SmartSleepThresholdKey>,
+    enabled: Boolean,
+  ) {
+    if (keys.isEmpty()) return
+    Timber.d("User action: setThresholdsLearnEnabled count=${keys.size} enabled=$enabled")
+    updateSleepTimerSettings { current ->
+      keys.fold(current) { acc, key -> acc.withThresholdLearnEnabled(key, enabled) }
+    }
+  }
+
   fun setAllThresholdsLearnEnabled(enabled: Boolean) {
     Timber.d("User action: setAllThresholdsLearnEnabled $enabled")
     updateSleepTimerSettings { it.withAllLearnEnabled(enabled) }
@@ -432,6 +460,12 @@ class PlaybackSettingsViewModel internal constructor(
   fun resetLearnedThreshold(key: SmartSleepThresholdKey) {
     Timber.d("User action: resetLearnedThreshold $key")
     playback.resetLearnedThreshold(key)
+  }
+
+  fun resetLearnedThresholds(keys: Set<SmartSleepThresholdKey>) {
+    if (keys.isEmpty()) return
+    Timber.d("User action: resetLearnedThresholds count=${keys.size}")
+    playback.resetLearnedThresholds(keys)
   }
 
   fun resetAllLearnedThresholds() {
@@ -484,24 +518,32 @@ class PlaybackSettingsViewModel internal constructor(
               nowEpochMs = clock.millis(),
             )
           }
-        playback.saveSmartSleepLearnedState(result.updatedState)
+        val persisted =
+          playback.updateSmartSleepLearnedState { latest ->
+            result.updatedState.copy(lastUnrescuedExpiry = latest.lastUnrescuedExpiry)
+          }
         _telemetryStats.value =
           withContext(ioDispatcher) {
             telemetryStore.getStorageStats(
               maxStorageMb = settings.localTelemetryMaxStorageMb,
-              lastOptimizedAtEpochMs = result.updatedState.lastOptimizedAtEpochMs,
-              lastReplayLoss = result.updatedState.lastReplayLoss,
+              lastOptimizedAtEpochMs = persisted.lastOptimizedAtEpochMs,
+              lastReplayLoss = persisted.lastReplayLoss,
             )
           }
-        _lastOptimizationMessage.value =
+        _lastOptimizationStatus.value =
           if (result.sessionsEvaluated == 0 && result.optimizedKnobsCount == 0) {
-            "Not enough labeled sessions yet (record at least 3 nights)"
+            SmartSleepOptimizationStatus.InsufficientSessions
           } else {
-            "Evaluated ${result.sessionsEvaluated} sessions · Updated ${result.optimizedKnobsCount} knobs"
+            SmartSleepOptimizationStatus.Success(
+              sessions = result.sessionsEvaluated,
+              knobs = result.optimizedKnobsCount,
+            )
           }
+      } catch (ex: CancellationException) {
+        throw ex
       } catch (ex: Exception) {
         Timber.w(ex, "Unable to optimize smart sleep knobs")
-        _lastOptimizationMessage.value = "Optimization failed: ${ex.message ?: "unknown error"}"
+        _lastOptimizationStatus.value = SmartSleepOptimizationStatus.Failed(ex.message)
       } finally {
         _isOptimizingKnobs.value = false
       }
@@ -513,20 +555,23 @@ class PlaybackSettingsViewModel internal constructor(
     val targetZip = File(cacheDir, EXPORT_DATASET_FILE_NAME)
     val settings = playback.getSleepTimerSettings()
     val learned = playback.getSmartSleepLearnedState()
-    val exported =
-      telemetryStore.exportDatasetZip(
-        targetZipFile = targetZip,
-        settings = settings,
-        learnedState = learned,
-      )
-    refreshTelemetryStats()
-    return exported
+    return telemetryStore.exportDatasetZip(
+      targetZipFile = targetZip,
+      settings = settings,
+      learnedState = learned,
+    )
   }
 
-  fun wipeLocalTelemetry() {
+  fun wipeLocalTelemetry(cacheDir: File? = null) {
     Timber.d("User action: wipeLocalTelemetry")
     viewModelScope.launch(ioDispatcher) {
       telemetryStore.wipeAll()
+      cacheDir?.let { dir ->
+        val cachedZip = File(dir, EXPORT_DATASET_FILE_NAME)
+        if (cachedZip.exists() && !cachedZip.delete()) {
+          Timber.w("Unable to delete cached telemetry export zip: ${cachedZip.name}")
+        }
+      }
       refreshTelemetryStatsInternal()
     }
   }
@@ -586,3 +631,137 @@ private fun LearnableFloat.merged(
     manualValue = manualValue ?: this.manualValue,
     learnEnabled = learnEnabled ?: this.learnEnabled,
   )
+
+private fun SleepTimerSettings.withThresholdLearnEnabled(
+  key: SmartSleepThresholdKey,
+  enabled: Boolean,
+): SleepTimerSettings =
+  when (key) {
+    SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> {
+      copy(scheduleStartMinutes = scheduleStartMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> {
+      copy(scheduleEndMinutes = scheduleEndMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> {
+      copy(nightstandBaseMinutes = nightstandBaseMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> {
+      copy(mattressStillnessMinutes = mattressStillnessMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> {
+      copy(mattressTossThresholdMs2 = mattressTossThresholdMs2.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> {
+      copy(handheldTremorRmsMs2 = handheldTremorRmsMs2.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> {
+      copy(gyroHandheldThresholdRadS = gyroHandheldThresholdRadS.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> {
+      copy(darkLuxThreshold = darkLuxThreshold.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> {
+      copy(brightLuxThreshold = brightLuxThreshold.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.CANARY_FADE_SECONDS -> {
+      copy(canaryFadeSeconds = canaryFadeSeconds.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> {
+      copy(shakeThresholdMs2 = shakeThresholdMs2.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> {
+      copy(extraPreFadeRewindMinutes = extraPreFadeRewindMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> {
+      copy(quietVolumeThreshold = quietVolumeThreshold.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> {
+      copy(dimScreenThreshold = dimScreenThreshold.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> {
+      copy(alarmProximityMaxHours = alarmProximityMaxHours.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> {
+      copy(lockDurationRampMinutes = lockDurationRampMinutes.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> {
+      copy(speedThresholdKmh = speedThresholdKmh.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> {
+      copy(cabinPressureThresholdHpa = cabinPressureThresholdHpa.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.DARK_LUX_BOOST -> {
+      copy(darkLuxBoost = darkLuxBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> {
+      copy(brightLuxSlowdown = brightLuxSlowdown.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> {
+      copy(circadianNightBoost = circadianNightBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> {
+      copy(daytimeSlowdown = daytimeSlowdown.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.CHARGING_BOOST -> {
+      copy(chargingBoost = chargingBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.DND_BOOST -> {
+      copy(dndBoost = dndBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.NEXT_ALARM_BOOST -> {
+      copy(nextAlarmBoost = nextAlarmBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.FACE_DOWN_BOOST -> {
+      copy(faceDownBoost = faceDownBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.QUIET_DIM_BOOST -> {
+      copy(quietDimBoost = quietDimBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.LOCK_DURATION_BOOST -> {
+      copy(lockDurationBoost = lockDurationBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> {
+      copy(wifiFlightBoost = wifiFlightBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> {
+      copy(cellularSlowdown = cellularSlowdown.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> {
+      copy(bluetoothAudioBoost = bluetoothAudioBoost.copy(learnEnabled = enabled))
+    }
+
+    SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> {
+      copy(speakerLoudSlowdown = speakerLoudSlowdown.copy(learnEnabled = enabled))
+    }
+  }

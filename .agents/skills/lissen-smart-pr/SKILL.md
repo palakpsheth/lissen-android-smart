@@ -21,7 +21,7 @@ Every change to `palakpsheth/lissen-android-smart` lands via a feature branch of
 
 | PR Scope | `.githooks/pre-push` Classification | Required Verification & PR Template Policy |
 | :--- | :--- | :--- |
-| Docs-only (`README.md`, `docs/`, `AGENTS.md`) | Docs-only (`CODE_CHANGES` empty) | `gitleaks detect --source . -v` + attribution check. Android build checkboxes in `.github/pull_request_template.md` may be marked `N/A` with a 1-line justification. |
+| Docs-only (`README.md`, `docs/`, `AGENTS.md`) | Docs-only (`CODE_CHANGES` empty) | `gitleaks detect --source . --no-git --config .gitleaks.toml --no-banner` and `gitleaks detect --source . --log-opts="origin/main..HEAD" --config .gitleaks.toml --no-banner` + attribution check. Android build checkboxes in `.github/pull_request_template.md` may be marked `N/A` with a 1-line justification. |
 | Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 6-Stage Pre-PR Gate:** Run `bash scripts/pr_check.sh` (6/6: `lintKotlin`, `:app:testDebugUnitTest`, `:app:assembleDebugAndroidTest`, `:app:assembleMinified :minifiedTest:assembleMinified`, manifest/privacy/attribution guard, and `gitleaks` + forbidden artifact check). |
 | Release Cut (`release/vX.Y.Z`) | `CODE_CHANGES` non-empty | All 6 `scripts/pr_check.sh` stages PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs`. |
 
@@ -45,7 +45,7 @@ Commit your changes first, then run:
 ```bash
 bash scripts/pr_check.sh
 ```
-Confirm all 6 stages exit `0` with zero lint warnings, zero skipped/disabled unit tests, zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.pepk`, `keystore.env`, `local.properties`).
+Confirm all 6 stages exit `0` with zero lint warnings, zero skipped/disabled unit tests, zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-wt/`, `.superpowers/`).
 
 ### 3. Push & Open Pull Request (`gh pr create`)
 Complete every section of `.github/pull_request_template.md` (store ephemeral PR/squash bodies outside the repo tree, e.g., `/tmp/pr_body.md`, and always set `GH_PROMPT_DISABLED=1 GH_PAGER=cat`):
@@ -118,6 +118,6 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
 - Pushing directly to `main` or adding `Co-Authored-By` trailers.
 - Adding `FOREGROUND_SERVICE_LOCATION` or `RECORD_AUDIO` to `AndroidManifest.xml`, or enabling upstream ACRA (`BuildConfig.ACRA_URI != ""`).
 - Logging GPS lat/lon/altitude, Wi-Fi SSID/BSSID/IP, Bluetooth MAC/names, or ABS tokens in telemetry.
-- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.pepk`, `keystore.env`, `local.properties`, or `.gradle-user-home/`.
+- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, or `.superpowers/`.
 - Posting a top-level comment instead of replying inline and resolving every review thread via `resolveReviewThread`.
 - Merging while CI check-runs or `copilot-pull-request-reviewer[bot]` review is still pending.

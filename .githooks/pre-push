@@ -84,7 +84,7 @@ fi
 
 # 4. Forbidden secret / artifact tracking check + gitleaks scan
 cd "$ROOT_DIR"
-FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/' || true)
+FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
 if [ -n "$FORBIDDEN" ]; then
   echo "ERROR: Forbidden secret or local build artifact tracked in git:" >&2
   echo "$FORBIDDEN" >&2
@@ -110,15 +110,16 @@ if [ -n "$GITLEAKS_BIN" ]; then
 fi
 
 # 5. Fast lint + unit smoke gate when code/config changed
-CODE_CHANGES=$(echo "$ALL_CHANGED_FILES" | grep -E '\.kt$|\.kts$|\.xml$|gradle/|app/|minifiedTest/|scripts/|\.github/|\.githooks/|\.agents/' || true)
+CODE_CHANGES=$(echo "$ALL_CHANGED_FILES" | grep -E '\.kt$|\.kts$|\.xml$|gradle/|app/|minifiedTest/|scripts/|\.github/|\.githooks/|\.agents/|\.gitleaks' || true)
 if [ -z "$CODE_CHANGES" ]; then
   echo "=== $(ts) [pre-push] Docs-only changes; skipping Gradle smoke gate ==="
   exit 0
 fi
 
-if [ -f "/home/palak/Documents/.android-worktrees/env/activate-env.sh" ]; then
-  # shellcheck disable=SC1091
-  source "/home/palak/Documents/.android-worktrees/env/activate-env.sh"
+ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
+if [ -f "$ENV_ACTIVATE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_ACTIVATE"
   init_wt_gradle_home "$ROOT_DIR/.gradle-user-home"
   echo "=== $(ts) [pre-push] Running offline lintKotlin + :app:testDebugUnitTest ==="
   ./gradlew $GRADLE_OFFLINE_FLAGS lintKotlin :app:testDebugUnitTest

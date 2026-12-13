@@ -5,6 +5,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import org.grakovne.lissen.common.AudioFocusLossPolicy
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.EqualizerSettings
+import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.ReplayableSessionRecord
@@ -22,6 +24,7 @@ import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TelemetryStorageStats
@@ -91,6 +94,16 @@ class PlaybackSettingsViewModelTest {
     every { playback.smartSleepLearnedStateFlow } returns learnedStateFlow
     every { playback.saveSmartSleepLearnedState(any()) } answers {
       learnedStateFlow.value = firstArg<SmartSleepLearnedState>().clamped()
+    }
+    every { playback.updateSmartSleepLearnedState(any()) } answers {
+      val transform = firstArg<(SmartSleepLearnedState) -> SmartSleepLearnedState>()
+      val updated = transform(learnedStateFlow.value).clamped()
+      learnedStateFlow.value = updated
+      updated
+    }
+    every { playback.resetLearnedThresholds(any()) } answers {
+      val keys = firstArg<Iterable<SmartSleepThresholdKey>>()
+      learnedStateFlow.value = keys.fold(learnedStateFlow.value) { acc, key -> acc.clearKey(key) }
     }
     every { playback.getRewindOnPause() } returns RewindOnPauseSettings.Default
     every { playback.getEqualizer() } returns EqualizerSettings.Default
@@ -475,9 +488,46 @@ class PlaybackSettingsViewModelTest {
     }
 
     @Test
-    fun `resetLearnedThreshold and resetAllLearnedThresholds delegate to preferences`() {
+    fun `setThresholdsLearnEnabled updates only the requested subset of keys`() {
+      val subset =
+        setOf(
+          SmartSleepThresholdKey.DARK_LUX_BOOST,
+          SmartSleepThresholdKey.CELLULAR_SLOWDOWN,
+        )
+
+      viewModel.setThresholdsLearnEnabled(subset, enabled = false)
+
+      val updated = viewModel.sleepTimerSettings.value
+      assertFalse(updated.darkLuxBoost.learnEnabled)
+      assertFalse(updated.cellularSlowdown.learnEnabled)
+      assertTrue(updated.nightstandBaseMinutes.learnEnabled)
+      assertTrue(updated.scheduleStartMinutes.learnEnabled)
+      assertTrue(updated.speedThresholdKmh.learnEnabled)
+      assertTrue(updated.bluetoothAudioBoost.learnEnabled)
+
+      viewModel.setThresholdsLearnEnabled(subset, enabled = true)
+      val restored = viewModel.sleepTimerSettings.value
+      assertTrue(restored.darkLuxBoost.learnEnabled)
+      assertTrue(restored.cellularSlowdown.learnEnabled)
+    }
+
+    @Test
+    fun `resetLearnedThreshold resetLearnedThresholds and resetAllLearnedThresholds delegate to preferences`() {
       viewModel.resetLearnedThreshold(SmartSleepThresholdKey.DARK_LUX_THRESHOLD)
       verify { playback.resetLearnedThreshold(SmartSleepThresholdKey.DARK_LUX_THRESHOLD) }
+
+      learnedStateFlow.value =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 25,
+          darkLuxBoost = 1.4f,
+          speedThresholdKmh = 35f,
+        )
+      val multiplierKeys = setOf(SmartSleepThresholdKey.DARK_LUX_BOOST)
+      viewModel.resetLearnedThresholds(multiplierKeys)
+      verify { playback.resetLearnedThresholds(multiplierKeys) }
+      assertNull(viewModel.smartSleepLearnedState.value.darkLuxBoost)
+      assertEquals(25, viewModel.smartSleepLearnedState.value.nightstandBaseMinutes)
+      assertEquals(35f, viewModel.smartSleepLearnedState.value.speedThresholdKmh)
 
       viewModel.resetAllLearnedThresholds()
       verify { playback.resetAllLearnedThresholds() }
@@ -539,14 +589,23 @@ class PlaybackSettingsViewModelTest {
   @Nested
   inner class TelemetryAndOptimizer {
     @Test
-    fun `optimizeAllKnobsNow runs replay optimizer persists learned state and refreshes stats`() {
+    fun `optimizeAllKnobsNow persists atomically preserving concurrent lastUnrescuedExpiry and reports Success`() {
       val sessions = emptyList<ReplayableSessionRecord>()
+      val concurrentExpiry =
+        LastUnrescuedExpiry(
+          bookId = "book-1",
+          expiryEpochMs = fixedClock.millis() - 5_000L,
+          rewoundToBookSeconds = 420.0,
+          appliedExtraRewindMinutes = 2,
+          surface = SmartSleepSurface.MATTRESS,
+        )
       val optimizedState =
         SmartSleepLearnedState(
           nightstandBaseMinutes = 24,
           trainedSessionsCount = 6,
           lastOptimizedAtEpochMs = fixedClock.millis(),
           lastReplayLoss = 1.25f,
+          lastUnrescuedExpiry = null,
         )
       every { telemetryStore.loadReplayableSessions(any()) } returns sessions
       every {
@@ -556,7 +615,9 @@ class PlaybackSettingsViewModelTest {
           sessions = sessions,
           nowEpochMs = fixedClock.millis(),
         )
-      } returns
+      } answers {
+        // Simulate a concurrent expiry written while optimization was running.
+        learnedStateFlow.value = learnedStateFlow.value.copy(lastUnrescuedExpiry = concurrentExpiry)
         ReplayOptimizationResult(
           updatedState = optimizedState,
           initialLoss = 3.5f,
@@ -564,6 +625,7 @@ class PlaybackSettingsViewModelTest {
           sessionsEvaluated = 6,
           optimizedKnobsCount = 3,
         )
+      }
       every {
         telemetryStore.getStorageStats(
           maxStorageMb = any(),
@@ -581,18 +643,59 @@ class PlaybackSettingsViewModelTest {
           lastReplayLoss = 1.25f,
         )
 
+      assertEquals(SmartSleepOptimizationStatus.Idle, viewModel.lastOptimizationStatus.value)
+
       viewModel.optimizeAllKnobsNow()
 
-      verify { playback.saveSmartSleepLearnedState(optimizedState) }
-      assertEquals(optimizedState, viewModel.smartSleepLearnedState.value)
+      verify { playback.updateSmartSleepLearnedState(any()) }
+      assertEquals(optimizedState.copy(lastUnrescuedExpiry = concurrentExpiry), viewModel.smartSleepLearnedState.value)
       assertFalse(viewModel.isOptimizingKnobs.value)
       assertEquals(6, viewModel.telemetryStats.value.sessionCount)
       assertEquals(fixedClock.millis(), viewModel.telemetryStats.value.lastOptimizedAtEpochMs)
-      assertNotNull(viewModel.lastOptimizationMessage.value)
+      assertEquals(
+        SmartSleepOptimizationStatus.Success(sessions = 6, knobs = 3),
+        viewModel.lastOptimizationStatus.value,
+      )
     }
 
     @Test
-    fun `exportLocalTelemetryZip writes dataset zip in cacheDir and refreshes stats`(
+    fun `optimizeAllKnobsNow reports InsufficientSessions when optimizer evaluates zero sessions and knobs`() {
+      every { telemetryStore.loadReplayableSessions(any()) } returns emptyList()
+      every {
+        replayOptimizer.optimize(
+          settings = any(),
+          currentLearned = any(),
+          sessions = any(),
+          nowEpochMs = fixedClock.millis(),
+        )
+      } returns
+        ReplayOptimizationResult(
+          updatedState = SmartSleepLearnedState.Empty,
+          initialLoss = 0f,
+          finalLoss = 0f,
+          sessionsEvaluated = 0,
+          optimizedKnobsCount = 0,
+        )
+
+      viewModel.optimizeAllKnobsNow()
+
+      assertEquals(SmartSleepOptimizationStatus.InsufficientSessions, viewModel.lastOptimizationStatus.value)
+      assertFalse(viewModel.isOptimizingKnobs.value)
+    }
+
+    @Test
+    fun `optimizeAllKnobsNow rethrows CancellationException without setting Failed status`() {
+      every { telemetryStore.loadReplayableSessions(any()) } throws CancellationException("cancelled")
+
+      viewModel.optimizeAllKnobsNow()
+
+      assertFalse(viewModel.isOptimizingKnobs.value)
+      assertEquals(SmartSleepOptimizationStatus.Idle, viewModel.lastOptimizationStatus.value)
+      verify(exactly = 0) { playback.updateSmartSleepLearnedState(any()) }
+    }
+
+    @Test
+    fun `exportLocalTelemetryZip writes dataset zip in cacheDir without redundant stats refresh`(
       @TempDir tempDir: File,
     ) {
       val targetSlot = slot<File>()
@@ -610,26 +713,35 @@ class PlaybackSettingsViewModelTest {
 
       assertNotNull(exported)
       assertEquals(File(tempDir, "lissen_smart_sleep_dataset.zip"), exported)
-      verify(atLeast = 2) { telemetryStore.getStorageStats(any(), any(), any()) }
+      verify(exactly = 1) { telemetryStore.getStorageStats(any(), any(), any()) }
     }
 
     @Test
-    fun `wipeLocalTelemetry deletes telemetry store data and refreshes stats`() {
-      viewModel.wipeLocalTelemetry()
+    fun `wipeLocalTelemetry deletes telemetry store data cached export zip and refreshes stats`(
+      @TempDir tempDir: File,
+    ) {
+      val cachedExport =
+        File(tempDir, PlaybackSettingsViewModel.EXPORT_DATASET_FILE_NAME).apply {
+          writeText("stale-zip")
+        }
+      assertTrue(cachedExport.exists())
+
+      viewModel.wipeLocalTelemetry(tempDir)
 
       verify { telemetryStore.wipeAll() }
+      assertFalse(cachedExport.exists())
       verify(atLeast = 2) { telemetryStore.getStorageStats(any(), any(), any()) }
       assertEquals(0, viewModel.telemetryStats.value.sessionCount)
     }
 
     @Test
-    fun `optimizeAllKnobsNow clears optimizing state and reports message on failure`() {
+    fun `optimizeAllKnobsNow clears optimizing state and reports Failed status on error`() {
       every { telemetryStore.loadReplayableSessions(any()) } throws IllegalStateException("corrupt")
 
       viewModel.optimizeAllKnobsNow()
 
       assertFalse(viewModel.isOptimizingKnobs.value)
-      assertTrue(viewModel.lastOptimizationMessage.value?.contains("corrupt") == true)
+      assertEquals(SmartSleepOptimizationStatus.Failed("corrupt"), viewModel.lastOptimizationStatus.value)
     }
 
     @Test
