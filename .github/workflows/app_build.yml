@@ -82,9 +82,15 @@ jobs:
       - name: Verify fork attribution, FGS, and privacy invariants
         run: |
           grep -q 'android:foregroundServiceType="mediaPlayback"' app/src/main/AndroidManifest.xml
-          ! grep -qE 'FOREGROUND_SERVICE_LOCATION|RECORD_AUDIO|foregroundServiceType=".*location' app/src/main/AndroidManifest.xml
+          if grep -qE 'FOREGROUND_SERVICE_LOCATION|RECORD_AUDIO|foregroundServiceType=".*location' app/src/main/AndroidManifest.xml; then
+            echo "FAIL: Forbidden FGS location or RECORD_AUDIO permission/service type found in AndroidManifest.xml" >&2
+            exit 1
+          fi
           grep -Fq 'buildConfigField("String", "ACRA_URI", "\"\"")' app/build.gradle.kts
-          ! grep -q 'acrarium\.grakovne\.org' app/src/main/kotlin/org/grakovne/lissen/LissenApplication.kt
+          if grep -q 'acrarium\.grakovne\.org' app/src/main/kotlin/org/grakovne/lissen/LissenApplication.kt; then
+            echo "FAIL: Upstream ACRA URI still present in LissenApplication.kt" >&2
+            exit 1
+          fi
           grep -q 'Fork of GrakovNe/lissen-android' app/src/main/res/values/strings.xml
           grep -q 'GrakovNe/lissen-android' README.md
           grep -q 'smart_sleep_telemetry' app/src/main/res/xml/backup_rules.xml

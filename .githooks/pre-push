@@ -97,16 +97,19 @@ if command -v gitleaks >/dev/null 2>&1; then
 elif [ -x "${HOME}/.local/bin/gitleaks" ]; then
   GITLEAKS_BIN="${HOME}/.local/bin/gitleaks"
 fi
-if [ -n "$GITLEAKS_BIN" ]; then
-  echo "=== $(ts) [pre-push] Scanning working tree and fork commits with gitleaks ==="
-  "$GITLEAKS_BIN" detect --source . --no-git --config .gitleaks.toml --no-banner
-  BASE_REF="a1072abb"
-  if git rev-parse --verify origin/main >/dev/null 2>&1; then
-    BASE_REF="origin/main"
-  fi
-  if [ "$(git rev-list --count "${BASE_REF}..HEAD" 2>/dev/null || echo 0)" -gt 0 ]; then
-    "$GITLEAKS_BIN" detect --source . --log-opts="${BASE_REF}..HEAD" --config .gitleaks.toml --no-banner
-  fi
+if [ -z "$GITLEAKS_BIN" ]; then
+  echo "ERROR: gitleaks not found on PATH or ~/.local/bin/gitleaks." >&2
+  echo "Install gitleaks (https://github.com/gitleaks/gitleaks) before pushing." >&2
+  exit 1
+fi
+echo "=== $(ts) [pre-push] Scanning working tree and fork commits with gitleaks ==="
+"$GITLEAKS_BIN" detect --source . --no-git --config .gitleaks.toml --no-banner
+BASE_REF="a1072abb"
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  BASE_REF="origin/main"
+fi
+if [ "$(git rev-list --count "${BASE_REF}..HEAD" 2>/dev/null || echo 0)" -gt 0 ]; then
+  "$GITLEAKS_BIN" detect --source . --log-opts="${BASE_REF}..HEAD" --config .gitleaks.toml --no-banner
 fi
 
 # 5. Fast lint + unit smoke gate when code/config changed

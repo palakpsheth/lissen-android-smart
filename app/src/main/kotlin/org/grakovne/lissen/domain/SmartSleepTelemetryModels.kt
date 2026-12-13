@@ -32,6 +32,7 @@ enum class SmartSleepEventType {
   HARDWARE_STATIONARY,
   HARDWARE_MOTION,
   CANARY_FADE_START,
+  CANARY_EXPIRED,
   EARBUD_RESCUE_TAP,
   EARBUD_DOUBLE_TAP_PAUSE,
   SHAKE_RESCUE,
@@ -140,6 +141,9 @@ data class RecordedSleepSessionManifest(
   val bookFingerprint: String,
   val smartTimerActive: Boolean,
   val activationSource: TimerActivationSource? = null,
+  val smartTimerActivatedElapsedMs: Long? = null,
+  val hadUnrescuedExpiry: Boolean = false,
+  val appliedExtraRewindMinutes: Int = 0,
   val finalSurface: SmartSleepSurface = SmartSleepSurface.UNKNOWN,
   val outcomeLabel: SessionOutcomeLabel? = null,
 )
