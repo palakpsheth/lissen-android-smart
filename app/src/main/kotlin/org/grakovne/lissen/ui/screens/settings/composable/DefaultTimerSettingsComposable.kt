@@ -90,6 +90,9 @@ fun DefaultTimerSettingsComposable(
       libraryType = libraryType,
       onOptionSelected = { viewModel.saveDefaultTimerOption(it) },
       onDismissRequest = { timerExpanded = false },
+      shouldPromptSmartSleepPermissions = viewModel::shouldPromptSmartSleepPermissionsOnce,
+      onSmartSleepPermissionsPrompted = viewModel::markSmartSleepPermissionsPromptedOnce,
+      onLocationPermissionResult = viewModel::onLocationPermissionResult,
     )
   }
 }

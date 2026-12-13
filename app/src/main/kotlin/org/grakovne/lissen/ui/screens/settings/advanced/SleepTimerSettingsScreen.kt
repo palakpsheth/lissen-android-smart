@@ -1,5 +1,6 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
+import android.text.format.DateFormat
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,6 +12,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -20,13 +22,36 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import org.grakovne.lissen.R
+import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.playback.smart.SpeedUnitFormatter
 import org.grakovne.lissen.ui.screens.settings.composable.DefaultTimerSettingsComposable
 import org.grakovne.lissen.ui.screens.settings.composable.DisableableTimeBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SettingsSectionHeaderComposable
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsTopAppBar
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepAmbientTailBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepPermissionPromptEffect
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepSignalMultipliersBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTelemetryBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTravelContextBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTuningBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.formatMegabytes
+import org.grakovne.lissen.ui.screens.settings.composable.formatMinuteOfDay
 import org.grakovne.lissen.viewmodel.LibrarySettingsViewModel
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private enum class SmartSleepSettingsSheet {
+  TUNING,
+  MULTIPLIERS,
+  AMBIENT_TAIL,
+  TRAVEL_CONTEXT,
+  TELEMETRY,
+}
 
 @Composable
 fun SleepTimerSettingsScreen(onBack: () -> Unit) {
@@ -48,9 +73,128 @@ internal fun SleepTimerSettingsScreenContent(
   onBack: () -> Unit,
 ) {
   val fade by viewModel.sleepTimerFade.collectAsState()
+  val defaultTimerOption by viewModel.defaultTimerOption.collectAsState()
+  val settings by viewModel.sleepTimerSettings.collectAsState()
+  val learned by viewModel.smartSleepLearnedState.collectAsState()
+  val telemetryStats by viewModel.telemetryStats.collectAsState()
+  val isOptimizingKnobs by viewModel.isOptimizingKnobs.collectAsState()
+  val lastOptimizationMessage by viewModel.lastOptimizationMessage.collectAsState()
   val context = LocalContext.current
 
   var fadeExpanded by remember { mutableStateOf(false) }
+  var activeSheet by remember { mutableStateOf<SmartSleepSettingsSheet?>(null) }
+  var permissionRefreshTick by remember { mutableIntStateOf(0) }
+
+  val resolved = remember(settings, learned) { settings.resolve(learned) }
+  val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
+  val locale = Locale.getDefault()
+
+  val hasLocationPermission =
+    remember(permissionRefreshTick) { viewModel.hasLocationPermission() }
+  val hasActivityRecognitionPermission =
+    remember(permissionRefreshTick) { viewModel.hasActivityRecognitionPermission() }
+
+  SmartSleepPermissionPromptEffect(
+    trigger = defaultTimerOption == SmartTimerOption || activeSheet != null,
+    shouldPromptOnce = viewModel::shouldPromptSmartSleepPermissionsOnce,
+    onPrompted = viewModel::markSmartSleepPermissionsPromptedOnce,
+    onLocationPermissionResult = viewModel::onLocationPermissionResult,
+    onPermissionsUpdated = { permissionRefreshTick += 1 },
+  )
+
+  val tuningDescription =
+    if (settings.scheduleEnabled) {
+      stringResource(
+        R.string.smart_sleep_tuning_summary_scheduled,
+        formatMinuteOfDay(resolved.scheduleStartMinutes, is24Hour),
+        formatMinuteOfDay(resolved.scheduleEndMinutes, is24Hour),
+        resolved.nightstandBaseMinutes,
+      )
+    } else {
+      stringResource(
+        R.string.smart_sleep_tuning_summary_unscheduled,
+        resolved.nightstandBaseMinutes,
+      )
+    }
+
+  val learnedMultipliersCount = countLearnedMultipliers(learned)
+  val multipliersDescription =
+    if (learnedMultipliersCount > 0) {
+      stringResource(R.string.smart_sleep_multipliers_summary, learnedMultipliersCount)
+    } else {
+      stringResource(R.string.smart_sleep_multipliers_summary_default)
+    }
+
+  val ambientDescription =
+    when (settings.ambientSoundMode) {
+      AmbientSoundMode.OFF -> {
+        stringResource(R.string.smart_sleep_ambient_tail_off)
+      }
+
+      AmbientSoundMode.BROWN_NOISE -> {
+        stringResource(
+          R.string.smart_sleep_ambient_tail_summary,
+          stringResource(R.string.ambient_tail_title_brown_noise),
+          settings.ambientSoundMinutes,
+          (settings.ambientSoundVolume * 100f).roundToInt(),
+        )
+      }
+
+      AmbientSoundMode.SOFT_RAIN -> {
+        stringResource(
+          R.string.smart_sleep_ambient_tail_summary,
+          stringResource(R.string.ambient_tail_title_soft_rain),
+          settings.ambientSoundMinutes,
+          (settings.ambientSoundVolume * 100f).roundToInt(),
+        )
+      }
+    }
+
+  val travelSummaryParts =
+    buildList {
+      if (settings.suppressInAndroidAuto) {
+        add(stringResource(R.string.smart_sleep_travel_summary_auto_on))
+      }
+      if (settings.suppressAboveSpeedEnabled) {
+        add(
+          stringResource(
+            R.string.smart_sleep_travel_summary_speed,
+            SpeedUnitFormatter.formatThreshold(resolved.speedThresholdKmh, locale),
+          ),
+        )
+      }
+      if (settings.stepDetectorEnabled) {
+        add(stringResource(R.string.smart_sleep_travel_summary_steps_on))
+      }
+    }
+  val travelDescription =
+    if (travelSummaryParts.isEmpty()) {
+      stringResource(R.string.smart_sleep_travel_summary_off)
+    } else {
+      travelSummaryParts.joinToString(" · ")
+    }
+
+  val usedMbText = formatMegabytes(telemetryStats.usedBytes)
+  val budgetMb =
+    (telemetryStats.budgetBytes / BYTES_PER_MB)
+      .toInt()
+      .coerceAtLeast(SleepTimerSettings.MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB)
+  val telemetryDescription =
+    if (settings.localTelemetryEnabled) {
+      stringResource(
+        R.string.smart_sleep_telemetry_summary,
+        telemetryStats.sessionCount,
+        usedMbText,
+        budgetMb,
+      )
+    } else {
+      stringResource(
+        R.string.smart_sleep_telemetry_summary_paused,
+        telemetryStats.sessionCount,
+        usedMbText,
+        budgetMb,
+      )
+    }
 
   Scaffold(
     topBar = {
@@ -82,6 +226,43 @@ internal fun SleepTimerSettingsScreenContent(
         )
 
         DefaultTimerSettingsComposable(viewModel, libraryType)
+
+        SettingsSectionHeaderComposable(
+          title = stringResource(R.string.smart_sleep_section_title),
+        )
+
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_tuning_title),
+          description = tuningDescription,
+          onclick = { activeSheet = SmartSleepSettingsSheet.TUNING },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_multipliers_title),
+          description = multipliersDescription,
+          onclick = { activeSheet = SmartSleepSettingsSheet.MULTIPLIERS },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_ambient_tail_title),
+          description = ambientDescription,
+          onclick = { activeSheet = SmartSleepSettingsSheet.AMBIENT_TAIL },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_travel_context_title),
+          description = travelDescription,
+          onclick = { activeSheet = SmartSleepSettingsSheet.TRAVEL_CONTEXT },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_telemetry_title),
+          description = telemetryDescription,
+          onclick = {
+            viewModel.refreshTelemetryStats()
+            activeSheet = SmartSleepSettingsSheet.TELEMETRY
+          },
+        )
       }
     },
   )
@@ -98,6 +279,103 @@ internal fun SleepTimerSettingsScreenContent(
       onUpdate = { viewModel.preferSleepTimerFade(it) },
     )
   }
+
+  when (activeSheet) {
+    SmartSleepSettingsSheet.TUNING -> {
+      SmartSleepTuningBottomSheet(
+        settings = settings,
+        learned = learned,
+        onScheduleEnabledChange = viewModel::preferScheduleEnabled,
+        onShakeToExtendChange = viewModel::preferShakeToExtendInFade,
+        onCreateBookmarkChange = viewModel::preferCreateLastAwakeBookmark,
+        onUpdateInt = viewModel::updateLearnableInt,
+        onUpdateFloat = viewModel::updateLearnableFloat,
+        onSetAllLearnEnabled = viewModel::setAllThresholdsLearnEnabled,
+        onResetThreshold = viewModel::resetLearnedThreshold,
+        onResetAllLearned = viewModel::resetAllLearnedThresholds,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    SmartSleepSettingsSheet.MULTIPLIERS -> {
+      SmartSleepSignalMultipliersBottomSheet(
+        settings = settings,
+        learned = learned,
+        onUpdateFloat = viewModel::updateLearnableFloat,
+        onSetAllLearnEnabled = viewModel::setAllThresholdsLearnEnabled,
+        onResetThreshold = viewModel::resetLearnedThreshold,
+        onResetAllLearned = viewModel::resetAllLearnedThresholds,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    SmartSleepSettingsSheet.AMBIENT_TAIL -> {
+      SmartSleepAmbientTailBottomSheet(
+        settings = settings,
+        onModeChange = viewModel::preferAmbientSoundMode,
+        onMinutesChange = viewModel::preferAmbientSoundMinutes,
+        onVolumeChange = viewModel::preferAmbientSoundVolume,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    SmartSleepSettingsSheet.TRAVEL_CONTEXT -> {
+      SmartSleepTravelContextBottomSheet(
+        settings = settings,
+        learned = learned,
+        hasLocationPermission = hasLocationPermission,
+        hasActivityRecognitionPermission = hasActivityRecognitionPermission,
+        onSuppressInAndroidAutoChange = viewModel::preferSuppressInAndroidAuto,
+        onSuppressAboveSpeedChange = viewModel::preferSuppressAboveSpeedEnabled,
+        onStepDetectorChange = viewModel::preferStepDetectorEnabled,
+        onLocationPermissionResult = viewModel::onLocationPermissionResult,
+        onPermissionsUpdated = { permissionRefreshTick += 1 },
+        onUpdateFloat = viewModel::updateLearnableFloat,
+        onResetThreshold = viewModel::resetLearnedThreshold,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    SmartSleepSettingsSheet.TELEMETRY -> {
+      SmartSleepTelemetryBottomSheet(
+        settings = settings,
+        stats = telemetryStats,
+        isOptimizing = isOptimizingKnobs,
+        lastOptimizationMessage = lastOptimizationMessage,
+        onLocalTelemetryEnabledChange = viewModel::preferLocalTelemetryEnabled,
+        onRawImuEnabledChange = viewModel::preferRawWaveformFlightRecorderEnabled,
+        onAutoOptimizeEnabledChange = viewModel::preferAutoReplayOptimizationEnabled,
+        onMaxStorageMbChange = viewModel::preferLocalTelemetryMaxStorageMb,
+        onOptimizeNow = viewModel::optimizeAllKnobsNow,
+        onExportDataset = viewModel::exportLocalTelemetryZip,
+        onWipeTelemetry = viewModel::wipeLocalTelemetry,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    null -> {
+      Unit
+    }
+  }
 }
 
+private fun countLearnedMultipliers(learned: SmartSleepLearnedState): Int =
+  listOf(
+    learned.darkLuxBoost,
+    learned.brightLuxSlowdown,
+    learned.circadianNightBoost,
+    learned.daytimeSlowdown,
+    learned.chargingBoost,
+    learned.dndBoost,
+    learned.nextAlarmBoost,
+    learned.faceDownBoost,
+    learned.quietDimBoost,
+    learned.lockDurationBoost,
+    learned.wifiFlightBoost,
+    learned.cellularSlowdown,
+    learned.bluetoothAudioBoost,
+    learned.speakerLoudSlowdown,
+  ).count { it != null }
+
+private const val BYTES_PER_MB = 1024L * 1024L
 private val fadeTimePresets = listOf(10, 15, 30, 60)

@@ -5,6 +5,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.CurrentEpisodeTimerOption
@@ -25,15 +27,29 @@ fun SleepTimerSlider(
   onUpdate: (TimerOption?) -> Unit,
 ) {
   val floatRange = INTERNAL_MIN_VALUE.toFloat()..INTERNAL_MAX_VALUE.toFloat()
+  val currentOption by rememberUpdatedState(option)
+  val latestOnUpdate by rememberUpdatedState(onUpdate)
 
   CommonSlider(
     internalValue = option.toInternalValue(),
     range = INTERNAL_MIN_VALUE..INTERNAL_MAX_VALUE,
-    formatHeader = { it.coerceIn(floatRange).toLabelText(libraryType, context) },
+    formatHeader = { sliderValue ->
+      val clamped = sliderValue.coerceIn(floatRange)
+      if (currentOption == SmartTimerOption && clamped.roundToInt() == INTERNAL_DISABLED) {
+        context.getString(R.string.timer_option_smart_pill)
+      } else {
+        clamped.toLabelText(libraryType, context)
+      }
+    },
     formatIndex = { it.toLabelIcon() },
     modifier = modifier,
     labeledIndexes = labeledIndexes,
-    onUpdate = { sliderValue -> onUpdate(sliderValue.coerceIn(floatRange).toTimerOption()) },
+    onUpdate = { sliderValue ->
+      val mapped = sliderValue.coerceIn(floatRange).toTimerOption()
+      if (!(currentOption == SmartTimerOption && mapped == null)) {
+        latestOnUpdate(mapped)
+      }
+    },
   )
 }
 
