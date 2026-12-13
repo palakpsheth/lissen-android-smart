@@ -374,9 +374,7 @@ class SmartSleepReplayOptimizer
               activeFadeStartMs = null
             }
 
-            else -> {
-              Unit
-            }
+            else -> {}
           }
         }
       }

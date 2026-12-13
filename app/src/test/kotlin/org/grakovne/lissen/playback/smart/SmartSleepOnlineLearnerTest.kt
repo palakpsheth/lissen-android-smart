@@ -228,9 +228,9 @@ class SmartSleepOnlineLearnerTest {
             gpsSpeedKmh = 0.0f,
           ),
       )
-    assertNotNull(afterGroundWifi.localGroundPressureHpa)
-    assertTrue(afterGroundWifi.localGroundPressureHpa!! < 1012.0f)
-    assertTrue(afterGroundWifi.localGroundPressureHpa!! > 1002.0f)
+    val groundPressure = requireNotNull(afterGroundWifi.localGroundPressureHpa)
+    assertTrue(groundPressure < 1012.0f)
+    assertTrue(groundPressure > 1002.0f)
   }
 
   @Test

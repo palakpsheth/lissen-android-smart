@@ -1,0 +1,13 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore local gitignored Gradle build caches, outputs, and agent scratch"
+paths = [
+  '''^\.gradle-user-home/''',
+  '''^\.gradle/''',
+  '''^\.superpowers/''',
+  '''^build/''',
+  '''^app/build/''',
+  '''^minifiedTest/build/''',
+]

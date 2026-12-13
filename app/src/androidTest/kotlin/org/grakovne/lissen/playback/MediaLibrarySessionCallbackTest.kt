@@ -45,6 +45,10 @@ import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.FileClip
 import org.grakovne.lissen.playback.service.PlaybackService.Companion.FILE_SEGMENTS
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import org.grakovne.lissen.playback.smart.ActiveMediaControllers
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -94,14 +98,26 @@ class MediaLibrarySessionCallbackTest {
     every { preferences.getSeekTime() } answers { seekTime.value }
     every { mediaRepository.playbackSpeed } returns playbackSpeed
 
+    val sleepTimerFadeService = mockk<SleepTimerFadeService>(relaxed = true)
+    val ambientTailController = mockk<AmbientTailController>(relaxed = true)
+    val smartSleepTimerService = mockk<SmartSleepTimerService>(relaxed = true)
+    val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
+    every { sleepTimerFadeService.isFading } returns MutableStateFlow(false)
+    every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
+
     callback =
       MediaLibrarySessionCallback(
-        context,
-        preferences,
-        mediaRepository,
-        lissenMediaProvider,
-        libraryTree,
-        playbackSynchronizationService,
+        context = context,
+        preferences = preferences,
+        mediaRepository = mediaRepository,
+        lissenMediaProvider = lissenMediaProvider,
+        libraryTree = libraryTree,
+        playbackSynchronizationService = playbackSynchronizationService,
+        activeMediaControllers = ActiveMediaControllers(),
+        sleepTimerFadeService = sleepTimerFadeService,
+        ambientTailController = ambientTailController,
+        smartSleepTimerService = smartSleepTimerService,
+        smartSleepTelemetryRecorder = smartSleepTelemetryRecorder,
       )
     callback.observeMediaButtons(session, serviceScope)
   }
