@@ -21,7 +21,7 @@ private val LightColorScheme =
     primary = FoxOrange,
     onPrimary = Color.White,
     secondary = Dark,
-    secondaryContainer = Color(0xFFEEEEEE),
+    secondaryContainer = Color(0xFFE6E6E6),
     onSecondaryContainer = Dark,
     tertiary = FoxOrange,
     tertiaryContainer = LightBackground,
@@ -29,6 +29,7 @@ private val LightColorScheme =
     surface = LightBackground,
     surfaceContainerLow = Color(0xFFF3F3F3),
     surfaceContainer = Color(0xFFEEEEEE),
+    surfaceContainerHigh = Color(0xFFEEEEEE),
   )
 
 private val DarkColorScheme =
@@ -40,6 +41,7 @@ private val DarkColorScheme =
     tertiaryContainer = Color(0xFF1A1A1A),
     surfaceContainerLow = Color(0xFF1F1E22),
     surfaceContainer = Color(0xFF26252A),
+    surfaceContainerHigh = Color(0xFF2B2B2F),
   )
 
 private val BlackColorScheme =
@@ -53,6 +55,7 @@ private val BlackColorScheme =
     tertiaryContainer = Black,
     surfaceContainerLow = Color(0xFF121212),
     surfaceContainer = Color(0xFF1A1A1A),
+    surfaceContainerHigh = Color(0xFF1E1E1E),
   )
 
 @Composable

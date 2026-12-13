@@ -19,6 +19,7 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import org.grakovne.lissen.domain.DurationTimerOption
+import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.ui.activity.AppActivity
@@ -34,12 +35,7 @@ import javax.inject.Inject
 class SleepTimerSettingsE2ETest {
   @get:Rule(order = 0)
   val grantPermissionsRule: GrantPermissionRule =
-    GrantPermissionRule.grant(
-      android.Manifest.permission.POST_NOTIFICATIONS,
-      android.Manifest.permission.ACCESS_FINE_LOCATION,
-      android.Manifest.permission.ACCESS_COARSE_LOCATION,
-      android.Manifest.permission.ACTIVITY_RECOGNITION,
-    )
+    GrantPermissionRule.grant(android.Manifest.permission.POST_NOTIFICATIONS)
 
   @get:Rule(order = 1)
   val hiltRule = HiltAndroidRule(this)
@@ -59,10 +55,14 @@ class SleepTimerSettingsE2ETest {
       override fun before() {
         hiltRule.inject()
         preferencesReset.clearAll()
+        playbackPreferences.saveDefaultTimerOption(null)
+        playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         E2ESession.restore()
       }
 
       override fun after() {
+        playbackPreferences.saveDefaultTimerOption(null)
+        playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         playbackTeardown.run()
       }
     }

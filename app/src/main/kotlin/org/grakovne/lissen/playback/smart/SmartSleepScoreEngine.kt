@@ -699,6 +699,10 @@ class SmartSleepScoreEngine(
     stepsInLast10s: Int,
     hardwareStationary: Boolean,
   ): Long {
+    if (stepCount <= 0) {
+      return Long.MIN_VALUE
+    }
+
     val firstOutcome =
       evaluateStep(
         elapsedRealtimeMs = startElapsedMs,
@@ -736,6 +740,48 @@ class SmartSleepScoreEngine(
       return Long.MIN_VALUE
     }
 
+    fun stepOnce(): Long {
+      val nextMs = lastElapsedMs + stepDtMs
+      val outcome =
+        evaluateStep(
+          elapsedRealtimeMs = nextMs,
+          localMinuteOfDay = localMinuteOfDay,
+          screenInteractive = screenInteractive,
+          linearAccelRms3s = linearAccelRms3s,
+          linearAccelP9560s = linearAccelP9560s,
+          linearAccelPeak = linearAccelPeak,
+          mattressTossSustained = mattressTossSustained,
+          gyroRms3sRadS = gyroRms3sRadS,
+          lux = lux,
+          chargingTypeOrdinal = chargingTypeOrdinal,
+          isDndActive = isDndActive,
+          hoursUntilNextWakeAlarm = hoursUntilNextWakeAlarm,
+          isFaceDown = isFaceDown,
+          volumeFraction = volumeFraction,
+          screenBrightness = screenBrightness,
+          minutesSinceLastUnlock = minutesSinceLastUnlock,
+          networkTransportOrdinal = networkTransportOrdinal,
+          airplaneMode = airplaneMode,
+          pressureHpa = pressureHpa,
+          inCarMode = inCarMode,
+          hasLocationPermission = hasLocationPermission,
+          speedKmh = speedKmh,
+          audioRouteOrdinal = audioRouteOrdinal,
+          stepsInLast10s = stepsInLast10s,
+          hardwareStationary = hardwareStationary,
+        )
+      remainingSteps--
+      return if (outcome == STEP_START_CANARY_FADE) nextMs else Long.MIN_VALUE
+    }
+
+    // A rescue returned early from evaluateStep without checking handheld or recomputing lastMultiplier
+    // for this run's signals; execute one post-rescue step so phase and lastMultiplier stay exact.
+    if (firstOutcome in STEP_RESCUE_SHAKE..STEP_RESCUE_UNPLUG) {
+      val trig = stepOnce()
+      if (trig != Long.MIN_VALUE) return trig
+      if (remainingSteps <= 0) return Long.MIN_VALUE
+    }
+
     val hasLux = lux.isFinite() && lux >= 0f
     val stepDtSec = (stepDtMs / 1000f).coerceIn(0f, MAX_DT_SECONDS)
     if (phase == SmartSleepPhase.DRIVING_SUPPRESSED) {
@@ -745,48 +791,27 @@ class SmartSleepScoreEngine(
     }
 
     if (isCanaryFading) {
-      if (lastShakeHitMs == Long.MIN_VALUE) {
+      val dedicatedPending =
+        lastDedicatedAccelSampleMs != Long.MIN_VALUE &&
+          resolved.shakeToExtendInFade &&
+          linearAccelPeak.isFinite() &&
+          linearAccelPeak >= resolved.shakeThresholdMs2
+      if (lastShakeHitMs == Long.MIN_VALUE && !dedicatedPending) {
         updateLightHysteresis(hasLux, lux, remainingSteps * stepDtSec)
         lastElapsedMs += remainingSteps * stepDtMs
         return Long.MIN_VALUE
       }
       while (remainingSteps > 0 && isCanaryFading) {
-        val nextMs = lastElapsedMs + stepDtMs
-        val outcome =
-          evaluateStep(
-            elapsedRealtimeMs = nextMs,
-            localMinuteOfDay = localMinuteOfDay,
-            screenInteractive = screenInteractive,
-            linearAccelRms3s = linearAccelRms3s,
-            linearAccelP9560s = linearAccelP9560s,
-            linearAccelPeak = linearAccelPeak,
-            mattressTossSustained = mattressTossSustained,
-            gyroRms3sRadS = gyroRms3sRadS,
-            lux = lux,
-            chargingTypeOrdinal = chargingTypeOrdinal,
-            isDndActive = isDndActive,
-            hoursUntilNextWakeAlarm = hoursUntilNextWakeAlarm,
-            isFaceDown = isFaceDown,
-            volumeFraction = volumeFraction,
-            screenBrightness = screenBrightness,
-            minutesSinceLastUnlock = minutesSinceLastUnlock,
-            networkTransportOrdinal = networkTransportOrdinal,
-            airplaneMode = airplaneMode,
-            pressureHpa = pressureHpa,
-            inCarMode = inCarMode,
-            hasLocationPermission = hasLocationPermission,
-            speedKmh = speedKmh,
-            audioRouteOrdinal = audioRouteOrdinal,
-            stepsInLast10s = stepsInLast10s,
-            hardwareStationary = hardwareStationary,
-          )
-        remainingSteps--
-        if (outcome == STEP_START_CANARY_FADE) {
-          return nextMs
-        }
+        val trig = stepOnce()
+        if (trig != Long.MIN_VALUE) return trig
       }
       if (remainingSteps <= 0) {
         return Long.MIN_VALUE
+      }
+      if (!isCanaryFading) {
+        val trig = stepOnce()
+        if (trig != Long.MIN_VALUE) return trig
+        if (remainingSteps <= 0) return Long.MIN_VALUE
       }
     }
 
@@ -830,39 +855,8 @@ class SmartSleepScoreEngine(
       }
 
       if (stepsToTransition <= 1) {
-        val nextMs = lastElapsedMs + stepDtMs
-        val outcome =
-          evaluateStep(
-            elapsedRealtimeMs = nextMs,
-            localMinuteOfDay = localMinuteOfDay,
-            screenInteractive = screenInteractive,
-            linearAccelRms3s = linearAccelRms3s,
-            linearAccelP9560s = linearAccelP9560s,
-            linearAccelPeak = linearAccelPeak,
-            mattressTossSustained = mattressTossSustained,
-            gyroRms3sRadS = gyroRms3sRadS,
-            lux = lux,
-            chargingTypeOrdinal = chargingTypeOrdinal,
-            isDndActive = isDndActive,
-            hoursUntilNextWakeAlarm = hoursUntilNextWakeAlarm,
-            isFaceDown = isFaceDown,
-            volumeFraction = volumeFraction,
-            screenBrightness = screenBrightness,
-            minutesSinceLastUnlock = minutesSinceLastUnlock,
-            networkTransportOrdinal = networkTransportOrdinal,
-            airplaneMode = airplaneMode,
-            pressureHpa = pressureHpa,
-            inCarMode = inCarMode,
-            hasLocationPermission = hasLocationPermission,
-            speedKmh = speedKmh,
-            audioRouteOrdinal = audioRouteOrdinal,
-            stepsInLast10s = stepsInLast10s,
-            hardwareStationary = hardwareStationary,
-          )
-        remainingSteps--
-        if (outcome == STEP_START_CANARY_FADE) {
-          return nextMs
-        }
+        val trig = stepOnce()
+        if (trig != Long.MIN_VALUE) return trig
         continue
       }
 
@@ -911,6 +905,8 @@ class SmartSleepScoreEngine(
       remainingSteps -= steadySteps
     }
 
+    phase = armedPhaseForSurface(surface)
+    projectedRemainingSeconds = computeProjectedRemainingSeconds(baseMinutesForSurface(surface), lastMultiplier)
     return Long.MIN_VALUE
   }
 

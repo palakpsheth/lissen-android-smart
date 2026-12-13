@@ -32,7 +32,7 @@
 - **Standalone Live KVM Emulator UX/UI & Visual Gate:** `bash scripts/ui_emulator_check.sh` (pass `--skip-build` when APKs are already assembled).
 - **Parallel Worktree / Offline Hermetic Mode (ALWAYS pass `$GRADLE_OFFLINE_FLAGS` — avoids read-only `$HOME/.kotlin/daemon` hangs & 24 GB OOM):**
   ```bash
-  source /home/palak/Documents/.android-worktrees/env/activate-env.sh
+  source "${LISSEN_ENV_DIR:-../env}/activate-env.sh"
   init_wt_gradle_home "$PWD/.gradle-user-home"
   ./gradlew $GRADLE_OFFLINE_FLAGS lintKotlin :app:testDebugUnitTest 2>&1 | tail -c 4000
   ```
@@ -60,7 +60,7 @@
 ## 6. Security, Privacy & Git Hygiene Deny-List
 - ❌ **Never enable upstream ACRA telemetry:** Keep `BuildConfig.ACRA_URI = ""` so fork builds never send crash reports to `acrarium.grakovne.org`.
 - ❌ **Never leak PII or cloud-backup local telemetry:** Never log GPS lat/lon/altitude, Wi-Fi SSID/BSSID/IP, Bluetooth MAC/names, or ABS tokens in telemetry (use scalar `speedKmh`, anonymized enums, and salted 8-byte SHA-256 `bookFingerprint`); never transmit telemetry off-device automatically.
-- ❌ **Never commit secrets or build scratch:** Block `*.jks`, `*.keystore`, `*.aab`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-wt/`, `.gradle-user-home/`, and `.superpowers/`.
+- ❌ **Never commit secrets or build scratch:** Block `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-wt/`, `.gradle-user-home/`, and `.superpowers/`.
 - ❌ **Never weaken tests or `@Suppress` lint/compiler warnings** without explicit justification.
 - ❌ **Never push directly to `main` or add `Co-Authored-By` trailers:** Every change lands via a feature branch PR following `.agents/skills/lissen-smart-pr/SKILL.md` (`bash scripts/pr_check.sh`, `.githooks/pre-push`, `.github/pull_request_template.md`, `/adversarial-review` + `/ponytail-review`, Copilot review thread resolution, explicit squash-merge).
 - ❌ **Never change OAuth schemes** without syncing Audiobookshelf `authOpenIDMobileRedirectURIs` (`lissensmart://oauth`).

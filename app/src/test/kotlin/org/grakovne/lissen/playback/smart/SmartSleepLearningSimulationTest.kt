@@ -19,6 +19,7 @@ import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.TelemetryDiscreteEvent
 import org.grakovne.lissen.domain.TelemetryFrame1Hz
 import org.grakovne.lissen.domain.TimerActivationSource
+import org.grakovne.lissen.domain.TravelContextRules
 import org.grakovne.lissen.persistence.preferences.FakeSharedPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -31,7 +32,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.ZipFile
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -53,6 +57,8 @@ class SmartSleepLearningSimulationTest {
     var learnedState = SmartSleepLearnedState.Empty
     val earlyRescueDays = mutableListOf<Int>()
     val lateTriggerMinutes = mutableListOf<Double>()
+    var day3InitialLoss: Float? = null
+    var finalDayLoss = Float.MAX_VALUE
 
     for (day in 1..30) {
       val dayStartEpoch = baseMidnightUtc + day * DAY_MS + (23 * 60 + 15) * 60_000L
@@ -194,14 +200,25 @@ class SmartSleepLearningSimulationTest {
           nowEpochMs = dayStartEpoch + 10L * 3_600_000L,
         )
       if (opt.sessionsEvaluated >= SmartSleepReplayOptimizer.MIN_SESSIONS_FOR_THRESHOLDS) {
+        if (day == SmartSleepReplayOptimizer.MIN_SESSIONS_FOR_THRESHOLDS) {
+          day3InitialLoss = opt.initialLoss
+        }
         assertTrue(
           opt.finalLoss <= opt.initialLoss + 1e-4f,
           "Day $day loss regressed: ${opt.initialLoss} -> ${opt.finalLoss}",
         )
       }
+      if (day == 30) {
+        finalDayLoss = opt.finalLoss
+      }
       learnedState = opt.updatedState
     }
 
+    assertNotNull(day3InitialLoss)
+    assertTrue(
+      finalDayLoss < day3InitialLoss!!,
+      "Expected 30-night final loss ($finalDayLoss) < Day 3 initial loss ($day3InitialLoss)",
+    )
     assertTrue(earlyRescueDays.any { it <= 2 }, "Cold-start default should trigger early rescues on days 1-2, got $earlyRescueDays")
     assertTrue(
       earlyRescueDays.none { it >= 21 },
@@ -276,6 +293,21 @@ class SmartSleepLearningSimulationTest {
     assertTrue(result.finalLoss < result.initialLoss, "Expected loss drop (${result.initialLoss} -> ${result.finalLoss})")
     assertTrue(result.optimizedKnobsCount >= 2)
     assertNotNull(result.updatedState.mattressTossThresholdMs2)
+    assertNotNull(result.updatedState.mattressStillnessMinutes)
+    val learnedContextualMultipliers =
+      listOfNotNull(
+        result.updatedState.darkLuxBoost,
+        result.updatedState.circadianNightBoost,
+        result.updatedState.dndBoost,
+        result.updatedState.nextAlarmBoost,
+        result.updatedState.faceDownBoost,
+        result.updatedState.quietDimBoost,
+        result.updatedState.lockDurationBoost,
+      )
+    assertTrue(
+      learnedContextualMultipliers.isNotEmpty(),
+      "Expected >= 1 contextual boost multiplier to be learned on mattress dataset",
+    )
 
     // Replay night 15 with default vs learned thresholds
     val defaultTrigger = simulateMattressTriggerSec(settings.resolve(SmartSleepLearnedState.Empty), durationSec)
@@ -331,6 +363,33 @@ class SmartSleepLearningSimulationTest {
       "Habit shift must raise trigger by >= 10m ($fastTriggerSec s -> $shiftedTriggerSec s)",
     )
     assertTrue(shiftedTriggerSec >= 24 * 60, "Shifted trigger must stay past early 20m rescues, got ${shiftedTriggerSec / 60.0}m")
+
+    // Direct recency-decay proof (zero rescues, symmetric order reversal):
+    // Store A has 12 two-month-old 14m + 12 recent 32m nights; Store B has 12 two-month-old 32m + 12 recent 14m nights.
+    // Even against 3x premature asymmetry, RECENCY_DECAY = 0.96^~58 (~0.09) makes recent nights dominate;
+    // if RECENCY_DECAY == 1.0 both stores would yield identical triggers.
+    val recentSlowStore = SmartSleepTelemetryStore(File(tempDir, "sim-recency-recent-slow")) { TEN_GB }
+    val recentFastStore = SmartSleepTelemetryStore(File(tempDir, "sim-recency-recent-fast")) { TEN_GB }
+    for (day in 1..12) {
+      val oldEpoch = evalNowEpoch - (65 - day) * DAY_MS
+      val recentEpoch = evalNowEpoch - (13 - day) * DAY_MS
+      seedSimpleNightstandSession(recentSlowStore, "rs-old-$day", oldEpoch, durationSec = 2_400, trueSleepSec = 14 * 60)
+      seedSimpleNightstandSession(recentSlowStore, "rs-new-$day", recentEpoch, durationSec = 2_400, trueSleepSec = 32 * 60)
+      seedSimpleNightstandSession(recentFastStore, "rf-old-$day", oldEpoch, durationSec = 2_400, trueSleepSec = 32 * 60)
+      seedSimpleNightstandSession(recentFastStore, "rf-new-$day", recentEpoch, durationSec = 2_400, trueSleepSec = 14 * 60)
+    }
+    val recentSlowOpt =
+      optimizer.optimize(settings, SmartSleepLearnedState.Empty, recentSlowStore.loadReplayableSessions(), evalNowEpoch)
+    val recentFastOpt =
+      optimizer.optimize(settings, SmartSleepLearnedState.Empty, recentFastStore.loadReplayableSessions(), evalNowEpoch)
+    val recentSlowTrigger = simulateNightstandTriggerSec(settings.resolve(recentSlowOpt.updatedState), 3_000)
+    val recentFastTrigger = simulateNightstandTriggerSec(settings.resolve(recentFastOpt.updatedState), 3_000)
+    assertNotNull(recentSlowTrigger)
+    assertNotNull(recentFastTrigger)
+    assertTrue(
+      recentSlowTrigger!! > recentFastTrigger!! + 4 * 60,
+      "Recency decay must weight recent nights higher ($recentSlowTrigger s vs $recentFastTrigger s)",
+    )
   }
 
   @Test
@@ -342,8 +401,9 @@ class SmartSleepLearningSimulationTest {
       )
 
     // 30m wall-clock session: 0..10m @ 1.0x, 10..20m @ 1.5x, 20..30m @ 2.0x.
-    // True sleep at 22m wall-clock (1_320_000 ms). Applied extra rewind = 1m (60s wall).
-    // Remaining 7m wall-clock overrun in 2.0x segment = 7 * 60 * 2.0 = 840s media rewind!
+    // True sleep at 8m wall-clock (480_000 ms). Applied extra rewind = 1m (60s wall).
+    // Walking backward 21m wall-clock across all 3 speed segments (10m@2.0x + 10m@1.5x + 1m@1.0x):
+    // media rewind = 1200 + 900 + 60 = 2160s. (Naive constant 2.0x would infer 11m = 660_000 ms!)
     for (day in 1..5) {
       val startEpoch = baseMidnightUtc + day * DAY_MS
       val sid = "varspeed-$day"
@@ -368,7 +428,7 @@ class SmartSleepLearningSimulationTest {
         store.recordPostResumeManualSeek(
           bookId = "book-speed",
           resumeEpochMs = endEpoch + 6 * 3_600_000L,
-          netSeekSecondsWithin3Min = -840.0,
+          netSeekSecondsWithin3Min = -2_160.0,
           alreadyRewoundSeconds = 60.0,
         )
       assertTrue(labeled)
@@ -381,8 +441,12 @@ class SmartSleepLearningSimulationTest {
       assertEquals(SmartSleepOutcomeType.OVERRUN_MORNING_REWIND, label.outcomeType)
       val inferredMs = requireNotNull(label.inferredTrueSleepElapsedMs)
       assertTrue(
-        abs(inferredMs - 22L * 60_000L) <= 2_000L,
-        "Expected piecewise speed-corrected sleep ~22m (1320000ms), got ${inferredMs}ms",
+        abs(inferredMs - 8L * 60_000L) <= 2_000L,
+        "Expected multi-boundary speed-corrected sleep ~8m (480000ms), got ${inferredMs}ms",
+      )
+      assertTrue(
+        abs(inferredMs - 11L * 60_000L) > 120_000L,
+        "Inferred sleep (${inferredMs}ms) must not match naive constant-2.0x estimate (660000ms)",
       )
     }
 
@@ -437,10 +501,10 @@ class SmartSleepLearningSimulationTest {
         observedCanaryFadeSeconds = 60f,
         shakeSamplesAxisMs2 = listOf(0f, 4.7f, -4.5f, 4.8f, -4.6f),
         observedExtraRewindMinutes = 4f,
-        observedQuietVolume = 0.25f,
+        observedQuietVolume = 0.42f,
         observedDimBrightness = 0.08f,
-        observedAlarmProximityHours = 9f,
-        observedLockDurationRampMinutes = 18f,
+        observedAlarmProximityHours = 6f,
+        observedLockDurationRampMinutes = 28f,
         observedDrivingSpeedKmh = 32f,
         observedCabinPressureHpa = 810f,
         airplaneMode = false,
@@ -450,13 +514,18 @@ class SmartSleepLearningSimulationTest {
         multiplierDirection = 1.0f,
       )
 
-    // Part A: Online learner populates all 32/32 knobs from SmartSleepLearnedState.Empty
+    // Part A: Online learner populates all 32/32 knobs from SmartSleepLearnedState.Empty and moves each off default
     val learnerAll = SmartSleepOnlineLearner()
     val learnedAll = learnerAll.learnFromSession(SleepTimerSettings.Default, SmartSleepLearnedState.Empty, richObservation)
     SmartSleepThresholdKey.entries.forEach { key ->
       val value = readKnob(learnedAll, key)
       assertNotNull(value, "Online learner failed to populate knob $key")
       assertTrue(value!!.isFinite(), "Online learner produced non-finite value for $key: $value")
+      val manualDefault = readManualDefault(SleepTimerSettings.Default, key)
+      assertTrue(
+        abs(value - manualDefault) > 1e-4f,
+        "Online learner left knob $key unchanged at manual default $manualDefault",
+      )
     }
 
     // Part B: Build a rich 6-night replay dataset covering all signal masks + bursts + unlocks + rewinds
@@ -551,7 +620,7 @@ class SmartSleepLearningSimulationTest {
       store.appendEvent(sid, TelemetryDiscreteEvent(1_052_000L, startEpoch + 1_052_000L, SmartSleepEventType.SHAKE_RESCUE))
       store.appendBurst20Hz(sid, gravityShakeBurst(peakMs2 = 4.6f, startElapsedMs = 1_000_000L))
       store.appendBurst20Hz(sid, gravityTossBurst(peakMs2 = 0.65f, startElapsedMs = 300_000L))
-      store.appendBurst20Hz(sid, gravityMotionBurst(accelMs2 = 0.60f, gyroRadS = 0.11f, startElapsedMs = 600_000L))
+      store.appendBurst20Hz(sid, gravityMotionBurst(accelMs2 = 0.85f, gyroRadS = 0.11f, startElapsedMs = 600_000L))
       store.markUnrescuedExpiry(sid, appliedExtraRewindMinutes = 0)
       val endEpoch = startEpoch + 1_800_000L
       store.closeSession(sid, endEpoch, SmartSleepSurface.MATTRESS)
@@ -572,8 +641,20 @@ class SmartSleepLearningSimulationTest {
       "Expected slow 52s reaction to expand canary fade > 45s, got ${state.canaryFadeSeconds}",
     )
     assertNotNull(state.mattressTossThresholdMs2)
+    assertTrue(
+      state.mattressTossThresholdMs2!! in 0.30f..0.55f,
+      "Expected gravity-filtered mattress toss threshold in [0.30, 0.55] m/s^2, got ${state.mattressTossThresholdMs2}",
+    )
     assertNotNull(state.handheldTremorRmsMs2)
+    assertTrue(
+      state.handheldTremorRmsMs2!! in 0.36f..0.60f,
+      "Expected gravity-filtered handheld tremor threshold in [0.36, 0.60] m/s^2, got ${state.handheldTremorRmsMs2}",
+    )
     assertNotNull(state.gyroHandheldThresholdRadS)
+    assertTrue(
+      state.gyroHandheldThresholdRadS!! in 0.07f..0.12f,
+      "Expected gyro handheld threshold in [0.07, 0.12] rad/s, got ${state.gyroHandheldThresholdRadS}",
+    )
   }
 
   @Test
@@ -659,6 +740,58 @@ class SmartSleepLearningSimulationTest {
         SleepTimerSettings.DEFAULT_DAYTIME_SLOWDOWN,
       "Expected daytime cellular commuter rescues to reduce cellular or daytime slowdown",
     )
+
+    // Verify TravelContextRules flight & driving isolation using the learned high-altitude ground baseline
+    val resolvedTravel = settings.resolve(opt.updatedState)
+    val learnedGroundHpa = requireNotNull(opt.updatedState.localGroundPressureHpa)
+    assertTrue(
+      TravelContextRules.isFlightDetected(
+        airplaneMode = false,
+        onCellular = false,
+        pressureHpa = 780f,
+        localGroundHpa = 1013f,
+        speedKmh = null,
+        cabinMaxHpa = resolvedTravel.cabinPressureThresholdHpa,
+      ),
+      "Barometer-only sea-level departure cruise (780 hPa vs 1013 hPa ground) must detect flight",
+    )
+    assertFalse(
+      TravelContextRules.isFlightDetected(
+        airplaneMode = false,
+        onCellular = false,
+        pressureHpa = 745f,
+        localGroundHpa = learnedGroundHpa,
+        speedKmh = null,
+        cabinMaxHpa = resolvedTravel.cabinPressureThresholdHpa,
+      ),
+      "Bogota resident at learned 745 hPa ground pressure must NOT false-trigger flight",
+    )
+    assertTrue(
+      TravelContextRules.isDrivingSuppressed(
+        resolved = resolvedTravel,
+        inCarMode = false,
+        hasLocationPermission = true,
+        airplaneMode = false,
+        onCellular = true,
+        pressureHpa = 745f,
+        localGroundHpa = learnedGroundHpa,
+        speedKmh = 45f,
+      ),
+      "Bogota ground driving at 45 km/h must still suppress scheduled Smart Sleep",
+    )
+    assertFalse(
+      TravelContextRules.isDrivingSuppressed(
+        resolved = resolvedTravel,
+        inCarMode = false,
+        hasLocationPermission = true,
+        airplaneMode = false,
+        onCellular = false,
+        pressureHpa = 780f,
+        localGroundHpa = 1013f,
+        speedKmh = 820f,
+      ),
+      "In-flight 820 km/h cruise must NOT be suppressed as ground driving",
+    )
   }
 
   @Test
@@ -680,18 +813,55 @@ class SmartSleepLearningSimulationTest {
       store.recordPostResumeManualSeek(secretTitle, endEpoch + 7 * 3_600_000L, -180.0, 0.0)
     }
 
-    // Corrupt trailing bytes of one session's frames_1hz.bin and inject malformed JSON line in events.jsonl
+    // Corrupt trailing bytes with a full 16-byte bad chunk envelope (> 10-byte CHUNK_ENVELOPE_SIZE)
+    // and inject malformed JSON line in events.jsonl
     val sessionsRoot = File(storeDir, "sessions")
     val firstSessionDir = sessionsRoot.listFiles()!!.first { it.isDirectory }
-    File(firstSessionDir, "frames_1hz.bin").appendBytes(byteArrayOf(0x7F, 0x00, 0x55))
+    val corruptChunk =
+      ByteBuffer
+        .allocate(16)
+        .order(ByteOrder.BIG_ENDIAN)
+        .putShort(1) // recordCount
+        .putInt(6) // compressedLen
+        .putInt(0xDEADBEEF.toInt()) // invalid CRC32
+        .put(byteArrayOf(0x78, 0x01, 0x55, 0x44, 0x33, 0x22))
+        .array()
+    File(firstSessionDir, "frames_1hz.bin").appendBytes(corruptChunk)
     File(firstSessionDir, "events.jsonl").appendText("{broken-json-line\n")
 
     store.pruneToBudget(SleepTimerSettings.MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB)
     val loaded = store.loadReplayableSessions()
     assertEquals(6, loaded.size)
+    assertTrue(
+      loaded.all { it.frames1Hz.size == 1_800 },
+      "Corrupt trailing chunk must stop cleanly while preserving all 1800 valid frames per session",
+    )
 
     val opt = optimizer.optimize(SleepTimerSettings.Default, SmartSleepLearnedState.Empty, loaded, baseMidnightUtc + 9 * DAY_MS)
+    assertEquals(6, opt.sessionsEvaluated)
     assertTrue(opt.finalLoss.isFinite() && opt.finalLoss >= 0f)
+
+    // Verify low-disk (< 1 GB free floor) pruning evicts Tier B imu_20hz.bin and closed Tier A sessions
+    var simulatedFreeBytes = TEN_GB
+    val lowDiskDir = File(tempDir, "sim-low-disk")
+    val lowDiskStore = SmartSleepTelemetryStore(lowDiskDir) { simulatedFreeBytes }
+    for (i in 1..3) {
+      val sid = "lowdisk-$i"
+      val t = baseMidnightUtc + i * DAY_MS
+      lowDiskStore.openSession(sid, t, "book-lowdisk", smartTimerActive = true, activationSource = TimerActivationSource.MANUAL)
+      lowDiskStore.appendFrames1Hz(sid, (0 until 120).map { sec -> baseFrame(elapsedMs = sec * 1_000L) })
+      lowDiskStore.appendImu20Hz(sid, List(200) { ImuSample20Hz(50, 10, 0, 0, 0, 0, 0, 9807, 0) })
+      lowDiskStore.closeSession(sid, t + 120_000L, SmartSleepSurface.NIGHTSTAND)
+    }
+    assertEquals(3, lowDiskStore.loadReplayableSessions().size)
+    simulatedFreeBytes = 500L * 1024L * 1024L // 500 MB < 1 GB floor
+    lowDiskStore.pruneToBudget(SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB)
+    assertEquals(0, lowDiskStore.loadReplayableSessions().size, "Low-disk pruning must evict closed Tier B & Tier A sessions")
+    assertEquals(
+      "",
+      lowDiskStore.openSession("blocked-lowdisk", baseMidnightUtc + 5 * DAY_MS, "book-lowdisk", smartTimerActive = true),
+      "Opening a new session below 1 GB free disk floor must refuse cleanly",
+    )
 
     // Export zip dataset and verify schema + zero raw book ID leak
     val zipFile = File(tempDir, "dataset-export.zip")
@@ -795,16 +965,25 @@ class SmartSleepLearningSimulationTest {
   ): Int? {
     for (sec in 0 until durationSec) {
       val isToss = sec in 180..182 || sec in 420..422
+      val screenInteractive = false
+      val accelRms1s = if (isToss) 0.18f else 0.01f
+      val accelRms3s = if (isToss) 0.16f else 0.01f
+      val accelPeak = if (isToss) 0.55f else 0.02f
+      val tossSustained =
+        !screenInteractive &&
+          accelRms3s <= resolved.handheldTremorRmsMs2 &&
+          accelPeak >= resolved.mattressTossThresholdMs2 &&
+          accelRms1s >= resolved.mattressTossThresholdMs2 * 0.4f
       val actions =
         engine.onSignal(
           SmartSleepSignalSnapshot(
             elapsedRealtimeMs = sec * 1_000L,
             localMinuteOfDay = (23 * 60 + sec / 60) % 1_440,
-            screenInteractive = false,
-            linearAccelRms3s = if (isToss) 0.16f else 0.01f,
+            screenInteractive = screenInteractive,
+            linearAccelRms3s = accelRms3s,
             linearAccelP9560s = if (isToss) 0.25f else 0.02f,
-            linearAccelPeak = if (isToss) 0.55f else 0.02f,
-            mattressTossSustained = isToss,
+            linearAccelPeak = accelPeak,
+            mattressTossSustained = tossSustained,
             lux = 1.0f,
             isDndActive = true,
             hoursUntilNextWakeAlarm = 7.0f,
@@ -924,12 +1103,17 @@ class SmartSleepLearningSimulationTest {
     gyroRadS: Float,
     startElapsedMs: Long,
   ): ImuBurstWindow {
-    val aMm = (accelMs2 * 1_000f).toInt().toShort()
     val gMrad = (gyroRadS * 1_000f).toInt().toShort()
     val samples =
-      (0 until 20).map { i ->
-        val sign = if (i % 2 == 0) 1 else -1
-        ImuSample20Hz(50, (sign * aMm).toShort(), 0, 9807, gMrad, 0, 0, 9807, 0)
+      (0 until 27).map { i ->
+        // First 3 samples settle Earth gravity cleanly on Z; next 24 samples emit 3 cycles of 2.5 Hz tremor at 20 Hz.
+        val axMm =
+          if (i < 3) {
+            0
+          } else {
+            (sin(2.0 * PI * 2.5 * ((i - 3) * 0.05)) * accelMs2 * 1_000.0).toInt().toShort()
+          }
+        ImuSample20Hz(50, axMm, 0, 9807, gMrad, 0, 0, 9807, 0)
       }
     return ImuBurstWindow(
       triggerEvent = SmartSleepEventType.SCREEN_WAKE_RESCUE,
@@ -937,6 +1121,45 @@ class SmartSleepLearningSimulationTest {
       samples = samples,
     )
   }
+
+  private fun readManualDefault(
+    settings: SleepTimerSettings,
+    key: SmartSleepThresholdKey,
+  ): Float =
+    when (key) {
+      SmartSleepThresholdKey.SCHEDULE_START_MINUTES -> settings.scheduleStartMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.SCHEDULE_END_MINUTES -> settings.scheduleEndMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES -> settings.nightstandBaseMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES -> settings.mattressStillnessMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2 -> settings.mattressTossThresholdMs2.manualValue
+      SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2 -> settings.handheldTremorRmsMs2.manualValue
+      SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S -> settings.gyroHandheldThresholdRadS.manualValue
+      SmartSleepThresholdKey.DARK_LUX_THRESHOLD -> settings.darkLuxThreshold.manualValue
+      SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD -> settings.brightLuxThreshold.manualValue
+      SmartSleepThresholdKey.CANARY_FADE_SECONDS -> settings.canaryFadeSeconds.manualValue.toFloat()
+      SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2 -> settings.shakeThresholdMs2.manualValue
+      SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES -> settings.extraPreFadeRewindMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD -> settings.quietVolumeThreshold.manualValue
+      SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD -> settings.dimScreenThreshold.manualValue
+      SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS -> settings.alarmProximityMaxHours.manualValue.toFloat()
+      SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> settings.lockDurationRampMinutes.manualValue.toFloat()
+      SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> settings.speedThresholdKmh.manualValue
+      SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> settings.cabinPressureThresholdHpa.manualValue
+      SmartSleepThresholdKey.DARK_LUX_BOOST -> settings.darkLuxBoost.manualValue
+      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> settings.brightLuxSlowdown.manualValue
+      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> settings.circadianNightBoost.manualValue
+      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> settings.daytimeSlowdown.manualValue
+      SmartSleepThresholdKey.CHARGING_BOOST -> settings.chargingBoost.manualValue
+      SmartSleepThresholdKey.DND_BOOST -> settings.dndBoost.manualValue
+      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> settings.nextAlarmBoost.manualValue
+      SmartSleepThresholdKey.FACE_DOWN_BOOST -> settings.faceDownBoost.manualValue
+      SmartSleepThresholdKey.QUIET_DIM_BOOST -> settings.quietDimBoost.manualValue
+      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> settings.lockDurationBoost.manualValue
+      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> settings.wifiFlightBoost.manualValue
+      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> settings.cellularSlowdown.manualValue
+      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> settings.bluetoothAudioBoost.manualValue
+      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> settings.speakerLoudSlowdown.manualValue
+    }
 
   private fun readKnob(
     state: SmartSleepLearnedState,

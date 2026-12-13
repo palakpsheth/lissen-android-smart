@@ -2,7 +2,7 @@
 """Deterministic local mock Audiobookshelf server for Lissen Smart KVM emulator UI/E2E tests.
 
 Pure Python 3 standard library; serves two multi-chapter audiobooks backed by a
-generated 120-second 24 kHz 16-bit mono RIFF/WAVE stream (with HTTP Range
+generated 300-second 24 kHz 16-bit mono RIFF/WAVE stream (with HTTP Range
 support) and valid PNG cover art so ExoPlayer buffers, plays, seeks, syncs,
 and bookmarks 100% offline with zero external network dependency.
 """
@@ -10,7 +10,6 @@ and bookmarks 100% offline with zero external network dependency.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import math
 import os
@@ -20,6 +19,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -27,12 +27,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SAMPLE_RATE = 24_000
-AUDIO_DURATION_SEC = 120
+AUDIO_DURATION_SEC = 300
 AUDIO_NUM_SAMPLES = SAMPLE_RATE * AUDIO_DURATION_SEC
 
 
 def build_wav_bytes() -> bytes:
-    """Generate a gentle 120s 24 kHz 16-bit mono PCM WAV (220 Hz low-amplitude tone)."""
+    """Generate a gentle 300s 24 kHz 16-bit mono PCM WAV (220 Hz low-amplitude tone)."""
     data_size = AUDIO_NUM_SAMPLES * 2
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
@@ -50,7 +50,7 @@ def build_wav_bytes() -> bytes:
         b"data",
         data_size,
     )
-    # 1-second periodic chunk repeated 120x so generation takes <5 ms
+    # 1-second periodic chunk repeated AUDIO_DURATION_SEC times so generation takes <5 ms
     one_sec = bytearray(SAMPLE_RATE * 2)
     for i in range(SAMPLE_RATE):
         sample = int(1200 * math.sin(2.0 * math.pi * 220.0 * i / SAMPLE_RATE))
@@ -135,20 +135,29 @@ BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
 class MockAbsState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.progress: dict[str, dict] = {
-            b["id"]: {
-                "libraryItemId": b["id"],
-                "episodeId": None,
-                "currentTime": 0.0,
-                "isFinished": False,
-                "lastUpdate": int(time.time() * 1000),
-                "progress": 0.0,
-            }
-            for b in BOOKS
-        }
+        self.progress: dict[str, dict] = {}
         self.bookmarks: list[dict] = []
         self.sessions: dict[str, str] = {}
         self._session_counter = 0
+        self.reset()
+
+    def reset(self) -> None:
+        with self.lock:
+            now_ms = int(time.time() * 1000)
+            self.progress = {
+                b["id"]: {
+                    "libraryItemId": b["id"],
+                    "episodeId": None,
+                    "currentTime": 0.0,
+                    "isFinished": False,
+                    "lastUpdate": now_ms,
+                    "progress": 0.0,
+                }
+                for b in BOOKS
+            }
+            self.bookmarks = []
+            self.sessions = {}
+            self._session_counter = 0
 
     def open_session(self, item_id: str) -> dict:
         with self.lock:
@@ -256,11 +265,21 @@ def book_to_detail(b: dict) -> dict:
                 }
             ],
             "chapters": [
-                {"id": "0", "start": 0.0, "end": 60.0, "title": "1 - Evening Calm"},
-                {"id": "1", "start": 60.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
+                {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
+                {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
             ],
         },
     }
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_handler(state: MockAbsState):
@@ -279,13 +298,20 @@ def make_handler(state: MockAbsState):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_bytes(self, data: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+        def _send_bytes(
+            self,
+            data: bytes,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            head_only: bool = False,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
-            self.wfile.write(data)
+            if not head_only:
+                self.wfile.write(data)
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -297,27 +323,65 @@ def make_handler(state: MockAbsState):
             except Exception:
                 return {}
 
-        def _serve_audio_with_range(self) -> None:
+        def _serve_audio_with_range(self, head_only: bool = False) -> None:
             total = len(WAV_BYTES)
             range_hdr = self.headers.get("Range")
             if range_hdr:
-                m = re.match(r"bytes=(\d*)-(\d*)", range_hdr.strip())
-                if m:
+                m = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr.strip())
+                if m and (m.group(1) or m.group(2)):
                     start_s, end_s = m.group(1), m.group(2)
-                    start = int(start_s) if start_s else 0
-                    end = int(end_s) if end_s else total - 1
-                    end = min(end, total - 1)
-                    if 0 <= start <= end:
-                        chunk = WAV_BYTES[start : end + 1]
-                        self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                        self.send_header("Content-Type", "audio/wav")
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                        self.send_header("Content-Length", str(len(chunk)))
-                        self.end_headers()
+                    if not start_s:
+                        # RFC 9110 suffix-byte-range-spec: bytes=-N
+                        suffix = int(end_s)
+                        if suffix <= 0:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self.send_header("Content-Range", f"bytes */{total}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = max(0, total - suffix)
+                        end = total - 1
+                    else:
+                        start = int(start_s)
+                        end = int(end_s) if end_s else total - 1
+                        if start >= total or end < start:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self.send_header("Content-Range", f"bytes */{total}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        end = min(end, total - 1)
+                    chunk = WAV_BYTES[start : end + 1]
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    if not head_only:
                         self.wfile.write(chunk)
-                        return
-            self._send_bytes(WAV_BYTES, "audio/wav", HTTPStatus.OK)
+                    return
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_bytes(WAV_BYTES, "audio/wav", HTTPStatus.OK, head_only=head_only)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if re.match(r"^/api/items/([^/]+)/file/([^/]+)$", path):
+                self._serve_audio_with_range(head_only=True)
+                return
+            m = re.match(r"^/api/items/([^/]+)/cover$", path)
+            if m:
+                cover = COVERS.get(m.group(1), COVERS["book-1"])
+                self._send_bytes(cover, "image/png", HTTPStatus.OK, head_only=True)
+                return
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
@@ -507,6 +571,11 @@ def make_handler(state: MockAbsState):
             path = parsed.path.rstrip("/") or "/"
             payload = self._read_json()
 
+            if path == "/__reset":
+                state.reset()
+                self._send_json({"ok": True})
+                return
+
             if path == "/login":
                 username = str(payload.get("username", ""))
                 password = str(payload.get("password", ""))
@@ -628,7 +697,7 @@ def make_handler(state: MockAbsState):
 
 def run_selftest() -> None:
     state = MockAbsState()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+    server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -640,11 +709,18 @@ def run_selftest() -> None:
             if headers:
                 hdrs.update(headers)
             r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
-            with urllib.request.urlopen(r, timeout=5) as resp:
-                return resp.status, resp.read(), dict(resp.headers)
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, resp.read(), dict(resp.headers)
+            except urllib.error.HTTPError as err:
+                return err.code, err.read(), dict(err.headers)
 
+        st, raw, _ = req("GET", "/healthz")
+        assert st == 200 and json.loads(raw)["ok"] is True
         st, raw, _ = req("GET", "/status")
         assert st == 200 and json.loads(raw)["authMethods"] == ["local"]
+        st, _, _ = req("POST", "/login", {"username": "demo", "password": "wrong"})
+        assert st == 401
         st, raw, _ = req("POST", "/login", {"username": "demo", "password": "demo"})
         assert st == 200 and json.loads(raw)["user"]["accessToken"] == ACCESS_TOKEN
         st, raw, _ = req("GET", "/api/libraries")
@@ -652,7 +728,8 @@ def run_selftest() -> None:
         st, raw, _ = req("GET", f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0")
         assert st == 200 and len(json.loads(raw)["results"]) == 2
         st, raw, _ = req("GET", "/api/items/book-1")
-        assert st == 200 and len(json.loads(raw)["media"]["chapters"]) == 2
+        detail = json.loads(raw)
+        assert st == 200 and len(detail["media"]["chapters"]) == 2 and detail["media"]["chapters"][1]["end"] == 300.0
         st, raw, _ = req("POST", "/api/items/book-1/play", {"deviceInfo": {}})
         sid = json.loads(raw)["id"]
         st, _, _ = req("POST", f"/api/session/{sid}/sync", {"currentTime": 12.5, "timeListened": 5.0})
@@ -661,13 +738,23 @@ def run_selftest() -> None:
         assert st == 200 and abs(json.loads(raw)["currentTime"] - 12.5) < 1e-6
         st, raw, _ = req("GET", "/api/items/book-1/cover")
         assert st == 200 and raw.startswith(b"\x89PNG")
+        st, raw, hdrs = req("HEAD", "/api/items/book-1/file/file-book-1-main")
+        assert st == 200 and raw == b"" and int(hdrs["Content-Length"]) == len(WAV_BYTES)
         st, raw, hdrs = req("GET", "/api/items/book-1/file/file-book-1-main", headers={"Range": "bytes=0-43"})
         assert st == 206 and len(raw) == 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+        st, raw, hdrs = req("GET", "/api/items/book-1/file/file-book-1-main", headers={"Range": "bytes=-16"})
+        assert st == 206 and len(raw) == 16 and hdrs["Content-Range"].endswith(f"/{len(WAV_BYTES)}")
+        st, _, _ = req("GET", "/api/items/book-1/file/file-book-1-main", headers={"Range": "bytes=999999999-"})
+        assert st == 416
         st, raw, _ = req("POST", "/api/me/item/book-1/bookmark", {"time": 12, "title": "Last Awake"})
         assert st == 200 and json.loads(raw)["title"] == "Last Awake"
-        st, _, _ = req("DELETE", "/api/me/item/book-1/bookmark/12")
+        st, _, _ = req("POST", "/__reset")
         assert st == 200
-        print("mock_abs_server selftest PASS (12/12 endpoints verified)")
+        st, raw, _ = req("GET", "/api/me/progress/book-1")
+        assert st == 200 and json.loads(raw)["currentTime"] == 0.0
+        st, raw, _ = req("GET", "/api/me")
+        assert st == 200 and json.loads(raw)["bookmarks"] == []
+        print("mock_abs_server selftest PASS (19/19 checks verified)")
     finally:
         server.shutdown()
         server.server_close()
@@ -686,12 +773,16 @@ def main() -> None:
         return
 
     state = MockAbsState()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    server = QuietThreadingHTTPServer((args.host, args.port), make_handler(state))
     bound_port = server.server_address[1]
 
     if args.port_file:
-        with open(args.port_file, "w", encoding="utf-8") as fh:
+        tmp_port_file = f"{args.port_file}.tmp.{os.getpid()}"
+        with open(tmp_port_file, "w", encoding="utf-8") as fh:
             fh.write(f"{bound_port}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_port_file, args.port_file)
     print(f"MOCK_ABS_PORT={bound_port}", flush=True)
 
     def _handle_sig(_signum, _frame):

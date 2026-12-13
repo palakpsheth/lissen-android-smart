@@ -231,13 +231,23 @@ fun clearApp() {
 }
 
 fun freshApp(block: UiAutomatorTestScope.() -> Unit) =
+  freshApp(autoAllowPermissions = true, beforeLaunch = {}, block = block)
+
+fun freshApp(
+  autoAllowPermissions: Boolean = true,
+  beforeLaunch: UiAutomatorTestScope.() -> Unit = {},
+  block: UiAutomatorTestScope.() -> Unit,
+) =
   androidx.test.uiautomator.uiAutomator {
     // the launcher ANRs on the CI emulator often enough that its system dialog covers the
     // app window and every selector lookup fails behind it
     device.executeShellCommand("settings put global hide_error_dialogs 1")
     clearApp()
     waitForAppGone()
-    watchFor(androidx.test.uiautomator.watcher.PermissionDialog) { clickAllow() }
+    beforeLaunch()
+    if (autoAllowPermissions) {
+      watchFor(androidx.test.uiautomator.watcher.PermissionDialog) { clickAllow() }
+    }
     startApp(TARGET_PACKAGE)
     waitForAppToBeVisible(TARGET_PACKAGE)
     ensureLoginScreen()
@@ -372,7 +382,14 @@ fun UiAutomatorTestScope.loginToLibrary(password: String = E2E_PASSWORD) {
   }
 }
 
-fun loggedInApp(block: UiAutomatorTestScope.() -> Unit) = freshApp {
+fun loggedInApp(block: UiAutomatorTestScope.() -> Unit) =
+  loggedInApp(autoAllowPermissions = true, beforeLaunch = {}, block = block)
+
+fun loggedInApp(
+  autoAllowPermissions: Boolean = true,
+  beforeLaunch: UiAutomatorTestScope.() -> Unit = {},
+  block: UiAutomatorTestScope.() -> Unit,
+) = freshApp(autoAllowPermissions = autoAllowPermissions, beforeLaunch = beforeLaunch) {
   loginToLibrary()
   block()
 }

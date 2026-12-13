@@ -7,6 +7,24 @@ T0=$SECONDS
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+SKIP_EMULATOR=false
+for arg in "$@"; do
+  case "$arg" in
+    --skip-emulator) SKIP_EMULATOR=true ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$SKIP_EMULATOR" = false ]; then
+  if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    echo "FAIL: /dev/kvm is not readable/writable — pass --skip-emulator only for partial Stages 1-6 checks." >&2
+    exit 1
+  fi
+fi
+
 GRADLE_ARGS=(--no-daemon)
 ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
 if [ -f "$ENV_ACTIVATE" ]; then
@@ -24,8 +42,8 @@ echo "=== $(ts) [pr_check 2/7] Pure JUnit 5 unit & simulated-learning tests ==="
 ./gradlew "${GRADLE_ARGS[@]}" :app:testDebugUnitTest
 
 echo "=== $(ts) [pr_check 3/7] Debug APK & Compose/Hilt androidTest build ==="
-rm -rf "$ROOT_DIR/app/build/kspCaches/debugAndroidTest"
-./gradlew "${GRADLE_ARGS[@]}" :app:assembleDebug :app:assembleDebugAndroidTest
+rm -rf "$ROOT_DIR/app/build/kspCaches/debugAndroidTest" "$ROOT_DIR/app/build/generated/ksp/debugAndroidTest"
+./gradlew "${GRADLE_ARGS[@]}" -Pksp.incremental=false :app:assembleDebug :app:assembleDebugAndroidTest
 
 echo "=== $(ts) [pr_check 4/7] R8 minified app + minifiedTest build ==="
 ./gradlew "${GRADLE_ARGS[@]}" :app:assembleMinified :minifiedTest:assembleMinified
@@ -46,6 +64,7 @@ grep -q 'Fork of GrakovNe/lissen-android' app/src/main/res/values/strings.xml
 grep -q 'GrakovNe/lissen-android' README.md
 grep -q 'smart_sleep_telemetry' app/src/main/res/xml/backup_rules.xml
 grep -q 'smart_sleep_telemetry' app/src/main/res/xml/data_extraction_rules.xml
+python3 "$ROOT_DIR/scripts/mock_abs_server.py" --selftest
 echo "[pr_check 5/7] Invariants PASS"
 
 echo "=== $(ts) [pr_check 6/7] Secret & forbidden artifact scan ==="
@@ -73,6 +92,11 @@ if git rev-parse --verify origin/main >/dev/null 2>&1; then
 fi
 if [ "$(git rev-list --count "${BASE_REF}..HEAD" 2>/dev/null || echo 0)" -gt 0 ]; then
   "$GITLEAKS_BIN" detect --source . --log-opts="${BASE_REF}..HEAD" --config .gitleaks.toml --no-banner
+fi
+
+if [ "$SKIP_EMULATOR" = true ]; then
+  echo "=== $(ts) [pr_check 7/7] SKIPPED (--skip-emulator) — NOT A FULL 7/7 PR/RELEASE PASS ($((SECONDS - T0))s) ==="
+  exit 0
 fi
 
 echo "=== $(ts) [pr_check 7/7] Live KVM Emulator UX/UI, Combinatorial, Live Learning, R8 E2E & Visual Screenshot Gate ==="

@@ -19,6 +19,7 @@ import org.grakovne.lissen.domain.ImuBurstWindow
 import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.NetworkTransport
+import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
@@ -102,11 +103,13 @@ class SmartSleepLiveLearningAndroidTest {
       .commit()
     preferencesReset.clearAll()
     telemetryStore.wipeAll()
+    File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, PlaybackSettingsViewModel.EXPORT_DATASET_FILE_NAME).delete()
   }
 
   @After
   fun tearDown() {
     telemetryStore.wipeAll()
+    File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, PlaybackSettingsViewModel.EXPORT_DATASET_FILE_NAME).delete()
     securePreferenceStore.preferences
       .edit()
       .clear()
@@ -170,9 +173,17 @@ class SmartSleepLiveLearningAndroidTest {
 
     val learnedAfterOpt = playbackPreferences.getSmartSleepLearnedState()
     assertNotNull("Expected nightstandBaseMinutes to be learned", learnedAfterOpt.nightstandBaseMinutes)
-    assertNotNull("Expected scheduleEndMinutes to be learned from morning unlocks", learnedAfterOpt.scheduleEndMinutes)
-    assertNotNull("Expected extraPreFadeRewindMinutes to be learned from morning rewinds", learnedAfterOpt.extraPreFadeRewindMinutes)
+    assertTrue(
+      "Expected nightstandBaseMinutes > default 20 for 35m sleeper, got ${learnedAfterOpt.nightstandBaseMinutes}",
+      learnedAfterOpt.nightstandBaseMinutes!! > SleepTimerSettings.DEFAULT_NIGHTSTAND_BASE_MINUTES,
+    )
+    assertEquals("Expected scheduleEndMinutes 07:30 (450)", 450, learnedAfterOpt.scheduleEndMinutes)
+    assertEquals("Expected extraPreFadeRewindMinutes 5", 5, learnedAfterOpt.extraPreFadeRewindMinutes)
     assertNotNull("Expected shakeThresholdMs2 to be learned from 20Hz bursts", learnedAfterOpt.shakeThresholdMs2)
+    assertTrue(
+      "Expected gentle shakeThresholdMs2 < default, got ${learnedAfterOpt.shakeThresholdMs2}",
+      learnedAfterOpt.shakeThresholdMs2!! < SleepTimerSettings.DEFAULT_SHAKE_THRESHOLD_MS2,
+    )
     val learnedMultiplierCount =
       listOf(
         learnedAfterOpt.darkLuxBoost,
@@ -195,6 +206,10 @@ class SmartSleepLiveLearningAndroidTest {
     composeRule.onNodeWithText("Bedtime schedule & Smart sleep").performScrollTo().performClick()
     composeRule.waitUntilAtLeastOneExists(hasText("Learn all"), WAIT_MS)
     composeRule.onNodeWithText("Nightstand base stillness").performScrollTo().assertIsDisplayed()
+    composeRule
+      .onNodeWithText("Learned: ${learnedAfterOpt.nightstandBaseMinutes} min", substring = true)
+      .performScrollTo()
+      .assertIsDisplayed()
     composeRule.onNodeWithContentDescription("Reset learned value for Nightstand base stillness").performScrollTo().performClick()
 
     composeRule.waitUntil(WAIT_MS) {
@@ -220,6 +235,12 @@ class SmartSleepLiveLearningAndroidTest {
       assertTrue("learned_state.json" in names)
       assertTrue("schema_readme.json" in names)
       assertTrue(names.any { it.startsWith("sessions/") && it.endsWith("frames_1hz.bin") })
+      names
+        .filter { it.endsWith(".json") || it.endsWith(".jsonl") }
+        .forEach { entryName ->
+          val text = zip.getInputStream(zip.getEntry(entryName)).bufferedReader().readText()
+          assertFalse("Raw book ID leaked in $entryName", text.contains("live-book-1"))
+        }
     }
 
     // Wipe via UI confirmation dialog -> assert 0 sessions + exported cache zip deleted

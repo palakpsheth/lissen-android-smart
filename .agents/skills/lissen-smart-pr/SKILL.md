@@ -45,7 +45,7 @@ Commit your changes first, then run:
 ```bash
 bash scripts/pr_check.sh
 ```
-Confirm all 7 stages exit `0` with zero lint warnings, zero skipped/disabled unit or simulated-learning tests, 100% live KVM emulator `androidTest` + R8 `minifiedTest` pass, visual inspection of `build/ui-audit/screenshots/*.png` (Light/Dark/OLED Black, Portrait/Landscape, real OS `1.3x` font scale, R8 E2E flows), zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-wt/`, `.superpowers/`).
+Confirm all 7 stages exit `0` with zero lint warnings, zero skipped/disabled unit or simulated-learning tests, 100% live KVM emulator `androidTest` + R8 `minifiedTest` pass, visual inspection of `build/ui-audit/screenshots/*.png` (Light/Dark/OLED Black, Portrait/Landscape, real OS `1.3x` font scale, R8 E2E flows), zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, `.superpowers/`).
 
 ### 3. Push & Open Pull Request (`gh pr create`)
 Complete every section of `.github/pull_request_template.md` (store ephemeral PR/squash bodies outside the repo tree, e.g., `/tmp/pr_body.md`, and always set `GH_PROMPT_DISABLED=1 GH_PAGER=cat`):
@@ -118,6 +118,6 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
 - Pushing directly to `main` or adding `Co-Authored-By` trailers.
 - Adding `FOREGROUND_SERVICE_LOCATION` or `RECORD_AUDIO` to `AndroidManifest.xml`, or enabling upstream ACRA (`BuildConfig.ACRA_URI != ""`).
 - Logging GPS lat/lon/altitude, Wi-Fi SSID/BSSID/IP, Bluetooth MAC/names, or ABS tokens in telemetry.
-- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, or `.superpowers/`.
+- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, or `.superpowers/`.
 - Posting a top-level comment instead of replying inline and resolving every review thread via `resolveReviewThread`.
 - Merging while CI check-runs or `copilot-pull-request-reviewer[bot]` review is still pending.

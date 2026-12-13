@@ -94,7 +94,7 @@ class SmartSleepPreferencesAndBackupAndroidTest {
   @Test
   fun settingsBackup_fullOldAndNewRoundTrip_preservesAllSettingsAndStripsLastUnrescuedExpiry() {
     appearancePreferences.saveColorScheme(ColorScheme.BLACK)
-    appearancePreferences.saveMaterialYouColors(false)
+    appearancePreferences.saveMaterialYouColors(true)
     playbackPreferences.savePlaybackSpeed(1.35f)
     playbackPreferences.savePlaybackVolumeBoost(6)
     playbackPreferences.saveSeekTime(SeekTime(rewind = 15, forward = 45))
@@ -105,12 +105,12 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
 
     libraryPreferences.saveHideCompleted(true)
-    downloadPreferences.saveAutoDownloadNetworkType(NetworkTypeAutoCache.WIFI_ONLY)
+    downloadPreferences.saveAutoDownloadNetworkType(NetworkTypeAutoCache.WIFI_OR_CELLULAR)
     downloadPreferences.saveAutoDownloadDelayed(true)
     downloadPreferences.saveDownloadChaptersCount(4)
     connectionPreferences.saveSslBypass(true)
     connectionPreferences.saveUserAgent("LissenSmartRoundTrip/1.0")
-    diagnosticsPreferences.saveActivityLoggingEnabled(true)
+    diagnosticsPreferences.saveActivityLoggingEnabled(false)
 
     val customSmartSettings =
       SleepTimerSettings.Default
@@ -142,6 +142,7 @@ class SmartSleepPreferencesAndBackupAndroidTest {
         scheduleStartMinutes = 22 * 60 + 45,
         nightstandBaseMinutes = 26,
         darkLuxBoost = 1.35f,
+        localGroundPressureHpa = 835.0f,
         trainedSessionsCount = 8,
         lastOptimizedAtEpochMs = 1765584000000L,
         lastReplayLoss = 39.5f,
@@ -157,18 +158,29 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     playbackPreferences.saveSleepTimerSettings(customSmartSettings)
     playbackPreferences.saveSmartSleepLearnedState(customLearned)
 
-    // Real Moshi JSON export -> clearAll -> real Moshi JSON import
+    // Real Moshi JSON export -> FULL wipe of secure_prefs -> verify defaults -> real Moshi JSON import
     val adapter = moshi.adapter(SettingsBackup::class.java)
     val json = adapter.toJson(settingsBackupManager.exportSettings())
     val decoded = adapter.fromJson(json)
     assertNotNull("SettingsBackup JSON round-trip returned null", decoded)
 
+    securePreferenceStore.preferences
+      .edit()
+      .clear()
+      .commit()
     preferencesReset.clearAll()
+    assertEquals(ColorScheme.FOLLOW_SYSTEM, appearancePreferences.getColorScheme())
+    assertEquals(false, appearancePreferences.getMaterialYouColors())
+    assertEquals(NetworkTypeAutoCache.WIFI_ONLY, downloadPreferences.getAutoDownloadNetworkType())
+    assertEquals(true, diagnosticsPreferences.isActivityLoggingEnabled())
+    assertEquals(SleepTimerSettings.Default, playbackPreferences.getSleepTimerSettings())
+    assertEquals(SmartSleepLearnedState.Empty, playbackPreferences.getSmartSleepLearnedState())
+
     settingsBackupManager.importSettings(decoded!!)
 
     // Stock settings preserved
     assertEquals(ColorScheme.BLACK, appearancePreferences.getColorScheme())
-    assertEquals(false, appearancePreferences.getMaterialYouColors())
+    assertEquals(true, appearancePreferences.getMaterialYouColors())
     assertEquals(1.35f, playbackPreferences.getPlaybackSpeed(), 0.001f)
     assertEquals(6, playbackPreferences.getPlaybackVolumeBoost())
     assertEquals(SeekTime(rewind = 15, forward = 45), playbackPreferences.getSeekTime())
@@ -178,29 +190,51 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     assertEquals(true, playbackPreferences.getSoftwareCodecsEnabled())
     assertEquals(SmartTimerOption, playbackPreferences.getDefaultTimerOption())
     assertEquals(true, libraryPreferences.getHideCompleted())
-    assertEquals(NetworkTypeAutoCache.WIFI_ONLY, downloadPreferences.getAutoDownloadNetworkType())
+    assertEquals(NetworkTypeAutoCache.WIFI_OR_CELLULAR, downloadPreferences.getAutoDownloadNetworkType())
     assertEquals(true, downloadPreferences.getAutoDownloadDelayed())
     assertEquals(4, downloadPreferences.getDownloadChaptersCount())
     assertEquals(true, connectionPreferences.getSslBypass())
     assertEquals("LissenSmartRoundTrip/1.0", connectionPreferences.getUserAgent())
-    assertEquals(true, diagnosticsPreferences.isActivityLoggingEnabled())
+    assertEquals(false, diagnosticsPreferences.isActivityLoggingEnabled())
 
     // Smart Sleep settings & learned state preserved; ephemeral lastUnrescuedExpiry stripped
     assertEquals(customSmartSettings, playbackPreferences.getSleepTimerSettings())
     val restoredLearned = playbackPreferences.getSmartSleepLearnedState()
     assertEquals(customLearned.copy(lastUnrescuedExpiry = null), restoredLearned)
+    assertEquals(835.0f, restoredLearned.localGroundPressureHpa!!, 0.01f)
     assertNull("Ephemeral lastUnrescuedExpiry must not be restored from backup", restoredLearned.lastUnrescuedExpiry)
   }
 
   @Test
+  fun settingsBackup_legacyStockJsonWithoutSmartSleepFields_importsCleanlyWithDefaults() {
+    val legacyJson =
+      """
+      {
+        "colorScheme": "DARK",
+        "playbackSpeed": 1.25,
+        "hideCompleted": true
+      }
+      """.trimIndent()
+    val decoded = moshi.adapter(SettingsBackup::class.java).fromJson(legacyJson)
+    assertNotNull(decoded)
+
+    settingsBackupManager.importSettings(decoded!!)
+
+    assertEquals(ColorScheme.DARK, appearancePreferences.getColorScheme())
+    assertEquals(1.25f, playbackPreferences.getPlaybackSpeed(), 0.001f)
+    assertEquals(true, libraryPreferences.getHideCompleted())
+    assertEquals(SleepTimerSettings.Default, playbackPreferences.getSleepTimerSettings())
+    assertEquals(SmartSleepLearnedState.Empty, playbackPreferences.getSmartSleepLearnedState())
+  }
+
+  @Test
   fun coupledDarkBrightLux_respectsLockedBrightThresholdInLivePreferences() {
-    val lockedBright =
-      SleepTimerSettings.Default
-        .copy(
-          darkLuxThreshold = LearnableFloat(15.0f, learnEnabled = true),
-          brightLuxThreshold = LearnableFloat(25.0f, learnEnabled = false),
-        ).clamped()
-    playbackPreferences.saveSleepTimerSettings(lockedBright)
+    val lockedBrightUnclamped =
+      SleepTimerSettings.Default.copy(
+        darkLuxThreshold = LearnableFloat(15.0f, learnEnabled = true),
+        brightLuxThreshold = LearnableFloat(25.0f, learnEnabled = false),
+      )
+    playbackPreferences.saveSleepTimerSettings(lockedBrightUnclamped)
 
     val persisted = playbackPreferences.getSleepTimerSettings()
     assertEquals(25.0f, persisted.brightLuxThreshold.manualValue, 0.01f)
@@ -209,13 +243,12 @@ class SmartSleepPreferencesAndBackupAndroidTest {
       persisted.darkLuxThreshold.manualValue <= 10.01f,
     )
 
-    val bothManual =
-      SleepTimerSettings.Default
-        .copy(
-          darkLuxThreshold = LearnableFloat(20.0f, learnEnabled = false),
-          brightLuxThreshold = LearnableFloat(30.0f, learnEnabled = false),
-        ).clamped()
-    playbackPreferences.saveSleepTimerSettings(bothManual)
+    val bothManualUnclamped =
+      SleepTimerSettings.Default.copy(
+        darkLuxThreshold = LearnableFloat(20.0f, learnEnabled = false),
+        brightLuxThreshold = LearnableFloat(30.0f, learnEnabled = false),
+      )
+    playbackPreferences.saveSleepTimerSettings(bothManualUnclamped)
 
     val persistedBothManual = playbackPreferences.getSleepTimerSettings()
     assertEquals(20.0f, persistedBothManual.darkLuxThreshold.manualValue, 0.01f)
