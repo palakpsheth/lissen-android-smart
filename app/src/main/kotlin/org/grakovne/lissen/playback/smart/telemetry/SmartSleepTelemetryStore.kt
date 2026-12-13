@@ -1,0 +1,649 @@
+package org.grakovne.lissen.playback.smart.telemetry
+
+import net.lingala.zip4j.ZipFile
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.CompressionLevel
+import net.lingala.zip4j.model.enums.CompressionMethod
+import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.domain.ImuBurstWindow
+import org.grakovne.lissen.domain.ImuSample20Hz
+import org.grakovne.lissen.domain.RecordedSleepSessionManifest
+import org.grakovne.lissen.domain.ReplayableSessionRecord
+import org.grakovne.lissen.domain.SessionOutcomeLabel
+import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartSleepOutcomeType
+import org.grakovne.lissen.domain.SmartSleepSurface
+import org.grakovne.lissen.domain.TelemetryDiscreteEvent
+import org.grakovne.lissen.domain.TelemetryFrame1Hz
+import org.grakovne.lissen.domain.TelemetryStorageStats
+import org.grakovne.lissen.domain.TimerActivationSource
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.inject.Inject
+import javax.inject.Named
+import javax.inject.Singleton
+import kotlin.math.abs
+
+@Singleton
+class SmartSleepTelemetryStore
+  @Inject
+  constructor(
+    @param:Named("smartSleepTelemetryDir") private val rootDir: File,
+    @param:Named("telemetryFreeBytesProvider") private val freeBytesProvider: () -> Long,
+  ) {
+    private val lock = Any()
+    private val sessionDirs = mutableMapOf<String, File>()
+    private var cachedSalt: ByteArray? = null
+
+    private val manifestAdapter = moshi.adapter(RecordedSleepSessionManifest::class.java)
+    private val eventAdapter = moshi.adapter(TelemetryDiscreteEvent::class.java)
+    private val settingsAdapter = moshi.adapter(SleepTimerSettings::class.java).indent("  ")
+    private val learnedStateAdapter = moshi.adapter(SmartSleepLearnedState::class.java).indent("  ")
+
+    private val sessionsDir: File
+      get() = File(rootDir, SESSIONS_DIR_NAME)
+
+    private val saltFile: File
+      get() = File(rootDir, LOCAL_SALT_FILE_NAME)
+
+    fun hashBookId(bookId: String): String =
+      synchronized(lock) {
+        val salt = loadOrCreateSalt()
+        val digest =
+          MessageDigest
+            .getInstance("SHA-256")
+            .apply {
+              update(salt)
+              update(bookId.toByteArray(Charsets.UTF_8))
+            }.digest()
+        buildString(BOOK_HASH_HEX_LEN) {
+          for (i in 0 until BOOK_HASH_BYTES) {
+            val b = digest[i].toInt() and 0xFF
+            append(HEX_CHARS[b ushr 4])
+            append(HEX_CHARS[b and 0x0F])
+          }
+        }
+      }
+
+    fun openSession(
+      sessionId: String,
+      startedAtEpochMs: Long,
+      bookId: String,
+      smartTimerActive: Boolean,
+      activationSource: TimerActivationSource? = null,
+    ): String =
+      synchronized(lock) {
+        val safeId = sanitizeSessionId(sessionId)
+        val dir = File(sessionsDir, "${startedAtEpochMs}_$safeId")
+        dir.mkdirs()
+
+        val manifest =
+          RecordedSleepSessionManifest(
+            sessionId = sessionId,
+            schemaVersion = SmartSleepBinaryCodec.SCHEMA_VERSION,
+            startedAtEpochMs = startedAtEpochMs,
+            endedAtEpochMs = null,
+            bookFingerprint = hashBookId(bookId),
+            smartTimerActive = smartTimerActive,
+            activationSource = activationSource,
+            finalSurface = SmartSleepSurface.UNKNOWN,
+            outcomeLabel = null,
+          )
+        writeManifestAtomic(dir, manifest)
+        sessionDirs[sessionId] = dir
+        sessionId
+      }
+
+    fun appendFrames1Hz(
+      sessionId: String,
+      frames: List<TelemetryFrame1Hz>,
+    ) {
+      if (frames.isEmpty()) return
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return
+        SmartSleepBinaryCodec.appendFrames1HzChunk(File(dir, FRAMES_1HZ_FILE_NAME), frames)
+      }
+    }
+
+    fun appendImu20Hz(
+      sessionId: String,
+      samples: List<ImuSample20Hz>,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
+    ): Boolean {
+      if (samples.isEmpty()) return false
+      return synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return false
+        if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
+          pruneToBudgetLocked(maxStorageMb)
+          if (freeBytesProvider() < MIN_FREE_DISK_BYTES) {
+            return false
+          }
+        }
+        SmartSleepBinaryCodec.appendImu20HzChunk(File(dir, IMU_20HZ_FILE_NAME), samples)
+        true
+      }
+    }
+
+    fun appendBurst20Hz(
+      sessionId: String,
+      burst: ImuBurstWindow,
+    ) {
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return
+        SmartSleepBinaryCodec.appendBurstWindow(File(dir, BURSTS_20HZ_FILE_NAME), burst)
+      }
+    }
+
+    fun appendEvent(
+      sessionId: String,
+      event: TelemetryDiscreteEvent,
+    ) {
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return
+        val line = "${eventAdapter.toJson(event)}\n"
+        FileOutputStream(File(dir, EVENTS_JSONL_FILE_NAME), true).use { fos ->
+          fos.write(line.toByteArray(Charsets.UTF_8))
+          fos.flush()
+        }
+      }
+    }
+
+    fun closeSession(
+      sessionId: String,
+      endedAtEpochMs: Long,
+      finalSurface: SmartSleepSurface,
+      maxStorageMb: Int = SleepTimerSettings.DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB,
+    ) {
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return
+        val existing = readManifest(dir) ?: return
+        val updatedLabel =
+          existing.outcomeLabel?.let { label ->
+            if (label.closedAtEpochMs == 0L) label.copy(closedAtEpochMs = endedAtEpochMs) else label
+          }
+        writeManifestAtomic(
+          dir,
+          existing.copy(
+            endedAtEpochMs = endedAtEpochMs,
+            finalSurface = finalSurface,
+            outcomeLabel = updatedLabel,
+          ),
+        )
+        pruneToBudgetLocked(maxStorageMb)
+      }
+    }
+
+    fun recordMorningUnlock(unlockEpochMs: Long): Boolean =
+      synchronized(lock) {
+        val candidate =
+          listSessionsNewestFirst()
+            .firstOrNull { (_, manifest) ->
+              val endedAt = manifest.endedAtEpochMs ?: return@firstOrNull false
+              (unlockEpochMs - endedAt) in MORNING_UNLOCK_MIN_DELAY_MS..OUTCOME_WINDOW_MS
+            } ?: return false
+
+        val (dir, manifest) = candidate
+        if (manifest.outcomeLabel?.morningUnlockEpochMs != null) return false
+        val endedAt = manifest.endedAtEpochMs ?: return false
+        val updatedLabel =
+          (
+            manifest.outcomeLabel ?: SessionOutcomeLabel(
+              outcomeType = SmartSleepOutcomeType.UNLABELED,
+              closedAtEpochMs = endedAt,
+            )
+          ).copy(
+            morningUnlockEpochMs = unlockEpochMs,
+            closedAtEpochMs = endedAt,
+          )
+        writeManifestAtomic(dir, manifest.copy(outcomeLabel = updatedLabel))
+        true
+      }
+
+    fun recordPostResumeManualSeek(
+      bookId: String,
+      resumeEpochMs: Long,
+      netSeekSecondsWithin3Min: Double,
+      alreadyRewoundSeconds: Double,
+    ): Boolean {
+      if (!netSeekSecondsWithin3Min.isFinite()) return false
+      return synchronized(lock) {
+        val targetFingerprint = hashBookId(bookId)
+        val candidate =
+          listSessionsNewestFirst()
+            .firstOrNull { (_, manifest) ->
+              val endedAt = manifest.endedAtEpochMs ?: return@firstOrNull false
+              manifest.bookFingerprint == targetFingerprint &&
+                (resumeEpochMs - endedAt) in 0L..OUTCOME_WINDOW_MS
+            } ?: return false
+
+        val (dir, manifest) = candidate
+        if (manifest.outcomeLabel?.netMorningSeekSeconds != null) return false
+        val endedAt = manifest.endedAtEpochMs ?: return false
+        val sessionDurationMs = (endedAt - manifest.startedAtEpochMs).coerceAtLeast(0L)
+        val safeAlreadyRewound =
+          if (alreadyRewoundSeconds.isFinite()) alreadyRewoundSeconds.coerceAtLeast(0.0) else 0.0
+
+        val (outcomeType, inferredSleepMs) =
+          when {
+            netSeekSecondsWithin3Min < OVERRUN_SEEK_THRESHOLD_SEC -> {
+              val rewindTotalMs = ((safeAlreadyRewound + abs(netSeekSecondsWithin3Min)) * 1000.0).toLong()
+              SmartSleepOutcomeType.OVERRUN_MORNING_REWIND to maxOf(0L, sessionDurationMs - rewindTotalMs)
+            }
+
+            netSeekSecondsWithin3Min > OVER_REWIND_SEEK_THRESHOLD_SEC -> {
+              val netRewindMs = ((safeAlreadyRewound - netSeekSecondsWithin3Min).coerceAtLeast(0.0) * 1000.0).toLong()
+              SmartSleepOutcomeType.OVER_REWIND_MORNING_SKIP to maxOf(0L, sessionDurationMs - netRewindMs)
+            }
+
+            else -> {
+              val rewindMs = (safeAlreadyRewound * 1000.0).toLong()
+              SmartSleepOutcomeType.EXACT_HIT to maxOf(0L, sessionDurationMs - rewindMs)
+            }
+          }
+
+        val existingLabel = manifest.outcomeLabel
+        val updatedLabel =
+          SessionOutcomeLabel(
+            outcomeType = outcomeType,
+            inferredTrueSleepElapsedMs = inferredSleepMs,
+            morningUnlockEpochMs = existingLabel?.morningUnlockEpochMs,
+            netMorningSeekSeconds = netSeekSecondsWithin3Min,
+            awakeRescueElapsedMsList = existingLabel?.awakeRescueElapsedMsList ?: emptyList(),
+            closedAtEpochMs = endedAt,
+          )
+        writeManifestAtomic(dir, manifest.copy(outcomeLabel = updatedLabel))
+        true
+      }
+    }
+
+    fun recordAwakeRescue(
+      sessionId: String,
+      rescueElapsedMs: Long,
+    ): Boolean =
+      synchronized(lock) {
+        val dir = resolveSessionDir(sessionId) ?: return false
+        val manifest = readManifest(dir) ?: return false
+        val existing = manifest.outcomeLabel
+        val nextOutcomeType =
+          when (existing?.outcomeType) {
+            null, SmartSleepOutcomeType.UNLABELED -> SmartSleepOutcomeType.CENSORED_AWAKE_RESCUE
+            else -> existing.outcomeType
+          }
+        val updatedLabel =
+          SessionOutcomeLabel(
+            outcomeType = nextOutcomeType,
+            inferredTrueSleepElapsedMs = existing?.inferredTrueSleepElapsedMs,
+            morningUnlockEpochMs = existing?.morningUnlockEpochMs,
+            netMorningSeekSeconds = existing?.netMorningSeekSeconds,
+            awakeRescueElapsedMsList = (existing?.awakeRescueElapsedMsList ?: emptyList()) + rescueElapsedMs,
+            closedAtEpochMs = existing?.closedAtEpochMs ?: (manifest.endedAtEpochMs ?: 0L),
+          )
+        writeManifestAtomic(dir, manifest.copy(outcomeLabel = updatedLabel))
+        true
+      }
+
+    fun pruneToBudget(maxStorageMb: Int) {
+      synchronized(lock) {
+        pruneToBudgetLocked(maxStorageMb)
+      }
+    }
+
+    fun loadReplayableSessions(maxSessions: Int = DEFAULT_REPLAY_MAX_SESSIONS): List<ReplayableSessionRecord> =
+      synchronized(lock) {
+        if (maxSessions <= 0) return emptyList()
+        listSessionsNewestFirst()
+          .take(maxSessions)
+          .map { (dir, manifest) ->
+            ReplayableSessionRecord(
+              manifest = manifest,
+              frames1Hz = SmartSleepBinaryCodec.readFrames1Hz(File(dir, FRAMES_1HZ_FILE_NAME)),
+              bursts20Hz = SmartSleepBinaryCodec.readBurstWindows(File(dir, BURSTS_20HZ_FILE_NAME)),
+              events = readEvents(File(dir, EVENTS_JSONL_FILE_NAME)),
+            )
+          }
+      }
+
+    fun getStorageStats(
+      maxStorageMb: Int,
+      lastOptimizedAtEpochMs: Long? = null,
+      lastReplayLoss: Float? = null,
+    ): TelemetryStorageStats =
+      synchronized(lock) {
+        val budgetBytes = resolveBudgetBytes(maxStorageMb)
+        val sessions = listSessionsNewestFirst()
+        var labeledCount = 0
+        var totalImuSamples = 0L
+        var usedBytes = 0L
+
+        sessions.forEach { (dir, manifest) ->
+          val outcome = manifest.outcomeLabel?.outcomeType
+          if (outcome != null && outcome != SmartSleepOutcomeType.UNLABELED) {
+            labeledCount += 1
+          }
+          val imuFile = File(dir, IMU_20HZ_FILE_NAME)
+          if (imuFile.exists()) {
+            totalImuSamples += SmartSleepBinaryCodec.countImu20HzSamples(imuFile)
+          }
+          usedBytes += computeDirectoryBytes(dir)
+        }
+
+        TelemetryStorageStats(
+          sessionCount = sessions.size,
+          labeledSessionCount = labeledCount,
+          rawWaveformHours = totalImuSamples / SAMPLES_PER_HOUR_20HZ,
+          usedBytes = usedBytes,
+          budgetBytes = budgetBytes,
+          lastOptimizedAtEpochMs = lastOptimizedAtEpochMs,
+          lastReplayLoss = lastReplayLoss,
+        )
+      }
+
+    fun exportDatasetZip(
+      targetZipFile: File,
+      settings: SleepTimerSettings,
+      learnedState: SmartSleepLearnedState,
+    ): File? =
+      synchronized(lock) {
+        runCatching {
+          targetZipFile.parentFile?.mkdirs()
+          if (targetZipFile.exists()) {
+            targetZipFile.delete()
+          }
+
+          val sanitizedLearnedState =
+            learnedState.clamped().let { clean ->
+              clean.lastUnrescuedExpiry?.let { expiry ->
+                clean.copy(lastUnrescuedExpiry = expiry.copy(bookId = hashBookId(expiry.bookId)))
+              } ?: clean
+            }
+
+          ZipFile(targetZipFile).use { zip ->
+            addJsonEntry(zip, "settings_snapshot.json", settingsAdapter.toJson(settings.clamped()))
+            addJsonEntry(zip, "learned_state.json", learnedStateAdapter.toJson(sanitizedLearnedState))
+            addJsonEntry(zip, "schema_readme.json", SCHEMA_README_JSON)
+
+            val sessionFolders =
+              sessionsDir
+                .listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedBy { it.name }
+                ?: emptyList()
+
+            sessionFolders.forEach { sessionDir ->
+              sessionDir
+                .listFiles()
+                ?.filter { file ->
+                  file.isFile && file.name != LOCAL_SALT_FILE_NAME && !file.name.endsWith(".tmp")
+                }?.sortedBy { it.name }
+                ?.forEach { file ->
+                  val params =
+                    ZipParameters().apply {
+                      fileNameInZip = "$SESSIONS_DIR_NAME/${sessionDir.name}/${file.name}"
+                      compressionMethod =
+                        if (file.name.endsWith(".bin")) {
+                          CompressionMethod.STORE
+                        } else {
+                          CompressionMethod.DEFLATE
+                        }
+                      compressionLevel = CompressionLevel.NORMAL
+                    }
+                  zip.addFile(file, params)
+                }
+            }
+          }
+
+          targetZipFile
+        }.getOrElse {
+          targetZipFile.delete()
+          null
+        }
+      }
+
+    fun wipeAll() {
+      synchronized(lock) {
+        sessionDirs.clear()
+        val currentSessions = sessionsDir
+        if (!currentSessions.exists()) return
+        val stagingDelete = File(rootDir, ".sessions_wipe_${System.nanoTime()}")
+        val target = if (currentSessions.renameTo(stagingDelete)) stagingDelete else currentSessions
+        target.deleteRecursively()
+      }
+    }
+
+    private fun pruneToBudgetLocked(maxStorageMb: Int) {
+      val budgetBytes = resolveBudgetBytes(maxStorageMb)
+      val tierABudgetBytes = (budgetBytes * TIER_A_BUDGET_PERCENT) / 100L
+      val tierBBudgetBytes = budgetBytes - tierABudgetBytes
+
+      val entries =
+        listSessionDirsOldestFirst()
+          .map { dir ->
+            val imuFile = File(dir, IMU_20HZ_FILE_NAME)
+            val tierB = if (imuFile.isFile) imuFile.length() else 0L
+            val tierA = computeDirectoryBytes(dir) - tierB
+            SessionDiskEntry(dir = dir, imuFile = imuFile, tierABytes = tierA, tierBBytes = tierB)
+          }.toMutableList()
+
+      var totalTierA = entries.sumOf { it.tierABytes }
+      var totalTierB = entries.sumOf { it.tierBBytes }
+
+      // Phase 1: Evict oldest Tier B (imu_20hz.bin) files FIRST before touching Tier A sessions
+      for (entry in entries) {
+        val needsEviction =
+          totalTierB > tierBBudgetBytes ||
+            totalTierA + totalTierB > budgetBytes ||
+            freeBytesProvider() < MIN_FREE_DISK_BYTES
+        if (!needsEviction) break
+        if (entry.tierBBytes > 0L && entry.imuFile.exists()) {
+          if (entry.imuFile.delete()) {
+            totalTierB -= entry.tierBBytes
+            entry.tierBBytes = 0L
+          }
+        }
+      }
+
+      // Phase 2: Enforce Tier A <= 30% budget and <= 730 sessions FIFO
+      var remainingCount = entries.size
+      val iter = entries.iterator()
+      while (iter.hasNext()) {
+        val needsTierAEviction =
+          remainingCount > MAX_TIER_A_SESSIONS ||
+            totalTierA > tierABudgetBytes ||
+            totalTierA + totalTierB > budgetBytes
+        if (!needsTierAEviction) break
+
+        val oldest = iter.next()
+        val manifestSessionId = readManifest(oldest.dir)?.sessionId
+        oldest.dir.deleteRecursively()
+        if (manifestSessionId != null) {
+          sessionDirs.remove(manifestSessionId)
+        }
+        sessionDirs.entries.removeIf { it.value == oldest.dir }
+        totalTierA -= oldest.tierABytes
+        totalTierB -= oldest.tierBBytes
+        remainingCount -= 1
+      }
+    }
+
+    private fun loadOrCreateSalt(): ByteArray {
+      cachedSalt?.let { return it }
+      val file = saltFile
+      if (file.isFile && file.length() == SALT_BYTES.toLong()) {
+        val loaded = file.readBytes()
+        if (loaded.size == SALT_BYTES) {
+          cachedSalt = loaded
+          return loaded
+        }
+      }
+      val fresh = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+      rootDir.mkdirs()
+      writeBytesAtomic(file, fresh)
+      cachedSalt = fresh
+      return fresh
+    }
+
+    private fun resolveSessionDir(sessionId: String): File? {
+      sessionDirs[sessionId]?.takeIf { it.isDirectory }?.let { return it }
+      val safeId = sanitizeSessionId(sessionId)
+      val suffix = "_$safeId"
+      val found =
+        sessionsDir
+          .listFiles()
+          ?.filter { it.isDirectory && it.name.endsWith(suffix) }
+          ?.sortedByDescending { parseDirStartEpoch(it) }
+          ?.firstOrNull { dir -> readManifest(dir)?.sessionId == sessionId }
+          ?: return null
+      sessionDirs[sessionId] = found
+      return found
+    }
+
+    private fun listSessionsNewestFirst(): List<Pair<File, RecordedSleepSessionManifest>> {
+      val dirs = sessionsDir.listFiles()?.filter { it.isDirectory } ?: return emptyList()
+      return dirs
+        .mapNotNull { dir -> readManifest(dir)?.let { manifest -> dir to manifest } }
+        .sortedWith(
+          compareByDescending<Pair<File, RecordedSleepSessionManifest>> { it.second.startedAtEpochMs }
+            .thenByDescending { it.first.name },
+        )
+    }
+
+    private fun listSessionDirsOldestFirst(): List<File> {
+      val dirs = sessionsDir.listFiles()?.filter { it.isDirectory } ?: return emptyList()
+      return dirs.sortedWith(compareBy<File> { parseDirStartEpoch(it) }.thenBy { it.name })
+    }
+
+    private fun parseDirStartEpoch(dir: File): Long {
+      val prefix = dir.name.substringBefore('_', "")
+      return prefix.toLongOrNull() ?: readManifest(dir)?.startedAtEpochMs ?: dir.lastModified()
+    }
+
+    private fun readManifest(dir: File): RecordedSleepSessionManifest? {
+      val file = File(dir, MANIFEST_FILE_NAME)
+      if (!file.isFile) return null
+      return runCatching { manifestAdapter.fromJson(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun writeManifestAtomic(
+      dir: File,
+      manifest: RecordedSleepSessionManifest,
+    ) {
+      val json = manifestAdapter.toJson(manifest)
+      writeBytesAtomic(File(dir, MANIFEST_FILE_NAME), json.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeBytesAtomic(
+      target: File,
+      bytes: ByteArray,
+    ) {
+      target.parentFile?.mkdirs()
+      val tmp = File(target.parentFile, "${target.name}.tmp")
+      FileOutputStream(tmp).use { fos ->
+        fos.write(bytes)
+        fos.flush()
+      }
+      if (!tmp.renameTo(target)) {
+        target.writeBytes(bytes)
+        tmp.delete()
+      }
+    }
+
+    private fun readEvents(file: File): List<TelemetryDiscreteEvent> {
+      if (!file.isFile) return emptyList()
+      return runCatching {
+        file.useLines(Charsets.UTF_8) { lines ->
+          lines
+            .filter { it.isNotBlank() }
+            .mapNotNull { line -> runCatching { eventAdapter.fromJson(line) }.getOrNull() }
+            .toList()
+        }
+      }.getOrDefault(emptyList())
+    }
+
+    private fun addJsonEntry(
+      zip: ZipFile,
+      fileName: String,
+      jsonContent: String,
+    ) {
+      val params =
+        ZipParameters().apply {
+          fileNameInZip = fileName
+          compressionMethod = CompressionMethod.DEFLATE
+          compressionLevel = CompressionLevel.NORMAL
+        }
+      ByteArrayInputStream(jsonContent.toByteArray(Charsets.UTF_8)).use { stream ->
+        zip.addStream(stream, params)
+      }
+    }
+
+    private fun computeDirectoryBytes(dir: File): Long =
+      dir
+        .listFiles()
+        ?.filter { it.isFile }
+        ?.sumOf { it.length() }
+        ?: 0L
+
+    private fun resolveBudgetBytes(maxStorageMb: Int): Long =
+      maxStorageMb
+        .coerceIn(
+          SleepTimerSettings.MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB,
+          SleepTimerSettings.MAX_LOCAL_TELEMETRY_MAX_STORAGE_MB,
+        ).toLong() * 1024L * 1024L
+
+    private fun sanitizeSessionId(sessionId: String): String = sessionId.replace('/', '_').replace('\\', '_').replace("..", "_")
+
+    private class SessionDiskEntry(
+      val dir: File,
+      val imuFile: File,
+      val tierABytes: Long,
+      var tierBBytes: Long,
+    )
+
+    companion object {
+      const val MIN_FREE_DISK_BYTES = 1L * 1024L * 1024L * 1024L
+      const val MAX_TIER_A_SESSIONS = 730
+      const val TIER_A_BUDGET_PERCENT = 30L
+      const val DEFAULT_REPLAY_MAX_SESSIONS = 90
+
+      private const val SESSIONS_DIR_NAME = "sessions"
+      private const val LOCAL_SALT_FILE_NAME = ".local_salt"
+      private const val MANIFEST_FILE_NAME = "manifest.json"
+      private const val FRAMES_1HZ_FILE_NAME = "frames_1hz.bin"
+      private const val EVENTS_JSONL_FILE_NAME = "events.jsonl"
+      private const val BURSTS_20HZ_FILE_NAME = "bursts_20hz.bin"
+      private const val IMU_20HZ_FILE_NAME = "imu_20hz.bin"
+
+      private const val SALT_BYTES = 16
+      private const val BOOK_HASH_BYTES = 8
+      private const val BOOK_HASH_HEX_LEN = 16
+      private const val SAMPLES_PER_HOUR_20HZ = 20f * 3600f
+
+      private const val MORNING_UNLOCK_MIN_DELAY_MS = 4L * 3_600_000L
+      private const val OUTCOME_WINDOW_MS = 18L * 3_600_000L
+      private const val OVERRUN_SEEK_THRESHOLD_SEC = -30.0
+      private const val OVER_REWIND_SEEK_THRESHOLD_SEC = 45.0
+
+      private const val HEX_CHARS = "0123456789abcdef"
+
+      private val SCHEMA_README_JSON =
+        """
+        {
+          "schemaVersion": 1,
+          "format": "LSTS chunk-framed CRC32 Deflate (big-endian)",
+          "fileHeaderBytes": 9,
+          "chunkEnvelopeBytes": 10,
+          "streams": {
+            "frames_1hz.bin": { "streamType": 1, "recordSizeBytes": 64 },
+            "imu_20hz.bin": { "streamType": 2, "recordSizeBytes": 20 },
+            "bursts_20hz.bin": { "streamType": 3, "burstHeaderBytes": 10, "sampleRecordSizeBytes": 20 }
+          },
+          "privacy": {
+            "bookFingerprint": "Local salted SHA-256 truncated to 16 hex chars (.local_salt excluded from export)"
+          }
+        }
+        """.trimIndent()
+    }
+  }
