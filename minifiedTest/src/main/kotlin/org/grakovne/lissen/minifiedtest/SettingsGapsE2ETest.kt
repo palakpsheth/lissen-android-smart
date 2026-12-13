@@ -163,6 +163,31 @@ class SettingsGapsE2ETest {
   }
 
   @Test
+  fun settings_smartSleepSettings_opensTuningMultipliersAndTelemetrySheets() = loggedInApp {
+    openSettings()
+    clickElement(By.text("Playback"))
+    waitForElement(By.text("Timer settings"))
+    clickElement(By.text("Timer settings"))
+    waitForElement(By.text("Fade out"))
+
+    scrollUntilVisible(By.text("Bedtime schedule & Smart sleep"))
+    clickUntil(By.text("Bedtime schedule & Smart sleep"), By.text("Learn all"))
+    assertTrue(elementExists(By.text("Manual all")))
+    assertTrue(elementExists(By.text("Reset learned")))
+    pressBack()
+
+    scrollUntilVisible(By.text("Signal multipliers"))
+    assertTrue(elementExists(By.textContains("14 multipliers")))
+    clickUntil(By.text("Signal multipliers"), By.text("Dark room boost"))
+    pressBack()
+
+    scrollUntilVisible(By.text("On-device telemetry & optimizer"))
+    clickUntil(By.text("On-device telemetry & optimizer"), By.text("Optimize Now"))
+    assertTrue(elementExists(By.text("Wipe Local Telemetry")))
+    pressBack()
+  }
+
+  @Test
   fun settings_seekInterval_changeReachesPlayerAndBack() = loggedInApp {
     openSettings()
     clickElement(By.text("Playback"))

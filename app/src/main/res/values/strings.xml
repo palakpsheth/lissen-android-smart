@@ -320,8 +320,8 @@
     <string name="smart_sleep_tuning_summary_scheduled">%1$s–%2$s · Nightstand %3$d min</string>
     <string name="smart_sleep_tuning_summary_unscheduled">Schedule off · Nightstand %1$d min</string>
     <string name="smart_sleep_multipliers_title">Signal multipliers</string>
-    <string name="smart_sleep_multipliers_summary">14 signals · %1$d learned</string>
-    <string name="smart_sleep_multipliers_summary_default">14 signals · Auto-learning active</string>
+    <string name="smart_sleep_multipliers_summary">14 multipliers · %1$d learned</string>
+    <string name="smart_sleep_multipliers_summary_default">14 multipliers · Auto-learning active</string>
     <string name="smart_sleep_ambient_tail_title">Ambient tail</string>
     <string name="smart_sleep_ambient_tail_off">Off</string>
     <string name="smart_sleep_ambient_tail_summary">%1$s · %2$d min · %3$d%%</string>
@@ -335,7 +335,10 @@
     <string name="smart_sleep_telemetry_summary_paused">Paused · %1$d sessions · %2$s MB / %3$d MB local-only</string>
     <string name="smart_sleep_learn_all">Learn all</string>
     <string name="smart_sleep_manual_all">Manual all</string>
-    <string name="smart_sleep_reset_all">Reset all</string>
+    <string name="smart_sleep_reset_learned">Reset learned</string>
+    <string name="smart_sleep_reset_learned_confirm_title">Reset learned values?</string>
+    <string name="smart_sleep_reset_learned_confirm_message">Clear learned thresholds for %1$s and fall back to your manual settings?</string>
+    <string name="smart_sleep_reset_learned_confirm_button">Reset</string>
     <string name="smart_sleep_learn_toggle_label">Learn</string>
     <string name="smart_sleep_learned_status">Learned: %1$s (Manual: %2$s)</string>
     <string name="smart_sleep_learned_status_paused">Learned: %1$s · paused (Manual: %2$s)</string>
@@ -408,6 +411,10 @@
     <string name="smart_sleep_telemetry_last_optimized_never">Never</string>
     <string name="smart_sleep_telemetry_optimize_now">Optimize Now</string>
     <string name="smart_sleep_telemetry_optimizing">Optimizing…</string>
+    <string name="smart_sleep_telemetry_opt_insufficient_sessions">Not enough labeled sessions yet (record at least 3 nights)</string>
+    <string name="smart_sleep_telemetry_opt_success">Evaluated %1$d sessions · Updated %2$d knobs</string>
+    <string name="smart_sleep_telemetry_opt_failed">Optimization failed: %1$s</string>
+    <string name="smart_sleep_telemetry_opt_unknown_error">unknown error</string>
     <string name="smart_sleep_telemetry_export_zip">Export Local Dataset (.zip)</string>
     <string name="smart_sleep_telemetry_export_failed">Unable to export local telemetry dataset</string>
     <string name="smart_sleep_telemetry_wipe">Wipe Local Telemetry</string>

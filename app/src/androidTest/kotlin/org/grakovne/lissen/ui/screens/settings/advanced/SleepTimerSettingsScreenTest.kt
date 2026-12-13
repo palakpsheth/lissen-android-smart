@@ -23,6 +23,7 @@ import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TelemetryStorageStats
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
+import org.grakovne.lissen.viewmodel.SmartSleepOptimizationStatus
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -46,7 +47,7 @@ class SleepTimerSettingsScreenTest {
     every { viewModel.smartSleepLearnedState } returns MutableStateFlow(learnedState)
     every { viewModel.telemetryStats } returns MutableStateFlow(telemetryStats)
     every { viewModel.isOptimizingKnobs } returns MutableStateFlow(false)
-    every { viewModel.lastOptimizationMessage } returns MutableStateFlow(null)
+    every { viewModel.lastOptimizationStatus } returns MutableStateFlow(SmartSleepOptimizationStatus.Idle)
     every { viewModel.shouldPromptSmartSleepPermissionsOnce() } returns false
     return viewModel
   }

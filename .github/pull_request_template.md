@@ -29,7 +29,7 @@ Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build
   - Upstream ACRA disabled (`BuildConfig.ACRA_URI = ""`).
   - Explicit **"Fork of GrakovNe/lissen-android"** MIT attribution preserved in `LicenseFooterComposable`, `GitHubLinkComposable`, and `README.md`.
   - Local telemetry stays strictly inside `noBackupFilesDir/smart_sleep_telemetry` with `backup_rules.xml` & `data_extraction_rules.xml` exclusions and zero PII (no lat/lon, SSID/BSSID, BT MAC/names, or tokens).
-- [ ] **Stage 6 — Secret & Artifact Scan:** `gitleaks detect --source . -v` clean (`0` leaks) and zero tracked `*.jks`, `*.keystore`, `*.aab`, `*.pepk`, `keystore.env`, or `local.properties`.
+- [ ] **Stage 6 — Secret & Artifact Scan:** `gitleaks detect --source . --no-git --config .gitleaks.toml --no-banner` and `gitleaks detect --source . --log-opts="origin/main..HEAD" --config .gitleaks.toml --no-banner` clean (`0` leaks) and zero tracked `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `local.properties`, `.gradle-wt/`, or `.superpowers/`.
 
 ---
 

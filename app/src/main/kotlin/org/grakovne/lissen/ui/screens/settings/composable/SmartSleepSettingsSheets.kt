@@ -8,6 +8,7 @@ import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -77,6 +78,7 @@ import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.components.LissenToggle
 import org.grakovne.lissen.ui.components.SettingsOptionRow
 import org.grakovne.lissen.ui.components.slider.CommonSlider
+import org.grakovne.lissen.viewmodel.SmartSleepOptimizationStatus
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -373,8 +375,10 @@ private fun LearnableBulkActionsHeader(
   title: String,
   onLearnAll: () -> Unit,
   onManualAll: () -> Unit,
-  onResetAll: () -> Unit,
+  onResetLearned: () -> Unit,
 ) {
+  var confirmResetOpen by remember { mutableStateOf(false) }
+
   Text(
     text = title,
     style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -413,17 +417,43 @@ private fun LearnableBulkActionsHeader(
       )
     }
     OutlinedButton(
-      onClick = onResetAll,
+      onClick = { confirmResetOpen = true },
       contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
       modifier = Modifier.weight(1f),
     ) {
       Text(
-        text = stringResource(R.string.smart_sleep_reset_all),
+        text = stringResource(R.string.smart_sleep_reset_learned),
         style = typography.labelMedium,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
     }
+  }
+
+  if (confirmResetOpen) {
+    AlertDialog(
+      onDismissRequest = { confirmResetOpen = false },
+      title = { Text(text = stringResource(R.string.smart_sleep_reset_learned_confirm_title)) },
+      text = { Text(text = stringResource(R.string.smart_sleep_reset_learned_confirm_message, title)) },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            confirmResetOpen = false
+            onResetLearned()
+          },
+        ) {
+          Text(
+            text = stringResource(R.string.smart_sleep_reset_learned_confirm_button),
+            color = colorScheme.error,
+          )
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmResetOpen = false }) {
+          Text(text = stringResource(R.string.smart_sleep_telemetry_cancel_button))
+        }
+      },
+    )
   }
 }
 
@@ -436,9 +466,9 @@ fun SmartSleepTuningBottomSheet(
   onCreateBookmarkChange: (Boolean) -> Unit,
   onUpdateInt: (SmartSleepThresholdKey, Int?, Boolean?) -> Unit,
   onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
-  onSetAllLearnEnabled: (Boolean) -> Unit,
+  onSetThresholdsLearnEnabled: (Set<SmartSleepThresholdKey>, Boolean) -> Unit,
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
-  onResetAllLearned: () -> Unit,
+  onResetThresholds: (Set<SmartSleepThresholdKey>) -> Unit,
   onDismissRequest: () -> Unit,
 ) {
   LissenModalBottomSheet(
@@ -449,16 +479,23 @@ fun SmartSleepTuningBottomSheet(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(horizontal = 16.dp)
           .padding(bottom = 24.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      LearnableBulkActionsHeader(
-        title = stringResource(R.string.smart_sleep_tuning_title),
-        onLearnAll = { onSetAllLearnEnabled(true) },
-        onManualAll = { onSetAllLearnEnabled(false) },
-        onResetAll = onResetAllLearned,
-      )
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        LearnableBulkActionsHeader(
+          title = stringResource(R.string.smart_sleep_tuning_title),
+          onLearnAll = { onSetThresholdsLearnEnabled(TUNING_THRESHOLD_KEYS, true) },
+          onManualAll = { onSetThresholdsLearnEnabled(TUNING_THRESHOLD_KEYS, false) },
+          onResetLearned = { onResetThresholds(TUNING_THRESHOLD_KEYS) },
+        )
+      }
 
       SettingsToggleItem(
         title = stringResource(R.string.smart_sleep_schedule_enabled_title),
@@ -481,207 +518,215 @@ fun SmartSleepTuningBottomSheet(
         onCheckedChange = onCreateBookmarkChange,
       )
 
-      HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-      LearnableTimeThresholdControlComposable(
-        label = stringResource(R.string.smart_sleep_knob_schedule_start),
-        manualMinutes = settings.scheduleStartMinutes.manualValue,
-        learnedMinutes = learned.scheduleStartMinutes,
-        learnEnabled = settings.scheduleStartMinutes.learnEnabled,
-        onManualMinutesChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_START_MINUTES, it, null) },
-        onLearnEnabledChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_START_MINUTES, null, it) },
-        onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SCHEDULE_START_MINUTES) },
-      )
+        LearnableTimeThresholdControlComposable(
+          label = stringResource(R.string.smart_sleep_knob_schedule_start),
+          manualMinutes = settings.scheduleStartMinutes.manualValue,
+          learnedMinutes = learned.scheduleStartMinutes,
+          learnEnabled = settings.scheduleStartMinutes.learnEnabled,
+          onManualMinutesChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_START_MINUTES, it, null) },
+          onLearnEnabledChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_START_MINUTES, null, it) },
+          onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SCHEDULE_START_MINUTES) },
+        )
 
-      LearnableTimeThresholdControlComposable(
-        label = stringResource(R.string.smart_sleep_knob_schedule_end),
-        manualMinutes = settings.scheduleEndMinutes.manualValue,
-        learnedMinutes = learned.scheduleEndMinutes,
-        learnEnabled = settings.scheduleEndMinutes.learnEnabled,
-        onManualMinutesChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_END_MINUTES, it, null) },
-        onLearnEnabledChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_END_MINUTES, null, it) },
-        onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SCHEDULE_END_MINUTES) },
-      )
+        LearnableTimeThresholdControlComposable(
+          label = stringResource(R.string.smart_sleep_knob_schedule_end),
+          manualMinutes = settings.scheduleEndMinutes.manualValue,
+          learnedMinutes = learned.scheduleEndMinutes,
+          learnEnabled = settings.scheduleEndMinutes.learnEnabled,
+          onManualMinutesChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_END_MINUTES, it, null) },
+          onLearnEnabledChange = { onUpdateInt(SmartSleepThresholdKey.SCHEDULE_END_MINUTES, null, it) },
+          onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SCHEDULE_END_MINUTES) },
+        )
 
-      IntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_nightstand_base),
-        key = SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES,
-        param = settings.nightstandBaseMinutes,
-        learnedValue = learned.nightstandBaseMinutes,
-        range = SleepTimerSettings.MIN_NIGHTSTAND_BASE_MINUTES..SleepTimerSettings.MAX_NIGHTSTAND_BASE_MINUTES,
-        unitSuffix = "min",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        IntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_nightstand_base),
+          key = SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES,
+          param = settings.nightstandBaseMinutes,
+          learnedValue = learned.nightstandBaseMinutes,
+          range = SleepTimerSettings.MIN_NIGHTSTAND_BASE_MINUTES..SleepTimerSettings.MAX_NIGHTSTAND_BASE_MINUTES,
+          unitSuffix = "min",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
 
-      IntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_mattress_stillness),
-        key = SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES,
-        param = settings.mattressStillnessMinutes,
-        learnedValue = learned.mattressStillnessMinutes,
-        range = SleepTimerSettings.MIN_MATTRESS_STILLNESS_MINUTES..SleepTimerSettings.MAX_MATTRESS_STILLNESS_MINUTES,
-        unitSuffix = "min",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        IntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_mattress_stillness),
+          key = SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES,
+          param = settings.mattressStillnessMinutes,
+          learnedValue = learned.mattressStillnessMinutes,
+          range = SleepTimerSettings.MIN_MATTRESS_STILLNESS_MINUTES..SleepTimerSettings.MAX_MATTRESS_STILLNESS_MINUTES,
+          unitSuffix = "min",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_mattress_toss),
-        key = SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2,
-        param = settings.mattressTossThresholdMs2,
-        learnedValue = learned.mattressTossThresholdMs2,
-        min = SleepTimerSettings.MIN_MATTRESS_TOSS_THRESHOLD_MS2,
-        max = SleepTimerSettings.MAX_MATTRESS_TOSS_THRESHOLD_MS2,
-        step = 0.02f,
-        formatValue = { String.format(Locale.US, "%.2f m/s²", it) },
-        formatTick = { String.format(Locale.US, "%.2f", it) },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_mattress_toss),
+          key = SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2,
+          param = settings.mattressTossThresholdMs2,
+          learnedValue = learned.mattressTossThresholdMs2,
+          min = SleepTimerSettings.MIN_MATTRESS_TOSS_THRESHOLD_MS2,
+          max = SleepTimerSettings.MAX_MATTRESS_TOSS_THRESHOLD_MS2,
+          step = 0.02f,
+          formatValue = { String.format(Locale.US, "%.2f m/s²", it) },
+          formatTick = { String.format(Locale.US, "%.2f", it) },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_handheld_tremor),
-        key = SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2,
-        param = settings.handheldTremorRmsMs2,
-        learnedValue = learned.handheldTremorRmsMs2,
-        min = SleepTimerSettings.MIN_HANDHELD_TREMOR_RMS_MS2,
-        max = SleepTimerSettings.MAX_HANDHELD_TREMOR_RMS_MS2,
-        step = 0.05f,
-        formatValue = { String.format(Locale.US, "%.2f m/s²", it) },
-        formatTick = { String.format(Locale.US, "%.2f", it) },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_handheld_tremor),
+          key = SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2,
+          param = settings.handheldTremorRmsMs2,
+          learnedValue = learned.handheldTremorRmsMs2,
+          min = SleepTimerSettings.MIN_HANDHELD_TREMOR_RMS_MS2,
+          max = SleepTimerSettings.MAX_HANDHELD_TREMOR_RMS_MS2,
+          step = 0.05f,
+          formatValue = { String.format(Locale.US, "%.2f m/s²", it) },
+          formatTick = { String.format(Locale.US, "%.2f", it) },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_gyro_handheld),
-        key = SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S,
-        param = settings.gyroHandheldThresholdRadS,
-        learnedValue = learned.gyroHandheldThresholdRadS,
-        min = SleepTimerSettings.MIN_GYRO_HANDHELD_THRESHOLD_RAD_S,
-        max = SleepTimerSettings.MAX_GYRO_HANDHELD_THRESHOLD_RAD_S,
-        step = 0.01f,
-        formatValue = { String.format(Locale.US, "%.2f rad/s", it) },
-        formatTick = { String.format(Locale.US, "%.2f", it) },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_gyro_handheld),
+          key = SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S,
+          param = settings.gyroHandheldThresholdRadS,
+          learnedValue = learned.gyroHandheldThresholdRadS,
+          min = SleepTimerSettings.MIN_GYRO_HANDHELD_THRESHOLD_RAD_S,
+          max = SleepTimerSettings.MAX_GYRO_HANDHELD_THRESHOLD_RAD_S,
+          step = 0.01f,
+          formatValue = { String.format(Locale.US, "%.2f rad/s", it) },
+          formatTick = { String.format(Locale.US, "%.2f", it) },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_dark_lux),
-        key = SmartSleepThresholdKey.DARK_LUX_THRESHOLD,
-        param = settings.darkLuxThreshold,
-        learnedValue = learned.darkLuxThreshold,
-        min = SleepTimerSettings.MIN_DARK_LUX_THRESHOLD,
-        max = SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
-        step = 0.5f,
-        formatValue = { String.format(Locale.US, "%.1f lux", it) },
-        formatTick = { String.format(Locale.US, "%.0f", it) },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_dark_lux),
+          key = SmartSleepThresholdKey.DARK_LUX_THRESHOLD,
+          param = settings.darkLuxThreshold,
+          learnedValue = learned.darkLuxThreshold,
+          min = SleepTimerSettings.MIN_DARK_LUX_THRESHOLD,
+          max = SleepTimerSettings.MAX_DARK_LUX_THRESHOLD,
+          step = 0.5f,
+          formatValue = { String.format(Locale.US, "%.1f lux", it) },
+          formatTick = { String.format(Locale.US, "%.0f", it) },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_bright_lux),
-        key = SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD,
-        param = settings.brightLuxThreshold,
-        learnedValue = learned.brightLuxThreshold,
-        min = SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD,
-        max = SleepTimerSettings.MAX_BRIGHT_LUX_THRESHOLD,
-        step = 2.0f,
-        formatValue = { "${it.roundToInt()} lux" },
-        formatTick = { "${it.roundToInt()}" },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_bright_lux),
+          key = SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD,
+          param = settings.brightLuxThreshold,
+          learnedValue = learned.brightLuxThreshold,
+          min = SleepTimerSettings.MIN_BRIGHT_LUX_THRESHOLD,
+          max = SleepTimerSettings.MAX_BRIGHT_LUX_THRESHOLD,
+          step = 2.0f,
+          formatValue = { "${it.roundToInt()} lux" },
+          formatTick = { "${it.roundToInt()}" },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      SteppedIntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_canary_fade),
-        key = SmartSleepThresholdKey.CANARY_FADE_SECONDS,
-        param = settings.canaryFadeSeconds,
-        learnedValue = learned.canaryFadeSeconds,
-        min = SleepTimerSettings.MIN_CANARY_FADE_SECONDS,
-        max = SleepTimerSettings.MAX_CANARY_FADE_SECONDS,
-        stepSize = 5,
-        unitSuffix = "s",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        SteppedIntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_canary_fade),
+          key = SmartSleepThresholdKey.CANARY_FADE_SECONDS,
+          param = settings.canaryFadeSeconds,
+          learnedValue = learned.canaryFadeSeconds,
+          min = SleepTimerSettings.MIN_CANARY_FADE_SECONDS,
+          max = SleepTimerSettings.MAX_CANARY_FADE_SECONDS,
+          stepSize = 5,
+          unitSuffix = "s",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_shake_threshold),
-        key = SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2,
-        param = settings.shakeThresholdMs2,
-        learnedValue = learned.shakeThresholdMs2,
-        min = SleepTimerSettings.MIN_SHAKE_THRESHOLD_MS2,
-        max = SleepTimerSettings.MAX_SHAKE_THRESHOLD_MS2,
-        step = 0.5f,
-        formatValue = { String.format(Locale.US, "%.1f m/s²", it) },
-        formatTick = { String.format(Locale.US, "%.1f", it) },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_shake_threshold),
+          key = SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2,
+          param = settings.shakeThresholdMs2,
+          learnedValue = learned.shakeThresholdMs2,
+          min = SleepTimerSettings.MIN_SHAKE_THRESHOLD_MS2,
+          max = SleepTimerSettings.MAX_SHAKE_THRESHOLD_MS2,
+          step = 0.5f,
+          formatValue = { String.format(Locale.US, "%.1f m/s²", it) },
+          formatTick = { String.format(Locale.US, "%.1f", it) },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      IntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_extra_rewind),
-        key = SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES,
-        param = settings.extraPreFadeRewindMinutes,
-        learnedValue = learned.extraPreFadeRewindMinutes,
-        range = SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES..SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
-        unitSuffix = "min",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        IntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_extra_rewind),
+          key = SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES,
+          param = settings.extraPreFadeRewindMinutes,
+          learnedValue = learned.extraPreFadeRewindMinutes,
+          range = SleepTimerSettings.MIN_EXTRA_PRE_FADE_REWIND_MINUTES..SleepTimerSettings.MAX_EXTRA_PRE_FADE_REWIND_MINUTES,
+          unitSuffix = "min",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_quiet_volume),
-        key = SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD,
-        param = settings.quietVolumeThreshold,
-        learnedValue = learned.quietVolumeThreshold,
-        min = SleepTimerSettings.MIN_QUIET_VOLUME_THRESHOLD,
-        max = SleepTimerSettings.MAX_QUIET_VOLUME_THRESHOLD,
-        step = 0.05f,
-        formatValue = { "${(it * 100f).roundToInt()}%" },
-        formatTick = { "${(it * 100f).roundToInt()}%" },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_quiet_volume),
+          key = SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD,
+          param = settings.quietVolumeThreshold,
+          learnedValue = learned.quietVolumeThreshold,
+          min = SleepTimerSettings.MIN_QUIET_VOLUME_THRESHOLD,
+          max = SleepTimerSettings.MAX_QUIET_VOLUME_THRESHOLD,
+          step = 0.05f,
+          formatValue = { "${(it * 100f).roundToInt()}%" },
+          formatTick = { "${(it * 100f).roundToInt()}%" },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_dim_screen),
-        key = SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD,
-        param = settings.dimScreenThreshold,
-        learnedValue = learned.dimScreenThreshold,
-        min = SleepTimerSettings.MIN_DIM_SCREEN_THRESHOLD,
-        max = SleepTimerSettings.MAX_DIM_SCREEN_THRESHOLD,
-        step = 0.02f,
-        formatValue = { "${(it * 100f).roundToInt()}%" },
-        formatTick = { "${(it * 100f).roundToInt()}%" },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_dim_screen),
+          key = SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD,
+          param = settings.dimScreenThreshold,
+          learnedValue = learned.dimScreenThreshold,
+          min = SleepTimerSettings.MIN_DIM_SCREEN_THRESHOLD,
+          max = SleepTimerSettings.MAX_DIM_SCREEN_THRESHOLD,
+          step = 0.02f,
+          formatValue = { "${(it * 100f).roundToInt()}%" },
+          formatTick = { "${(it * 100f).roundToInt()}%" },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
 
-      IntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_alarm_proximity),
-        key = SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS,
-        param = settings.alarmProximityMaxHours,
-        learnedValue = learned.alarmProximityMaxHours,
-        range = SleepTimerSettings.MIN_ALARM_PROXIMITY_MAX_HOURS..SleepTimerSettings.MAX_ALARM_PROXIMITY_MAX_HOURS,
-        unitSuffix = "h",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        IntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_alarm_proximity),
+          key = SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS,
+          param = settings.alarmProximityMaxHours,
+          learnedValue = learned.alarmProximityMaxHours,
+          range = SleepTimerSettings.MIN_ALARM_PROXIMITY_MAX_HOURS..SleepTimerSettings.MAX_ALARM_PROXIMITY_MAX_HOURS,
+          unitSuffix = "h",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
 
-      IntKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_lock_ramp),
-        key = SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES,
-        param = settings.lockDurationRampMinutes,
-        learnedValue = learned.lockDurationRampMinutes,
-        range = SleepTimerSettings.MIN_LOCK_DURATION_RAMP_MINUTES..SleepTimerSettings.MAX_LOCK_DURATION_RAMP_MINUTES,
-        unitSuffix = "min",
-        onUpdateInt = onUpdateInt,
-        onResetThreshold = onResetThreshold,
-      )
+        IntKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_lock_ramp),
+          key = SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES,
+          param = settings.lockDurationRampMinutes,
+          learnedValue = learned.lockDurationRampMinutes,
+          range = SleepTimerSettings.MIN_LOCK_DURATION_RAMP_MINUTES..SleepTimerSettings.MAX_LOCK_DURATION_RAMP_MINUTES,
+          unitSuffix = "min",
+          onUpdateInt = onUpdateInt,
+          onResetThreshold = onResetThreshold,
+        )
+      }
     }
   }
 }
@@ -691,9 +736,9 @@ fun SmartSleepSignalMultipliersBottomSheet(
   settings: SleepTimerSettings,
   learned: SmartSleepLearnedState,
   onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
-  onSetAllLearnEnabled: (Boolean) -> Unit,
+  onSetThresholdsLearnEnabled: (Set<SmartSleepThresholdKey>, Boolean) -> Unit,
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
-  onResetAllLearned: () -> Unit,
+  onResetThresholds: (Set<SmartSleepThresholdKey>) -> Unit,
   onDismissRequest: () -> Unit,
 ) {
   LissenModalBottomSheet(
@@ -710,136 +755,20 @@ fun SmartSleepSignalMultipliersBottomSheet(
     ) {
       LearnableBulkActionsHeader(
         title = stringResource(R.string.smart_sleep_multipliers_title),
-        onLearnAll = { onSetAllLearnEnabled(true) },
-        onManualAll = { onSetAllLearnEnabled(false) },
-        onResetAll = onResetAllLearned,
+        onLearnAll = { onSetThresholdsLearnEnabled(MULTIPLIER_THRESHOLD_KEYS, true) },
+        onManualAll = { onSetThresholdsLearnEnabled(MULTIPLIER_THRESHOLD_KEYS, false) },
+        onResetLearned = { onResetThresholds(MULTIPLIER_THRESHOLD_KEYS) },
       )
 
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_dark_lux_boost),
-        key = SmartSleepThresholdKey.DARK_LUX_BOOST,
-        param = settings.darkLuxBoost,
-        learnedValue = learned.darkLuxBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      SlowdownMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_bright_lux_slowdown),
-        key = SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN,
-        param = settings.brightLuxSlowdown,
-        learnedValue = learned.brightLuxSlowdown,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_circadian_night_boost),
-        key = SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST,
-        param = settings.circadianNightBoost,
-        learnedValue = learned.circadianNightBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      SlowdownMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_daytime_slowdown),
-        key = SmartSleepThresholdKey.DAYTIME_SLOWDOWN,
-        param = settings.daytimeSlowdown,
-        learnedValue = learned.daytimeSlowdown,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_charging_boost),
-        key = SmartSleepThresholdKey.CHARGING_BOOST,
-        param = settings.chargingBoost,
-        learnedValue = learned.chargingBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_dnd_boost),
-        key = SmartSleepThresholdKey.DND_BOOST,
-        param = settings.dndBoost,
-        learnedValue = learned.dndBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_next_alarm_boost),
-        key = SmartSleepThresholdKey.NEXT_ALARM_BOOST,
-        param = settings.nextAlarmBoost,
-        learnedValue = learned.nextAlarmBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_face_down_boost),
-        key = SmartSleepThresholdKey.FACE_DOWN_BOOST,
-        param = settings.faceDownBoost,
-        learnedValue = learned.faceDownBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_quiet_dim_boost),
-        key = SmartSleepThresholdKey.QUIET_DIM_BOOST,
-        param = settings.quietDimBoost,
-        learnedValue = learned.quietDimBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_lock_duration_boost),
-        key = SmartSleepThresholdKey.LOCK_DURATION_BOOST,
-        param = settings.lockDurationBoost,
-        learnedValue = learned.lockDurationBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_wifi_flight_boost),
-        key = SmartSleepThresholdKey.WIFI_FLIGHT_BOOST,
-        param = settings.wifiFlightBoost,
-        learnedValue = learned.wifiFlightBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      SlowdownMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_cellular_slowdown),
-        key = SmartSleepThresholdKey.CELLULAR_SLOWDOWN,
-        param = settings.cellularSlowdown,
-        learnedValue = learned.cellularSlowdown,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      BoostMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_bluetooth_audio_boost),
-        key = SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST,
-        param = settings.bluetoothAudioBoost,
-        learnedValue = learned.bluetoothAudioBoost,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
-
-      SlowdownMultiplierCard(
-        label = stringResource(R.string.smart_sleep_knob_speaker_loud_slowdown),
-        key = SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN,
-        param = settings.speakerLoudSlowdown,
-        learnedValue = learned.speakerLoudSlowdown,
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+      MULTIPLIER_DESCRIPTORS.forEach { descriptor ->
+        MultiplierCard(
+          descriptor = descriptor,
+          settings = settings,
+          learned = learned,
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
+      }
     }
   }
 }
@@ -865,14 +794,13 @@ fun SmartSleepAmbientTailBottomSheet(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(horizontal = 16.dp)
           .padding(bottom = 24.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Text(
         text = stringResource(R.string.smart_sleep_ambient_tail_title),
         style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.padding(bottom = 8.dp),
+        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp),
       )
 
       SettingsOptionRow(
@@ -899,68 +827,76 @@ fun SmartSleepAmbientTailBottomSheet(
         onClick = { onModeChange(AmbientSoundMode.SOFT_RAIN) },
       )
 
-      HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-      Text(
-        text = stringResource(R.string.smart_sleep_ambient_duration_title),
-        style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+      Column(
         modifier =
           Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp),
-      )
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-      CommonSlider(
-        internalValue =
-          settings.ambientSoundMinutes.coerceIn(
-            SleepTimerSettings.MIN_AMBIENT_SOUND_MINUTES,
-            SleepTimerSettings.MAX_AMBIENT_SOUND_MINUTES,
-          ),
-        range = SleepTimerSettings.MIN_AMBIENT_SOUND_MINUTES..SleepTimerSettings.MAX_AMBIENT_SOUND_MINUTES,
-        formatHeader = { "${it.roundToInt()} min" },
-        formatIndex = { it },
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        onUpdate = { value ->
-          val next =
-            value.roundToInt().coerceIn(
+        Text(
+          text = stringResource(R.string.smart_sleep_ambient_duration_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(top = 4.dp),
+        )
+
+        CommonSlider(
+          internalValue =
+            settings.ambientSoundMinutes.coerceIn(
               SleepTimerSettings.MIN_AMBIENT_SOUND_MINUTES,
               SleepTimerSettings.MAX_AMBIENT_SOUND_MINUTES,
-            )
-          if (next != latestMinutes) {
-            latestOnMinutesChange(next)
-          }
-        },
-      )
+            ),
+          range = SleepTimerSettings.MIN_AMBIENT_SOUND_MINUTES..SleepTimerSettings.MAX_AMBIENT_SOUND_MINUTES,
+          formatHeader = { "${it.roundToInt()} min" },
+          formatIndex = { it },
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(vertical = 8.dp),
+          onUpdate = { value ->
+            val next =
+              value.roundToInt().coerceIn(
+                SleepTimerSettings.MIN_AMBIENT_SOUND_MINUTES,
+                SleepTimerSettings.MAX_AMBIENT_SOUND_MINUTES,
+              )
+            if (next != latestMinutes) {
+              latestOnMinutesChange(next)
+            }
+          },
+        )
 
-      Text(
-        text = stringResource(R.string.smart_sleep_ambient_volume_title),
-        style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp),
-      )
+        Text(
+          text = stringResource(R.string.smart_sleep_ambient_volume_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(top = 8.dp),
+        )
 
-      CommonSlider(
-        internalValue = latestVolumePercent,
-        range = 5..50,
-        formatHeader = { "${it.roundToInt().coerceIn(5, 50)}%" },
-        formatIndex = { "$it%" },
-        labeledIndexes = (5..50 step 5).toList(),
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        onUpdate = { value ->
-          val nextPercent = value.roundToInt().coerceIn(5, 50)
-          if (nextPercent != latestVolumePercent) {
-            latestOnVolumeChange(nextPercent / 100f)
-          }
-        },
-      )
+        CommonSlider(
+          internalValue = latestVolumePercent,
+          range = 5..50,
+          formatHeader = { "${it.roundToInt().coerceIn(5, 50)}%" },
+          formatIndex = { "$it%" },
+          labeledIndexes = (5..50 step 5).toList(),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(vertical = 8.dp),
+          onUpdate = { value ->
+            val nextPercent = value.roundToInt().coerceIn(5, 50)
+            if (nextPercent != latestVolumePercent) {
+              latestOnVolumeChange(nextPercent / 100f)
+            }
+          },
+        )
+      }
     }
   }
 }
@@ -1025,14 +961,13 @@ fun SmartSleepTravelContextBottomSheet(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(horizontal = 16.dp)
           .padding(bottom = 24.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
       Text(
         text = stringResource(R.string.smart_sleep_travel_context_title),
         style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.padding(bottom = 8.dp),
+        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp),
       )
 
       SettingsToggleItem(
@@ -1098,38 +1033,46 @@ fun SmartSleepTravelContextBottomSheet(
         },
       )
 
-      HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-      LearnableThresholdControlComposable(
-        label = stringResource(R.string.smart_sleep_knob_speed_threshold),
-        manualStep = manualSpeedDisplay,
-        stepRange = speedRange,
-        learnEnabled = settings.speedThresholdKmh.learnEnabled,
-        manualFormatted = SpeedUnitFormatter.formatThreshold(settings.speedThresholdKmh.manualValue, locale),
-        learnedFormatted = learned.speedThresholdKmh?.let { SpeedUnitFormatter.formatThreshold(it, locale) },
-        formatStep = { "$it $unitLabel" },
-        formatTick = { it },
-        onManualStepChange = { displayStep ->
-          val kmh = SpeedUnitFormatter.displayToKmh(displayStep.toFloat(), speedUnit)
-          onUpdateFloat(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH, kmh, null)
-        },
-        onLearnEnabledChange = { onUpdateFloat(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH, null, it) },
-        onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH) },
-      )
+        LearnableThresholdControlComposable(
+          label = stringResource(R.string.smart_sleep_knob_speed_threshold),
+          manualStep = manualSpeedDisplay,
+          stepRange = speedRange,
+          learnEnabled = settings.speedThresholdKmh.learnEnabled,
+          manualFormatted = SpeedUnitFormatter.formatThreshold(settings.speedThresholdKmh.manualValue, locale),
+          learnedFormatted = learned.speedThresholdKmh?.let { SpeedUnitFormatter.formatThreshold(it, locale) },
+          formatStep = { "$it $unitLabel" },
+          formatTick = { it },
+          onManualStepChange = { displayStep ->
+            val kmh = SpeedUnitFormatter.displayToKmh(displayStep.toFloat(), speedUnit)
+            onUpdateFloat(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH, kmh, null)
+          },
+          onLearnEnabledChange = { onUpdateFloat(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH, null, it) },
+          onResetLearned = { onResetThreshold(SmartSleepThresholdKey.SPEED_THRESHOLD_KMH) },
+        )
 
-      FloatKnobCard(
-        label = stringResource(R.string.smart_sleep_knob_cabin_pressure),
-        key = SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA,
-        param = settings.cabinPressureThresholdHpa,
-        learnedValue = learned.cabinPressureThresholdHpa,
-        min = SleepTimerSettings.MIN_CABIN_PRESSURE_THRESHOLD_HPA,
-        max = SleepTimerSettings.MAX_CABIN_PRESSURE_THRESHOLD_HPA,
-        step = 5.0f,
-        formatValue = { "${it.roundToInt()} hPa" },
-        formatTick = { "${it.roundToInt()}" },
-        onUpdateFloat = onUpdateFloat,
-        onResetThreshold = onResetThreshold,
-      )
+        FloatKnobCard(
+          label = stringResource(R.string.smart_sleep_knob_cabin_pressure),
+          key = SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA,
+          param = settings.cabinPressureThresholdHpa,
+          learnedValue = learned.cabinPressureThresholdHpa,
+          min = SleepTimerSettings.MIN_CABIN_PRESSURE_THRESHOLD_HPA,
+          max = SleepTimerSettings.MAX_CABIN_PRESSURE_THRESHOLD_HPA,
+          step = 5.0f,
+          formatValue = { "${it.roundToInt()} hPa" },
+          formatTick = { "${it.roundToInt()}" },
+          onUpdateFloat = onUpdateFloat,
+          onResetThreshold = onResetThreshold,
+        )
+      }
     }
   }
 }
@@ -1167,14 +1110,14 @@ fun SmartSleepTelemetryBottomSheet(
   settings: SleepTimerSettings,
   stats: TelemetryStorageStats,
   isOptimizing: Boolean,
-  lastOptimizationMessage: String?,
+  lastOptimizationStatus: SmartSleepOptimizationStatus,
   onLocalTelemetryEnabledChange: (Boolean) -> Unit,
   onRawImuEnabledChange: (Boolean) -> Unit,
   onAutoOptimizeEnabledChange: (Boolean) -> Unit,
   onMaxStorageMbChange: (Int) -> Unit,
   onOptimizeNow: () -> Unit,
   onExportDataset: (File) -> File?,
-  onWipeTelemetry: () -> Unit,
+  onWipeTelemetry: (File) -> Unit,
   onDismissRequest: () -> Unit,
 ) {
   val context = LocalContext.current
@@ -1186,6 +1129,32 @@ fun SmartSleepTelemetryBottomSheet(
   val exportFailedMessage = stringResource(R.string.smart_sleep_telemetry_export_failed)
   val appName = stringResource(R.string.app_name)
   val neverOptimizedLabel = stringResource(R.string.smart_sleep_telemetry_last_optimized_never)
+  val optimizationMessage =
+    when (lastOptimizationStatus) {
+      SmartSleepOptimizationStatus.Idle -> {
+        null
+      }
+
+      SmartSleepOptimizationStatus.InsufficientSessions -> {
+        stringResource(R.string.smart_sleep_telemetry_opt_insufficient_sessions)
+      }
+
+      is SmartSleepOptimizationStatus.Success -> {
+        stringResource(
+          R.string.smart_sleep_telemetry_opt_success,
+          lastOptimizationStatus.sessions,
+          lastOptimizationStatus.knobs,
+        )
+      }
+
+      is SmartSleepOptimizationStatus.Failed -> {
+        stringResource(
+          R.string.smart_sleep_telemetry_opt_failed,
+          lastOptimizationStatus.detail?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.smart_sleep_telemetry_opt_unknown_error),
+        )
+      }
+    }
 
   val usedMbText = formatMegabytes(stats.usedBytes)
   val budgetMb = (stats.budgetBytes / BYTES_PER_MB).toInt().coerceAtLeast(SleepTimerSettings.MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB)
@@ -1204,55 +1173,62 @@ fun SmartSleepTelemetryBottomSheet(
       modifier =
         Modifier
           .fillMaxWidth()
-          .padding(horizontal = 16.dp)
           .padding(bottom = 24.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      Text(
-        text = stringResource(R.string.smart_sleep_telemetry_title),
-        style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.padding(bottom = 8.dp),
-      )
-
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colorScheme.surfaceContainerLow,
+      Column(
         modifier =
           Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-          Text(
-            text =
-              stringResource(
-                R.string.smart_sleep_telemetry_stats_line,
-                stats.sessionCount,
-                usedMbText,
-                budgetMb,
-                lastOptimizedText,
-              ),
-            style = typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = colorScheme.onSurface,
-          )
-          Spacer(modifier = Modifier.height(2.dp))
-          Text(
-            text =
-              stringResource(
-                R.string.smart_sleep_telemetry_stats_subline,
-                stats.labeledSessionCount,
-                rawHoursText,
-              ),
-            style = typography.bodySmall,
-            color = colorScheme.onSurfaceVariant,
-          )
-          if (!lastOptimizationMessage.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(4.dp))
+        Text(
+          text = stringResource(R.string.smart_sleep_telemetry_title),
+          style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+          modifier = Modifier.padding(bottom = 8.dp),
+        )
+
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = colorScheme.surfaceContainerLow,
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(vertical = 4.dp),
+        ) {
+          Column(modifier = Modifier.padding(12.dp)) {
             Text(
-              text = lastOptimizationMessage,
-              style = typography.bodySmall,
-              color = colorScheme.primary,
+              text =
+                stringResource(
+                  R.string.smart_sleep_telemetry_stats_line,
+                  stats.sessionCount,
+                  usedMbText,
+                  budgetMb,
+                  lastOptimizedText,
+                ),
+              style = typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+              color = colorScheme.onSurface,
             )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+              text =
+                stringResource(
+                  R.string.smart_sleep_telemetry_stats_subline,
+                  stats.labeledSessionCount,
+                  rawHoursText,
+                ),
+              style = typography.bodySmall,
+              color = colorScheme.onSurfaceVariant,
+            )
+            if (optimizationMessage != null) {
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = optimizationMessage,
+                style = typography.bodySmall,
+                color = colorScheme.primary,
+              )
+            }
           }
         }
       }
@@ -1280,90 +1256,101 @@ fun SmartSleepTelemetryBottomSheet(
         onCheckedChange = onAutoOptimizeEnabledChange,
       )
 
-      HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-      Text(
-        text = stringResource(R.string.smart_sleep_telemetry_storage_cap_title),
-        style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+      Column(
         modifier =
           Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp),
-      )
-
-      CommonSlider(
-        internalValue = currentStorageStep,
-        range = STORAGE_MIN_STEP..STORAGE_MAX_STEP,
-        formatHeader = { "${stepToStorageMb(it.roundToInt())} MB" },
-        formatIndex = { stepToStorageMb(it) },
-        labeledIndexes = storageLabeledSteps,
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        onUpdate = { sliderValue ->
-          val nextStep = sliderValue.roundToInt().coerceIn(STORAGE_MIN_STEP, STORAGE_MAX_STEP)
-          if (nextStep != latestStorageStep) {
-            latestOnMaxStorageMbChange(stepToStorageMb(nextStep))
-          }
-        },
-      )
-
-      Spacer(modifier = Modifier.height(8.dp))
-
-      Button(
-        onClick = onOptimizeNow,
-        enabled = !isOptimizing,
-        modifier = Modifier.fillMaxWidth(),
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        if (isOptimizing) {
-          CircularProgressIndicator(
-            modifier = Modifier.size(16.dp),
-            strokeWidth = 2.dp,
-            color = colorScheme.onPrimary,
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(text = stringResource(R.string.smart_sleep_telemetry_optimizing))
-        } else {
-          Text(text = stringResource(R.string.smart_sleep_telemetry_optimize_now))
-        }
-      }
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-      Spacer(modifier = Modifier.height(8.dp))
+        Text(
+          text = stringResource(R.string.smart_sleep_telemetry_storage_cap_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(top = 4.dp),
+        )
 
-      FilledTonalButton(
-        onClick = {
-          if (isExporting) return@FilledTonalButton
-          isExporting = true
-          scope.launch {
-            val exported = withContext(Dispatchers.IO) { onExportDataset(context.cacheDir) }
-            isExporting = false
-            if (exported != null) {
-              context.shareFile(
-                file = exported,
-                mimeType = "application/zip",
-                chooserTitle = exportChooserTitle,
-                subjectLabel = "$appName smart sleep dataset",
-              )
-            } else {
-              Toast.makeText(context, exportFailedMessage, Toast.LENGTH_SHORT).show()
+        CommonSlider(
+          internalValue = currentStorageStep,
+          range = STORAGE_MIN_STEP..STORAGE_MAX_STEP,
+          formatHeader = { "${stepToStorageMb(it.roundToInt())} MB" },
+          formatIndex = { stepToStorageMb(it) },
+          labeledIndexes = storageLabeledSteps,
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(vertical = 8.dp),
+          onUpdate = { sliderValue ->
+            val nextStep = sliderValue.roundToInt().coerceIn(STORAGE_MIN_STEP, STORAGE_MAX_STEP)
+            if (nextStep != latestStorageStep) {
+              latestOnMaxStorageMbChange(stepToStorageMb(nextStep))
             }
+          },
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Button(
+          onClick = onOptimizeNow,
+          enabled = !isOptimizing,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          if (isOptimizing) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(16.dp),
+              strokeWidth = 2.dp,
+              color = colorScheme.onPrimary,
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(text = stringResource(R.string.smart_sleep_telemetry_optimizing))
+          } else {
+            Text(text = stringResource(R.string.smart_sleep_telemetry_optimize_now))
           }
-        },
-        enabled = !isExporting,
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        Text(text = stringResource(R.string.smart_sleep_telemetry_export_zip))
-      }
+        }
 
-      Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-      OutlinedButton(
-        onClick = { confirmWipeOpen = true },
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = colorScheme.error),
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        Text(text = stringResource(R.string.smart_sleep_telemetry_wipe))
+        FilledTonalButton(
+          onClick = {
+            if (isExporting) return@FilledTonalButton
+            isExporting = true
+            scope.launch {
+              try {
+                val exported = withContext(Dispatchers.IO) { onExportDataset(context.cacheDir) }
+                if (exported != null) {
+                  context.shareFile(
+                    file = exported,
+                    mimeType = "application/zip",
+                    chooserTitle = exportChooserTitle,
+                    subjectLabel = "$appName smart sleep dataset",
+                  )
+                } else {
+                  Toast.makeText(context, exportFailedMessage, Toast.LENGTH_SHORT).show()
+                }
+              } finally {
+                isExporting = false
+              }
+            }
+          },
+          enabled = !isExporting,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(text = stringResource(R.string.smart_sleep_telemetry_export_zip))
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedButton(
+          onClick = { confirmWipeOpen = true },
+          colors = ButtonDefaults.outlinedButtonColors(contentColor = colorScheme.error),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(text = stringResource(R.string.smart_sleep_telemetry_wipe))
+        }
       }
     }
   }
@@ -1377,7 +1364,7 @@ fun SmartSleepTelemetryBottomSheet(
         TextButton(
           onClick = {
             confirmWipeOpen = false
-            onWipeTelemetry()
+            onWipeTelemetry(context.cacheDir)
           },
         ) {
           Text(
@@ -1489,21 +1476,20 @@ private fun FloatKnobCard(
 }
 
 @Composable
-private fun BoostMultiplierCard(
-  label: String,
-  key: SmartSleepThresholdKey,
-  param: LearnableFloat,
-  learnedValue: Float?,
+private fun MultiplierCard(
+  descriptor: MultiplierDescriptor,
+  settings: SleepTimerSettings,
+  learned: SmartSleepLearnedState,
   onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
 ) {
   FloatKnobCard(
-    label = label,
-    key = key,
-    param = param,
-    learnedValue = learnedValue,
-    min = SmartSleepLearnedState.MIN_BOOST_MULTIPLIER,
-    max = SmartSleepLearnedState.MAX_BOOST_MULTIPLIER,
+    label = stringResource(descriptor.labelRes),
+    key = descriptor.key,
+    param = descriptor.param(settings),
+    learnedValue = descriptor.learned(learned),
+    min = if (descriptor.isBoost) SmartSleepLearnedState.MIN_BOOST_MULTIPLIER else SmartSleepLearnedState.MIN_SLOWDOWN_MULTIPLIER,
+    max = if (descriptor.isBoost) SmartSleepLearnedState.MAX_BOOST_MULTIPLIER else SmartSleepLearnedState.MAX_SLOWDOWN_MULTIPLIER,
     step = MULTIPLIER_STEP,
     formatValue = { String.format(Locale.US, "%.2fx", it) },
     formatTick = { String.format(Locale.US, "%.2f", it) },
@@ -1512,29 +1498,138 @@ private fun BoostMultiplierCard(
   )
 }
 
-@Composable
-private fun SlowdownMultiplierCard(
-  label: String,
-  key: SmartSleepThresholdKey,
-  param: LearnableFloat,
-  learnedValue: Float?,
-  onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
-  onResetThreshold: (SmartSleepThresholdKey) -> Unit,
-) {
-  FloatKnobCard(
-    label = label,
-    key = key,
-    param = param,
-    learnedValue = learnedValue,
-    min = SmartSleepLearnedState.MIN_SLOWDOWN_MULTIPLIER,
-    max = SmartSleepLearnedState.MAX_SLOWDOWN_MULTIPLIER,
-    step = MULTIPLIER_STEP,
-    formatValue = { String.format(Locale.US, "%.2fx", it) },
-    formatTick = { String.format(Locale.US, "%.2f", it) },
-    onUpdateFloat = onUpdateFloat,
-    onResetThreshold = onResetThreshold,
+private data class MultiplierDescriptor(
+  @param:StringRes val labelRes: Int,
+  val key: SmartSleepThresholdKey,
+  val isBoost: Boolean,
+  val param: (SleepTimerSettings) -> LearnableFloat,
+  val learned: (SmartSleepLearnedState) -> Float?,
+)
+
+private val TUNING_THRESHOLD_KEYS: Set<SmartSleepThresholdKey> =
+  setOf(
+    SmartSleepThresholdKey.SCHEDULE_START_MINUTES,
+    SmartSleepThresholdKey.SCHEDULE_END_MINUTES,
+    SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES,
+    SmartSleepThresholdKey.MATTRESS_STILLNESS_MINUTES,
+    SmartSleepThresholdKey.MATTRESS_TOSS_THRESHOLD_MS2,
+    SmartSleepThresholdKey.HANDHELD_TREMOR_RMS_MS2,
+    SmartSleepThresholdKey.GYRO_HANDHELD_THRESHOLD_RAD_S,
+    SmartSleepThresholdKey.DARK_LUX_THRESHOLD,
+    SmartSleepThresholdKey.BRIGHT_LUX_THRESHOLD,
+    SmartSleepThresholdKey.CANARY_FADE_SECONDS,
+    SmartSleepThresholdKey.SHAKE_THRESHOLD_MS2,
+    SmartSleepThresholdKey.EXTRA_PRE_FADE_REWIND_MINUTES,
+    SmartSleepThresholdKey.QUIET_VOLUME_THRESHOLD,
+    SmartSleepThresholdKey.DIM_SCREEN_THRESHOLD,
+    SmartSleepThresholdKey.ALARM_PROXIMITY_MAX_HOURS,
+    SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES,
   )
-}
+
+private val MULTIPLIER_DESCRIPTORS: List<MultiplierDescriptor> =
+  listOf(
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_dark_lux_boost,
+      key = SmartSleepThresholdKey.DARK_LUX_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::darkLuxBoost,
+      learned = SmartSleepLearnedState::darkLuxBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_bright_lux_slowdown,
+      key = SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN,
+      isBoost = false,
+      param = SleepTimerSettings::brightLuxSlowdown,
+      learned = SmartSleepLearnedState::brightLuxSlowdown,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_circadian_night_boost,
+      key = SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::circadianNightBoost,
+      learned = SmartSleepLearnedState::circadianNightBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_daytime_slowdown,
+      key = SmartSleepThresholdKey.DAYTIME_SLOWDOWN,
+      isBoost = false,
+      param = SleepTimerSettings::daytimeSlowdown,
+      learned = SmartSleepLearnedState::daytimeSlowdown,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_charging_boost,
+      key = SmartSleepThresholdKey.CHARGING_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::chargingBoost,
+      learned = SmartSleepLearnedState::chargingBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_dnd_boost,
+      key = SmartSleepThresholdKey.DND_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::dndBoost,
+      learned = SmartSleepLearnedState::dndBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_next_alarm_boost,
+      key = SmartSleepThresholdKey.NEXT_ALARM_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::nextAlarmBoost,
+      learned = SmartSleepLearnedState::nextAlarmBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_face_down_boost,
+      key = SmartSleepThresholdKey.FACE_DOWN_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::faceDownBoost,
+      learned = SmartSleepLearnedState::faceDownBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_quiet_dim_boost,
+      key = SmartSleepThresholdKey.QUIET_DIM_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::quietDimBoost,
+      learned = SmartSleepLearnedState::quietDimBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_lock_duration_boost,
+      key = SmartSleepThresholdKey.LOCK_DURATION_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::lockDurationBoost,
+      learned = SmartSleepLearnedState::lockDurationBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_wifi_flight_boost,
+      key = SmartSleepThresholdKey.WIFI_FLIGHT_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::wifiFlightBoost,
+      learned = SmartSleepLearnedState::wifiFlightBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_cellular_slowdown,
+      key = SmartSleepThresholdKey.CELLULAR_SLOWDOWN,
+      isBoost = false,
+      param = SleepTimerSettings::cellularSlowdown,
+      learned = SmartSleepLearnedState::cellularSlowdown,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_bluetooth_audio_boost,
+      key = SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST,
+      isBoost = true,
+      param = SleepTimerSettings::bluetoothAudioBoost,
+      learned = SmartSleepLearnedState::bluetoothAudioBoost,
+    ),
+    MultiplierDescriptor(
+      labelRes = R.string.smart_sleep_knob_speaker_loud_slowdown,
+      key = SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN,
+      isBoost = false,
+      param = SleepTimerSettings::speakerLoudSlowdown,
+      learned = SmartSleepLearnedState::speakerLoudSlowdown,
+    ),
+  )
+
+private val MULTIPLIER_THRESHOLD_KEYS: Set<SmartSleepThresholdKey> =
+  MULTIPLIER_DESCRIPTORS.map { it.key }.toSet()
 
 internal fun formatMinuteOfDay(
   minuteOfDay: Int,

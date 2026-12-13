@@ -46,8 +46,8 @@ class SettingsFlowE2ETest {
   fun settings_openAdvanced_showsControls() = loggedInApp {
     openSettings()
     clickElement(By.text("Advanced"))
-    waitForElement(By.text("Crash reporting"))
-    assertTrue(elementExists(By.text("Activity Logging")))
+    waitForElement(By.text("Activity Logging"))
+    assertTrue("Crash reporting must be hidden when ACRA is disabled", !elementExists(By.text("Crash reporting"), 2_000))
     assertTrue(elementExists(By.text("Backup & Restore")))
   }
 

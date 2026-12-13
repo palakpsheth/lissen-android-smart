@@ -37,7 +37,7 @@ DEBUG_APP_APK="app/build/outputs/apk/debug/app-debug.apk"
 DEBUG_TEST_APK="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 
 MINIFIED_INSTR="org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner"
-CONNECTED_INSTR="org.grakovne.lissen.debug.test/org.grakovne.lissen.HiltTestRunner"
+CONNECTED_INSTR="com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner"
 
 # Shard plan: balanced by measured wall time. Slots 1 and 2 run explicit class
 # lists and the last slot runs everything else (notClass), so a new test class
@@ -307,7 +307,7 @@ DEBUG_SERIAL="$(serial_of 0)"
 log "installing debug APKs"
 $ADB -s "$DEBUG_SERIAL" install -r "$DEBUG_APP_APK" >/dev/null || { log "install failed: $DEBUG_APP_APK"; exit 1; }
 $ADB -s "$DEBUG_SERIAL" install -r -t "$DEBUG_TEST_APK" >/dev/null || { log "install failed: $DEBUG_TEST_APK"; exit 1; }
-prepare_device "$DEBUG_SERIAL" org.grakovne.lissen.debug
+prepare_device "$DEBUG_SERIAL" com.triplicatebio.lissen.debug
 start_logcat 0
 
 log "running connected suite on slot 0"
@@ -331,7 +331,7 @@ prepare_e2e_slot() {
   # Uninstall, not reinstall: the launcher drops its widget host views for a
   # removed package. pm clear alone leaves the previous run's pins behind as
   # zombie cells, and pinWidget then drags onto occupied/rejected targets.
-  $ADB -s "$serial" uninstall org.grakovne.lissen.minified >/dev/null 2>&1 || true
+  $ADB -s "$serial" uninstall com.triplicatebio.lissen.minified >/dev/null 2>&1 || true
   $ADB -s "$serial" uninstall org.grakovne.lissen.minifiedtest >/dev/null 2>&1 || true
   $ADB -s "$serial" install "$MINIFIED_APP_APK" >/dev/null || { log "install failed: $MINIFIED_APP_APK"; return 1; }
   $ADB -s "$serial" install -t "$MINIFIED_TEST_APK" >/dev/null || { log "install failed: $MINIFIED_TEST_APK"; return 1; }
@@ -341,7 +341,7 @@ prepare_e2e_slot() {
   $ADB -s "$serial" shell pm clear com.google.android.apps.nexuslauncher >/dev/null 2>&1 || true
   $ADB -s "$serial" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
   sleep 3
-  prepare_device "$serial" org.grakovne.lissen.minified
+  prepare_device "$serial" com.triplicatebio.lissen.minified
 }
 # Each guest installs and AOT-compiles on its own vCPUs, so the slots are
 # prepared side by side instead of one after another.
