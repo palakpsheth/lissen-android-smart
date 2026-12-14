@@ -20,6 +20,32 @@ for arg in "$@"; do
   esac
 done
 
+# One workflow matrix job runs one shard on its own single-emulator runner:
+#   all           full gate (default, self-hosted / local)
+#   compose       Compose UI, combinatorial, live learning, visual screenshots
+#   e2e-settings  R8 settings & smart-sleep E2E
+#   e2e-core      R8 login, library & playback E2E
+# Class lists and expected counts are overridable (COMPOSE_CLASSES,
+# MINIFIED_SETTINGS_CLASSES, MINIFIED_CORE_CLASSES, UI_MIN_*_TESTS) so a shard
+# can be rebalanced or split from the workflow matrix without editing this file.
+UI_SHARD="${UI_SHARD:-all}"
+case "$UI_SHARD" in
+  all | compose | e2e-settings | e2e-core) ;;
+  *)
+    echo "Unknown UI_SHARD: $UI_SHARD (expected all|compose|e2e-settings|e2e-core)" >&2
+    exit 2
+    ;;
+esac
+RUN_COMPOSE=false
+RUN_SETTINGS=false
+RUN_CORE=false
+case "$UI_SHARD" in
+  all) RUN_COMPOSE=true; RUN_SETTINGS=true; RUN_CORE=true ;;
+  compose) RUN_COMPOSE=true ;;
+  e2e-settings) RUN_SETTINGS=true ;;
+  e2e-core) RUN_CORE=true ;;
+esac
+
 ENV_ACTIVATE="${LISSEN_ENV_ACTIVATE:-$ROOT_DIR/../env/activate-env.sh}"
 if [ -f "$ENV_ACTIVATE" ]; then
   # shellcheck disable=SC1090
@@ -74,7 +100,12 @@ DEBUG_TEST_APK="app/build/outputs/apk/androidTest/debug/app-debug-androidTest.ap
 MINIFIED_APP_APK="app/build/outputs/apk/minified/app-minified.apk"
 MINIFIED_TEST_APK="minifiedTest/build/outputs/apk/minified/minifiedTest-minified.apk"
 
-for apk in "$DEBUG_APP_APK" "$DEBUG_TEST_APK" "$MINIFIED_APP_APK" "$MINIFIED_TEST_APK"; do
+REQUIRED_APKS=""
+if [ "$RUN_COMPOSE" = true ]; then REQUIRED_APKS="$REQUIRED_APKS $DEBUG_APP_APK $DEBUG_TEST_APK"; fi
+if [ "$RUN_SETTINGS" = true ] || [ "$RUN_CORE" = true ]; then
+  REQUIRED_APKS="$REQUIRED_APKS $MINIFIED_APP_APK $MINIFIED_TEST_APK"
+fi
+for apk in $REQUIRED_APKS; do
   if [ ! -f "$apk" ]; then
     echo "FAIL: Missing APK $apk" >&2
     exit 1
@@ -229,6 +260,7 @@ prepare_device() {
 run_instrumentation() {
   local label="$1" instr="$2" outfile="$3" min_tests="$4"
   shift 4
+  local started=$SECONDS
   echo "=== $(ts) [ui_emulator] Running ${label} ==="
   set +e
   timeout --kill-after=60s "$TEST_TIMEOUT" env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" shell am instrument -w "$@" "$instr" >"$outfile" 2>&1
@@ -242,6 +274,9 @@ run_instrumentation() {
     cat "$outfile" >&2
     exit 1
   fi
+  local elapsed=$((SECONDS - started))
+  echo "[ui_emulator] ${label}: ${test_count} tests in ${elapsed}s"
+  echo "shard=${UI_SHARD} label=\"${label}\" tests=${test_count} seconds=${elapsed}" >>"$RESULTS_DIR/shard-summary.txt"
 }
 
 prepare_device
@@ -249,6 +284,9 @@ run_adb -s "$SERIAL" logcat -c || true
 run_adb -s "$SERIAL" logcat -v time >"$RESULTS_DIR/logcat.txt" 2>&1 &
 LOGCAT_PID=$!
 
+if [ "$RUN_COMPOSE" = false ]; then
+  echo "=== $(ts) [ui_emulator] Compose shard disabled (UI_SHARD=$UI_SHARD) ==="
+else
 echo "=== $(ts) [ui_emulator] Installing debug + androidTest APKs ==="
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug >/dev/null 2>&1 || true
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug.test >/dev/null 2>&1 || true
@@ -257,12 +295,12 @@ run_adb -s "$SERIAL" install -r -t "$DEBUG_TEST_APK" >/dev/null
 run_adb -s "$SERIAL" shell cmd package compile -m speed -f com.triplicatebio.lissen.debug >/dev/null || true
 
 reset_mock_abs
-COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.settings.advanced.SleepTimerSettingsScreenTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepUxVisualAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepCombinatorialAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepPreferencesAndBackupAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepLiveLearningAndroidTest,org.grakovne.lissen.ui.components.LissenToggleTest,org.grakovne.lissen.ui.screens.settings.composable.EqualizerSettingsComposableTest,org.grakovne.lissen.ui.SettingsE2ETest,org.grakovne.lissen.ui.SleepTimerSettingsE2ETest,org.grakovne.lissen.ui.RewindOnPauseSettingsE2ETest,org.grakovne.lissen.ui.CacheSettingsE2ETest,org.grakovne.lissen.ui.ConfigBackupE2ETest,org.grakovne.lissen.ui.LandscapeE2ETest,org.grakovne.lissen.playback.MediaLibrarySessionCallbackTest,org.grakovne.lissen.playback.RewindOnPauseAcceptanceTest,org.grakovne.lissen.playback.RewindOnPauseAtTheEndAcceptanceTest"
+COMPOSE_CLASSES="${COMPOSE_CLASSES:-org.grakovne.lissen.ui.screens.settings.advanced.SleepTimerSettingsScreenTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepUxVisualAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepCombinatorialAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepPreferencesAndBackupAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepLiveLearningAndroidTest,org.grakovne.lissen.ui.components.LissenToggleTest,org.grakovne.lissen.ui.screens.settings.composable.EqualizerSettingsComposableTest,org.grakovne.lissen.ui.SettingsE2ETest,org.grakovne.lissen.ui.SleepTimerSettingsE2ETest,org.grakovne.lissen.ui.RewindOnPauseSettingsE2ETest,org.grakovne.lissen.ui.CacheSettingsE2ETest,org.grakovne.lissen.ui.ConfigBackupE2ETest,org.grakovne.lissen.ui.LandscapeE2ETest,org.grakovne.lissen.playback.MediaLibrarySessionCallbackTest,org.grakovne.lissen.playback.RewindOnPauseAcceptanceTest,org.grakovne.lissen.playback.RewindOnPauseAtTheEndAcceptanceTest}"
 run_instrumentation \
   "Compose UI, Combinatorial, Live Learning, Visual Screenshot, Old Settings & Playback androidTest" \
   "com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner" \
   "$RESULTS_DIR/android_test.txt" \
-  105 \
+  "${UI_MIN_TESTS:-105}" \
   -e class "$COMPOSE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \
@@ -278,7 +316,9 @@ if run_adb -s "$SERIAL" shell "test -d '$REMOTE_COMPOSE_DIR'" 2>/dev/null; then
 fi
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug >/dev/null 2>&1 || true
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.debug.test >/dev/null 2>&1 || true
+fi
 
+if [ "$RUN_SETTINGS" = true ] || [ "$RUN_CORE" = true ]; then
 echo "=== $(ts) [ui_emulator] Installing R8 minified + minifiedTest APKs ==="
 run_adb -s "$SERIAL" uninstall com.triplicatebio.lissen.minified >/dev/null 2>&1 || true
 run_adb -s "$SERIAL" uninstall org.grakovne.lissen.minifiedtest >/dev/null 2>&1 || true
@@ -286,6 +326,7 @@ run_adb -s "$SERIAL" install "$MINIFIED_APP_APK" >/dev/null
 run_adb -s "$SERIAL" install -t "$MINIFIED_TEST_APK" >/dev/null
 run_adb -s "$SERIAL" shell cmd package compile -m speed -f com.triplicatebio.lissen.minified >/dev/null || true
 prepare_device
+fi
 
 pull_r8_screenshots() {
   local remote_e2e_dir="/sdcard/Android/data/org.grakovne.lissen.minifiedtest/files"
@@ -300,30 +341,38 @@ pull_r8_screenshots() {
   fi
 }
 
+if [ "$RUN_SETTINGS" = false ]; then
+  echo "=== $(ts) [ui_emulator] Settings E2E shard disabled (UI_SHARD=$UI_SHARD) ==="
+else
 reset_mock_abs
-MINIFIED_SETTINGS_CLASSES="org.grakovne.lissen.minifiedtest.SettingsFlowE2ETest,org.grakovne.lissen.minifiedtest.SettingsGapsE2ETest"
+MINIFIED_SETTINGS_CLASSES="${MINIFIED_SETTINGS_CLASSES:-org.grakovne.lissen.minifiedtest.SettingsFlowE2ETest,org.grakovne.lissen.minifiedtest.SettingsGapsE2ETest}"
 run_instrumentation \
   "R8 Minified Settings & Smart Sleep E2E" \
   "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
   "$RESULTS_DIR/minified_settings_e2e.txt" \
-  20 \
+  "${UI_MIN_TESTS:-20}" \
   -e class "$MINIFIED_SETTINGS_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \
   -e e2ePassword "demo"
 pull_r8_screenshots
+fi
 
+if [ "$RUN_CORE" = false ]; then
+  echo "=== $(ts) [ui_emulator] Core E2E shard disabled (UI_SHARD=$UI_SHARD) ==="
+else
 reset_mock_abs
-MINIFIED_CORE_CLASSES="org.grakovne.lissen.minifiedtest.LoginFlowE2ETest,org.grakovne.lissen.minifiedtest.LibraryFlowE2ETest,org.grakovne.lissen.minifiedtest.PlaybackFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerGapsE2ETest,org.grakovne.lissen.minifiedtest.PlayerTabsFlowE2ETest"
+MINIFIED_CORE_CLASSES="${MINIFIED_CORE_CLASSES:-org.grakovne.lissen.minifiedtest.LoginFlowE2ETest,org.grakovne.lissen.minifiedtest.LibraryFlowE2ETest,org.grakovne.lissen.minifiedtest.PlaybackFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerGapsE2ETest,org.grakovne.lissen.minifiedtest.PlayerTabsFlowE2ETest}"
 run_instrumentation \
   "R8 Minified Login, Library & Playback E2E" \
   "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
   "$RESULTS_DIR/minified_core_e2e.txt" \
-  26 \
+  "${UI_MIN_TESTS:-26}" \
   -e class "$MINIFIED_CORE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \
   -e e2ePassword "demo"
+fi
 
 echo "=== $(ts) [ui_emulator] Pulling R8 E2E screenshots ==="
 pull_r8_screenshots
@@ -331,6 +380,7 @@ pull_r8_screenshots
 COMPOSE_PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '[0-9][0-9]_*.png' -size +1024c | wc -l)"
 PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '*.png' -size +1024c | wc -l)"
 echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots (${COMPOSE_PNG_COUNT} Compose + R8 E2E) in ${SCREENSHOTS_DIR} ==="
+if [ "$UI_SHARD" = all ]; then
 if [ "$COMPOSE_PNG_COUNT" -lt 24 ]; then
   echo "FAIL: Expected at least 24 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
   exit 1
@@ -353,6 +403,19 @@ for required_png in \
     exit 1
   fi
 done
+elif [ "$RUN_COMPOSE" = true ]; then
+  if [ "$COMPOSE_PNG_COUNT" -lt "${UI_MIN_COMPOSE_PNGS:-24}" ]; then
+    echo "FAIL: Expected at least ${UI_MIN_COMPOSE_PNGS:-24} valid Compose audit PNG screenshots, found ${COMPOSE_PNG_COUNT}" >&2
+    exit 1
+  fi
+else
+  # R8 E2E shards: the min-test assertion is the gate; screenshots from all shards are audited together from the uploaded artifacts.
+  if [ "$PNG_COUNT" -lt "${UI_MIN_PNGS:-1}" ]; then
+    echo "FAIL: Expected at least ${UI_MIN_PNGS:-1} R8 E2E PNG screenshots, found ${PNG_COUNT}" >&2
+    exit 1
+  fi
+fi
 ls -lh "$SCREENSHOTS_DIR"/*.png
 
-echo "=== $(ts) [ui_emulator] LIVE KVM EMULATOR UX/UI & R8 E2E GATE PASSED ($((SECONDS - T0))s) ==="
+cat "$RESULTS_DIR/shard-summary.txt" 2>/dev/null || true
+echo "=== $(ts) [ui_emulator] LIVE KVM EMULATOR UX/UI & R8 E2E GATE PASSED (shard=${UI_SHARD}, $((SECONDS - T0))s) ==="
