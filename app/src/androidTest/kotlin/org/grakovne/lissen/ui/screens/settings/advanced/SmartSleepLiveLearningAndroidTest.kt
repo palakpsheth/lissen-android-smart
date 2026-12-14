@@ -14,6 +14,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import io.mockk.mockk
 import org.grakovne.lissen.domain.AudioOutputRoute
 import org.grakovne.lissen.domain.ImuBurstWindow
 import org.grakovne.lissen.domain.ImuSample20Hz
@@ -127,6 +128,7 @@ class SmartSleepLiveLearningAndroidTest {
         telemetryStore = telemetryStore,
         replayOptimizer = replayOptimizer,
         travelContextProvider = travelContextProvider,
+        signalCollector = mockk(relaxed = true),
         clock = clock,
       )
 
@@ -198,7 +200,7 @@ class SmartSleepLiveLearningAndroidTest {
     Espresso.pressBack()
     composeRule.waitUntilDoesNotExist(hasText("Optimize Now"), WAIT_MS)
     composeRule
-      .onNode(hasText("14 multipliers · ", substring = true) and hasText("learned", substring = true))
+      .onNode(hasText("signals learning", substring = true) and hasText("learned", substring = true))
       .performScrollTo()
       .assertIsDisplayed()
 

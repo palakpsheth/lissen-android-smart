@@ -37,6 +37,8 @@ import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
 import org.grakovne.lissen.playback.smart.ReplayOptimizationResult
 import org.grakovne.lissen.playback.smart.SmartSleepReplayOptimizer
+import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
+import org.grakovne.lissen.playback.smart.SmartSleepSignalSnapshot
 import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.AfterEach
@@ -68,21 +70,28 @@ class PlaybackSettingsViewModelTest {
   private lateinit var learnedStateFlow: MutableStateFlow<SmartSleepLearnedState>
   private lateinit var viewModel: PlaybackSettingsViewModel
 
-  private fun buildViewModel(): PlaybackSettingsViewModel =
+  private fun buildViewModel(
+    signalCollector: SmartSleepSignalCollector = mockk(relaxed = true),
+    elapsedRealtimeProvider: () -> Long = { 0L },
+  ): PlaybackSettingsViewModel =
     PlaybackSettingsViewModel(
       playback = playback,
       equalizerBandProvider = equalizerBandProvider,
       telemetryStore = telemetryStore,
       replayOptimizer = replayOptimizer,
       travelContextProvider = travelContextProvider,
+      signalCollector = signalCollector,
       clock = fixedClock,
       ioDispatcher = testDispatcher,
       computeDispatcher = testDispatcher,
+      elapsedRealtimeProvider = elapsedRealtimeProvider,
     )
 
   private fun buildRealPreferencesViewModel(
     initialSettings: SleepTimerSettings = SleepTimerSettings.Default,
     initialLearned: SmartSleepLearnedState = SmartSleepLearnedState.Empty,
+    signalCollector: SmartSleepSignalCollector = mockk(relaxed = true),
+    elapsedRealtimeProvider: () -> Long = { 0L },
   ): Pair<PlaybackPreferences, PlaybackSettingsViewModel> {
     val fakePrefs = FakeSharedPreferences()
     val fakeContext = mockk<Context>(relaxed = true)
@@ -98,9 +107,11 @@ class PlaybackSettingsViewModelTest {
         telemetryStore = telemetryStore,
         replayOptimizer = replayOptimizer,
         travelContextProvider = travelContextProvider,
+        signalCollector = signalCollector,
         clock = fixedClock,
         ioDispatcher = testDispatcher,
         computeDispatcher = testDispatcher,
+        elapsedRealtimeProvider = elapsedRealtimeProvider,
       )
     return realPlayback to realViewModel
   }
@@ -365,6 +376,53 @@ class PlaybackSettingsViewModelTest {
   }
 
   @Nested
+  inner class LiveSignalPreview {
+    @Test
+    fun `startLiveSignals publishes a snapshot then stop releases the collector lease`() {
+      val collector = mockk<SmartSleepSignalCollector>(relaxed = true)
+      val snapshot =
+        SmartSleepSignalSnapshot(
+          elapsedRealtimeMs = 0L,
+          localMinuteOfDay = 0,
+          screenInteractive = true,
+          linearAccelRms3s = 0f,
+          linearAccelP9560s = 0f,
+          linearAccelPeak = 0f,
+        )
+      val collected = mockk<SmartSleepSignalCollector.CollectedSignals>()
+      every { collected.snapshot } returns snapshot
+      every { collector.collectSignals(any(), any(), any(), any()) } returns collected
+      val vm = buildViewModel(signalCollector = collector, elapsedRealtimeProvider = { 0L })
+
+      vm.startLiveSignals()
+      testDispatcher.scheduler.runCurrent()
+
+      verify(exactly = 1) { collector.start("settings-live-preview") }
+      verify {
+        collector.collectSignals(
+          elapsedRealtimeMs = 0L,
+          resolved = any(),
+          nowZoned = any(),
+          consumerId = "settings-live-preview",
+        )
+      }
+      assertEquals(snapshot, vm.liveSignals.value)
+
+      vm.stopLiveSignals()
+      testDispatcher.scheduler.runCurrent()
+
+      verify(exactly = 1) { collector.stop("settings-live-preview") }
+      assertNull(vm.liveSignals.value)
+
+      vm.startLiveSignals()
+      testDispatcher.scheduler.runCurrent()
+
+      verify(exactly = 2) { collector.start("settings-live-preview") }
+      assertEquals(snapshot, vm.liveSignals.value)
+    }
+  }
+
+  @Nested
   inner class SmartSleepSettingsMutations {
     @Test
     fun `behavior preference toggles read-modify-save latest settings`() {
@@ -552,6 +610,18 @@ class PlaybackSettingsViewModelTest {
       val restored = viewModel.sleepTimerSettings.value
       assertTrue(restored.darkLuxBoost.learnEnabled)
       assertTrue(restored.cellularSlowdown.learnEnabled)
+    }
+
+    @Test
+    fun `setThresholdEnabled persists only the named multiplier`() {
+      val (realPlayback, viewModel) = buildRealPreferencesViewModel()
+
+      viewModel.setThresholdEnabled(SmartSleepThresholdKey.DND_BOOST, false)
+
+      val saved = realPlayback.getSleepTimerSettings()
+      assertFalse(saved.dndBoost.enabled)
+      assertTrue(saved.chargingBoost.enabled)
+      assertTrue(saved.darkLuxThreshold.enabled)
     }
 
     @Test
@@ -795,7 +865,7 @@ class PlaybackSettingsViewModelTest {
     }
 
     @Test
-    fun `six-argument Hilt constructor initializes default state cleanly`() {
+    fun `inject constructor initializes default state cleanly`() {
       val hiltVm =
         PlaybackSettingsViewModel(
           playback = playback,
@@ -803,6 +873,7 @@ class PlaybackSettingsViewModelTest {
           telemetryStore = telemetryStore,
           replayOptimizer = replayOptimizer,
           travelContextProvider = travelContextProvider,
+          signalCollector = mockk(relaxed = true),
           clock = fixedClock,
         )
 

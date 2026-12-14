@@ -1,17 +1,21 @@
 package org.grakovne.lissen.viewmodel
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.common.AudioFocusLossPolicy
@@ -30,11 +34,14 @@ import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
 import org.grakovne.lissen.playback.smart.SmartSleepReplayOptimizer
+import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
+import org.grakovne.lissen.playback.smart.SmartSleepSignalSnapshot
 import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import timber.log.Timber
 import java.io.File
 import java.time.Clock
+import java.time.ZonedDateTime
 import javax.inject.Inject
 
 sealed interface SmartSleepOptimizationStatus {
@@ -59,9 +66,11 @@ class PlaybackSettingsViewModel internal constructor(
   private val telemetryStore: SmartSleepTelemetryStore,
   private val replayOptimizer: SmartSleepReplayOptimizer,
   private val travelContextProvider: TravelContextProvider,
+  private val signalCollector: SmartSleepSignalCollector,
   private val clock: Clock,
   private val ioDispatcher: CoroutineDispatcher,
   private val computeDispatcher: CoroutineDispatcher,
+  private val elapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() },
 ) : ViewModel() {
   @Inject
   constructor(
@@ -70,6 +79,7 @@ class PlaybackSettingsViewModel internal constructor(
     telemetryStore: SmartSleepTelemetryStore,
     replayOptimizer: SmartSleepReplayOptimizer,
     travelContextProvider: TravelContextProvider,
+    signalCollector: SmartSleepSignalCollector,
     clock: Clock,
   ) : this(
     playback = playback,
@@ -77,6 +87,7 @@ class PlaybackSettingsViewModel internal constructor(
     telemetryStore = telemetryStore,
     replayOptimizer = replayOptimizer,
     travelContextProvider = travelContextProvider,
+    signalCollector = signalCollector,
     clock = clock,
     ioDispatcher = Dispatchers.IO,
     computeDispatcher = Dispatchers.Default,
@@ -126,6 +137,11 @@ class PlaybackSettingsViewModel internal constructor(
   private val _lastOptimizationStatus =
     MutableStateFlow<SmartSleepOptimizationStatus>(SmartSleepOptimizationStatus.Idle)
   val lastOptimizationStatus: StateFlow<SmartSleepOptimizationStatus> = _lastOptimizationStatus.asStateFlow()
+
+  private val _liveSignals = MutableStateFlow<SmartSleepSignalSnapshot?>(null)
+  val liveSignals: StateFlow<SmartSleepSignalSnapshot?> = _liveSignals.asStateFlow()
+  private var liveSignalsJob: Job? = null
+  private var liveSignalsGeneration = 0
 
   private val _softwareCodecsEnabled = MutableStateFlow(playback.getSoftwareCodecsEnabled())
   val softwareCodecsEnabled: StateFlow<Boolean> = _softwareCodecsEnabled.asStateFlow()
@@ -452,6 +468,14 @@ class PlaybackSettingsViewModel internal constructor(
     }
   }
 
+  fun setThresholdEnabled(
+    key: SmartSleepThresholdKey,
+    enabled: Boolean,
+  ) {
+    Timber.d("User action: setThresholdEnabled key=$key enabled=$enabled")
+    updateSleepTimerSettings { it.withThresholdEnabled(key, enabled) }
+  }
+
   fun setAllThresholdsLearnEnabled(enabled: Boolean) {
     Timber.d("User action: setAllThresholdsLearnEnabled $enabled")
     updateSleepTimerSettings { it.withAllLearnEnabled(enabled) }
@@ -472,6 +496,50 @@ class PlaybackSettingsViewModel internal constructor(
     Timber.d("User action: resetAllLearnedThresholds")
     playback.resetAllLearnedThresholds()
     refreshTelemetryStats()
+  }
+
+  fun startLiveSignals() {
+    if (liveSignalsJob?.isActive == true) return
+    val generation = ++liveSignalsGeneration
+    liveSignalsJob =
+      viewModelScope.launch {
+        try {
+          signalCollector.start(LIVE_SIGNAL_CLIENT_ID)
+          while (isActive) {
+            val settings = sleepTimerSettings.value
+            val learned = smartSleepLearnedState.value
+            _liveSignals.value =
+              withContext(ioDispatcher) {
+                signalCollector
+                  .collectSignals(
+                    elapsedRealtimeMs = elapsedRealtimeProvider(),
+                    resolved = settings.resolve(learned),
+                    nowZoned = ZonedDateTime.now(clock),
+                    consumerId = LIVE_SIGNAL_CLIENT_ID,
+                  ).snapshot
+              }
+            delay(LIVE_SIGNAL_TICK_MS)
+          }
+        } catch (ex: CancellationException) {
+          throw ex
+        } catch (ex: Exception) {
+          Timber.w(ex, "Live signal preview stopped")
+        } finally {
+          if (generation == liveSignalsGeneration) {
+            signalCollector.stop(LIVE_SIGNAL_CLIENT_ID)
+            _liveSignals.value = null
+            liveSignalsJob = null
+          }
+        }
+      }
+  }
+
+  fun stopLiveSignals() {
+    liveSignalsGeneration++
+    liveSignalsJob?.cancel()
+    liveSignalsJob = null
+    signalCollector.stop(LIVE_SIGNAL_CLIENT_ID)
+    _liveSignals.value = null
   }
 
   fun hasLocationPermission(): Boolean = travelContextProvider.hasLocationPermission()
@@ -609,6 +677,8 @@ class PlaybackSettingsViewModel internal constructor(
 
   companion object {
     const val EXPORT_DATASET_FILE_NAME = "lissen_smart_sleep_dataset.zip"
+    const val LIVE_SIGNAL_CLIENT_ID = "settings-live-preview"
+    const val LIVE_SIGNAL_TICK_MS = 1_000L
     private const val BYTES_PER_MB = 1024L * 1024L
   }
 }
