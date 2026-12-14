@@ -291,6 +291,24 @@ class ContentCachingIntegrationTest {
     }
 
   @Test
+  fun `reports an error instead of throwing when the cache directory cannot be created`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      properties.provideBookCache("book").apply {
+        parentFile?.mkdirs()
+        writeText("not a directory")
+      }
+      server.enqueue(audio("bytes-f0"))
+      server.enqueue(notFound())
+      server.enqueue(libraries())
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(3, server.requestCount)
+    }
+
+  @Test
   fun `already cached chapters are recognised by id when the playing item is reordered`() =
     runBlocking {
       coEvery { bookRepository.fetchBook("book") } returns

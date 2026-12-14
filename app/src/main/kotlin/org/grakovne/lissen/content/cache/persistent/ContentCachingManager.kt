@@ -228,7 +228,14 @@ class ContentCachingManager
           val body = response.body
           val dest = properties.provideMediaCachePatch(bookId, file.id)
           dest.parentFile?.mkdirs()
-          val tempDest = cacheTempFile(dest)
+          val tempDest =
+            try {
+              cacheTempFile(dest)
+            } catch (ex: Exception) {
+              Timber.e(ex, "Unable to prepare a temp file for ${file.id} in $bookId")
+              response.close()
+              return@withContext CacheState(CacheStatus.Error)
+            }
 
           try {
             tempDest.outputStream().use { output ->
