@@ -344,6 +344,8 @@ class SmartSleepInteractionTest {
           restorePositionMs = 5_000L,
           originalVolume = 1.0f,
         )
+        advanceTimeBy(3_000L)
+        runCurrent()
         assertEquals(0.15f, playerVolume, 0.001f)
 
         // Late onIsPlayingChanged(false) must NOT blast 1.0f over 0.15f ambient audio

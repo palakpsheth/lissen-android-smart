@@ -603,6 +603,8 @@ class SmartSleepTimerService
                 currentBook()?.id == book.id &&
                 exoPlayer.mediaItemCount > 0
             if (shouldStartAmbientTail) {
+              // the canary ramp and the tail ramp must never write volume at the same time
+              sleepTimerFadeService.cancelFadeAndRestore()
               val restoreItems = (0 until exoPlayer.mediaItemCount).map { idx -> exoPlayer.getMediaItemAt(idx) }
               telemetryRecorder.recordDiscreteEvent(
                 type = SmartSleepEventType.AMBIENT_TAIL_START,
