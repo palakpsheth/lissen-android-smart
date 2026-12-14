@@ -37,7 +37,7 @@ class SmartSleepScoreEngine(
   private var pendingLightZone: Int = LIGHT_NEUTRAL
   private var pendingLightSeconds: Float = 0f
   private var lastDedicatedAccelSampleMs: Long = Long.MIN_VALUE
-  private var lastShakeHitMs: Long = Long.MIN_VALUE
+  private val shakeDetector = ShakeDetector()
 
   @Volatile
   var phase: SmartSleepPhase = SmartSleepPhase.CALIBRATING
@@ -82,7 +82,7 @@ class SmartSleepScoreEngine(
     pendingLightZone = LIGHT_NEUTRAL
     pendingLightSeconds = 0f
     lastDedicatedAccelSampleMs = Long.MIN_VALUE
-    lastShakeHitMs = Long.MIN_VALUE
+    shakeDetector.reset()
     phase = SmartSleepPhase.CALIBRATING
     surface = SmartSleepSurface.UNKNOWN
     isCanaryFading = false
@@ -106,7 +106,7 @@ class SmartSleepScoreEngine(
   fun onUserInteraction(reason: SmartSleepEventType? = null): List<SmartSleepAction> {
     val wasFading = isCanaryFading
     isCanaryFading = false
-    lastShakeHitMs = Long.MIN_VALUE
+    shakeDetector.reset()
     readinessDouble = 0.0
     if (phase == SmartSleepPhase.CANARY_FADING) {
       phase = armedPhaseForSurface(surface)
@@ -144,7 +144,7 @@ class SmartSleepScoreEngine(
       return null
     }
     lastDedicatedAccelSampleMs = elapsedRealtimeMs
-    if (recordShakeCandidate(elapsedRealtimeMs, linearAccelMagnitude)) {
+    if (recordShakeSample(elapsedRealtimeMs, linearAccelMagnitude)) {
       cancelCanaryFadeAndReset()
       return SmartSleepAction.RescueFade(SmartSleepEventType.SHAKE_RESCUE)
     }
@@ -323,7 +323,7 @@ class SmartSleepScoreEngine(
     if (drivingSuppressed) {
       val wasFading = isCanaryFading
       isCanaryFading = false
-      lastShakeHitMs = Long.MIN_VALUE
+      shakeDetector.reset()
       readinessDouble = 0.0
       flatScreenOffSeconds = 0f
       handheldSeconds = 0f
@@ -338,7 +338,7 @@ class SmartSleepScoreEngine(
       val dedicatedActive =
         lastDedicatedAccelSampleMs != Long.MIN_VALUE &&
           (elapsedRealtimeMs - lastDedicatedAccelSampleMs) in 0L..DEDICATED_ACCEL_FRESH_MS
-      if (!dedicatedActive && resolved.shakeToExtendInFade && recordShakeCandidate(elapsedRealtimeMs, accelPeak)) {
+      if (!dedicatedActive && resolved.shakeToExtendInFade && recordShakeSample(elapsedRealtimeMs, accelPeak)) {
         cancelCanaryFadeAndReset()
         return STEP_RESCUE_SHAKE
       }
@@ -440,7 +440,7 @@ class SmartSleepScoreEngine(
     if (readinessDouble >= TRIGGER_READINESS_THRESHOLD) {
       readinessDouble = 1.0
       isCanaryFading = true
-      lastShakeHitMs = Long.MIN_VALUE
+      shakeDetector.reset()
       phase = SmartSleepPhase.CANARY_FADING
       projectedRemainingSeconds = 0L
       return STEP_START_CANARY_FADE
@@ -623,31 +623,17 @@ class SmartSleepScoreEngine(
     }
   }
 
-  private fun recordShakeCandidate(
-    elapsedRealtimeMs: Long,
-    linearAccelMagnitude: Float,
+  private fun recordShakeSample(
+    elapsedMs: Long,
+    magnitude: Float,
   ): Boolean {
-    if (!linearAccelMagnitude.isFinite() || linearAccelMagnitude < resolved.shakeThresholdMs2) {
-      return false
-    }
-    val previousHit = lastShakeHitMs
-    if (previousHit != Long.MIN_VALUE) {
-      val gapMs = elapsedRealtimeMs - previousHit
-      if (gapMs in MIN_SHAKE_GAP_MS..SHAKE_WINDOW_MS) {
-        lastShakeHitMs = Long.MIN_VALUE
-        return true
-      }
-      if (gapMs in 0L until MIN_SHAKE_GAP_MS) {
-        return false
-      }
-    }
-    lastShakeHitMs = elapsedRealtimeMs
-    return false
+    shakeDetector.thresholdMs2 = resolved.shakeThresholdMs2
+    return shakeDetector.onSample(elapsedMs, magnitude)
   }
 
   private fun cancelCanaryFadeAndReset() {
     isCanaryFading = false
-    lastShakeHitMs = Long.MIN_VALUE
+    shakeDetector.reset()
     readinessDouble = 0.0
     phase = armedPhaseForSurface(surface)
     projectedRemainingSeconds = computeProjectedRemainingSeconds(baseMinutesForSurface(surface), lastMultiplier)
@@ -796,7 +782,7 @@ class SmartSleepScoreEngine(
           resolved.shakeToExtendInFade &&
           linearAccelPeak.isFinite() &&
           linearAccelPeak >= resolved.shakeThresholdMs2
-      if (lastShakeHitMs == Long.MIN_VALUE && !dedicatedPending) {
+      if (!shakeDetector.hasPendingHit && !dedicatedPending) {
         updateLightHysteresis(hasLux, lux, remainingSteps * stepDtSec)
         lastElapsedMs += remainingSteps * stepDtMs
         return Long.MIN_VALUE
@@ -892,7 +878,7 @@ class SmartSleepScoreEngine(
           }
           readinessDouble = 1.0
           isCanaryFading = true
-          lastShakeHitMs = Long.MIN_VALUE
+          shakeDetector.reset()
           phase = SmartSleepPhase.CANARY_FADING
           projectedRemainingSeconds = 0L
           lastElapsedMs = triggerMs
@@ -937,8 +923,6 @@ class SmartSleepScoreEngine(
     const val LOUD_SPEAKER_VOLUME_THRESHOLD = 0.75f
     const val MIN_TOTAL_MULTIPLIER = 0.25f
     const val MAX_TOTAL_MULTIPLIER = 2.50f
-    const val MIN_SHAKE_GAP_MS = 100L
-    const val SHAKE_WINDOW_MS = 600L
     const val MIN_AWAKE_STEPS_10S = 2
 
     private const val HANDHELD_SURFACE_RESET_SECONDS = 10.0f

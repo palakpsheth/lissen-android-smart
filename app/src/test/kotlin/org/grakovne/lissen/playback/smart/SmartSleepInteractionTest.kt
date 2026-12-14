@@ -344,6 +344,8 @@ class SmartSleepInteractionTest {
           restorePositionMs = 5_000L,
           originalVolume = 1.0f,
         )
+        advanceTimeBy(3_000L)
+        runCurrent()
         assertEquals(0.15f, playerVolume, 0.001f)
 
         // Late onIsPlayingChanged(false) must NOT blast 1.0f over 0.15f ambient audio
@@ -623,6 +625,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -702,6 +705,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -777,6 +781,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -1479,6 +1484,100 @@ class SmartSleepInteractionTest {
       assertTrue(SmartSleepEventType.AMBIENT_TAIL_EARLY_STOP in events, "AMBIENT_TAIL_EARLY_STOP must attach to expired session")
       recorder.destroy()
     }
+  }
+
+  @Nested
+  inner class SmartCountdown {
+    @Test
+    fun `starting the smart timer seeds the countdown before the first signal tick`() {
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+
+      val expected = currentSettings.resolve(currentLearned).nightstandBaseMinutes * 60L
+      assertEquals(expected, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
+      assertEquals(SmartSleepPhase.CALIBRATING, eventBus.smartSleepProjection.value.phase)
+    }
+  }
+
+  @Nested
+  inner class AmbientWake {
+    @Test
+    fun `shake during the ambient tail stops the noise, restores the book, resumes once, and does not rearm the timer`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-wake", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        every { exoPlayer.play() } answers {
+          playerPlayWhenReady = true
+          playerIsPlaying = true
+        }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        repeat(4) { index ->
+          signalListeners.forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        assertTrue(playerPlayWhenReady)
+        verify(exactly = 1) { exoPlayer.play() }
+        verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
+        verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+      }
+
+    @Test
+    fun `a queued wake does not resume playback when the tail already stopped`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-race", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.forEach {
+          it.onRawImuSample(currentElapsedMs + 100L, sample, 7.0f)
+          it.onRawImuSample(currentElapsedMs + 350L, sample, 7.0f)
+        }
+
+        // the tail ends before the queued wake coroutine runs
+        ambientTailController.stopAndRestorePausedBook(earlyStop = false)
+        runCurrent()
+
+        verify(exactly = 0) { exoPlayer.play() }
+      }
   }
 
   private fun fakeSensorEvent(

@@ -25,6 +25,7 @@ import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.SmartSleepEventType
@@ -100,6 +101,31 @@ class SmartSleepTimerService
     private var tickJob: Job? = null
     private var expiryJob: Job? = null
     private var bookmarkJob: Job? = null
+
+    @Volatile
+    private var ambientShakeDetector: ShakeDetector? = null
+    private var ambientWakeMonitoring = false
+    private var waking = false
+
+    private val ambientWakeListener =
+      object : SmartSleepSignalCollector.SignalListener {
+        override fun onRawImuSample(
+          elapsedMs: Long,
+          sample: ImuSample20Hz,
+          linearAccelMag: Float,
+        ) {
+          if (!ambientTailController.isAmbientTailPlaying.value) return
+          val detector = ambientShakeDetector ?: return
+          if (detector.onSample(elapsedMs, linearAccelMag)) {
+            wakeFromAmbientTail()
+          }
+        }
+
+        override fun onDiscreteSignal(
+          type: SmartSleepEventType,
+          valueFloat: Float,
+        ) = Unit
+      }
 
     private var engine: SmartSleepScoreEngine? = null
     private var activationSource: TimerActivationSource = TimerActivationSource.MANUAL
@@ -220,6 +246,7 @@ class SmartSleepTimerService
 
     fun destroy() {
       stopSmartTimer()
+      stopAmbientWakeMonitoring()
       exoPlayer.removeListener(playerListener)
       busJob?.cancel()
       busJob = null
@@ -262,7 +289,7 @@ class SmartSleepTimerService
       isActive = true
 
       updateProjectionState(
-        projectedRemainingSeconds = null,
+        projectedRemainingSeconds = settings.resolve(learned).nightstandBaseMinutes * 60L,
         phase = SmartSleepPhase.CALIBRATING,
         surface = SmartSleepSurface.UNKNOWN,
         readiness = 0f,
@@ -298,6 +325,42 @@ class SmartSleepTimerService
           surface = SmartSleepSurface.UNKNOWN,
           readiness = 0f,
         )
+      }
+    }
+
+    private fun startAmbientWakeMonitoring() {
+      if (ambientWakeMonitoring) return
+      if (!ambientTailController.isAmbientTailPlaying.value) return
+
+      val resolved = preferences.getSleepTimerSettings().resolve(preferences.getSmartSleepLearnedState())
+      ambientShakeDetector = ShakeDetector(thresholdMs2 = resolved.shakeThresholdMs2)
+      signalCollector.addListener(ambientWakeListener)
+      signalCollector.start(AMBIENT_WAKE_CLIENT_ID)
+      ambientWakeMonitoring = true
+    }
+
+    private fun stopAmbientWakeMonitoring() {
+      if (!ambientWakeMonitoring) return
+
+      ambientWakeMonitoring = false
+      ambientShakeDetector = null
+      signalCollector.removeListener(ambientWakeListener)
+      signalCollector.stop(AMBIENT_WAKE_CLIENT_ID)
+    }
+
+    private fun wakeFromAmbientTail() {
+      if (waking) return
+      val serviceScope = scope ?: return
+      waking = true
+      serviceScope.launch(mainDispatcher) {
+        try {
+          stopAmbientWakeMonitoring()
+          if (!ambientTailController.isAmbientTailPlaying.value) return@launch
+          ambientTailController.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
+          exoPlayer.play()
+        } finally {
+          waking = false
+        }
       }
     }
 
@@ -603,6 +666,8 @@ class SmartSleepTimerService
                 currentBook()?.id == book.id &&
                 exoPlayer.mediaItemCount > 0
             if (shouldStartAmbientTail) {
+              // the canary ramp and the tail ramp must never write volume at the same time
+              sleepTimerFadeService.cancelFadeAndRestore()
               val restoreItems = (0 until exoPlayer.mediaItemCount).map { idx -> exoPlayer.getMediaItemAt(idx) }
               telemetryRecorder.recordDiscreteEvent(
                 type = SmartSleepEventType.AMBIENT_TAIL_START,
@@ -622,7 +687,9 @@ class SmartSleepTimerService
                     bookPositionSec = targetBookSec,
                   )
                 },
+                onStopped = ::stopAmbientWakeMonitoring,
               )
+              startAmbientWakeMonitoring()
             } else {
               updateProjectionState(
                 projectedRemainingSeconds = null,
@@ -841,6 +908,7 @@ class SmartSleepTimerService
       const val LAST_AWAKE_BOOKMARK_PREFIX = "Last Awake"
 
       private const val COLLECTOR_CLIENT_ID = "smart_sleep_timer"
+      internal const val AMBIENT_WAKE_CLIENT_ID = "ambient_wake"
       private const val TICK_INTERVAL_MS = 1_000L
       private const val CANARY_WAKELOCK_BUFFER_SECONDS = 15
       private const val CANARY_WAKELOCK_TAG = "lissen:SmartSleepCanaryFade"

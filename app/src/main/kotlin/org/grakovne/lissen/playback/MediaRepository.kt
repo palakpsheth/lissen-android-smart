@@ -142,7 +142,9 @@ class MediaRepository
           when (isPlaying) {
             true -> {
               progressPoller.start()
-              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              defaultTimerActivator.onPlaybackStarted(
+                playingBook.value?.id,
+              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
               scheduleDefaultTimerBoundaryCheck()
             }
 
@@ -185,12 +187,18 @@ class MediaRepository
       player.connect(playerListener) {
         scope.launch { eventBus.events.collect(::onPlaybackEvent) }
         scope.launch {
-          eventBus.smartSleepProjection.collect { projection ->
-            if (_timerOption.value == SmartTimerOption && projection.phase != SmartSleepPhase.CANARY_FADING) {
-              _timerRemaining.value = projection.projectedRemainingSeconds
-            }
-          }
+          eventBus.smartSleepProjection.collect(::onSmartSleepProjection)
         }
+      }
+    }
+
+    private fun onSmartSleepProjection(projection: SmartSleepProjectionState) {
+      if (_timerOption.value != SmartTimerOption) return
+      when {
+        projection.phase == SmartSleepPhase.CANARY_FADING -> Unit
+        projection.projectedRemainingSeconds != null -> _timerRemaining.value = projection.projectedRemainingSeconds
+        projection.phase == SmartSleepPhase.HANDHELD_ACTIVE -> Unit
+        else -> _timerRemaining.value = null
       }
     }
 
@@ -281,10 +289,7 @@ class MediaRepository
 
         SmartTimerOption -> {
           eventBus.send(PlaybackCommand.StartSmartTimer(activationSource))
-          val projection = eventBus.smartSleepProjection.value
-          if (projection.phase != SmartSleepPhase.CANARY_FADING) {
-            _timerRemaining.value = projection.projectedRemainingSeconds
-          }
+          onSmartSleepProjection(eventBus.smartSleepProjection.value)
         }
 
         null -> {
@@ -502,22 +507,24 @@ class MediaRepository
 
     fun clearPreparedItem() {
       cancelScheduleBoundaryCheck()
-      if (timerOption.value != null) {
-        val wasSmart = timerOption.value == SmartTimerOption
-        _timerOption.value = null
-        _timerRemaining.value = null
-        if (wasSmart) {
-          eventBus.send(PlaybackCommand.StopSmartTimer)
-        } else {
-          cancelServiceTimer()
-        }
-      }
+      clearActiveTimer()
 
       defaultTimerActivator.onNewBookPrepared()
       _mediaPreparingError.value = false
       playWhenReady = false
       _isPlaybackReady.value = false
       queueRebuildInFlight = false
+    }
+
+    private fun clearActiveTimer() {
+      val active = _timerOption.value ?: return
+      _timerOption.value = null
+      _timerRemaining.value = null
+      if (active == SmartTimerOption) {
+        eventBus.send(PlaybackCommand.StopSmartTimer)
+      } else {
+        cancelServiceTimer()
+      }
     }
 
     fun registerPlayingBook(book: DetailedItem) {
@@ -532,6 +539,11 @@ class MediaRepository
       if (sameBook.not()) {
         Timber.d("Registering playing book prepared via media session: ${book.id}")
 
+        if (current?.id != book.id) {
+          _timerRemaining.value = null
+          clearActiveTimer()
+          defaultTimerActivator.onNewBookPrepared()
+        }
         _totalPosition.value = book.progress?.currentTime ?: 0.0
         _playingBook.value = book
 
@@ -664,7 +676,7 @@ class MediaRepository
     private fun scheduleDefaultTimerBoundaryCheck() {
       cancelScheduleBoundaryCheck()
       if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
-      if (preferences.getDefaultTimerOption() == null) return
+      if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
 
       scheduleBoundaryJob =
         scope.launch {
@@ -676,21 +688,22 @@ class MediaRepository
             _timerOption.value == null &&
             defaultTimerActivator.isPending()
           ) {
-            if (preferences.getDefaultTimerOption() == null) break
+            if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
             val delayMs =
               defaultTimerActivator.millisUntilScheduleStart(
                 now = ZonedDateTime.now(clock),
                 settings = preferences.getSleepTimerSettings(),
                 learned = preferences.getSmartSleepLearnedState(),
               )
-            if (delayMs != null) {
-              retryCount = 0
-              delay(delayMs)
-            } else {
+            val hasPerBookOption = playingBook.value?.id?.let(preferences::getPerBookTimerOption) != null
+            val retrying = delayMs == null || hasPerBookOption
+            if (retrying) {
               if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
               retryCount++
-              delay(SUPPRESSION_RETRY_INTERVAL_MS)
+            } else {
+              retryCount = 0
             }
+            delay(boundaryRetryDelayMs(delayMs, hasPerBookOption))
             if (
               isActive &&
               _isPlaying.value &&
@@ -698,7 +711,9 @@ class MediaRepository
               _timerOption.value == null &&
               defaultTimerActivator.isPending()
             ) {
-              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              defaultTimerActivator.onPlaybackStarted(
+                playingBook.value?.id,
+              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
             }
           }
         }
@@ -725,10 +740,15 @@ class MediaRepository
       }
     }
 
-    private companion object {
+    companion object {
       private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
       private const val SUPPRESSION_RETRY_INTERVAL_MS = 30_000L
       private const val MAX_SUPPRESSION_RETRY_ATTEMPTS = 2_880
+
+      internal fun boundaryRetryDelayMs(
+        scheduleDelayMs: Long?,
+        hasPerBookOption: Boolean,
+      ): Long = if (scheduleDelayMs != null && !hasPerBookOption) scheduleDelayMs else SUPPRESSION_RETRY_INTERVAL_MS
 
       private fun getSeekTime(seconds: Int?): Long = seconds?.toLong() ?: 30L
     }

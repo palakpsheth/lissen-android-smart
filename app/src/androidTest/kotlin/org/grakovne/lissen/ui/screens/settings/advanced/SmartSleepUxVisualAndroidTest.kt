@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,6 +17,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -24,8 +26,11 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -38,15 +43,21 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import org.grakovne.lissen.R
 import org.grakovne.lissen.common.ColorScheme
 import org.grakovne.lissen.domain.AmbientSoundMode
+import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TelemetryStorageStats
 import org.grakovne.lissen.domain.TimerOption
+import org.grakovne.lissen.ui.navigation.AppNavigationService
+import org.grakovne.lissen.ui.screens.player.composable.NavigationBarComposable
 import org.grakovne.lissen.ui.screens.player.composable.TimerComposable
+import org.grakovne.lissen.ui.screens.player.composable.placeholder.NavigationBarPlaceholderComposable
 import org.grakovne.lissen.ui.screens.settings.composable.GitHubLinkComposable
 import org.grakovne.lissen.ui.screens.settings.composable.LicenseFooterComposable
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepAmbientTailBottomSheet
@@ -55,7 +66,9 @@ import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTelemetryBot
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTravelContextBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTuningBottomSheet
 import org.grakovne.lissen.ui.theme.LissenTheme
+import org.grakovne.lissen.viewmodel.CachingModelView
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
+import org.grakovne.lissen.viewmodel.PlayerViewModel
 import org.grakovne.lissen.viewmodel.SmartSleepOptimizationStatus
 import org.junit.After
 import org.junit.Assert.assertNotNull
@@ -604,6 +617,99 @@ class SmartSleepUxVisualAndroidTest {
       composeRule.waitUntilAtLeastOneExists(smartButtonMatcher, WAIT_MS)
       composeRule.onNode(smartButtonMatcher).performScrollTo().assertIsDisplayed()
       captureScreenshot("12_player_timer_landscape_black_font130")
+    }
+  }
+
+  @Test
+  fun audit13_playerNavigationBars_fontScales() {
+    val book =
+      DetailedItem(
+        id = "book-1",
+        title = "Book",
+        subtitle = null,
+        author = null,
+        narrator = null,
+        publisher = null,
+        series = emptyList(),
+        year = null,
+        abstract = null,
+        files = emptyList(),
+        chapters = emptyList(),
+        progress = null,
+        libraryId = null,
+        localProvided = false,
+        createdAt = 0L,
+        updatedAt = 0L,
+      )
+    val timerDescription =
+      InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_timer_navigation)
+
+    listOf(
+      Triple(1.0f, ColorScheme.LIGHT, "13_player_nav_timer_font100"),
+      Triple(1.3f, ColorScheme.LIGHT, "13_player_nav_timer_font130"),
+      Triple(2.0f, ColorScheme.LIGHT, "13_player_nav_timer_font200"),
+      Triple(2.0f, ColorScheme.DARK, "13_player_nav_timer_dark_font200"),
+    ).forEach { (scale, scheme, name) ->
+      val playerViewModel =
+        mockk<PlayerViewModel>(relaxed = true) {
+          every { timerOption } returns MutableStateFlow(SmartTimerOption)
+          every { timerRemaining } returns MutableStateFlow<Long?>(7_199L)
+          every { playbackSpeed } returns MutableStateFlow(1f)
+          every { playingQueueExpanded } returns MutableStateFlow(false)
+          every { totalPosition } returns MutableStateFlow(0.0)
+        }
+      val cachingModelView =
+        mockk<CachingModelView>(relaxed = true) {
+          every { getProgress(any()) } returns MutableStateFlow(mockk(relaxed = true))
+          every { provideCacheState(any()) } returns flowOf(false)
+        }
+
+      withThemedActivity(
+        fontScale = scale,
+        initialScheme = scheme,
+        content = {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            NavigationBarComposable(
+              book = book,
+              playerViewModel = playerViewModel,
+              contentCachingModelView = cachingModelView,
+              navController = mockk<AppNavigationService>(relaxed = true),
+              libraryType = LibraryType.LIBRARY,
+              playbackSettingsViewModel = mockk<PlaybackSettingsViewModel>(relaxed = true),
+            )
+          }
+        },
+      ) {
+        composeRule.waitForIdle()
+        val bar = composeRule.onNodeWithTag("playerNavBar").getUnclippedBoundsInRoot()
+        val label = composeRule.onNodeWithText("01:59:59", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val icon = composeRule.onNodeWithContentDescription(timerDescription, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        println("fontScale=$scale scheme=$scheme bar=$bar label=$label icon=$icon")
+        captureScreenshot(name)
+        assertTrue("fontScale=$scale label clipped by the bar: label=$label bar=$bar", label.bottom <= bar.bottom)
+        assertTrue("fontScale=$scale label overlaps its icon: label=$label icon=$icon", label.top >= icon.bottom)
+      }
+    }
+
+    withThemedActivity(
+      fontScale = 2.0f,
+      content = {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+          NavigationBarPlaceholderComposable(libraryType = LibraryType.LIBRARY)
+        }
+      },
+    ) {
+      composeRule.waitForIdle()
+      val bar = composeRule.onNodeWithTag("playerNavBarPlaceholder").getUnclippedBoundsInRoot()
+      val downloadsLabel =
+        composeRule
+          .onNodeWithText(
+            InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_downloads_navigation),
+            useUnmergedTree = true,
+          ).getUnclippedBoundsInRoot()
+      println("placeholder bar=$bar downloads=$downloadsLabel")
+      captureScreenshot("13_player_nav_placeholder_font200")
+      assertTrue("placeholder label clipped by the bar: label=$downloadsLabel bar=$bar", downloadsLabel.bottom <= bar.bottom)
     }
   }
 

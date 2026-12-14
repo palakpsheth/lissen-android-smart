@@ -143,6 +143,12 @@ class AmbientTailControllerTest {
 
     assertTrue(controller.isAmbientTailPlaying.value)
     assertEquals(SmartSleepPhase.AMBIENT_TAIL, eventBus.smartSleepProjection.value.phase)
+    assertEquals(0f, playerVolume, 0.001f)
+    scheduler.advanceTimeBy(1_000L)
+    scheduler.runCurrent()
+    assertTrue(playerVolume in 0.01f..0.49f, "mid-ramp volume=$playerVolume")
+    scheduler.advanceTimeBy(2_000L)
+    scheduler.runCurrent()
     assertEquals(0.50f, playerVolume, 0.001f)
     assertEquals(1.0f, playerSpeed, 0.001f)
     assertTrue(playWhenReady)
@@ -229,6 +235,99 @@ class AmbientTailControllerTest {
     assertEquals(1.75f, playerSpeed, 0.001f)
     verify { exoPlayer.setPlaybackSpeed(1.75f) }
     verify(exactly = 0) { exoPlayer.setMediaItems(any(), any(), any()) }
+  }
+
+  @Test
+  fun `an exit during the fade cancels the ramp and keeps the restored volume`() {
+    fun start() =
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.5f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 0.8f,
+      )
+
+    start()
+    scheduler.advanceTimeBy(500L)
+    scheduler.runCurrent()
+    controller.stopAndRestorePausedBook(earlyStop = false)
+    assertEquals(0.8f, playerVolume, 0.001f)
+    scheduler.advanceTimeBy(5_000L)
+    scheduler.runCurrent()
+    assertEquals(0.8f, playerVolume, 0.001f)
+
+    start()
+    scheduler.advanceTimeBy(500L)
+    scheduler.runCurrent()
+    controller.cancelWithoutRestore()
+    scheduler.advanceTimeBy(5_000L)
+    scheduler.runCurrent()
+    assertEquals(0.8f, playerVolume, 0.001f)
+
+    start()
+    scheduler.advanceTimeBy(500L)
+    scheduler.runCurrent()
+    listeners.toList().forEach { it.onPlayerError(mockk(relaxed = true)) }
+    assertEquals(0.8f, playerVolume, 0.001f)
+    scheduler.advanceTimeBy(5_000L)
+    scheduler.runCurrent()
+    assertEquals(0.8f, playerVolume, 0.001f)
+  }
+
+  @Test
+  fun `onStopped fires once for natural end, early stop, cancel, and player error`() {
+    var stopped = 0
+
+    fun start() =
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 1f,
+        onStopped = { stopped++ },
+      )
+
+    start()
+    listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_ENDED) }
+    assertEquals(1, stopped)
+    controller.stopAndRestorePausedBook(earlyStop = false)
+    assertEquals(1, stopped)
+
+    start()
+    controller.stopAndRestorePausedBook(earlyStop = true)
+    assertEquals(2, stopped)
+
+    start()
+    controller.cancelWithoutRestore()
+    assertEquals(3, stopped)
+
+    start()
+    listeners.toList().forEach { it.onPlayerError(mockk(relaxed = true)) }
+    assertEquals(4, stopped)
+  }
+
+  @Test
+  fun `an early stop can skip rearming the default timer`() {
+    controller.startAmbientTail(
+      mode = AmbientSoundMode.BROWN_NOISE,
+      durationMinutes = 10,
+      volume = 0.15f,
+      restoreItems = bookItems,
+      restoreIndex = 0,
+      restorePositionMs = 0L,
+      originalVolume = 1f,
+    )
+
+    controller.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
+
+    verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+    verify(exactly = 1) { defaultTimerActivator.onTimerManuallySet() }
   }
 
   @Nested

@@ -103,7 +103,7 @@ class MediaRepositoryThreadingTest {
         val preferences = mockk<PlaybackPreferences>(relaxed = true)
         every { preferences.getPlaybackSpeed() } returns 1f
         every { preferences.getSeekTime() } returns SeekTime.Default
-        every { preferences.getDefaultTimerOption() } returns null
+        every { preferences.getEffectiveTimerOption(any()) } returns null
         val autoSkipPreferences = mockk<AutoSkipPreferences>(relaxed = true)
         every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 

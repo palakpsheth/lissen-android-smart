@@ -355,6 +355,34 @@ class PlayerViewModelTest {
       viewModel.setTimer(null)
       verify { mediaRepository.updateTimer(null) }
     }
+
+    @Test
+    fun `setTimer persists the option for the playing book`() {
+      playingBook.value = detailedItem(id = "book-1")
+      val option = DurationTimerOption(30)
+
+      viewModel.setTimer(option)
+
+      verify { preferences.savePerBookTimerOption("book-1", option) }
+    }
+
+    @Test
+    fun `setTimer with null removes the book entry`() {
+      playingBook.value = detailedItem(id = "book-1")
+
+      viewModel.setTimer(null)
+
+      verify { preferences.savePerBookTimerOption("book-1", null) }
+    }
+
+    @Test
+    fun `setTimer without a playing book persists nothing`() {
+      playingBook.value = null
+
+      viewModel.setTimer(DurationTimerOption(30))
+
+      verify(exactly = 0) { preferences.savePerBookTimerOption(any(), any()) }
+    }
   }
 
   private fun chapter(
