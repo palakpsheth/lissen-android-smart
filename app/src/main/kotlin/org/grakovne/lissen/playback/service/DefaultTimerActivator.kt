@@ -21,6 +21,7 @@ class DefaultTimerActivator
     private val travelContextProvider: TravelContextProvider,
   ) {
     private var pending = true
+    private var isNewBook = true
 
     fun isPending(): Boolean = pending
 
@@ -32,9 +33,23 @@ class DefaultTimerActivator
 
       val bookOption = bookId?.let(preferences::getPerBookTimerOption)
       val option =
-        bookOption ?: preferences.getDefaultTimerOption() ?: run {
-          pending = false
-          return
+        when {
+          // a remembered per-book timer belongs to opening the book, not to every resume
+          bookOption != null && isNewBook -> {
+            bookOption
+          }
+
+          bookOption != null -> {
+            pending = false
+            return
+          }
+
+          else -> {
+            preferences.getDefaultTimerOption() ?: run {
+              pending = false
+              return
+            }
+          }
         }
 
       val learned = preferences.getSmartSleepLearnedState()
@@ -58,6 +73,7 @@ class DefaultTimerActivator
       }
 
       pending = false
+      isNewBook = false
       applyTimer(option)
     }
 
@@ -71,6 +87,7 @@ class DefaultTimerActivator
 
     fun onNewBookPrepared() {
       pending = true
+      isNewBook = true
     }
 
     fun millisUntilScheduleStart(

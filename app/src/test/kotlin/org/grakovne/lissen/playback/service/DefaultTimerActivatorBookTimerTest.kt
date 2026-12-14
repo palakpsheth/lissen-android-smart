@@ -90,4 +90,20 @@ class DefaultTimerActivatorBookTimerTest {
     assertTrue(applied.isEmpty())
     assertFalse(activator.isPending())
   }
+
+  @Test
+  fun `an expired per-book timer is not re-armed on resume until the book is reopened`() {
+    every { preferences.getPerBookTimerOption("book-1") } returns DurationTimerOption(15)
+    val activator = DefaultTimerActivator(preferences, bedtimeClock, travelContextProvider)
+
+    val applied = mutableListOf<TimerOption>()
+    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onTimerExpired()
+    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onNewBookPrepared()
+    activator.onPlaybackStarted("book-1") { applied += it }
+
+    assertEquals(2, applied.size)
+  }
 }
