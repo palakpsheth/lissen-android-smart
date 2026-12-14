@@ -95,7 +95,7 @@ class ContentCachingManager
             mediaItem.chapters.filter { it.id in existingChapterIds },
           ).mapTo(mutableSetOf()) { it.id }
 
-        // resumed files are progress too: a later failure must not delete what a previous run kept
+        // resumed files are progress too: a later failure must not delete files an earlier attempt already wrote
         requestedFiles
           .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
           .mapTo(protectedFileIds) { it.id }
@@ -202,11 +202,20 @@ class ContentCachingManager
             }
 
         val pendingFiles = files.filterNot { properties.provideMediaCachePatch(bookId, it.id).exists() }
+
+        // a killed process leaves <name>.tmp files behind; the session registry prevents a live download of this book
+        files
+          .mapNotNull { properties.provideMediaCachePatch(bookId, it.id).parentFile }
+          .distinct()
+          .forEach { dir -> dir.listFiles { f -> f.isFile && f.name.endsWith(TEMP_FILE_SUFFIX) }?.forEach { it.delete() } }
+
         if (pendingFiles.isEmpty()) return@withContext CacheState(CacheStatus.Completed)
 
-        val totalFileSize = pendingFiles.mapNotNull { it.size }.sum()
+        // resumed files are progress too: the fraction must span every requested file, not only the pending ones
+        val skippedFileSize = files.filterNot { it in pendingFiles }.mapNotNull { it.size }.sum()
+        val totalFileSize = skippedFileSize + pendingFiles.mapNotNull { it.size }.sum()
         val reportingSizeThreshold = totalFileSize / 100.0
-        var fetchedFileSize = 0.0
+        var fetchedFileSize = skippedFileSize.toDouble()
 
         pendingFiles.forEach { file ->
           val uri = channel.provideFileUri(bookId, file.id)
@@ -353,4 +362,6 @@ class ContentCachingManager
         .distinctBy { it.id }
   }
 
-internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, ".tmp", dest.parentFile)
+internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, TEMP_FILE_SUFFIX, dest.parentFile)
+
+internal const val TEMP_FILE_SUFFIX = ".tmp"

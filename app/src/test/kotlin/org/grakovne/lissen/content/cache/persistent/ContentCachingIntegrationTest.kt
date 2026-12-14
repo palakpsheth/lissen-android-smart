@@ -385,6 +385,82 @@ class ContentCachingIntegrationTest {
       coVerify { bookRepository.cacheBook(book, emptyList(), listOf(chapters.last())) }
     }
 
+  @Test
+  fun `a fully cached book completes without requesting any file`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      book.files.forEach { file ->
+        properties.provideMediaCachePatch("book", file.id).apply {
+          parentFile?.mkdirs()
+          writeText("cached")
+        }
+      }
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/api/items/book/cover" -> notFound()
+              else -> libraries()
+            }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals(
+        listOf("/api/items/book/cover", "/api/libraries"),
+        List(server.requestCount) { server.takeRequest().url.encodedPath },
+      )
+    }
+
+  @Test
+  fun `resume progress counts the files that were already cached`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      properties.provideMediaCachePatch("book", "f0").apply {
+        parentFile?.mkdirs()
+        writeText("already-cached")
+      }
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/api/items/book/file/f1" -> audio("bytes-f1")
+              "/api/items/book/cover" -> notFound()
+              else -> libraries()
+            }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      val lastProgress = states.filter { it.status == CacheStatus.Caching }.maxOf { it.progress }
+      assertTrue(lastProgress > 0.5, "expected the cached file in the progress base, got $lastProgress")
+    }
+
+  @Test
+  fun `stale temp files from a killed download are removed on the next run`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      val orphan = File.createTempFile(dest.name, ".tmp", dest.parentFile).apply { writeText("partial") }
+      assertTrue(orphan.exists())
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/api/items/book/file/f0" -> audio("bytes-f0")
+              "/api/items/book/file/f1" -> audio("bytes-f1")
+              "/api/items/book/cover" -> notFound()
+              else -> libraries()
+            }
+        }
+
+      manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertFalse(orphan.exists(), "orphan temp file must be cleaned on the next run: $orphan")
+    }
+
   private fun audio(content: String) =
     MockResponse
       .Builder()
