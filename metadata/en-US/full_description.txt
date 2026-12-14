@@ -1,14 +1,14 @@
 Lissen Smart is a clean Audiobookshelf player for Android, built for listening without distractions.
 
-It is a fork of the open-source Lissen app by Max Grakov, adding a Smart Sleep Timer that adapts to your bedtime context entirely on-device: no cloud AI, no account, no telemetry.
+It is a fork of the open-source Lissen app by Max Grakov, adding on-device smart features such as a Smart Sleep Timer that adapts to your bedtime context entirely on-device: no cloud AI, no account, no telemetry.
 
 Features:
 - Stream or download audiobooks and podcasts from your Audiobookshelf server
 - Sync listening progress across devices
 - Offline listening
-- Smart Sleep Timer with a gentle fade and ambient sound tail
+- On-device smart features, including the adaptive Smart Sleep Timer with a gentle fade and ambient sound tail
 - Light, Dark and OLED Black themes
 
-Requires your own Audiobookshelf server. No ads, no analytics and no crash reporting; sleep learning data stays on your device.
+Requires your own Audiobookshelf server. No ads, no analytics and no crash reporting; smart learning data stays on your device.
 
 Lissen Smart is free and open source (MIT License). Source and releases: https://github.com/palakpsheth/lissen-android-smart

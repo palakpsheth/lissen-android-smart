@@ -1,1 +1,1 @@
-Audiobookshelf player with an on-device smart sleep timer.
+Audiobookshelf player with on-device smart features.
