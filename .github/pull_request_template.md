@@ -11,7 +11,7 @@
 ---
 
 ## Reproduction (required for bug fixes)
-<!-- AGENTS.md §2.6: reproduce before fixing. Paste the observed failure (command, assertion, bounds) from the failing run, never a hypothesis. -->
+<!-- AGENTS.md (Reproduce Before Fixing): paste the observed failure (command, assertion, bounds) from the failing run, never a hypothesis. -->
 - [ ] Not a bug fix
 - [ ] Failing reproduction recorded before the fix:
 ```
