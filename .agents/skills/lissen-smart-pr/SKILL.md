@@ -23,7 +23,7 @@ Every change to `palakpsheth/lissen-android-smart` lands via a feature branch of
 | :--- | :--- | :--- |
 | Docs-only (`README.md`, `docs/`, `AGENTS.md`) | Docs-only (`CODE_CHANGES` empty) | `gitleaks detect --source . --no-git --config .gitleaks.toml --no-banner` and `gitleaks detect --source . --log-opts="origin/main..HEAD" --config .gitleaks.toml --no-banner` + attribution check. Android build checkboxes in `.github/pull_request_template.md` may be marked `N/A` with a 1-line justification. |
 | Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 7-Stage Gate (final, after all reviews and fixes):** Run `bash scripts/pr_check.sh` (7/7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite, debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution guard, `gitleaks` + forbidden artifact check, and Stage 7 live KVM Android 14 emulator UX/UI + combinatorial old/new settings + live learning + R8 E2E via `scripts/ui_emulator_check.sh`) PLUS visual inspection of captured PNG screenshots (`build/ui-audit/screenshots/*.png`). Run it on the final code, after `/adversarial-review`, `/ponytail-review`, `/caveman-review`, and Copilot findings are fixed - not before. |
-| Release Cut (`release/vX.Y.Z` / tag `v*`) | `CODE_CHANGES` non-empty | All 7 `scripts/pr_check.sh` stages + visual PNG screenshot audit PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs`. |
+| Release Cut (`release/vX.Y.Z` / tag `v*`) | `CODE_CHANGES` non-empty | All 7 `scripts/pr_check.sh` stages + visual PNG screenshot audit PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs` / `keytool -printcert -jarfile`; Play publishing per `docs/release-publishing.md`. |
 
 ---
 
@@ -116,6 +116,6 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
 - Pushing directly to `main` or adding `Co-Authored-By` trailers.
 - Adding `FOREGROUND_SERVICE_LOCATION` or `RECORD_AUDIO` to `AndroidManifest.xml`, or enabling upstream ACRA (`BuildConfig.ACRA_URI != ""`).
 - Logging GPS lat/lon/altitude, Wi-Fi SSID/BSSID/IP, Bluetooth MAC/names, or ABS tokens in telemetry.
-- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, or `.superpowers/`.
+- Tracking `*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `play-upload.env`, `play-service-account.json`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, or `.superpowers/`.
 - Posting a top-level comment instead of replying inline and resolving every review thread via `resolveReviewThread`.
 - Merging while CI check-runs or `copilot-pull-request-reviewer[bot]` review is still pending.

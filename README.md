@@ -56,20 +56,24 @@ nano local.properties
 ```
 5. Build and run the app on an Android device or emulator.
 
-### Signing Certificate
+### Signing Certificates
 
-Release APKs are signed with the following certificate (SHA-256 fingerprint):
+Two signing identities are used:
 
-```
-com.triplicatebio.lissen
-2B:9F:C9:81:39:1F:69:F8:03:63:7E:3B:04:57:48:7D:A3:52:81:C7:F1:55:41:58:4C:61:0A:23:4D:2A:82:8F
-```
+| Artifact | Certificate SHA-256 |
+| :--- | :--- |
+| GitHub Release APK (`RELEASE_*`) | `2B:9F:C9:81:39:1F:69:F8:03:63:7E:3B:04:57:48:7D:A3:52:81:C7:F1:55:41:58:4C:61:0A:23:4D:2A:82:8F` |
+| Play upload AAB (`PLAY_UPLOAD_*`) | `3D:4E:04:1D:EE:B7:14:F8:72:EE:F0:6A:8B:DF:FA:13:45:15:1F:0E:DD:BD:C0:5B:F9:10:C0:CF:C7:E4:5E:8D` |
+
+Google Play App Signing re-signs the published app with Google's app signing key, so Play installs and sideloaded APKs have different signatures; uninstall before switching sources.
 
 Verify an APK with [apksigner](https://developer.android.com/tools/apksigner):
 
 ```
 apksigner verify --print-certs lissen-smart.apk
 ```
+
+Release, signing and Play publishing details: [docs/release-publishing.md](docs/release-publishing.md).
 
 ### Localization
 

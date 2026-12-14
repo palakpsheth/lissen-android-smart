@@ -30,6 +30,8 @@ render.experimental.xml
 *.pepk
 keystore.env
 keystore.properties
+play-upload.env
+play-service-account.json
 
 # Worktree & local tooling scratch
 .gradle-wt/
