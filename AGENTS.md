@@ -31,6 +31,7 @@
   ```
   Runs Stages 1–7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite (`SmartSleepLearningSimulationTest`), debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution invariants, `gitleaks` + forbidden-artifact scan, and Stage 7 live headless KVM Android 14 emulator UX/UI + combinatorial + live learning (`SmartSleepLiveLearningAndroidTest`) + stock old-settings/playback + R8 E2E (`scripts/ui_emulator_check.sh` against offline `scripts/mock_abs_server.py`) producing `build/ui-audit/screenshots/*.png` for mandatory visual audit across Light/Dark/OLED Black themes, Portrait/Landscape, and real OS `1.3x` font scale.
 - **Standalone Live KVM Emulator UX/UI & Visual Gate:** `bash scripts/ui_emulator_check.sh` (pass `--skip-build` when APKs are already assembled).
+- **PR Smoke Gate:** `.github/workflows/instrumented_smoke.yml` runs `scripts/ui_emulator_check.sh --skip-build` on a hosted single-emulator runner for every PR; `instrumented_tests.yml` runs the same gate on the self-hosted runner.
 - **Parallel Worktree / Offline Hermetic Mode (ALWAYS pass `$GRADLE_OFFLINE_FLAGS` — avoids read-only `$HOME/.kotlin/daemon` hangs & 24 GB OOM):**
   ```bash
   source "${LISSEN_ENV_DIR:-../env}/activate-env.sh"

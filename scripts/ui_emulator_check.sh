@@ -46,6 +46,7 @@ SERIAL="emulator-${EMU_PORT}"
 RESULTS_DIR="${UI_AUDIT_DIR:-$ROOT_DIR/build/ui-audit}"
 SCREENSHOTS_DIR="$RESULTS_DIR/screenshots"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-240}"
+TEST_TIMEOUT="${TEST_TIMEOUT:-900}"
 
 if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
   echo "FAIL: /dev/kvm is not readable/writable — hardware KVM acceleration required for UI gate." >&2
@@ -230,7 +231,7 @@ run_instrumentation() {
   shift 4
   echo "=== $(ts) [ui_emulator] Running ${label} ==="
   set +e
-  timeout --kill-after=60s 900 env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" shell am instrument -w "$@" "$instr" >"$outfile" 2>&1
+  timeout --kill-after=60s "$TEST_TIMEOUT" env HOME="$EMU_RUN_HOME" "$ADB" -s "$SERIAL" shell am instrument -w "$@" "$instr" >"$outfile" 2>&1
   local rc=$?
   set -e
   tail -n 20 "$outfile"

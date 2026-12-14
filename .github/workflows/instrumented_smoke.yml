@@ -1,0 +1,67 @@
+name: Instrumented Smoke
+
+# Single-emulator smoke of the live UX/UI & R8 E2E gate on every PR.
+# The full fleet suite stays in instrumented_tests.yml on the self-hosted runner.
+
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instrumented-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  instrumented-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # KVM is present on GitHub-hosted Ubuntu runners but not writable by the
+      # runner user until the udev rule is installed.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Setup Android toolchain
+        uses: ./.github/actions/setup-android
+
+      - name: Ensure emulator packages
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+          "$SDKM" --sdk_root="$SDK" "emulator" "platform-tools" "system-images;android-34;google_apis;x86_64"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator" >> "$GITHUB_PATH"
+
+      - name: Build test APKs
+        run: >
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+          :app:assembleMinified :minifiedTest:assembleMinified
+          -Proom.schemaLocation=$GITHUB_WORKSPACE/app/schemas
+
+      # The daemons would otherwise sit on their heap through the emulator phase.
+      - name: Stop Gradle daemons
+        run: ./gradlew --stop
+
+      - name: Run live emulator UX/UI & R8 E2E smoke
+        env:
+          # Hosted runners have 4 vCPUs: allow slower boot and instrumentation.
+          BOOT_TIMEOUT: "600"
+          TEST_TIMEOUT: "1800"
+        run: ./scripts/ui_emulator_check.sh --skip-build
+
+      - name: Upload UI audit results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: instrumented-smoke-ui-audit
+          path: build/ui-audit/

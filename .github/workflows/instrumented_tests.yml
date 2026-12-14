@@ -59,12 +59,12 @@ jobs:
       - name: Stop Gradle daemons
         run: ./gradlew --stop
 
-      - name: Run instrumented tests on emulator fleet
-        run: ./scripts/ci-instrumented-parallel.sh
+      - name: Run live emulator UX/UI & R8 E2E gate
+        run: ./scripts/ui_emulator_check.sh --skip-build
 
-      - name: Upload test results
+      - name: Upload UI audit results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: instrumented-test-results
-          path: build/instrumented-results/
+          path: build/ui-audit/
