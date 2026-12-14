@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +66,7 @@ fun AutoCacheSettingsComposable(
   libraryType: LibraryType,
 ) {
   val context = LocalContext.current
-  var autoCacheExpanded by remember { mutableStateOf(false) }
+  var autoCacheExpanded by rememberSaveable { mutableStateOf(false) }
   val preferredDownloadOption by viewModel.preferredAutoDownloadOption.collectAsState()
 
   Row(
@@ -114,7 +115,10 @@ private fun AutoCacheOptionsSheet(
   val view = LocalView.current
   val allPresetLabel = stringResource(R.string.settings_download_automatically_all)
 
-  var value by remember { mutableIntStateOf(selectedOption.toSliderValue()) }
+  var value by rememberSaveable { mutableIntStateOf(selectedOption.toSliderValue()) }
+  // the exact saved option, so tapping the preset that maps to the same slider value
+  // (e.g. remaining chapters vs All) does not silently rewrite it to a different option
+  var currentOption by remember { mutableStateOf(selectedOption) }
 
   LissenModalBottomSheet(
     containerColor = colorScheme.background,
@@ -159,27 +163,35 @@ private fun AutoCacheOptionsSheet(
             val rounded = it.roundToInt().coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
             if (rounded != value) {
               value = rounded
-              onOptionSelected(value.toDownloadOption())
+              currentOption = rounded.toDownloadOption()
+              onOptionSelected(currentOption)
             }
           },
         )
 
         Row(
           modifier = Modifier.widthIn(max = 336.dp),
-          horizontalArrangement = Arrangement.SpaceEvenly,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           presetButtons.forEach { preset ->
             val selected =
               when (preset) {
-                null -> value <= DOWNLOAD_OPTION_OFF
-                else -> value == preset
+                null -> currentOption == null
+                else -> currentOption.toSliderValue() == preset
               }
 
             FilledTonalButton(
               onClick = {
                 withHaptic(view) {
-                  value = preset ?: DOWNLOAD_OPTION_OFF
-                  onOptionSelected(value.toDownloadOption())
+                  val target = preset ?: DOWNLOAD_OPTION_OFF
+                  value = target
+                  currentOption =
+                    if (target == currentOption.toSliderValue()) {
+                      currentOption
+                    } else {
+                      target.toDownloadOption()
+                    }
+                  onOptionSelected(currentOption)
                 }
               },
               modifier = Modifier.weight(1f).aspectRatio(1f),

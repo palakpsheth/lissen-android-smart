@@ -17,6 +17,7 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import org.grakovne.lissen.domain.AllItemsDownloadOption
+import org.grakovne.lissen.domain.NumberItemDownloadOption
 import org.grakovne.lissen.domain.RemainingItemsDownloadOption
 import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
@@ -151,5 +152,18 @@ class CacheSettingsE2ETest {
     composeRule.waitForIdle()
 
     assertEquals(RemainingItemsDownloadOption, downloadPreferences.getAutoDownloadOption())
+  }
+
+  @Test
+  fun autoDownloadSheet_legacyNumberItems999StaysIntactWhenTappingAll() {
+    downloadPreferences.saveAutoDownloadOption(NumberItemDownloadOption(999))
+    navigateToCacheSettings()
+
+    composeRule.onNodeWithTag("autoDownloadOptionRow").performClick()
+    composeRule.waitUntilAtLeastOneExists(matcher = entireBookHeaderMatcher(), timeoutMillis = TIMEOUT_MS)
+    composeRule.onNodeWithText("All").performClick()
+    composeRule.waitForIdle()
+
+    assertEquals(NumberItemDownloadOption(999), downloadPreferences.getAutoDownloadOption())
   }
 }
