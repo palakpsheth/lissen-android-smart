@@ -71,6 +71,7 @@ import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
 import org.grakovne.lissen.domain.TelemetryStorageStats
+import org.grakovne.lissen.playback.smart.SmartSleepSignalSnapshot
 import org.grakovne.lissen.playback.smart.SpeedUnit
 import org.grakovne.lissen.playback.smart.SpeedUnitFormatter
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
@@ -156,6 +157,9 @@ fun LearnableThresholdControlComposable(
   learnEnabled: Boolean,
   manualFormatted: String,
   learnedFormatted: String?,
+  signalEnabled: Boolean? = null,
+  onSignalEnabledChange: ((Boolean) -> Unit)? = null,
+  liveReading: LiveSignalReading? = null,
   formatStep: (Int) -> String,
   formatTick: (Int) -> Any = formatStep,
   labeledIndexes: List<Int> = emptyList(),
@@ -186,6 +190,9 @@ fun LearnableThresholdControlComposable(
         learnEnabled = learnEnabled,
         manualFormatted = manualFormatted,
         learnedFormatted = learnedFormatted,
+        signalEnabled = signalEnabled,
+        onSignalEnabledChange = onSignalEnabledChange,
+        liveReading = liveReading,
         onLearnEnabledChange = onLearnEnabledChange,
         onResetLearned = onResetLearned,
       )
@@ -308,9 +315,16 @@ private fun LearnableControlHeader(
   learnedFormatted: String?,
   onLearnEnabledChange: (Boolean) -> Unit,
   onResetLearned: () -> Unit,
+  signalEnabled: Boolean? = null,
+  onSignalEnabledChange: ((Boolean) -> Unit)? = null,
+  liveReading: LiveSignalReading? = null,
 ) {
   val statusText =
     when {
+      signalEnabled == false -> {
+        stringResource(R.string.smart_sleep_signal_off_status, manualFormatted)
+      }
+
       learnedFormatted != null && learnEnabled -> {
         stringResource(R.string.smart_sleep_learned_status, learnedFormatted, manualFormatted)
       }
@@ -343,6 +357,19 @@ private fun LearnableControlHeader(
         style = typography.bodySmall,
         color = colorScheme.onSurfaceVariant,
       )
+      if (liveReading != null) {
+        Text(
+          text =
+            stringResource(
+              R.string.smart_sleep_live_prefix,
+              liveReading.labelRes?.let { stringResource(it) }
+                ?: liveReading.value
+                ?: stringResource(R.string.smart_sleep_live_unavailable),
+            ),
+          style = typography.bodySmall,
+          color = colorScheme.onSurfaceVariant,
+        )
+      }
     }
 
     if (learnedFormatted != null) {
@@ -355,6 +382,20 @@ private fun LearnableControlHeader(
       }
     }
 
+    if (signalEnabled != null && onSignalEnabledChange != null) {
+      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+          text = stringResource(R.string.smart_sleep_signal_toggle_label),
+          style = typography.labelSmall,
+          color = colorScheme.onSurfaceVariant,
+        )
+        LissenToggle(
+          checked = signalEnabled,
+          onCheckedChange = onSignalEnabledChange,
+        )
+      }
+    }
+
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
       Text(
         text = stringResource(R.string.smart_sleep_learn_toggle_label),
@@ -363,6 +404,7 @@ private fun LearnableControlHeader(
       )
       LissenToggle(
         checked = learnEnabled,
+        enabled = signalEnabled != false,
         onCheckedChange = onLearnEnabledChange,
       )
     }
@@ -739,6 +781,8 @@ fun SmartSleepSignalMultipliersBottomSheet(
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
   onResetThresholds: (Set<SmartSleepThresholdKey>) -> Unit,
   onDismissRequest: () -> Unit,
+  liveSignals: SmartSleepSignalSnapshot? = null,
+  onSetThresholdEnabled: (SmartSleepThresholdKey, Boolean) -> Unit = { _, _ -> },
 ) {
   LissenModalBottomSheet(
     containerColor = colorScheme.background,
@@ -764,7 +808,9 @@ fun SmartSleepSignalMultipliersBottomSheet(
           descriptor = descriptor,
           settings = settings,
           learned = learned,
+          liveReading = liveSignals?.let { liveSignalReading(descriptor.key, it) },
           onUpdateFloat = onUpdateFloat,
+          onSetThresholdEnabled = onSetThresholdEnabled,
           onResetThreshold = onResetThreshold,
         )
       }
@@ -1453,6 +1499,9 @@ private fun FloatKnobCard(
   formatTick: (Float) -> String,
   onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
+  signalEnabled: Boolean? = null,
+  onSignalEnabledChange: ((Boolean) -> Unit)? = null,
+  liveReading: LiveSignalReading? = null,
 ) {
   val minStep = (min / step).roundToInt()
   val maxStep = (max / step).roundToInt()
@@ -1466,6 +1515,9 @@ private fun FloatKnobCard(
     learnEnabled = param.learnEnabled,
     manualFormatted = formatValue(param.manualValue),
     learnedFormatted = learnedValue?.let(formatValue),
+    signalEnabled = signalEnabled,
+    onSignalEnabledChange = onSignalEnabledChange,
+    liveReading = liveReading,
     formatStep = { formatValue((it * step).coerceIn(min, max)) },
     formatTick = { formatTick((it * step).coerceIn(min, max)) },
     onManualStepChange = { onUpdateFloat(key, (it * step).coerceIn(min, max), null) },
@@ -1479,7 +1531,9 @@ private fun MultiplierCard(
   descriptor: MultiplierDescriptor,
   settings: SleepTimerSettings,
   learned: SmartSleepLearnedState,
+  liveReading: LiveSignalReading?,
   onUpdateFloat: (SmartSleepThresholdKey, Float?, Boolean?) -> Unit,
+  onSetThresholdEnabled: (SmartSleepThresholdKey, Boolean) -> Unit,
   onResetThreshold: (SmartSleepThresholdKey) -> Unit,
 ) {
   FloatKnobCard(
@@ -1494,6 +1548,9 @@ private fun MultiplierCard(
     formatTick = { String.format(Locale.US, "%.2f", it) },
     onUpdateFloat = onUpdateFloat,
     onResetThreshold = onResetThreshold,
+    signalEnabled = descriptor.param(settings).enabled,
+    onSignalEnabledChange = { onSetThresholdEnabled(descriptor.key, it) },
+    liveReading = liveReading,
   )
 }
 

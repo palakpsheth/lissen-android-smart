@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -21,6 +22,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.awaitCancellation
 import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.LibraryType
@@ -307,9 +312,23 @@ internal fun SleepTimerSettingsScreenContent(
     }
 
     SmartSleepSettingsSheet.MULTIPLIERS -> {
+      val liveSignals by viewModel.liveSignals.collectAsState()
+      val lifecycle = LocalLifecycleOwner.current.lifecycle
+      LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+          viewModel.startLiveSignals()
+          try {
+            awaitCancellation()
+          } finally {
+            viewModel.stopLiveSignals()
+          }
+        }
+      }
       SmartSleepSignalMultipliersBottomSheet(
         settings = settings,
         learned = learned,
+        liveSignals = liveSignals,
+        onSetThresholdEnabled = viewModel::setThresholdEnabled,
         onUpdateFloat = viewModel::updateLearnableFloat,
         onSetThresholdsLearnEnabled = viewModel::setThresholdsLearnEnabled,
         onResetThreshold = viewModel::resetLearnedThreshold,

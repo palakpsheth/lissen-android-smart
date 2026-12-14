@@ -341,6 +341,9 @@
     <string name="smart_sleep_reset_learned_confirm_message">Clear learned thresholds for %1$s and fall back to your manual settings?</string>
     <string name="smart_sleep_reset_learned_confirm_button">Reset</string>
     <string name="smart_sleep_learn_toggle_label">Learn</string>
+    <string name="smart_sleep_signal_toggle_label">Enabled</string>
+    <string name="smart_sleep_live_prefix">Live: %1$s</string>
+    <string name="smart_sleep_signal_off_status">Off · %1$s</string>
     <string name="smart_sleep_learned_status">Learned: %1$s (Manual: %2$s)</string>
     <string name="smart_sleep_learned_status_paused">Learned: %1$s · paused (Manual: %2$s)</string>
     <string name="smart_sleep_manual_status_learning">Manual: %1$s · Auto-learn on</string>

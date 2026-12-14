@@ -32,7 +32,9 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import io.mockk.Runs
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -200,6 +202,9 @@ class SmartSleepUxVisualAndroidTest {
     every { viewModel.isOptimizingKnobs } returns MutableStateFlow(false)
     every { viewModel.lastOptimizationStatus } returns MutableStateFlow(status)
     every { viewModel.shouldPromptSmartSleepPermissionsOnce() } returns false
+    every { viewModel.liveSignals } returns MutableStateFlow(null)
+    every { viewModel.startLiveSignals() } just Runs
+    every { viewModel.stopLiveSignals() } just Runs
     return viewModel
   }
 

@@ -20,7 +20,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import io.mockk.Runs
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.grakovne.lissen.domain.AmbientSoundMode
@@ -114,6 +116,9 @@ class SmartSleepCombinatorialAndroidTest {
     every { vm.shouldPromptSmartSleepPermissionsOnce() } returns false
     every { vm.hasLocationPermission() } answers { hasLocationPermission() }
     every { vm.hasActivityRecognitionPermission() } answers { hasActivityPermission() }
+    every { vm.liveSignals } returns MutableStateFlow(null)
+    every { vm.startLiveSignals() } just Runs
+    every { vm.stopLiveSignals() } just Runs
     return vm
   }
 
