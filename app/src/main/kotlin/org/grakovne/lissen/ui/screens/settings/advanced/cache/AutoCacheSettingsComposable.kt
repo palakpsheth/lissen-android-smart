@@ -38,24 +38,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.withHaptic
-import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.LibraryType
-import org.grakovne.lissen.domain.NumberItemDownloadOption
-import org.grakovne.lissen.domain.RemainingItemsDownloadOption
 import org.grakovne.lissen.domain.makeId
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.components.slider.CommonSlider
+import org.grakovne.lissen.ui.screens.common.DOWNLOAD_OPTION_ALL
+import org.grakovne.lissen.ui.screens.common.DOWNLOAD_OPTION_OFF
 import org.grakovne.lissen.ui.screens.common.makeText
+import org.grakovne.lissen.ui.screens.common.toDownloadOption
+import org.grakovne.lissen.ui.screens.common.toSliderValue
 import org.grakovne.lissen.ui.screens.settings.composable.CommonSettingsItem
 import org.grakovne.lissen.viewmodel.DownloadSettingsViewModel
 import kotlin.math.roundToInt
 
-private const val OFF_VALUE = 0
-private const val MAX_VALUE = 999
 private val presetCounts = listOf(1, 3, 5, 10)
 private val presetButtons = listOf<Int?>(null) + presetCounts
-private val sliderLabeledIndexes = listOf(OFF_VALUE, 1) + (5..MAX_VALUE step 5)
+private val sliderLabeledIndexes = listOf(DOWNLOAD_OPTION_OFF, 1) + (5..DOWNLOAD_OPTION_ALL step 5)
 
 @Composable
 fun AutoCacheSettingsComposable(
@@ -131,16 +130,16 @@ private fun AutoCacheOptionsSheet(
 
         CommonSlider(
           internalValue = value,
-          range = OFF_VALUE..MAX_VALUE,
+          range = DOWNLOAD_OPTION_OFF..DOWNLOAD_OPTION_ALL,
           formatHeader = { current ->
             current
               .roundToInt()
-              .coerceIn(OFF_VALUE, MAX_VALUE)
+              .coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
               .toDownloadOption()
               .makeText(context, libraryType)
           },
           formatIndex = { index ->
-            if (index <= OFF_VALUE) Icons.Outlined.Close else index
+            if (index <= DOWNLOAD_OPTION_OFF) Icons.Outlined.Close else index
           },
           labeledIndexes = sliderLabeledIndexes,
           modifier =
@@ -148,7 +147,7 @@ private fun AutoCacheOptionsSheet(
               .fillMaxWidth()
               .padding(vertical = 16.dp),
           onUpdate = {
-            value = it.roundToInt().coerceIn(OFF_VALUE, MAX_VALUE)
+            value = it.roundToInt().coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
             onOptionSelected(value.toDownloadOption())
           },
         )
@@ -160,14 +159,14 @@ private fun AutoCacheOptionsSheet(
           presetButtons.forEach { preset ->
             val selected =
               when (preset) {
-                null -> value <= OFF_VALUE
+                null -> value <= DOWNLOAD_OPTION_OFF
                 else -> value == preset
               }
 
             FilledTonalButton(
               onClick = {
                 withHaptic(view) {
-                  value = preset ?: OFF_VALUE
+                  value = preset ?: DOWNLOAD_OPTION_OFF
                   onOptionSelected(value.toDownloadOption())
                 }
               },
@@ -211,20 +210,6 @@ private fun AutoCacheOptionsSheet(
     },
   )
 }
-
-private fun Int.toDownloadOption(): DownloadOption? =
-  when {
-    this <= OFF_VALUE -> null
-    else -> NumberItemDownloadOption(this)
-  }
-
-private fun DownloadOption?.toSliderValue(): Int =
-  when (this) {
-    null -> OFF_VALUE
-    is NumberItemDownloadOption -> itemsNumber.coerceIn(1, MAX_VALUE)
-    RemainingItemsDownloadOption, AllItemsDownloadOption -> MAX_VALUE
-    else -> 1
-  }
 
 private fun DownloadOption?.toSettingsItem(
   context: Context,
