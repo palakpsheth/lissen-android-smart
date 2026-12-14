@@ -17,6 +17,7 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import org.grakovne.lissen.domain.AllItemsDownloadOption
+import org.grakovne.lissen.domain.RemainingItemsDownloadOption
 import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
@@ -138,5 +139,17 @@ class CacheSettingsE2ETest {
 
     composeRule.onNodeWithTag("autoDownloadOptionRow").performClick()
     composeRule.waitUntilAtLeastOneExists(matcher = entireBookHeaderMatcher(), timeoutMillis = TIMEOUT_MS)
+  }
+
+  @Test
+  fun autoDownloadSheet_openingDoesNotRewriteSavedOption() {
+    downloadPreferences.saveAutoDownloadOption(RemainingItemsDownloadOption)
+    navigateToCacheSettings()
+
+    composeRule.onNodeWithTag("autoDownloadOptionRow").performClick()
+    composeRule.waitUntilAtLeastOneExists(matcher = hasText("All"), timeoutMillis = TIMEOUT_MS)
+    composeRule.waitForIdle()
+
+    assertEquals(RemainingItemsDownloadOption, downloadPreferences.getAutoDownloadOption())
   }
 }

@@ -156,8 +156,11 @@ private fun AutoCacheOptionsSheet(
               .fillMaxWidth()
               .padding(vertical = 16.dp),
           onUpdate = {
-            value = it.roundToInt().coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
-            onOptionSelected(value.toDownloadOption())
+            val rounded = it.roundToInt().coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
+            if (rounded != value) {
+              value = rounded
+              onOptionSelected(value.toDownloadOption())
+            }
           },
         )
 
