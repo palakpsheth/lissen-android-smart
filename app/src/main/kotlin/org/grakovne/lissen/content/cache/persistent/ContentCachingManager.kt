@@ -227,8 +227,8 @@ class ContentCachingManager
 
           val body = response.body
           val dest = properties.provideMediaCachePatch(bookId, file.id)
-          val tempDest = File(dest.parent, "${dest.name}.tmp")
           dest.parentFile?.mkdirs()
+          val tempDest = cacheTempFile(dest)
 
           try {
             tempDest.outputStream().use { output ->
@@ -345,3 +345,5 @@ class ContentCachingManager
         .flatMap { findRelatedFiles(it, book.files) }
         .distinctBy { it.id }
   }
+
+internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, ".tmp", dest.parentFile)
