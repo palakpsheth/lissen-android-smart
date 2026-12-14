@@ -119,6 +119,8 @@ class AmbientTailController
           originalVolume = safeOriginalVolume,
         )
       onEarlyStopCallback = onEarlyStop
+      // a restarted tail must not strand the previous wake lease
+      onStoppedCallback?.invoke()
       onStoppedCallback = onStopped
 
       val uriString = "$AMBIENT_URI_SCHEME://${mode.name}/${clampedMinutes * SECONDS_PER_MINUTE}"
@@ -224,19 +226,22 @@ class AmbientTailController
       onStoppedCallback = null
       fadeInJob?.cancel()
       fadeInJob = null
-      detachListener()
-      if (snapshot != null) {
-        exoPlayer.volume = snapshot.originalVolume
-        exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+      try {
+        detachListener()
+        if (snapshot != null) {
+          exoPlayer.volume = snapshot.originalVolume
+          exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+        }
+      } finally {
+        _isAmbientTailPlaying.value = false
+        playbackEventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(
+            projectedRemainingSeconds = null,
+            phase = SmartSleepPhase.INACTIVE,
+          ),
+        )
+        stoppedCallback?.invoke()
       }
-      _isAmbientTailPlaying.value = false
-      playbackEventBus.updateSmartSleepProjection(
-        SmartSleepProjectionState(
-          projectedRemainingSeconds = null,
-          phase = SmartSleepPhase.INACTIVE,
-        ),
-      )
-      stoppedCallback?.invoke()
     }
 
     private fun attachListener() {

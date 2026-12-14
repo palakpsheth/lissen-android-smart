@@ -54,6 +54,7 @@ import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TelemetryStorageStats
 import org.grakovne.lissen.domain.TimerOption
+import org.grakovne.lissen.ui.extensions.formatTime
 import org.grakovne.lissen.ui.navigation.AppNavigationService
 import org.grakovne.lissen.ui.screens.player.composable.NavigationBarComposable
 import org.grakovne.lissen.ui.screens.player.composable.TimerComposable
@@ -644,16 +645,24 @@ class SmartSleepUxVisualAndroidTest {
     val timerDescription =
       InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_timer_navigation)
 
+    data class NavCase(
+      val scale: Float,
+      val scheme: ColorScheme,
+      val remaining: Long,
+      val name: String,
+    )
+
     listOf(
-      Triple(1.0f, ColorScheme.LIGHT, "13_player_nav_timer_font100"),
-      Triple(1.3f, ColorScheme.LIGHT, "13_player_nav_timer_font130"),
-      Triple(2.0f, ColorScheme.LIGHT, "13_player_nav_timer_font200"),
-      Triple(2.0f, ColorScheme.DARK, "13_player_nav_timer_dark_font200"),
-    ).forEach { (scale, scheme, name) ->
+      NavCase(1.0f, ColorScheme.LIGHT, 7_199L, "13_player_nav_timer_font100"),
+      NavCase(1.3f, ColorScheme.LIGHT, 7_199L, "13_player_nav_timer_font130"),
+      NavCase(2.0f, ColorScheme.LIGHT, 7_199L, "13_player_nav_timer_font200"),
+      NavCase(2.0f, ColorScheme.DARK, 7_199L, "13_player_nav_timer_dark_font200"),
+      NavCase(2.0f, ColorScheme.LIGHT, 1_199L, "13_player_nav_timer_short_font200"),
+    ).forEach { (scale, scheme, remaining, name) ->
       val playerViewModel =
         mockk<PlayerViewModel>(relaxed = true) {
           every { timerOption } returns MutableStateFlow(SmartTimerOption)
-          every { timerRemaining } returns MutableStateFlow<Long?>(7_199L)
+          every { timerRemaining } returns MutableStateFlow<Long?>(remaining)
           every { playbackSpeed } returns MutableStateFlow(1f)
           every { playingQueueExpanded } returns MutableStateFlow(false)
           every { totalPosition } returns MutableStateFlow(0.0)
@@ -682,7 +691,7 @@ class SmartSleepUxVisualAndroidTest {
       ) {
         composeRule.waitForIdle()
         val bar = composeRule.onNodeWithTag("playerNavBar").getUnclippedBoundsInRoot()
-        val label = composeRule.onNodeWithText("01:59:59", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val label = composeRule.onNodeWithText(remaining.toInt().formatTime(false), useUnmergedTree = true).getUnclippedBoundsInRoot()
         val icon = composeRule.onNodeWithContentDescription(timerDescription, useUnmergedTree = true).getUnclippedBoundsInRoot()
         println("fontScale=$scale scheme=$scheme bar=$bar label=$label icon=$icon")
         captureScreenshot(name)

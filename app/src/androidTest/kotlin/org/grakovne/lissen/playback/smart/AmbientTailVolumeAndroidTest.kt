@@ -14,6 +14,7 @@ import org.grakovne.lissen.playback.service.LissenMediaSourceFactory
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 
 @RunWith(AndroidJUnit4::class)
 class AmbientTailVolumeAndroidTest {
@@ -26,34 +27,47 @@ class AmbientTailVolumeAndroidTest {
     val bus = PlaybackEventBus()
     var player: ExoPlayer? = null
 
-    instrumentation.runOnMainSync {
-      val created = ExoPlayer.Builder(context, LissenMediaSourceFactory(DefaultMediaSourceFactory(context))).build()
-      player = created
-      AmbientTailController(context, created, activator, bus, preferences).startAmbientTail(
-        mode = AmbientSoundMode.BROWN_NOISE,
-        durationMinutes = 1,
-        volume = 0.5f,
-        restoreItems = emptyList(),
-        restoreIndex = 0,
-        restorePositionMs = 0L,
-        originalVolume = 1f,
-      )
+    try {
+      instrumentation.runOnMainSync {
+        val created = ExoPlayer.Builder(context, LissenMediaSourceFactory(DefaultMediaSourceFactory(context))).build()
+        player = created
+        AmbientTailController(context, created, activator, bus, preferences).startAmbientTail(
+          mode = AmbientSoundMode.BROWN_NOISE,
+          durationMinutes = 1,
+          volume = 0.5f,
+          restoreItems = emptyList(),
+          restoreIndex = 0,
+          restorePositionMs = 0L,
+          originalVolume = 1f,
+        )
 
-      // BEFORE the fix this was already 0.5f: the tail slammed on at full volume.
-      println("ambient volume immediately after start = ${created.volume}")
-      assertEquals(0f, created.volume, 0.001f)
-    }
+        // BEFORE the fix this was already 0.5f: the tail slammed on at full volume.
+        println("ambient volume immediately after start = ${created.volume}")
+        assertEquals(0f, created.volume, 0.001f)
+      }
 
-    Thread.sleep(3_500L)
-
-    instrumentation.runOnMainSync {
-      val created = requireNotNull(player)
-      try {
-        println("ambient volume after the ramp = ${created.volume}")
-        assertEquals(0.5f, created.volume, 0.001f)
-      } finally {
-        created.release()
+      awaitVolume(instrumentation, requireNotNull(player), expected = 0.5f)
+      println("ambient volume after the ramp = ${requireNotNull(player).volume}")
+    } finally {
+      player?.let { created ->
+        instrumentation.runOnMainSync { created.release() }
       }
     }
+  }
+
+  private fun awaitVolume(
+    instrumentation: android.app.Instrumentation,
+    player: ExoPlayer,
+    expected: Float,
+    timeoutMs: Long = 10_000L,
+  ) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var current = 0f
+    while (System.currentTimeMillis() < deadline) {
+      instrumentation.runOnMainSync { current = player.volume }
+      if (abs(current - expected) < 0.001f) return
+      Thread.sleep(50L)
+    }
+    assertEquals("timed out waiting for volume $expected (last $current)", expected, current, 0.001f)
   }
 }

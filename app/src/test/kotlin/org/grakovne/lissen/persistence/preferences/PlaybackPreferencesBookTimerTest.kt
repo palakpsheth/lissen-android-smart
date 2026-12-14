@@ -86,4 +86,23 @@ class PlaybackPreferencesBookTimerTest {
     assertNull(preferences.getPerBookTimerOption("book-1"))
     assertEquals(10, (preferences.getPerBookTimerOption("book-2") as DurationTimerOption).duration)
   }
+
+  @Test
+  fun `malformed raw JSON falls back to the app default`() {
+    every { sharedPreferences.getString("book_sleep_timer", null) } returns "not json"
+    every { sharedPreferences.getString("default_sleep_timer", null) } returns """{"type":"smart"}"""
+
+    assertEquals(SmartTimerOption, preferences.getEffectiveTimerOption("book-1"))
+  }
+
+  @Test
+  fun `unknown book type falls back to the app default`() {
+    every { sharedPreferences.getString("book_sleep_timer", null) } returns """{"book-1":{"type":"bogus"}}"""
+    every { sharedPreferences.getString("default_sleep_timer", null) } returns """{"type":"duration","minutes":60}"""
+
+    assertEquals(
+      60,
+      (preferences.getEffectiveTimerOption("book-1") as DurationTimerOption).duration,
+    )
+  }
 }

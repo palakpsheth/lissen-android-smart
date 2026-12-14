@@ -105,6 +105,8 @@ class SmartSleepTimerService
     @Volatile
     private var ambientShakeDetector: ShakeDetector? = null
     private var ambientWakeMonitoring = false
+
+    @Volatile
     private var waking = false
 
     private val ambientWakeListener =
@@ -332,6 +334,8 @@ class SmartSleepTimerService
       if (ambientWakeMonitoring) return
       if (!ambientTailController.isAmbientTailPlaying.value) return
 
+      // shortcut: reuses the full smart collector while the tail plays, so the tail costs the
+      // same sensors as an active smart session; add an accelerometer-only mode if drain shows up.
       val resolved = preferences.getSleepTimerSettings().resolve(preferences.getSmartSleepLearnedState())
       ambientShakeDetector = ShakeDetector(thresholdMs2 = resolved.shakeThresholdMs2)
       signalCollector.addListener(ambientWakeListener)
