@@ -680,6 +680,22 @@ class MediaRepositoryTest {
 
         verify { preferences.getPerBookTimerOption("book-42") }
       }
+
+    @Test
+    fun `registering a different book clears the previous timer and re-arms activation`() =
+      runTest {
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = true)
+        repository.updateTimer(DurationTimerOption(5))
+        eventBus.commands.first() // drain the SetTimer
+
+        repository.registerPlayingBook(podcast(id = "book-2", progress = progress(10.0)))
+
+        assertNull(repository.timerOption.value)
+        assertEquals(PlaybackCommand.CancelTimer, eventBus.commands.first())
+
+        player.listener.onIsPlayingChanged(true)
+        verify { preferences.getPerBookTimerOption("book-2") }
+      }
   }
 
   @Nested
@@ -727,5 +743,32 @@ class MediaRepositoryTest {
 
         assertNull(repository.timerRemaining.value)
       }
+  }
+
+  @Nested
+  inner class BoundaryRetryDelay {
+    @Test
+    fun `a per-book timer retries every 30s instead of sleeping to bedtime`() {
+      assertEquals(
+        30_000L,
+        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = 3_600_000L, hasPerBookOption = true),
+      )
+    }
+
+    @Test
+    fun `the app default still sleeps to bedtime`() {
+      assertEquals(
+        3_600_000L,
+        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = 3_600_000L, hasPerBookOption = false),
+      )
+    }
+
+    @Test
+    fun `no schedule boundary retries every 30s`() {
+      assertEquals(
+        30_000L,
+        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = null, hasPerBookOption = false),
+      )
+    }
   }
 }

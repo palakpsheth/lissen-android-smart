@@ -203,7 +203,11 @@ class AmbientTailController
             phase = SmartSleepPhase.INACTIVE,
           ),
         )
-        if (rearmDefaultTimer) defaultTimerActivator.onTimerExpired()
+        if (rearmDefaultTimer) {
+          defaultTimerActivator.onTimerExpired()
+        } else {
+          defaultTimerActivator.onTimerManuallySet()
+        }
         if (earlyStop) {
           earlyCallback?.invoke()
         }

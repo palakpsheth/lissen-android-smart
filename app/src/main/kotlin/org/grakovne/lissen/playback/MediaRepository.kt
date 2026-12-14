@@ -507,22 +507,24 @@ class MediaRepository
 
     fun clearPreparedItem() {
       cancelScheduleBoundaryCheck()
-      if (timerOption.value != null) {
-        val wasSmart = timerOption.value == SmartTimerOption
-        _timerOption.value = null
-        _timerRemaining.value = null
-        if (wasSmart) {
-          eventBus.send(PlaybackCommand.StopSmartTimer)
-        } else {
-          cancelServiceTimer()
-        }
-      }
+      clearActiveTimer()
 
       defaultTimerActivator.onNewBookPrepared()
       _mediaPreparingError.value = false
       playWhenReady = false
       _isPlaybackReady.value = false
       queueRebuildInFlight = false
+    }
+
+    private fun clearActiveTimer() {
+      val active = _timerOption.value ?: return
+      _timerOption.value = null
+      _timerRemaining.value = null
+      if (active == SmartTimerOption) {
+        eventBus.send(PlaybackCommand.StopSmartTimer)
+      } else {
+        cancelServiceTimer()
+      }
     }
 
     fun registerPlayingBook(book: DetailedItem) {
@@ -539,6 +541,8 @@ class MediaRepository
 
         if (current?.id != book.id) {
           _timerRemaining.value = null
+          clearActiveTimer()
+          defaultTimerActivator.onNewBookPrepared()
         }
         _totalPosition.value = book.progress?.currentTime ?: 0.0
         _playingBook.value = book
@@ -691,14 +695,15 @@ class MediaRepository
                 settings = preferences.getSleepTimerSettings(),
                 learned = preferences.getSmartSleepLearnedState(),
               )
-            if (delayMs != null) {
-              retryCount = 0
-              delay(delayMs)
-            } else {
+            val hasPerBookOption = playingBook.value?.id?.let(preferences::getPerBookTimerOption) != null
+            val retrying = delayMs == null || hasPerBookOption
+            if (retrying) {
               if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
               retryCount++
-              delay(SUPPRESSION_RETRY_INTERVAL_MS)
+            } else {
+              retryCount = 0
             }
+            delay(boundaryRetryDelayMs(delayMs, hasPerBookOption))
             if (
               isActive &&
               _isPlaying.value &&
@@ -735,10 +740,15 @@ class MediaRepository
       }
     }
 
-    private companion object {
+    companion object {
       private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
       private const val SUPPRESSION_RETRY_INTERVAL_MS = 30_000L
       private const val MAX_SUPPRESSION_RETRY_ATTEMPTS = 2_880
+
+      internal fun boundaryRetryDelayMs(
+        scheduleDelayMs: Long?,
+        hasPerBookOption: Boolean,
+      ): Long = if (scheduleDelayMs != null && !hasPerBookOption) scheduleDelayMs else SUPPRESSION_RETRY_INTERVAL_MS
 
       private fun getSeekTime(seconds: Int?): Long = seconds?.toLong() ?: 30L
     }

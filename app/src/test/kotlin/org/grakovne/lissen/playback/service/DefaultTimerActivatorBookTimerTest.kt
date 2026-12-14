@@ -106,4 +106,22 @@ class DefaultTimerActivatorBookTimerTest {
 
     assertEquals(2, applied.size)
   }
+
+  @Test
+  fun `a manually set timer is not re-armed after expiry until the book is reopened`() {
+    every { preferences.getPerBookTimerOption("book-1") } returns null
+    every { preferences.getDefaultTimerOption() } returns null
+    val activator = DefaultTimerActivator(preferences, bedtimeClock, travelContextProvider)
+
+    val applied = mutableListOf<TimerOption>()
+    activator.onPlaybackStarted("book-1") { applied += it }
+
+    // the user now picks a timer, which the player saves for this book
+    every { preferences.getPerBookTimerOption("book-1") } returns DurationTimerOption(15)
+    activator.onTimerManuallySet()
+    activator.onTimerExpired()
+    activator.onPlaybackStarted("book-1") { applied += it }
+
+    assertTrue(applied.isEmpty())
+  }
 }

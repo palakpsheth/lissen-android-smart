@@ -79,6 +79,7 @@ class DefaultTimerActivator
 
     fun onTimerManuallySet() {
       pending = false
+      isNewBook = false
     }
 
     fun onTimerExpired() {

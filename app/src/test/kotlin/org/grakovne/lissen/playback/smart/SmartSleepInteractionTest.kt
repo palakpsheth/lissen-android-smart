@@ -1542,6 +1542,42 @@ class SmartSleepInteractionTest {
         verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
         verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
       }
+
+    @Test
+    fun `a queued wake does not resume playback when the tail already stopped`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-race", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.forEach {
+          it.onRawImuSample(currentElapsedMs + 100L, sample, 7.0f)
+          it.onRawImuSample(currentElapsedMs + 350L, sample, 7.0f)
+        }
+
+        // the tail ends before the queued wake coroutine runs
+        ambientTailController.stopAndRestorePausedBook(earlyStop = false)
+        runCurrent()
+
+        verify(exactly = 0) { exoPlayer.play() }
+      }
   }
 
   private fun fakeSensorEvent(

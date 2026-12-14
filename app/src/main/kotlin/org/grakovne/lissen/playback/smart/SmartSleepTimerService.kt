@@ -355,6 +355,7 @@ class SmartSleepTimerService
       serviceScope.launch(mainDispatcher) {
         try {
           stopAmbientWakeMonitoring()
+          if (!ambientTailController.isAmbientTailPlaying.value) return@launch
           ambientTailController.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
           exoPlayer.play()
         } finally {
