@@ -22,6 +22,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Standard hosted runners ship ~14 GB free SSD. The emulator, system
+      # image, AVD and Gradle output together can fill that, so drop the
+      # largest preinstalled toolchains this build never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          for dir in /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk; do
+            if [ -d "$dir" ]; then sudo rm -rf "$dir"; fi
+          done
+          df -h /
+
       # KVM is present on GitHub-hosted Ubuntu runners but not writable by the
       # runner user until the udev rule is installed.
       - name: Enable KVM
