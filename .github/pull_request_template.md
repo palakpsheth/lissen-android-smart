@@ -10,6 +10,35 @@
 
 ---
 
+## Reproduction (required for bug fixes)
+<!-- AGENTS.md §2.6: reproduce before fixing. Paste the observed failure (command, assertion, bounds) from the failing run, never a hypothesis. -->
+- [ ] Not a bug fix
+- [ ] Failing reproduction recorded before the fix:
+```
+```
+
+## Screenshots (required for UI changes: new UI and UI bug fixes)
+<!-- For a bug fix, capture the failing state BEFORE the fix. For a new UI feature, capture the existing screen (or state "new screen") and the result. Drag the images into this section or link them. Mark N/A for non-visual changes. -->
+| State | Screenshot |
+| :--- | :--- |
+| Before (existing UI / failing state) | |
+| After (new UI / fixed state) | |
+
+---
+
+## Upstream Fit (`GrakovNe/lissen-android`)
+<!-- Maintainer priorities (M. Grakov, 2026-12-14): user-facing UX first; changes must be testable, deterministic tests preferred. -->
+- [ ] Serves a real user need with a clean UX (no option added for its own sake).
+- [ ] New behavior is covered by deterministic tests.
+
+## Fork Guidelines (`AGENTS.md`)
+- [ ] Implemented in a worktree/feature branch, never directly on `main`.
+- [ ] Every modified line traces to the task; no unrelated reformatting.
+- [ ] Red-Green TDD: the new test failed before the implementation and passes now.
+- [ ] AGENTS.md §5 updated if this PR hit a non-obvious build / Media3 / R8 / Android pitfall.
+
+---
+
 ## Validation Receipt
 > **Validation Statement:** `validated on palakpsheth/lissen-android-smart, Zulu JDK 25 / compileSdk 37.1 / KVM API 34, cmd: bash scripts/pr_check.sh (7/7 PASS)`
 ```
@@ -36,6 +65,7 @@ Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build
 
 ## Security, Review & Merge Hygiene (`.agents/skills/lissen-smart-pr/SKILL.md`)
 - [ ] Zero `Co-Authored-By` trailers in commit messages and squash-merge description.
+- [ ] No tests weakened and no `@Suppress` lint/compiler warning added without explicit justification.
 - [ ] Multi-skill review completed and findings fixed via Red-Green TDD (`/adversarial-review` 4-lens gate + `/ponytail-review` + `/caveman-review` + Independent Visual Screenshot Auditor).
 - [ ] Waited for `copilot-pull-request-reviewer[bot]` review to finish (or verified repository review status); every review comment fixed or refuted with an inline reply and every thread resolved via `resolveReviewThread`.
 - [ ] All GitHub Actions CI check-runs green on `HEAD` prior to squash-merge.
