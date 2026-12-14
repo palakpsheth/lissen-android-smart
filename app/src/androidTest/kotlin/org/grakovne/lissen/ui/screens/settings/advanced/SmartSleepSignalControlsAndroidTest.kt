@@ -5,7 +5,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isNotEnabled
 import androidx.compose.ui.test.isToggleable
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.waitUntilAtLeastOneExists
@@ -66,6 +66,7 @@ class SmartSleepSignalControlsAndroidTest {
     composeRule.onAllNodes(isToggleable()).assertCountEquals(28)
     composeRule.onAllNodesWithText("Enabled").assertCountEquals(14)
     composeRule.onAllNodesWithText("Learn").assertCountEquals(14)
+    composeRule.onAllNodes(hasText("Learn") and isToggleable()).assertCountEquals(14)
   }
 
   @Test

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -42,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,7 +56,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,6 +68,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.shareFile
+import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
@@ -383,31 +388,52 @@ private fun LearnableControlHeader(
     }
 
     if (signalEnabled != null && onSignalEnabledChange != null) {
-      Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-          text = stringResource(R.string.smart_sleep_signal_toggle_label),
-          style = typography.labelSmall,
-          color = colorScheme.onSurfaceVariant,
-        )
-        LissenToggle(
-          checked = signalEnabled,
-          onCheckedChange = onSignalEnabledChange,
-        )
-      }
+      LearnableToggle(
+        label = stringResource(R.string.smart_sleep_signal_toggle_label),
+        checked = signalEnabled,
+        onCheckedChange = onSignalEnabledChange,
+      )
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-      Text(
-        text = stringResource(R.string.smart_sleep_learn_toggle_label),
-        style = typography.labelSmall,
-        color = colorScheme.onSurfaceVariant,
-      )
-      LissenToggle(
-        checked = learnEnabled,
-        enabled = signalEnabled != false,
-        onCheckedChange = onLearnEnabledChange,
-      )
-    }
+    LearnableToggle(
+      label = stringResource(R.string.smart_sleep_learn_toggle_label),
+      checked = learnEnabled,
+      enabled = signalEnabled != false,
+      onCheckedChange = onLearnEnabledChange,
+    )
+  }
+}
+
+@Composable
+private fun LearnableToggle(
+  label: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+  enabled: Boolean = true,
+) {
+  val view = LocalView.current
+
+  Column(
+    modifier =
+      Modifier
+        .minimumInteractiveComponentSize()
+        .toggleable(
+          value = checked,
+          enabled = enabled,
+          role = Role.Switch,
+          onValueChange = { withHaptic(view) { onCheckedChange(it) } },
+        ),
+    horizontalAlignment = Alignment.CenterHorizontally,
+  ) {
+    Text(
+      text = label,
+      style = typography.labelSmall,
+      color = colorScheme.onSurfaceVariant,
+    )
+    LissenToggle(
+      checked = checked,
+      enabled = enabled,
+    )
   }
 }
 

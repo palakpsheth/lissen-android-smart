@@ -212,11 +212,11 @@ class PlaybackPreferences
         val cleanOpt = optimized.clamped()
 
         fun <T> mergeKnob(
-          learnEnabled: Boolean,
+          isLearnActive: Boolean,
           baseVal: T,
           latestVal: T,
           optVal: T,
-        ): T = if (learnEnabled && latestVal == baseVal) optVal else latestVal
+        ): T = if (isLearnActive && latestVal == baseVal) optVal else latestVal
 
         val merged =
           latest.copy(
