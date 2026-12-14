@@ -36,12 +36,16 @@ jobs:
             min_tests: "105"
           - shard: r8-settings
             ui_shard: e2e-settings
-            # 20 tests: R8 settings & smart-sleep E2E.
+            # 20 tests: R8 settings & smart-sleep E2E. All 8 R8 audit
+            # screenshots (e2e_01..08) are captured by this shard.
             min_tests: "20"
+            min_pngs: "8"
           - shard: r8-core
             ui_shard: e2e-core
-            # 26 tests: R8 login, library & playback E2E.
+            # 26 tests: R8 login, library & playback E2E. Produces no
+            # screenshots; the test-count assertion is the gate.
             min_tests: "26"
+            min_pngs: "0"
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -96,6 +100,7 @@ jobs:
         env:
           UI_SHARD: ${{ matrix.ui_shard }}
           UI_MIN_TESTS: ${{ matrix.min_tests }}
+          UI_MIN_PNGS: ${{ matrix.min_pngs }}
           # Hosted runners have 4 vCPUs: allow slower boot and instrumentation.
           BOOT_TIMEOUT: "600"
           TEST_TIMEOUT: "1800"

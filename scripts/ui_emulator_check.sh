@@ -415,7 +415,7 @@ else
     exit 1
   fi
 fi
-ls -lh "$SCREENSHOTS_DIR"/*.png
+ls -lh "$SCREENSHOTS_DIR"/*.png 2>/dev/null || true
 
 cat "$RESULTS_DIR/shard-summary.txt" 2>/dev/null || true
 echo "=== $(ts) [ui_emulator] LIVE KVM EMULATOR UX/UI & R8 E2E GATE PASSED (shard=${UI_SHARD}, $((SECONDS - T0))s) ==="
