@@ -95,6 +95,11 @@ class ContentCachingManager
             mediaItem.chapters.filter { it.id in existingChapterIds },
           ).mapTo(mutableSetOf()) { it.id }
 
+        // resumed files are progress too: a later failure must not delete what a previous run kept
+        requestedFiles
+          .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
+          .mapTo(protectedFileIds) { it.id }
+
         deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds)
         emit(CacheState(CacheStatus.Error))
       }
