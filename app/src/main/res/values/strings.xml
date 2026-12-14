@@ -231,6 +231,7 @@
     <string name="settings_screen_audio_focus_loss_policy_option_pause">Pause</string>
     <string name="settings_screen_audio_focus_loss_policy_option_lower_volume">Lower volume</string>
     <string name="settings_download_automatically_title">Download automatically</string>
+    <string name="settings_download_automatically_all">All</string>
     <string name="download_settings_title">Downloads</string>
     <string name="download_settings_description">Define downloads and manage content</string>
     <string name="download_settings_network_type_title">Use for automatic downloads</string>
