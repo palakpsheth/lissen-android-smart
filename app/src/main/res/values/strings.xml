@@ -321,8 +321,8 @@
     <string name="smart_sleep_tuning_summary_scheduled">%1$s–%2$s · Nightstand %3$d min</string>
     <string name="smart_sleep_tuning_summary_unscheduled">Schedule off · Nightstand %1$d min</string>
     <string name="smart_sleep_multipliers_title">Signal multipliers</string>
-    <string name="smart_sleep_multipliers_summary">14 multipliers · %1$d learned</string>
-    <string name="smart_sleep_multipliers_summary_default">14 multipliers · Auto-learning active</string>
+    <string name="smart_sleep_multipliers_summary">%1$d of %2$d signals learning · %3$d learned</string>
+    <string name="smart_sleep_multipliers_summary_default">%1$d of %2$d signals learning</string>
     <string name="smart_sleep_ambient_tail_title">Ambient tail</string>
     <string name="smart_sleep_ambient_tail_off">Off</string>
     <string name="smart_sleep_ambient_tail_summary">%1$s · %2$d min · %3$d%%</string>

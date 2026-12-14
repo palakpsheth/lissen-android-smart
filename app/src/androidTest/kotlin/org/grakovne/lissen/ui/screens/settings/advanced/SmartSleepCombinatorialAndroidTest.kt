@@ -159,7 +159,7 @@ class SmartSleepCombinatorialAndroidTest {
 
       // 1) Disabled + defaults + 0 learned multipliers + Ambient Off + all 3 travel guards + Telemetry enabled
       composeRule.onNodeWithText("Disabled").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("14 multipliers · Auto-learning active").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("14 of 14 signals learning").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Off").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Android Auto · > 16 mph · Steps on").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("12 sessions · 42.3 MB / 250 MB local-only").performScrollTo().assertIsDisplayed()
@@ -187,7 +187,7 @@ class SmartSleepCombinatorialAndroidTest {
 
       composeRule.onNodeWithText("15 minutes").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Schedule off · Nightstand 20 min").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("14 multipliers · 3 learned").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("14 of 14 signals learning · 3 learned").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Brown noise · 20 min · 35%").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Driving & step guards off").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Paused · 12 sessions · 42.3 MB / 250 MB local-only").performScrollTo().assertIsDisplayed()

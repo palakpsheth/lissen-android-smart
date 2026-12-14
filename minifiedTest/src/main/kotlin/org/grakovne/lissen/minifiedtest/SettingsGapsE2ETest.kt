@@ -182,7 +182,7 @@ class SettingsGapsE2ETest {
       pressBack()
 
       scrollUntilVisible(By.text("Signal multipliers"))
-      assertTrue(elementExists(By.textContains("14 multipliers")))
+      assertTrue(elementExists(By.textContains("signals learning")))
       clickUntil(By.text("Signal multipliers"), By.text("Dark room boost"))
       dumpScreen("e2e_03_multipliers_sheet")
       pressBack()

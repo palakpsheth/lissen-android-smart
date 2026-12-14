@@ -254,7 +254,7 @@ class SmartSleepUxVisualAndroidTest {
       composeRule.onNodeWithText("Smart sleep timer").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Bedtime schedule & Smart sleep").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Signal multipliers").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("14 multipliers", substring = true).performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("signals learning", substring = true).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Ambient tail").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Driving, flight & steps").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("On-device telemetry & optimizer").performScrollTo().assertIsDisplayed()
