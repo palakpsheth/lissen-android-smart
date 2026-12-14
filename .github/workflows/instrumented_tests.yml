@@ -62,9 +62,17 @@ jobs:
       - name: Run live emulator UX/UI & R8 E2E gate
         run: ./scripts/ui_emulator_check.sh --skip-build
 
+      # The gate's allowlists are a curated subset of the suite. Keep the full
+      # fleet run so classes outside it (media sources, caching/OOM, widget,
+      # robustness flows) stay covered; this workflow is manual, so the extra time is fine.
+      - name: Run full instrumented fleet suite
+        run: ./scripts/ci-instrumented-parallel.sh
+
       - name: Upload UI audit results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: instrumented-test-results
-          path: build/ui-audit/
+          path: |
+            build/ui-audit/
+            build/instrumented-results/
