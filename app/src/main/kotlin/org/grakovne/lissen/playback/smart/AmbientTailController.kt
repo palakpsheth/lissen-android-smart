@@ -54,6 +54,7 @@ class AmbientTailController
 
     private var restoreSnapshot: RestoreSnapshot? = null
     private var onEarlyStopCallback: (() -> Unit)? = null
+    private var onStoppedCallback: (() -> Unit)? = null
     private var listenerAttached = false
     private var handlingStop = false
 
@@ -90,6 +91,7 @@ class AmbientTailController
       restorePositionMs: Long,
       originalVolume: Float,
       onEarlyStop: (() -> Unit)? = null,
+      onStopped: (() -> Unit)? = null,
     ) {
       if (mode == AmbientSoundMode.OFF) return
 
@@ -117,6 +119,7 @@ class AmbientTailController
           originalVolume = safeOriginalVolume,
         )
       onEarlyStopCallback = onEarlyStop
+      onStoppedCallback = onStopped
 
       val uriString = "$AMBIENT_URI_SCHEME://${mode.name}/${clampedMinutes * SECONDS_PER_MINUTE}"
       val title = resolveTitle(mode)
@@ -161,14 +164,19 @@ class AmbientTailController
       attachListener()
     }
 
-    fun stopAndRestorePausedBook(earlyStop: Boolean = true) {
+    fun stopAndRestorePausedBook(
+      earlyStop: Boolean = true,
+      rearmDefaultTimer: Boolean = true,
+    ) {
       if (!_isAmbientTailPlaying.value || handlingStop) return
       handlingStop = true
 
       val snapshot = restoreSnapshot
       val earlyCallback = onEarlyStopCallback
+      val stoppedCallback = onStoppedCallback
       restoreSnapshot = null
       onEarlyStopCallback = null
+      onStoppedCallback = null
 
       try {
         detachListener()
@@ -195,18 +203,21 @@ class AmbientTailController
             phase = SmartSleepPhase.INACTIVE,
           ),
         )
-        defaultTimerActivator.onTimerExpired()
+        if (rearmDefaultTimer) defaultTimerActivator.onTimerExpired()
         if (earlyStop) {
           earlyCallback?.invoke()
         }
+        stoppedCallback?.invoke()
       }
     }
 
     fun cancelWithoutRestore() {
       if (!_isAmbientTailPlaying.value && restoreSnapshot == null) return
       val snapshot = restoreSnapshot
+      val stoppedCallback = onStoppedCallback
       restoreSnapshot = null
       onEarlyStopCallback = null
+      onStoppedCallback = null
       fadeInJob?.cancel()
       fadeInJob = null
       detachListener()
@@ -221,6 +232,7 @@ class AmbientTailController
           phase = SmartSleepPhase.INACTIVE,
         ),
       )
+      stoppedCallback?.invoke()
     }
 
     private fun attachListener() {

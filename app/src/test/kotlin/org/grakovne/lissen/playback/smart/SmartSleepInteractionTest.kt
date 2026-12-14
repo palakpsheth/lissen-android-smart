@@ -1498,6 +1498,52 @@ class SmartSleepInteractionTest {
     }
   }
 
+  @Nested
+  inner class AmbientWake {
+    @Test
+    fun `shake during the ambient tail stops the noise, restores the book, resumes once, and does not rearm the timer`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-wake", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        every { exoPlayer.play() } answers {
+          playerPlayWhenReady = true
+          playerIsPlaying = true
+        }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        repeat(4) { index ->
+          signalListeners.forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        assertTrue(playerPlayWhenReady)
+        verify(exactly = 1) { exoPlayer.play() }
+        verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
+        verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+      }
+  }
+
   private fun fakeSensorEvent(
     sensor: Sensor,
     values: FloatArray,

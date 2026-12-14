@@ -277,6 +277,58 @@ class AmbientTailControllerTest {
     assertEquals(0.8f, playerVolume, 0.001f)
   }
 
+  @Test
+  fun `onStopped fires once for natural end, early stop, cancel, and player error`() {
+    var stopped = 0
+
+    fun start() =
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 1f,
+        onStopped = { stopped++ },
+      )
+
+    start()
+    listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_ENDED) }
+    assertEquals(1, stopped)
+    controller.stopAndRestorePausedBook(earlyStop = false)
+    assertEquals(1, stopped)
+
+    start()
+    controller.stopAndRestorePausedBook(earlyStop = true)
+    assertEquals(2, stopped)
+
+    start()
+    controller.cancelWithoutRestore()
+    assertEquals(3, stopped)
+
+    start()
+    listeners.toList().forEach { it.onPlayerError(mockk(relaxed = true)) }
+    assertEquals(4, stopped)
+  }
+
+  @Test
+  fun `an early stop can skip rearming the default timer`() {
+    controller.startAmbientTail(
+      mode = AmbientSoundMode.BROWN_NOISE,
+      durationMinutes = 10,
+      volume = 0.15f,
+      restoreItems = bookItems,
+      restoreIndex = 0,
+      restorePositionMs = 0L,
+      originalVolume = 1f,
+    )
+
+    controller.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
+
+    verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+  }
+
   @Nested
   inner class PipelineIsolationGuards {
     @Test
