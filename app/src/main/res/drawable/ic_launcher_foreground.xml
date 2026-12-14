@@ -229,7 +229,7 @@
         </path>
         <path
             android:pathData="M598.8,381.6c-0.4,47.2 -38.5,85.3 -85.7,85.7l-43.6,-43.6h0s0,-0 0,-0c11,11 26.1,17.8 42.8,17.8 33.5,0 60.6,-27.1 60.6,-60.6 0,-16.7 -6.8,-31.9 -17.8,-42.8l43.6,43.6Z"
-            android:fillColor="#016bc9" />
+            android:fillColor="#16713F" />
         <path android:pathData="M736,460.5l-144.1,144.1 -121.9,-122c13,5.4 27.4,8.5 42.4,8.5 60.8,0 110.1,-49.3 110.1,-110.1 0,-15 -3,-29.3 -8.5,-42.4l122,122Z">
             <aapt:attr name="android:fillColor">
                 <gradient
@@ -271,10 +271,10 @@
             android:strokeLineCap="round" />
     
         <path
-            android:pathData="M780,165 L798,227 L860,245 L798,263 L780,325 L762,263 L700,245 L762,227 Z"
+            android:pathData="M690,195 L703,237 L745,250 L703,263 L690,305 L677,263 L635,250 L677,237 Z"
             android:fillColor="#19253b" />
         <path
-            android:pathData="M838,314 L844,336 L866,342 L844,348 L838,370 L832,348 L810,342 L832,336 Z"
+            android:pathData="M745,300 L750,315 L765,320 L750,325 L745,340 L740,325 L725,320 L740,315 Z"
             android:fillColor="#2fa866" />
 </group>
 </vector>

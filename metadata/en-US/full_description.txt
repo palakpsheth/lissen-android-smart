@@ -9,6 +9,6 @@ Features:
 - On-device smart features, including the adaptive Smart Sleep Timer with a gentle fade and ambient sound tail
 - Light, Dark and OLED Black themes
 
-Requires your own Audiobookshelf server. No ads, no analytics and no crash reporting; smart learning data stays on your device.
+Requires your own Audiobookshelf server. No ads, no analytics and no off-device telemetry; sleep-learning data stays on your device.
 
 Lissen Smart is free and open source (MIT License). Source and releases: https://github.com/palakpsheth/lissen-android-smart
