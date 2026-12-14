@@ -18,6 +18,9 @@ private fun snapshot(
   network: NetworkTransport = NetworkTransport.WIFI,
   volume: Float = 0.35f,
   alarmHours: Float? = null,
+  alarmMinutes: Int? = null,
+  faceDown: Boolean = false,
+  gravityZ: Float = 0f,
   screenBrightness: Float? = null,
   minuteOfDay: Int = 22 * 60 + 41,
 ): SmartSleepSignalSnapshot =
@@ -35,6 +38,9 @@ private fun snapshot(
     networkTransport = network,
     volumeFraction = volume,
     hoursUntilNextWakeAlarm = alarmHours,
+    minutesToNextAlarm = alarmMinutes,
+    isFaceDown = faceDown,
+    gravityZ = gravityZ,
     screenBrightness = screenBrightness,
   )
 
@@ -118,5 +124,33 @@ class LiveSignalReadingTest {
   @Test
   fun `non multiplier keys have no live reading`() {
     assertEquals(null, liveSignalReading(SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES, snapshot()))
+  }
+
+  @Test
+  fun `next alarm reads unfiltered minutes even outside the scoring window`() {
+    assertEquals(
+      "60 min",
+      liveSignalReading(SmartSleepThresholdKey.NEXT_ALARM_BOOST, snapshot(alarmMinutes = 60))?.value,
+    )
+    assertEquals(
+      "2.0 h",
+      liveSignalReading(SmartSleepThresholdKey.NEXT_ALARM_BOOST, snapshot(alarmMinutes = 120))?.value,
+    )
+  }
+
+  @Test
+  fun `orientation reads face up only from confirmed gravity and unavailable otherwise`() {
+    assertEquals(
+      R.string.smart_sleep_live_face_down,
+      liveSignalReading(SmartSleepThresholdKey.FACE_DOWN_BOOST, snapshot(faceDown = true, gravityZ = -9.8f))?.labelRes,
+    )
+    assertEquals(
+      R.string.smart_sleep_live_unavailable,
+      liveSignalReading(SmartSleepThresholdKey.FACE_DOWN_BOOST, snapshot(faceDown = false, gravityZ = 0f))?.labelRes,
+    )
+    assertEquals(
+      R.string.smart_sleep_live_face_up,
+      liveSignalReading(SmartSleepThresholdKey.FACE_DOWN_BOOST, snapshot(faceDown = false, gravityZ = 9.8f))?.labelRes,
+    )
   }
 }

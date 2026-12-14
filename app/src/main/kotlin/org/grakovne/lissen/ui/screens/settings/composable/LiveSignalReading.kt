@@ -42,15 +42,25 @@ fun liveSignalReading(
     }
 
     SmartSleepThresholdKey.NEXT_ALARM_BOOST -> {
-      snapshot.hoursUntilNextWakeAlarm.finiteOrNull()?.let {
-        LiveSignalReading(value = String.format(Locale.US, "%.1f h", it))
+      snapshot.minutesToNextAlarm?.takeIf { it >= 0 }?.let { minutes ->
+        val value =
+          if (minutes < 90) {
+            String.format(Locale.US, "%d min", minutes)
+          } else {
+            String.format(Locale.US, "%.1f h", minutes / 60f)
+          }
+        LiveSignalReading(value = value)
       } ?: unavailable()
     }
 
     SmartSleepThresholdKey.FACE_DOWN_BOOST -> {
-      LiveSignalReading(
-        labelRes = if (snapshot.isFaceDown) R.string.smart_sleep_live_face_down else R.string.smart_sleep_live_face_up,
-      )
+      val labelRes =
+        when {
+          snapshot.isFaceDown -> R.string.smart_sleep_live_face_down
+          snapshot.gravityZ >= FACE_UP_GRAVITY_Z -> R.string.smart_sleep_live_face_up
+          else -> R.string.smart_sleep_live_unavailable
+        }
+      LiveSignalReading(labelRes = labelRes)
     }
 
     SmartSleepThresholdKey.QUIET_DIM_BOOST -> {
@@ -153,3 +163,6 @@ private val AudioOutputRoute.labelRes: Int
     }
 
 private const val MINUTES_PER_DAY = 24 * 60
+
+// Mirrors SmartSleepSignalCollector.FACE_DOWN_GRAVITY_Z (-7.5f): a reading this far the other way is a confirmed face up.
+private const val FACE_UP_GRAVITY_Z = 7.5f
