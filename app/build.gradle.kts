@@ -125,6 +125,9 @@ android {
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
       )
+      ndk {
+        debugSymbolLevel = "FULL"
+      }
     }
     create("minified") {
       initWith(getByName("release"))
