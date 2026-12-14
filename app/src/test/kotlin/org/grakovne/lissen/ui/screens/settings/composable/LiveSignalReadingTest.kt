@@ -95,7 +95,7 @@ class LiveSignalReadingTest {
 
   @Test
   fun `clock reading normalizes out-of-range minute of day`() {
-    assertEquals("00:05", liveSignalReading(SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST, snapshot(minuteOfDay = -5))?.value)
+    assertEquals("23:55", liveSignalReading(SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST, snapshot(minuteOfDay = -5))?.value)
     assertEquals("23:59", liveSignalReading(SmartSleepThresholdKey.DAYTIME_SLOWDOWN, snapshot(minuteOfDay = 1439))?.value)
   }
 

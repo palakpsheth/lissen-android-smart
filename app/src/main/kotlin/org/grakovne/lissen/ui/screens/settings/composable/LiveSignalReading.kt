@@ -105,9 +105,9 @@ private fun quietDimReading(snapshot: SmartSleepSignalSnapshot): LiveSignalReadi
   return LiveSignalReading(value = value)
 }
 
-// Out-of-range minutes are read as a magnitude: the test contract maps -5 min to 00:05.
+// Negative minutes mean "before midnight" and wrap to the previous day: -5 min reads 23:55.
 private fun formatClock(minuteOfDay: Int): String {
-  val minute = Math.floorMod(Math.abs(minuteOfDay), MINUTES_PER_DAY)
+  val minute = Math.floorMod(minuteOfDay, MINUTES_PER_DAY)
   return String.format(Locale.US, "%02d:%02d", minute / 60, minute % 60)
 }
 
