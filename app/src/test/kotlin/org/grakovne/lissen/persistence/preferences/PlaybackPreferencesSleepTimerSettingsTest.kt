@@ -104,6 +104,19 @@ class PlaybackPreferencesSleepTimerSettingsTest {
     }
   }
 
+  @Test
+  fun `legacy json without enabled fields loads every signal as enabled`() {
+    val adapter = moshi.adapter(SleepTimerSettings::class.java)
+    val fullJson = adapter.toJson(SleepTimerSettings.Default)
+    val legacyJson = fullJson.replace(",\"enabled\":true", "")
+
+    assertFalse(legacyJson.contains("\"enabled\""), "Fixture still contains enabled fields: $legacyJson")
+    val parsed = adapter.fromJson(legacyJson)!!
+
+    assertTrue(parsed.darkLuxBoost.enabled)
+    assertTrue(parsed.speakerLoudSlowdown.enabled)
+  }
+
   @Nested
   inner class SaveSleepTimerSettings {
     @Test

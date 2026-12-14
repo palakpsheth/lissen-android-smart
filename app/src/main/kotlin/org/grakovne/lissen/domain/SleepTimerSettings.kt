@@ -461,6 +461,28 @@ data class SleepTimerSettings(
       speakerLoudSlowdown = speakerLoudSlowdown.copy(learnEnabled = enabled),
     )
 
+  fun withThresholdEnabled(
+    key: SmartSleepThresholdKey,
+    enabled: Boolean,
+  ): SleepTimerSettings =
+    when (key) {
+      SmartSleepThresholdKey.DARK_LUX_BOOST -> copy(darkLuxBoost = darkLuxBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> copy(brightLuxSlowdown = brightLuxSlowdown.copy(enabled = enabled))
+      SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> copy(circadianNightBoost = circadianNightBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> copy(daytimeSlowdown = daytimeSlowdown.copy(enabled = enabled))
+      SmartSleepThresholdKey.CHARGING_BOOST -> copy(chargingBoost = chargingBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.DND_BOOST -> copy(dndBoost = dndBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.NEXT_ALARM_BOOST -> copy(nextAlarmBoost = nextAlarmBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.FACE_DOWN_BOOST -> copy(faceDownBoost = faceDownBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.QUIET_DIM_BOOST -> copy(quietDimBoost = quietDimBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.LOCK_DURATION_BOOST -> copy(lockDurationBoost = lockDurationBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> copy(wifiFlightBoost = wifiFlightBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> copy(cellularSlowdown = cellularSlowdown.copy(enabled = enabled))
+      SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> copy(bluetoothAudioBoost = bluetoothAudioBoost.copy(enabled = enabled))
+      SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> copy(speakerLoudSlowdown = speakerLoudSlowdown.copy(enabled = enabled))
+      else -> this
+    }
+
   companion object {
     const val MIN_FADE_SECONDS = 1
     const val MAX_FADE_SECONDS = 60
@@ -722,23 +744,31 @@ private fun resolveBoost(
   learnedValue: Float?,
   default: Float,
 ): Float =
-  resolveFloat(
-    param = param,
-    learnedValue = learnedValue,
-    default = default,
-    min = SmartSleepLearnedState.MIN_BOOST_MULTIPLIER,
-    max = SmartSleepLearnedState.MAX_BOOST_MULTIPLIER,
-  )
+  if (!param.enabled) {
+    1.0f
+  } else {
+    resolveFloat(
+      param = param,
+      learnedValue = learnedValue,
+      default = default,
+      min = SmartSleepLearnedState.MIN_BOOST_MULTIPLIER,
+      max = SmartSleepLearnedState.MAX_BOOST_MULTIPLIER,
+    )
+  }
 
 private fun resolveSlowdown(
   param: LearnableFloat,
   learnedValue: Float?,
   default: Float,
 ): Float =
-  resolveFloat(
-    param = param,
-    learnedValue = learnedValue,
-    default = default,
-    min = SmartSleepLearnedState.MIN_SLOWDOWN_MULTIPLIER,
-    max = SmartSleepLearnedState.MAX_SLOWDOWN_MULTIPLIER,
-  )
+  if (!param.enabled) {
+    1.0f
+  } else {
+    resolveFloat(
+      param = param,
+      learnedValue = learnedValue,
+      default = default,
+      min = SmartSleepLearnedState.MIN_SLOWDOWN_MULTIPLIER,
+      max = SmartSleepLearnedState.MAX_SLOWDOWN_MULTIPLIER,
+    )
+  }

@@ -1540,20 +1540,20 @@ class SmartSleepReplayOptimizer
         SmartSleepThresholdKey.LOCK_DURATION_RAMP_MINUTES -> settings.lockDurationRampMinutes.learnEnabled
         SmartSleepThresholdKey.SPEED_THRESHOLD_KMH -> settings.speedThresholdKmh.learnEnabled
         SmartSleepThresholdKey.CABIN_PRESSURE_THRESHOLD_HPA -> settings.cabinPressureThresholdHpa.learnEnabled
-        SmartSleepThresholdKey.DARK_LUX_BOOST -> settings.darkLuxBoost.learnEnabled
-        SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> settings.brightLuxSlowdown.learnEnabled
-        SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> settings.circadianNightBoost.learnEnabled
-        SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> settings.daytimeSlowdown.learnEnabled
-        SmartSleepThresholdKey.CHARGING_BOOST -> settings.chargingBoost.learnEnabled
-        SmartSleepThresholdKey.DND_BOOST -> settings.dndBoost.learnEnabled
-        SmartSleepThresholdKey.NEXT_ALARM_BOOST -> settings.nextAlarmBoost.learnEnabled
-        SmartSleepThresholdKey.FACE_DOWN_BOOST -> settings.faceDownBoost.learnEnabled
-        SmartSleepThresholdKey.QUIET_DIM_BOOST -> settings.quietDimBoost.learnEnabled
-        SmartSleepThresholdKey.LOCK_DURATION_BOOST -> settings.lockDurationBoost.learnEnabled
-        SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> settings.wifiFlightBoost.learnEnabled
-        SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> settings.cellularSlowdown.learnEnabled
-        SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> settings.bluetoothAudioBoost.learnEnabled
-        SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> settings.speakerLoudSlowdown.learnEnabled
+        SmartSleepThresholdKey.DARK_LUX_BOOST -> settings.darkLuxBoost.isLearnActive
+        SmartSleepThresholdKey.BRIGHT_LUX_SLOWDOWN -> settings.brightLuxSlowdown.isLearnActive
+        SmartSleepThresholdKey.CIRCADIAN_NIGHT_BOOST -> settings.circadianNightBoost.isLearnActive
+        SmartSleepThresholdKey.DAYTIME_SLOWDOWN -> settings.daytimeSlowdown.isLearnActive
+        SmartSleepThresholdKey.CHARGING_BOOST -> settings.chargingBoost.isLearnActive
+        SmartSleepThresholdKey.DND_BOOST -> settings.dndBoost.isLearnActive
+        SmartSleepThresholdKey.NEXT_ALARM_BOOST -> settings.nextAlarmBoost.isLearnActive
+        SmartSleepThresholdKey.FACE_DOWN_BOOST -> settings.faceDownBoost.isLearnActive
+        SmartSleepThresholdKey.QUIET_DIM_BOOST -> settings.quietDimBoost.isLearnActive
+        SmartSleepThresholdKey.LOCK_DURATION_BOOST -> settings.lockDurationBoost.isLearnActive
+        SmartSleepThresholdKey.WIFI_FLIGHT_BOOST -> settings.wifiFlightBoost.isLearnActive
+        SmartSleepThresholdKey.CELLULAR_SLOWDOWN -> settings.cellularSlowdown.isLearnActive
+        SmartSleepThresholdKey.BLUETOOTH_AUDIO_BOOST -> settings.bluetoothAudioBoost.isLearnActive
+        SmartSleepThresholdKey.SPEAKER_LOUD_SLOWDOWN -> settings.speakerLoudSlowdown.isLearnActive
       }
 
     private fun getKnobValue(
@@ -1753,27 +1753,27 @@ class SmartSleepReplayOptimizer
           if (settings.speedThresholdKmh.learnEnabled) updated.speedThresholdKmh else original.speedThresholdKmh,
         cabinPressureThresholdHpa =
           if (settings.cabinPressureThresholdHpa.learnEnabled) updated.cabinPressureThresholdHpa else original.cabinPressureThresholdHpa,
-        darkLuxBoost = if (settings.darkLuxBoost.learnEnabled) updated.darkLuxBoost else original.darkLuxBoost,
+        darkLuxBoost = if (settings.darkLuxBoost.isLearnActive) updated.darkLuxBoost else original.darkLuxBoost,
         brightLuxSlowdown =
-          if (settings.brightLuxSlowdown.learnEnabled) updated.brightLuxSlowdown else original.brightLuxSlowdown,
+          if (settings.brightLuxSlowdown.isLearnActive) updated.brightLuxSlowdown else original.brightLuxSlowdown,
         circadianNightBoost =
-          if (settings.circadianNightBoost.learnEnabled) updated.circadianNightBoost else original.circadianNightBoost,
+          if (settings.circadianNightBoost.isLearnActive) updated.circadianNightBoost else original.circadianNightBoost,
         daytimeSlowdown =
-          if (settings.daytimeSlowdown.learnEnabled) updated.daytimeSlowdown else original.daytimeSlowdown,
-        chargingBoost = if (settings.chargingBoost.learnEnabled) updated.chargingBoost else original.chargingBoost,
-        dndBoost = if (settings.dndBoost.learnEnabled) updated.dndBoost else original.dndBoost,
-        nextAlarmBoost = if (settings.nextAlarmBoost.learnEnabled) updated.nextAlarmBoost else original.nextAlarmBoost,
-        faceDownBoost = if (settings.faceDownBoost.learnEnabled) updated.faceDownBoost else original.faceDownBoost,
-        quietDimBoost = if (settings.quietDimBoost.learnEnabled) updated.quietDimBoost else original.quietDimBoost,
+          if (settings.daytimeSlowdown.isLearnActive) updated.daytimeSlowdown else original.daytimeSlowdown,
+        chargingBoost = if (settings.chargingBoost.isLearnActive) updated.chargingBoost else original.chargingBoost,
+        dndBoost = if (settings.dndBoost.isLearnActive) updated.dndBoost else original.dndBoost,
+        nextAlarmBoost = if (settings.nextAlarmBoost.isLearnActive) updated.nextAlarmBoost else original.nextAlarmBoost,
+        faceDownBoost = if (settings.faceDownBoost.isLearnActive) updated.faceDownBoost else original.faceDownBoost,
+        quietDimBoost = if (settings.quietDimBoost.isLearnActive) updated.quietDimBoost else original.quietDimBoost,
         lockDurationBoost =
-          if (settings.lockDurationBoost.learnEnabled) updated.lockDurationBoost else original.lockDurationBoost,
-        wifiFlightBoost = if (settings.wifiFlightBoost.learnEnabled) updated.wifiFlightBoost else original.wifiFlightBoost,
+          if (settings.lockDurationBoost.isLearnActive) updated.lockDurationBoost else original.lockDurationBoost,
+        wifiFlightBoost = if (settings.wifiFlightBoost.isLearnActive) updated.wifiFlightBoost else original.wifiFlightBoost,
         cellularSlowdown =
-          if (settings.cellularSlowdown.learnEnabled) updated.cellularSlowdown else original.cellularSlowdown,
+          if (settings.cellularSlowdown.isLearnActive) updated.cellularSlowdown else original.cellularSlowdown,
         bluetoothAudioBoost =
-          if (settings.bluetoothAudioBoost.learnEnabled) updated.bluetoothAudioBoost else original.bluetoothAudioBoost,
+          if (settings.bluetoothAudioBoost.isLearnActive) updated.bluetoothAudioBoost else original.bluetoothAudioBoost,
         speakerLoudSlowdown =
-          if (settings.speakerLoudSlowdown.learnEnabled) updated.speakerLoudSlowdown else original.speakerLoudSlowdown,
+          if (settings.speakerLoudSlowdown.isLearnActive) updated.speakerLoudSlowdown else original.speakerLoudSlowdown,
       )
 
     private fun countChangedKnobs(
@@ -1800,20 +1800,20 @@ class SmartSleepReplayOptimizer
       if (settings.lockDurationRampMinutes.learnEnabled && before.lockDurationRampMinutes != after.lockDurationRampMinutes) count++
       if (settings.speedThresholdKmh.learnEnabled && before.speedThresholdKmh != after.speedThresholdKmh) count++
       if (settings.cabinPressureThresholdHpa.learnEnabled && before.cabinPressureThresholdHpa != after.cabinPressureThresholdHpa) count++
-      if (settings.darkLuxBoost.learnEnabled && before.darkLuxBoost != after.darkLuxBoost) count++
-      if (settings.brightLuxSlowdown.learnEnabled && before.brightLuxSlowdown != after.brightLuxSlowdown) count++
-      if (settings.circadianNightBoost.learnEnabled && before.circadianNightBoost != after.circadianNightBoost) count++
-      if (settings.daytimeSlowdown.learnEnabled && before.daytimeSlowdown != after.daytimeSlowdown) count++
-      if (settings.chargingBoost.learnEnabled && before.chargingBoost != after.chargingBoost) count++
-      if (settings.dndBoost.learnEnabled && before.dndBoost != after.dndBoost) count++
-      if (settings.nextAlarmBoost.learnEnabled && before.nextAlarmBoost != after.nextAlarmBoost) count++
-      if (settings.faceDownBoost.learnEnabled && before.faceDownBoost != after.faceDownBoost) count++
-      if (settings.quietDimBoost.learnEnabled && before.quietDimBoost != after.quietDimBoost) count++
-      if (settings.lockDurationBoost.learnEnabled && before.lockDurationBoost != after.lockDurationBoost) count++
-      if (settings.wifiFlightBoost.learnEnabled && before.wifiFlightBoost != after.wifiFlightBoost) count++
-      if (settings.cellularSlowdown.learnEnabled && before.cellularSlowdown != after.cellularSlowdown) count++
-      if (settings.bluetoothAudioBoost.learnEnabled && before.bluetoothAudioBoost != after.bluetoothAudioBoost) count++
-      if (settings.speakerLoudSlowdown.learnEnabled && before.speakerLoudSlowdown != after.speakerLoudSlowdown) count++
+      if (settings.darkLuxBoost.isLearnActive && before.darkLuxBoost != after.darkLuxBoost) count++
+      if (settings.brightLuxSlowdown.isLearnActive && before.brightLuxSlowdown != after.brightLuxSlowdown) count++
+      if (settings.circadianNightBoost.isLearnActive && before.circadianNightBoost != after.circadianNightBoost) count++
+      if (settings.daytimeSlowdown.isLearnActive && before.daytimeSlowdown != after.daytimeSlowdown) count++
+      if (settings.chargingBoost.isLearnActive && before.chargingBoost != after.chargingBoost) count++
+      if (settings.dndBoost.isLearnActive && before.dndBoost != after.dndBoost) count++
+      if (settings.nextAlarmBoost.isLearnActive && before.nextAlarmBoost != after.nextAlarmBoost) count++
+      if (settings.faceDownBoost.isLearnActive && before.faceDownBoost != after.faceDownBoost) count++
+      if (settings.quietDimBoost.isLearnActive && before.quietDimBoost != after.quietDimBoost) count++
+      if (settings.lockDurationBoost.isLearnActive && before.lockDurationBoost != after.lockDurationBoost) count++
+      if (settings.wifiFlightBoost.isLearnActive && before.wifiFlightBoost != after.wifiFlightBoost) count++
+      if (settings.cellularSlowdown.isLearnActive && before.cellularSlowdown != after.cellularSlowdown) count++
+      if (settings.bluetoothAudioBoost.isLearnActive && before.bluetoothAudioBoost != after.bluetoothAudioBoost) count++
+      if (settings.speakerLoudSlowdown.isLearnActive && before.speakerLoudSlowdown != after.speakerLoudSlowdown) count++
       return count
     }
 

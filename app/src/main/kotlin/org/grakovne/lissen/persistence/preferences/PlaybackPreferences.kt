@@ -348,98 +348,98 @@ class PlaybackPreferences
               ),
             darkLuxBoost =
               mergeKnob(
-                cleanSettings.darkLuxBoost.learnEnabled,
+                cleanSettings.darkLuxBoost.isLearnActive,
                 cleanBaseline.darkLuxBoost,
                 latest.darkLuxBoost,
                 cleanOpt.darkLuxBoost,
               ),
             brightLuxSlowdown =
               mergeKnob(
-                cleanSettings.brightLuxSlowdown.learnEnabled,
+                cleanSettings.brightLuxSlowdown.isLearnActive,
                 cleanBaseline.brightLuxSlowdown,
                 latest.brightLuxSlowdown,
                 cleanOpt.brightLuxSlowdown,
               ),
             circadianNightBoost =
               mergeKnob(
-                cleanSettings.circadianNightBoost.learnEnabled,
+                cleanSettings.circadianNightBoost.isLearnActive,
                 cleanBaseline.circadianNightBoost,
                 latest.circadianNightBoost,
                 cleanOpt.circadianNightBoost,
               ),
             daytimeSlowdown =
               mergeKnob(
-                cleanSettings.daytimeSlowdown.learnEnabled,
+                cleanSettings.daytimeSlowdown.isLearnActive,
                 cleanBaseline.daytimeSlowdown,
                 latest.daytimeSlowdown,
                 cleanOpt.daytimeSlowdown,
               ),
             chargingBoost =
               mergeKnob(
-                cleanSettings.chargingBoost.learnEnabled,
+                cleanSettings.chargingBoost.isLearnActive,
                 cleanBaseline.chargingBoost,
                 latest.chargingBoost,
                 cleanOpt.chargingBoost,
               ),
             dndBoost =
               mergeKnob(
-                cleanSettings.dndBoost.learnEnabled,
+                cleanSettings.dndBoost.isLearnActive,
                 cleanBaseline.dndBoost,
                 latest.dndBoost,
                 cleanOpt.dndBoost,
               ),
             nextAlarmBoost =
               mergeKnob(
-                cleanSettings.nextAlarmBoost.learnEnabled,
+                cleanSettings.nextAlarmBoost.isLearnActive,
                 cleanBaseline.nextAlarmBoost,
                 latest.nextAlarmBoost,
                 cleanOpt.nextAlarmBoost,
               ),
             faceDownBoost =
               mergeKnob(
-                cleanSettings.faceDownBoost.learnEnabled,
+                cleanSettings.faceDownBoost.isLearnActive,
                 cleanBaseline.faceDownBoost,
                 latest.faceDownBoost,
                 cleanOpt.faceDownBoost,
               ),
             quietDimBoost =
               mergeKnob(
-                cleanSettings.quietDimBoost.learnEnabled,
+                cleanSettings.quietDimBoost.isLearnActive,
                 cleanBaseline.quietDimBoost,
                 latest.quietDimBoost,
                 cleanOpt.quietDimBoost,
               ),
             lockDurationBoost =
               mergeKnob(
-                cleanSettings.lockDurationBoost.learnEnabled,
+                cleanSettings.lockDurationBoost.isLearnActive,
                 cleanBaseline.lockDurationBoost,
                 latest.lockDurationBoost,
                 cleanOpt.lockDurationBoost,
               ),
             wifiFlightBoost =
               mergeKnob(
-                cleanSettings.wifiFlightBoost.learnEnabled,
+                cleanSettings.wifiFlightBoost.isLearnActive,
                 cleanBaseline.wifiFlightBoost,
                 latest.wifiFlightBoost,
                 cleanOpt.wifiFlightBoost,
               ),
             cellularSlowdown =
               mergeKnob(
-                cleanSettings.cellularSlowdown.learnEnabled,
+                cleanSettings.cellularSlowdown.isLearnActive,
                 cleanBaseline.cellularSlowdown,
                 latest.cellularSlowdown,
                 cleanOpt.cellularSlowdown,
               ),
             bluetoothAudioBoost =
               mergeKnob(
-                cleanSettings.bluetoothAudioBoost.learnEnabled,
+                cleanSettings.bluetoothAudioBoost.isLearnActive,
                 cleanBaseline.bluetoothAudioBoost,
                 latest.bluetoothAudioBoost,
                 cleanOpt.bluetoothAudioBoost,
               ),
             speakerLoudSlowdown =
               mergeKnob(
-                cleanSettings.speakerLoudSlowdown.learnEnabled,
+                cleanSettings.speakerLoudSlowdown.isLearnActive,
                 cleanBaseline.speakerLoudSlowdown,
                 latest.speakerLoudSlowdown,
                 cleanOpt.speakerLoudSlowdown,

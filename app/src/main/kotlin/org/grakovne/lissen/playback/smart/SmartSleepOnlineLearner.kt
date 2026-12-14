@@ -504,27 +504,27 @@ class SmartSleepOnlineLearner
           if (settings.speedThresholdKmh.learnEnabled) updated.speedThresholdKmh else original.speedThresholdKmh,
         cabinPressureThresholdHpa =
           if (settings.cabinPressureThresholdHpa.learnEnabled) updated.cabinPressureThresholdHpa else original.cabinPressureThresholdHpa,
-        darkLuxBoost = if (settings.darkLuxBoost.learnEnabled) updated.darkLuxBoost else original.darkLuxBoost,
+        darkLuxBoost = if (settings.darkLuxBoost.isLearnActive) updated.darkLuxBoost else original.darkLuxBoost,
         brightLuxSlowdown =
-          if (settings.brightLuxSlowdown.learnEnabled) updated.brightLuxSlowdown else original.brightLuxSlowdown,
+          if (settings.brightLuxSlowdown.isLearnActive) updated.brightLuxSlowdown else original.brightLuxSlowdown,
         circadianNightBoost =
-          if (settings.circadianNightBoost.learnEnabled) updated.circadianNightBoost else original.circadianNightBoost,
+          if (settings.circadianNightBoost.isLearnActive) updated.circadianNightBoost else original.circadianNightBoost,
         daytimeSlowdown =
-          if (settings.daytimeSlowdown.learnEnabled) updated.daytimeSlowdown else original.daytimeSlowdown,
-        chargingBoost = if (settings.chargingBoost.learnEnabled) updated.chargingBoost else original.chargingBoost,
-        dndBoost = if (settings.dndBoost.learnEnabled) updated.dndBoost else original.dndBoost,
-        nextAlarmBoost = if (settings.nextAlarmBoost.learnEnabled) updated.nextAlarmBoost else original.nextAlarmBoost,
-        faceDownBoost = if (settings.faceDownBoost.learnEnabled) updated.faceDownBoost else original.faceDownBoost,
-        quietDimBoost = if (settings.quietDimBoost.learnEnabled) updated.quietDimBoost else original.quietDimBoost,
+          if (settings.daytimeSlowdown.isLearnActive) updated.daytimeSlowdown else original.daytimeSlowdown,
+        chargingBoost = if (settings.chargingBoost.isLearnActive) updated.chargingBoost else original.chargingBoost,
+        dndBoost = if (settings.dndBoost.isLearnActive) updated.dndBoost else original.dndBoost,
+        nextAlarmBoost = if (settings.nextAlarmBoost.isLearnActive) updated.nextAlarmBoost else original.nextAlarmBoost,
+        faceDownBoost = if (settings.faceDownBoost.isLearnActive) updated.faceDownBoost else original.faceDownBoost,
+        quietDimBoost = if (settings.quietDimBoost.isLearnActive) updated.quietDimBoost else original.quietDimBoost,
         lockDurationBoost =
-          if (settings.lockDurationBoost.learnEnabled) updated.lockDurationBoost else original.lockDurationBoost,
-        wifiFlightBoost = if (settings.wifiFlightBoost.learnEnabled) updated.wifiFlightBoost else original.wifiFlightBoost,
+          if (settings.lockDurationBoost.isLearnActive) updated.lockDurationBoost else original.lockDurationBoost,
+        wifiFlightBoost = if (settings.wifiFlightBoost.isLearnActive) updated.wifiFlightBoost else original.wifiFlightBoost,
         cellularSlowdown =
-          if (settings.cellularSlowdown.learnEnabled) updated.cellularSlowdown else original.cellularSlowdown,
+          if (settings.cellularSlowdown.isLearnActive) updated.cellularSlowdown else original.cellularSlowdown,
         bluetoothAudioBoost =
-          if (settings.bluetoothAudioBoost.learnEnabled) updated.bluetoothAudioBoost else original.bluetoothAudioBoost,
+          if (settings.bluetoothAudioBoost.isLearnActive) updated.bluetoothAudioBoost else original.bluetoothAudioBoost,
         speakerLoudSlowdown =
-          if (settings.speakerLoudSlowdown.learnEnabled) updated.speakerLoudSlowdown else original.speakerLoudSlowdown,
+          if (settings.speakerLoudSlowdown.isLearnActive) updated.speakerLoudSlowdown else original.speakerLoudSlowdown,
       )
 
     private fun recordSessionId(sessionId: String) {
@@ -583,7 +583,7 @@ class SmartSleepOnlineLearner
       activeKeys: Set<SmartSleepThresholdKey>,
       direction: Float,
     ): Float? {
-      if (!param.learnEnabled || key !in activeKeys || direction == 0f || !direction.isFinite()) {
+      if (!param.isLearnActive || key !in activeKeys || direction == 0f || !direction.isFinite()) {
         return current
       }
       val anchor = current?.takeIf { it.isFinite() } ?: param.manualValue

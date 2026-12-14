@@ -15,7 +15,10 @@ data class LearnableInt(
 data class LearnableFloat(
   val manualValue: Float,
   val learnEnabled: Boolean = true,
-)
+  val enabled: Boolean = true,
+) {
+  val isLearnActive: Boolean get() = enabled && learnEnabled
+}
 
 @Keep
 enum class SmartSleepThresholdKey {

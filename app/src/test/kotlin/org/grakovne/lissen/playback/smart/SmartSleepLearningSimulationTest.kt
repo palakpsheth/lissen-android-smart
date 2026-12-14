@@ -28,6 +28,7 @@ import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -601,6 +602,29 @@ class SmartSleepLearningSimulationTest {
         expectedSentinel,
         readKnob(afterReplay.updatedState, lockedKey),
         "Replay optimizer mutated locked knob $lockedKey",
+      )
+    }
+
+    // Part D: enabled=false is a hard off switch even while learnEnabled stays true
+    val allMultiplierKeys = allBoostKeys + allSlowdownKeys
+    val allOffSettings =
+      allMultiplierKeys.fold(SleepTimerSettings.Default) { acc, key -> acc.withThresholdEnabled(key, false) }
+    val learnedDisabled =
+      SmartSleepOnlineLearner().learnFromSession(allOffSettings, SmartSleepLearnedState.Empty, richObservation)
+    allMultiplierKeys.forEach { key ->
+      assertNull(readKnob(learnedDisabled, key), "Learner populated disabled knob $key")
+    }
+    assertNotNull(
+      readKnob(learnedDisabled, SmartSleepThresholdKey.NIGHTSTAND_BASE_MINUTES),
+      "Disabling multipliers must not stop threshold learning",
+    )
+    val optimizedDisabled =
+      optimizer.optimize(allOffSettings, sentinelState, replaySessions, baseMidnightUtc + 10 * DAY_MS)
+    allMultiplierKeys.forEach { key ->
+      assertEquals(
+        readKnob(sentinelState, key),
+        readKnob(optimizedDisabled.updatedState, key),
+        "Replay optimizer mutated disabled knob $key",
       )
     }
   }
