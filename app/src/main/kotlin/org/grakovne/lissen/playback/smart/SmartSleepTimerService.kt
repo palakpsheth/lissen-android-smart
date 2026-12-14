@@ -262,7 +262,7 @@ class SmartSleepTimerService
       isActive = true
 
       updateProjectionState(
-        projectedRemainingSeconds = null,
+        projectedRemainingSeconds = settings.resolve(learned).nightstandBaseMinutes * 60L,
         phase = SmartSleepPhase.CALIBRATING,
         surface = SmartSleepSurface.UNKNOWN,
         readiness = 0f,

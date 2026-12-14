@@ -623,6 +623,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -702,6 +703,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -777,6 +779,7 @@ class SmartSleepInteractionTest {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
         every { repoPrefs.getSleepTimerSettings() } returns
           SleepTimerSettings(
@@ -1478,6 +1481,18 @@ class SmartSleepInteractionTest {
       assertTrue(SmartSleepEventType.AMBIENT_TAIL_START in events, "AMBIENT_TAIL_START must attach to expired session")
       assertTrue(SmartSleepEventType.AMBIENT_TAIL_EARLY_STOP in events, "AMBIENT_TAIL_EARLY_STOP must attach to expired session")
       recorder.destroy()
+    }
+  }
+
+  @Nested
+  inner class SmartCountdown {
+    @Test
+    fun `starting the smart timer seeds the countdown before the first signal tick`() {
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+
+      val expected = currentSettings.resolve(currentLearned).nightstandBaseMinutes * 60L
+      assertEquals(expected, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
+      assertEquals(SmartSleepPhase.CALIBRATING, eventBus.smartSleepProjection.value.phase)
     }
   }
 
