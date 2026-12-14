@@ -23,6 +23,8 @@ class SliderState(
 
   suspend fun snapTo(value: Float) {
     val limited = value.coerceIn(floatBounds)
+    if (limited == animState.value) return
+
     animState.snapTo(limited)
     onUpdate(limited)
   }
