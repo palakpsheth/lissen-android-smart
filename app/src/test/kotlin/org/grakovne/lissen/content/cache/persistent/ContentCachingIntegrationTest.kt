@@ -13,8 +13,10 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkAll
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
@@ -256,6 +258,36 @@ class ContentCachingIntegrationTest {
       assertEquals(3, server.requestCount)
       assertFalse(properties.provideMediaCachePatch("book", "f0").exists())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
+    }
+
+  @Test
+  fun `skips files that are already cached on disk`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      properties.provideMediaCachePatch("book", "f0").apply {
+        parentFile?.mkdirs()
+        writeText("already-cached")
+      }
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/api/items/book/file/f0" -> audio("bytes-f0")
+              "/api/items/book/file/f1" -> audio("bytes-f1")
+              "/api/items/book/cover" -> notFound()
+              else -> libraries()
+            }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals("already-cached", properties.provideMediaCachePatch("book", "f0").readText())
+      assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
+      assertEquals(
+        listOf("/api/items/book/file/f1", "/api/items/book/cover", "/api/libraries"),
+        List(server.requestCount) { server.takeRequest().url.encodedPath },
+      )
     }
 
   @Test

@@ -196,11 +196,14 @@ class ContentCachingManager
               return@withContext CacheState(CacheStatus.Error)
             }
 
-        val totalFileSize = files.mapNotNull { it.size }.sum()
+        val pendingFiles = files.filterNot { properties.provideMediaCachePatch(bookId, it.id).exists() }
+        if (pendingFiles.isEmpty()) return@withContext CacheState(CacheStatus.Completed)
+
+        val totalFileSize = pendingFiles.mapNotNull { it.size }.sum()
         val reportingSizeThreshold = totalFileSize / 100.0
         var fetchedFileSize = 0.0
 
-        files.forEach { file ->
+        pendingFiles.forEach { file ->
           val uri = channel.provideFileUri(bookId, file.id)
           val request = Request.Builder().url(uri.toString()).build()
           val response =
