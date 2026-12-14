@@ -43,6 +43,7 @@ class DefaultTimerActivatorScheduleTest {
   @BeforeEach
   fun setUp() {
     every { preferences.getDefaultTimerOption() } returns defaultOption
+    every { preferences.getPerBookTimerOption(any()) } returns null
     every { preferences.getSleepTimerSettings() } returns SleepTimerSettings.Default
     every { preferences.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
@@ -54,7 +55,7 @@ class DefaultTimerActivatorScheduleTest {
   fun `outside bedtime window keeps pending true and computes exact 15-minute delay to 22_00`() {
     val applied = mutableListOf<TimerOption>()
 
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
     assertTrue(activator.isPending())
@@ -72,12 +73,12 @@ class DefaultTimerActivatorScheduleTest {
   fun `crossing into 22_00 arms timer once and clears pending`() {
     val applied = mutableListOf<TimerOption>()
 
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
     assertTrue(applied.isEmpty())
     assertTrue(activator.isPending())
 
     currentTime = ZonedDateTime.of(2026, 6, 15, 22, 0, 0, 0, clockZone)
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
     assertFalse(activator.isPending())
@@ -89,7 +90,7 @@ class DefaultTimerActivatorScheduleTest {
       ),
     )
 
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
     assertEquals(1, applied.size)
   }
 
@@ -134,7 +135,7 @@ class DefaultTimerActivatorScheduleTest {
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns true
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
     assertTrue(activator.isPending())
@@ -149,7 +150,7 @@ class DefaultTimerActivatorScheduleTest {
     }
 
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
     assertFalse(activator.isPending())
@@ -163,7 +164,7 @@ class DefaultTimerActivatorScheduleTest {
     assertFalse(activator.isPending())
 
     currentTime = ZonedDateTime.of(2026, 6, 15, 22, 0, 0, 0, clockZone)
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
     assertFalse(activator.isPending())
@@ -174,7 +175,7 @@ class DefaultTimerActivatorScheduleTest {
     every { preferences.getDefaultTimerOption() } returns null
     val applied = mutableListOf<TimerOption>()
 
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
     assertFalse(activator.isPending())
@@ -195,7 +196,7 @@ class DefaultTimerActivatorScheduleTest {
     every { preferences.getSleepTimerSettings() } returns SleepTimerSettings.Default.copy(scheduleEnabled = false)
     val applied = mutableListOf<TimerOption>()
 
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
     assertFalse(activator.isPending())

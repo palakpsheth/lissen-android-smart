@@ -24,11 +24,15 @@ class DefaultTimerActivator
 
     fun isPending(): Boolean = pending
 
-    fun onPlaybackStarted(applyTimer: (TimerOption) -> Unit) {
+    fun onPlaybackStarted(
+      bookId: String?,
+      applyTimer: (TimerOption) -> Unit,
+    ) {
       if (!pending) return
 
+      val bookOption = bookId?.let(preferences::getPerBookTimerOption)
       val option =
-        preferences.getDefaultTimerOption() ?: run {
+        bookOption ?: preferences.getDefaultTimerOption() ?: run {
           pending = false
           return
         }
@@ -37,7 +41,8 @@ class DefaultTimerActivator
       val resolved = preferences.getSleepTimerSettings().resolve(learned)
       val localMinuteNow = ZonedDateTime.now(clock).let { it.hour * MINUTES_PER_HOUR + it.minute }
 
-      if (resolved.scheduleEnabled && !resolved.isWithinSchedule(localMinuteNow)) {
+      // an explicit per-book choice bypasses bedtime gating; the app default keeps it
+      if (bookOption == null && resolved.scheduleEnabled && !resolved.isWithinSchedule(localMinuteNow)) {
         return
       }
 

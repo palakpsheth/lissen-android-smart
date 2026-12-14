@@ -132,7 +132,9 @@ class MediaRepositoryTest {
 
     every { preferences.getPlaybackSpeed() } returns 1f
     every { preferences.getSeekTime() } returns SeekTime.Default
+    every { preferences.getEffectiveTimerOption(any()) } returns null
     every { preferences.getDefaultTimerOption() } returns null
+    every { preferences.getPerBookTimerOption(any()) } returns null
     every { preferences.getPlayingItem() } returns null
     every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
@@ -663,6 +665,17 @@ class MediaRepositoryTest {
         repository.refreshTimer()
 
         assertEquals(PlaybackCommand.SetTimer(20.0, CurrentEpisodeTimerOption), eventBus.commands.first())
+      }
+  }
+
+  @Nested
+  inner class TimerResolution {
+    @Test
+    fun `playback start resolves the timer for the playing book`() =
+      runTest {
+        playing(podcast(id = "book-42", progress = progress(10.0)), playing = true)
+
+        verify { preferences.getPerBookTimerOption("book-42") }
       }
   }
 }

@@ -142,7 +142,9 @@ class MediaRepository
           when (isPlaying) {
             true -> {
               progressPoller.start()
-              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              defaultTimerActivator.onPlaybackStarted(
+                playingBook.value?.id,
+              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
               scheduleDefaultTimerBoundaryCheck()
             }
 
@@ -664,7 +666,7 @@ class MediaRepository
     private fun scheduleDefaultTimerBoundaryCheck() {
       cancelScheduleBoundaryCheck()
       if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
-      if (preferences.getDefaultTimerOption() == null) return
+      if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
 
       scheduleBoundaryJob =
         scope.launch {
@@ -676,7 +678,7 @@ class MediaRepository
             _timerOption.value == null &&
             defaultTimerActivator.isPending()
           ) {
-            if (preferences.getDefaultTimerOption() == null) break
+            if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
             val delayMs =
               defaultTimerActivator.millisUntilScheduleStart(
                 now = ZonedDateTime.now(clock),
@@ -698,7 +700,9 @@ class MediaRepository
               _timerOption.value == null &&
               defaultTimerActivator.isPending()
             ) {
-              defaultTimerActivator.onPlaybackStarted { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              defaultTimerActivator.onPlaybackStarted(
+                playingBook.value?.id,
+              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
             }
           }
         }
