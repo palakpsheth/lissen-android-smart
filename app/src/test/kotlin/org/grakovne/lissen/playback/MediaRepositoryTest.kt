@@ -22,6 +22,8 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SmartSleepPhase
+import org.grakovne.lissen.domain.SmartSleepSurface
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.bookmark
 import org.grakovne.lissen.playback.PlaybackFixtures.descending
@@ -37,6 +39,7 @@ import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
@@ -676,6 +679,53 @@ class MediaRepositoryTest {
         playing(podcast(id = "book-42", progress = progress(10.0)), playing = true)
 
         verify { preferences.getPerBookTimerOption("book-42") }
+      }
+  }
+
+  @Nested
+  inner class SmartCountdownRetention {
+    @Test
+    fun `keeps the last projection while handheld and clears for ended phases`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        repository.updateTimer(SmartTimerOption)
+
+        eventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(900L, SmartSleepPhase.ARMED_NIGHTSTAND, SmartSleepSurface.NIGHTSTAND, 0.2f),
+        )
+        assertEquals(900L, repository.timerRemaining.value)
+
+        eventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(null, SmartSleepPhase.HANDHELD_ACTIVE, SmartSleepSurface.UNKNOWN, 0f),
+        )
+        assertEquals(900L, repository.timerRemaining.value)
+
+        eventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(600L, SmartSleepPhase.ARMED_NIGHTSTAND, SmartSleepSurface.NIGHTSTAND, 0.4f),
+        )
+        assertEquals(600L, repository.timerRemaining.value)
+
+        listOf(SmartSleepPhase.DRIVING_SUPPRESSED, SmartSleepPhase.AMBIENT_TAIL, SmartSleepPhase.INACTIVE).forEach { phase ->
+          eventBus.updateSmartSleepProjection(SmartSleepProjectionState(null, phase, SmartSleepSurface.UNKNOWN, 0f))
+          assertNull(repository.timerRemaining.value, "phase $phase must clear the countdown")
+          eventBus.updateSmartSleepProjection(
+            SmartSleepProjectionState(900L, SmartSleepPhase.ARMED_NIGHTSTAND, SmartSleepSurface.NIGHTSTAND, 0.2f),
+          )
+        }
+      }
+
+    @Test
+    fun `clears the countdown when the playing book changes`() =
+      runTest {
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = true)
+        repository.updateTimer(SmartTimerOption)
+        eventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(900L, SmartSleepPhase.ARMED_NIGHTSTAND, SmartSleepSurface.NIGHTSTAND, 0.2f),
+        )
+
+        playing(podcast(id = "book-2", progress = progress(10.0)), playing = true)
+
+        assertNull(repository.timerRemaining.value)
       }
   }
 }

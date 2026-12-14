@@ -187,12 +187,18 @@ class MediaRepository
       player.connect(playerListener) {
         scope.launch { eventBus.events.collect(::onPlaybackEvent) }
         scope.launch {
-          eventBus.smartSleepProjection.collect { projection ->
-            if (_timerOption.value == SmartTimerOption && projection.phase != SmartSleepPhase.CANARY_FADING) {
-              _timerRemaining.value = projection.projectedRemainingSeconds
-            }
-          }
+          eventBus.smartSleepProjection.collect(::onSmartSleepProjection)
         }
+      }
+    }
+
+    private fun onSmartSleepProjection(projection: SmartSleepProjectionState) {
+      if (_timerOption.value != SmartTimerOption) return
+      when {
+        projection.phase == SmartSleepPhase.CANARY_FADING -> Unit
+        projection.projectedRemainingSeconds != null -> _timerRemaining.value = projection.projectedRemainingSeconds
+        projection.phase == SmartSleepPhase.HANDHELD_ACTIVE -> Unit
+        else -> _timerRemaining.value = null
       }
     }
 
@@ -283,10 +289,7 @@ class MediaRepository
 
         SmartTimerOption -> {
           eventBus.send(PlaybackCommand.StartSmartTimer(activationSource))
-          val projection = eventBus.smartSleepProjection.value
-          if (projection.phase != SmartSleepPhase.CANARY_FADING) {
-            _timerRemaining.value = projection.projectedRemainingSeconds
-          }
+          onSmartSleepProjection(eventBus.smartSleepProjection.value)
         }
 
         null -> {
@@ -534,6 +537,9 @@ class MediaRepository
       if (sameBook.not()) {
         Timber.d("Registering playing book prepared via media session: ${book.id}")
 
+        if (current?.id != book.id) {
+          _timerRemaining.value = null
+        }
         _totalPosition.value = book.progress?.currentTime ?: 0.0
         _playingBook.value = book
 
