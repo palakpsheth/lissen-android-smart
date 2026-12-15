@@ -203,11 +203,17 @@ class ContentCachingManager
 
         val pendingFiles = files.filterNot { properties.provideMediaCachePatch(bookId, it.id).exists() }
 
-        // a killed process leaves <name>.tmp files behind; the session registry prevents a live download of this book
+        // a killed process leaves <name>.tmp files behind; only stale ones are removed, so a live
+        // writer's fresh temp file is never deleted by a replacement download
+        val orphanCutoff = System.currentTimeMillis() - TEMP_FILE_MAX_AGE_MS
         files
           .mapNotNull { properties.provideMediaCachePatch(bookId, it.id).parentFile }
           .distinct()
-          .forEach { dir -> dir.listFiles { f -> f.isFile && f.name.endsWith(TEMP_FILE_SUFFIX) }?.forEach { it.delete() } }
+          .forEach { dir ->
+            dir
+              .listFiles { f -> f.isFile && f.name.endsWith(TEMP_FILE_SUFFIX) && f.lastModified() < orphanCutoff }
+              ?.forEach { it.delete() }
+          }
 
         if (pendingFiles.isEmpty()) return@withContext CacheState(CacheStatus.Completed)
 
@@ -216,6 +222,10 @@ class ContentCachingManager
         val totalFileSize = skippedFileSize + pendingFiles.mapNotNull { it.size }.sum()
         val reportingSizeThreshold = totalFileSize / 100.0
         var fetchedFileSize = skippedFileSize.toDouble()
+
+        if (totalFileSize > 0 && fetchedFileSize > 0) {
+          onProgress(fetchedFileSize / totalFileSize.toDouble())
+        }
 
         pendingFiles.forEach { file ->
           val uri = channel.provideFileUri(bookId, file.id)
@@ -365,3 +375,4 @@ class ContentCachingManager
 internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, TEMP_FILE_SUFFIX, dest.parentFile)
 
 internal const val TEMP_FILE_SUFFIX = ".tmp"
+private const val TEMP_FILE_MAX_AGE_MS = 60L * 60L * 1000L

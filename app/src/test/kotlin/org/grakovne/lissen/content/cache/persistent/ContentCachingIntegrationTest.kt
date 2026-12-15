@@ -433,7 +433,10 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      val lastProgress = states.filter { it.status == CacheStatus.Caching }.maxOf { it.progress }
+      val progressValues = states.filter { it.status == CacheStatus.Caching }.map { it.progress }
+      // the resumed baseline must be published before the first byte
+      assertEquals(0.5, progressValues.first { it > 0.0 }, 0.01)
+      val lastProgress = progressValues.max()
       assertTrue(lastProgress > 0.5, "expected the cached file in the progress base, got $lastProgress")
     }
 
@@ -443,7 +446,12 @@ class ContentCachingIntegrationTest {
       coEvery { bookRepository.fetchBook("book") } returns null
       val dest = properties.provideMediaCachePatch("book", "f0")
       dest.parentFile?.mkdirs()
-      val orphan = File.createTempFile(dest.name, ".tmp", dest.parentFile).apply { writeText("partial") }
+      val orphan =
+        File.createTempFile(dest.name, ".tmp", dest.parentFile).apply {
+          writeText("partial")
+          setLastModified(System.currentTimeMillis() - 2L * 60L * 60L * 1000L)
+        }
+      val liveTemp = File.createTempFile(dest.name, ".tmp", dest.parentFile).apply { writeText("live") }
       assertTrue(orphan.exists())
       server.dispatcher =
         object : Dispatcher() {
@@ -459,6 +467,7 @@ class ContentCachingIntegrationTest {
       manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
       assertFalse(orphan.exists(), "orphan temp file must be cleaned on the next run: $orphan")
+      assertTrue(liveTemp.exists(), "a fresh temp file may belong to a live download and must survive")
     }
 
   private fun audio(content: String) =
