@@ -47,7 +47,9 @@ class AmbientTailVolumeAndroidTest {
       }
 
       awaitVolume(instrumentation, requireNotNull(player), expected = 0.5f)
-      println("ambient volume after the ramp = ${requireNotNull(player).volume}")
+      var afterRamp = 0f
+      instrumentation.runOnMainSync { afterRamp = requireNotNull(player).volume }
+      println("ambient volume after the ramp = $afterRamp")
     } finally {
       player?.let { created ->
         instrumentation.runOnMainSync { created.release() }

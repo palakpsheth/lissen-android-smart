@@ -3,6 +3,7 @@ package org.grakovne.lissen.ui
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -161,9 +162,12 @@ class CacheSettingsE2ETest {
 
     composeRule.onNodeWithTag("autoDownloadOptionRow").performClick()
     composeRule.waitUntilAtLeastOneExists(matcher = entireBookHeaderMatcher(), timeoutMillis = TIMEOUT_MS)
-    composeRule.onNodeWithText("All").performClick()
+    composeRule.onNode(hasText("All") and hasClickAction()).performClick()
     composeRule.waitForIdle()
 
-    assertEquals(NumberItemDownloadOption(999), downloadPreferences.getAutoDownloadOption())
+    assertEquals(
+      999,
+      (downloadPreferences.getAutoDownloadOption() as NumberItemDownloadOption).itemsNumber,
+    )
   }
 }
