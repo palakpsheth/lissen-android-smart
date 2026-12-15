@@ -514,6 +514,52 @@ class SmartSleepInteractionTest {
       }
 
     @Test
+    fun `last awake bookmark records the rewound chapter even when it is not on the device`() =
+      runTest(scheduler) {
+        val book =
+          podcast(
+            id = "book-4",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 120.0, publishedAt = 1L, available = false),
+                chapter(id = "c1", index = 1, duration = 120.0, publishedAt = 2L),
+              ),
+            progress = progress(170.0),
+          )
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-4") } returns AutoSkipConfiguration.disabled
+        playerIndex = 1
+        playerPosMs = 50_000L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-4") } returns emptyList()
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        // playback cannot enter c0 offline and stays in c1 ...
+        verify { exoPlayer.seekTo(1, 0L) }
+        // ... but the bookmark records where the listener was: 110 s into c0
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-4", 110.0) }
+      }
+
+    @Test
     fun `shake rescue cancels canary fade, restores volume, resets readiness, and releases wake lock`() =
       runTest(scheduler) {
         val book = podcast(id = "book-3", progress = progress(40.0))

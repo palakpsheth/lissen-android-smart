@@ -54,6 +54,14 @@ class PlaybackGeometryTest {
     }
 
     @Test
+    fun `a bookmark target ignores chapter availability`() {
+      val target = PlaybackGeometry.resolveSeek(withUnavailable("c1"), from = 10.0, to = 35.0, respectAvailability = false)
+
+      assertEquals(35.0, target?.totalPosition)
+      assertEquals(1, target?.chapterIndex)
+    }
+
+    @Test
     fun `a forward seek with nothing ahead turns back`() {
       val target = PlaybackGeometry.resolveSeek(withUnavailable("c2"), from = 10.0, to = 80.0)
 

@@ -39,6 +39,7 @@ import org.grakovne.lissen.playback.PlaybackCommand
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
 import org.grakovne.lissen.playback.PlaybackGeometry
+import org.grakovne.lissen.playback.SeekTarget
 import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.SmartSleepProjectionState
 import org.grakovne.lissen.playback.autoskip.AutoSkipPreferences
@@ -581,30 +582,18 @@ class SmartSleepTimerService
       var targetChapterIndex = fadeStartChapterIndex
       var targetOffsetMs = fadeStartPositionMs
       var targetBookSec = rawTargetSec
+      var lastAwakeBookSec = rawTargetSec
 
       if (book != null && book.chapters.isNotEmpty()) {
-        val resolvedSeek = PlaybackGeometry.resolveSeek(book, from = startBookSec, to = rawTargetSec)
-        if (resolvedSeek != null) {
-          targetChapterIndex = resolvedSeek.chapterIndex
-          targetOffsetMs = resolvedSeek.chapterPositionMs
-          targetBookSec = resolvedSeek.totalPosition
-
-          // Apply explicit chapter.introEndMs floor — NEVER forward-clamp on outroStartMs!
-          val targetChapter = book.chapters.getOrNull(targetChapterIndex)
-          if (targetChapter != null) {
-            val introEndMs =
-              autoSkipPreferences
-                .get(book.id)
-                .skippable(targetChapter.durationMs)
-                ?.introEndMs
-                ?: 0L
-            if (introEndMs > 0L && targetOffsetMs < introEndMs) {
-              val clampedMs = introEndMs.coerceAtMost(targetChapter.durationMs)
-              targetOffsetMs = clampedMs
-              targetBookSec = PlaybackGeometry.totalPosition(book, targetChapterIndex, clampedMs / 1000.0)
-            }
-          }
+        PlaybackGeometry.resolveSeek(book, from = startBookSec, to = rawTargetSec)?.let { seek ->
+          val floored = floorToIntro(book, seek)
+          targetChapterIndex = floored.chapterIndex
+          targetOffsetMs = floored.chapterPositionMs
+          targetBookSec = floored.totalPosition
         }
+        PlaybackGeometry
+          .resolveSeek(book, from = startBookSec, to = rawTargetSec, respectAvailability = false)
+          ?.let { seek -> lastAwakeBookSec = floorToIntro(book, seek).totalPosition }
       }
 
       telemetryRecorder.recordDiscreteEvent(
@@ -659,7 +648,7 @@ class SmartSleepTimerService
               }
 
               if (resolved.createLastAwakeBookmark) {
-                launchLastAwakeBookmarkUpsert(book = book, targetBookSec = targetBookSec)
+                launchLastAwakeBookmarkUpsert(book = book, targetBookSec = lastAwakeBookSec)
               }
             }
 
@@ -706,6 +695,24 @@ class SmartSleepTimerService
             cleanupHardware()
           }
         }
+    }
+
+    private fun floorToIntro(
+      book: DetailedItem,
+      seek: SeekTarget,
+    ): SeekTarget {
+      val chapter = book.chapters.getOrNull(seek.chapterIndex) ?: return seek
+      // Apply explicit chapter.introEndMs floor — NEVER forward-clamp on outroStartMs!
+      val introEndMs = autoSkipPreferences.get(book.id).skippable(chapter.durationMs)?.introEndMs ?: 0L
+      if (introEndMs <= 0L || seek.chapterPositionMs >= introEndMs) return seek
+
+      val clampedMs = introEndMs.coerceAtMost(chapter.durationMs)
+      return seek.copy(
+        chapterPositionMs = clampedMs,
+        // chapter.start is the position space progress and bookmarks use; the file timeline can
+        // differ from it for books with gaps or overlaps
+        totalPosition = chapter.start + clampedMs / 1000.0,
+      )
     }
 
     private fun launchLastAwakeBookmarkUpsert(

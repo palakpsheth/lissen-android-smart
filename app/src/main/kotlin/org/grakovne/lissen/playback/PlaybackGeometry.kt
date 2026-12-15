@@ -73,6 +73,7 @@ object PlaybackGeometry {
     book: DetailedItem,
     from: Double,
     to: Double,
+    respectAvailability: Boolean = true,
   ): SeekTarget? {
     val chapters = book.chapters
     if (chapters.isEmpty()) return null
@@ -86,9 +87,9 @@ object PlaybackGeometry {
 
     val requestedIndex = calculateChapterIndex(book, clamped)
     val safePosition =
-      when (chapters.getOrNull(requestedIndex)?.available) {
-        false -> nearestAvailable(book, requestedIndex, direction)?.let { chapters[it].start } ?: clamped
-        else -> clamped
+      when (respectAvailability && chapters.getOrNull(requestedIndex)?.available == false) {
+        true -> nearestAvailable(book, requestedIndex, direction)?.let { chapters[it].start } ?: clamped
+        false -> clamped
       }
 
     val (chapterIndex, chapterPosition) = calculateChapterIndexAndPosition(book, safePosition)
