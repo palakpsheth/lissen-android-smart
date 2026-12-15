@@ -23,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.ordering.ChapterOrdering
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.ImuSample20Hz
@@ -57,7 +58,6 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 @Singleton
@@ -727,28 +727,41 @@ class SmartSleepTimerService
         scope?.launch(ioDispatcher) {
           try {
             val draft = BookmarkCoordinates.draft(book, targetBookSec, title) ?: return@launch
-            val existing =
-              mediaProvider.provideBookmarks(book.id).ifEmpty {
-                mediaProvider.updateAndProvideBookmarks(book.id)
-              }
+            val existing = mediaProvider.updateAndProvideBookmarks(book.id)
 
             val priorLastAwake = existing.filter { it.title.startsWith(LAST_AWAKE_BOOKMARK_PREFIX) }
             val manualBookmarkSeconds =
               existing
                 .filterNot { it.title.startsWith(LAST_AWAKE_BOOKMARK_PREFIX) }
-                .map { it.totalPosition.roundToLong() }
+                .map { it.totalPosition.toLong() } // the cache id and ABS time both truncate
                 .toSet()
 
-            var candidateSecond = draft.storedPosition.roundToLong().coerceAtLeast(0L)
-            var attempts = 0
-            while (candidateSecond in manualBookmarkSeconds && attempts < MAX_BOOKMARK_COLLISION_OFFSETS) {
-              candidateSecond += 1L
-              attempts += 1
-            }
+            val canonical = ChapterOrdering.canonical(book)
+            val bounds =
+              ChapterOrdering
+                .locate(canonical, draft.storedPosition)
+                ?.chapterId
+                ?.let { id -> canonical.chapters.firstOrNull { it.id == id } }
+                ?.let(ChapterOrdering::wholeSecondBounds)
+
+            val second = draft.storedPosition.toLong()
+            val candidateSecond =
+              when (second in manualBookmarkSeconds) {
+                false -> {
+                  second
+                }
+
+                true -> {
+                  bounds?.let { range ->
+                    ((second + 1)..range.last).firstOrNull { it !in manualBookmarkSeconds }
+                      ?: ((second - 1) downTo range.first).firstOrNull { it !in manualBookmarkSeconds }
+                  } ?: second
+                }
+              }
 
             // Skip drop() on same-second "Last Awake" match so ABS upserts cleanly in place
             priorLastAwake
-              .filter { it.totalPosition.roundToLong() != candidateSecond }
+              .filter { it.totalPosition.toLong() != candidateSecond }
               .forEach { old -> mediaProvider.dropBookmark(old) }
 
             mediaProvider.createBookmark(
@@ -925,7 +938,6 @@ class SmartSleepTimerService
       private const val CANARY_WAKELOCK_TAG = "lissen:SmartSleepCanaryFade"
       private const val CANARY_REACTION_HEADROOM_SECONDS = 15f
       private const val MAX_SHAKE_AXIS_SAMPLES = 40
-      private const val MAX_BOOKMARK_COLLISION_OFFSETS = 60
 
       private val LAST_AWAKE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
     }

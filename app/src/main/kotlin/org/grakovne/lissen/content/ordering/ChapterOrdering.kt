@@ -99,13 +99,17 @@ object ChapterOrdering {
         ?.let { location -> canonical.chapters.firstOrNull { it.id == location.chapterId } }
         ?: return floor(exact)
 
-    val lowest = ceil(chapter.start)
-    val highest = ceil(chapter.end) - 1
-
-    return when (highest >= lowest) {
-      true -> floor(exact).coerceIn(lowest, highest)
-      false -> floor(exact)
+    return when (val bounds = wholeSecondBounds(chapter)) {
+      null -> floor(exact)
+      else -> floor(exact).coerceIn(bounds.first.toDouble(), bounds.last.toDouble())
     }
+  }
+
+  /** The whole seconds strictly inside a chapter, or null when it is shorter than one second. */
+  fun wholeSecondBounds(chapter: PlayingChapter): LongRange? {
+    val lowest = ceil(chapter.start).toLong()
+    val highest = ceil(chapter.end).toLong() - 1
+    return if (highest >= lowest) lowest..highest else null
   }
 
   fun isReorderable(item: DetailedItem): Boolean = item.isPermutable()

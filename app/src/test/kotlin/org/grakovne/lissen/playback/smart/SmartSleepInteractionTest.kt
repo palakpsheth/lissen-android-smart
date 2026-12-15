@@ -483,7 +483,7 @@ class SmartSleepInteractionTest {
             createLastAwakeBookmark = true,
           )
 
-        coEvery { mediaProvider.provideBookmarks("book-2") } returns
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-2") } returns
           listOf(bookmark(position = 110.0, itemId = "book-2", title = "Last Awake · 23:00"))
 
         service.startSmartTimer(TimerActivationSource.MANUAL)
@@ -511,6 +511,76 @@ class SmartSleepInteractionTest {
         // Same-second Last Awake match -> MUST skip dropBookmark and overwrite in place via createBookmark!
         coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
         coVerify(exactly = 1) { mediaProvider.createBookmark("Last Awake · 23:30", "book-2", 110.0) }
+      }
+
+    @Test
+    fun `collision offset walks down instead of leaving the chapter`() =
+      runTest(scheduler) {
+        // default fixture: c0 0..30, c1 30..70, c2 70..120; wake at 89.5, rewind 60 -> 29.5
+        val book = podcast(id = "book-5", progress = progress(89.5))
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-5") } returns AutoSkipConfiguration.disabled
+        playerIndex = 2
+        playerPosMs = 19_500L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-5") } returns
+          listOf(bookmark(position = 29.0, itemId = "book-5", title = "manual"))
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-5", 28.0) }
+      }
+
+    @Test
+    fun `a prior last awake missing from the cache is still dropped`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-6")
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-6") } returns AutoSkipConfiguration.disabled
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.provideBookmarks("book-6") } returns
+          listOf(bookmark(position = 5.0, itemId = "book-6", title = "manual"))
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-6") } returns
+          listOf(
+            bookmark(position = 5.0, itemId = "book-6", title = "manual"),
+            bookmark(position = 20.0, itemId = "book-6", title = "Last Awake · 22:15"),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { mediaProvider.dropBookmark(match { it.title == "Last Awake · 22:15" }) }
       }
 
     @Test

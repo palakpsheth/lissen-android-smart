@@ -9,6 +9,7 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlayingChapter
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Test
 
@@ -552,6 +553,16 @@ class ChapterOrderingTest {
     assertEquals(10.0, ChapterOrdering.storedBookmarkPosition(reordered, 0.0))
     // the last moment of b in the user's order: 30 would be past the end
     assertEquals(29.0, ChapterOrdering.storedBookmarkPosition(reordered, 19.99))
+  }
+
+  @Test
+  fun `a chapter with no whole second of its own has no bounds`() {
+    assertNull(ChapterOrdering.wholeSecondBounds(chapter("a", 0, duration = 0.4).copy(start = 0.5, end = 0.9)))
+  }
+
+  @Test
+  fun `whole seconds exclude the next chapter's start`() {
+    assertEquals(10L..29L, ChapterOrdering.wholeSecondBounds(chapter("a", 0, duration = 20.0).copy(start = 10.0, end = 30.0)))
   }
 
   @Test
