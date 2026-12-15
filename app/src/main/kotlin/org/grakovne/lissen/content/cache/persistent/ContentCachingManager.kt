@@ -52,12 +52,16 @@ class ContentCachingManager
         )
 
       // compare by id: the cached item is canonical, while the playing one may be reordered with different bounds
+      val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id)
       val existingChapterIds =
-        bookRepository
-          .fetchBook(bookId = mediaItem.id)
+        cachedBook
           ?.chapters
           ?.filter { it.available }
-          ?.map { it.id }
+          ?.filter { chapter ->
+            findRelatedFiles(chapter, cachedBook.files).all { file ->
+              properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+            }
+          }?.map { it.id }
           ?.toSet()
           ?: emptySet()
 

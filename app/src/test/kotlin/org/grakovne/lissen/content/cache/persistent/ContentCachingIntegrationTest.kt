@@ -248,6 +248,9 @@ class ContentCachingIntegrationTest {
     runBlocking {
       coEvery { bookRepository.fetchBook("book") } returns
         book.copy(chapters = chapters.map { it.copy(available = it.id == "c0") })
+      val alreadyThere = properties.provideMediaCachePatch("book", "f0")
+      alreadyThere.parentFile?.mkdirs()
+      alreadyThere.writeText("bytes-f0")
       server.enqueue(audio("bytes-f1"))
       server.enqueue(notFound())
       server.enqueue(libraries())
@@ -256,7 +259,7 @@ class ContentCachingIntegrationTest {
 
       assertEquals(CacheState(CacheStatus.Completed), states.last())
       assertEquals(3, server.requestCount)
-      assertFalse(properties.provideMediaCachePatch("book", "f0").exists())
+      assertEquals("bytes-f0", alreadyThere.readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
     }
 
@@ -313,6 +316,9 @@ class ContentCachingIntegrationTest {
     runBlocking {
       coEvery { bookRepository.fetchBook("book") } returns
         book.copy(chapters = chapters.map { it.copy(available = it.id == "c0") })
+      val alreadyThere = properties.provideMediaCachePatch("book", "f0")
+      alreadyThere.parentFile?.mkdirs()
+      alreadyThere.writeText("bytes-f0")
       server.enqueue(audio("bytes-f1"))
       server.enqueue(notFound())
       server.enqueue(libraries())
@@ -331,7 +337,7 @@ class ContentCachingIntegrationTest {
 
       assertEquals(CacheState(CacheStatus.Completed), states.last())
       assertEquals(3, server.requestCount)
-      assertFalse(properties.provideMediaCachePatch("book", "f0").exists())
+      assertEquals("bytes-f0", alreadyThere.readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
     }
 
