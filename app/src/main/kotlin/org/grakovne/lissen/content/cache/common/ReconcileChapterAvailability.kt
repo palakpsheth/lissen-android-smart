@@ -12,19 +12,15 @@ fun List<PlayingChapter>.withFileAvailability(
   files: List<BookFile>,
   minOverlap: Double = 0.0,
   isFileAvailable: (String) -> Boolean,
-): List<PlayingChapter> =
-  when (files.isEmpty()) {
-    true -> {
-      this
-    }
+): List<PlayingChapter> {
+  if (files.isEmpty()) return this
 
-    false -> {
-      map { chapter ->
-        val related = findRelatedFiles(chapter, files, minOverlap)
-        when (related.isEmpty()) {
-          true -> chapter
-          false -> chapter.copy(available = related.all { isFileAvailable(it.id) })
-        }
-      }
+  return map { chapter ->
+    val related = findRelatedFiles(chapter, files, minOverlap)
+    if (related.isEmpty()) {
+      chapter
+    } else {
+      chapter.copy(available = related.all { isFileAvailable(it.id) })
     }
   }
+}

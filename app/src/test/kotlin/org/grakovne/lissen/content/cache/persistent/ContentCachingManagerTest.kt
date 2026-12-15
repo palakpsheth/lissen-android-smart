@@ -19,12 +19,14 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
+import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.CurrentItemDownloadOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -321,6 +323,94 @@ class ContentCachingManagerTest {
         ).toList()
 
       assertTrue(f0.exists())
+      assertEquals("bytes", f0.readText())
+    }
+
+    @Test
+    fun `a sub-epsilon tail file is not requested for download`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4").apply { writeText("data") }
+      val f1 = File(dir, "f1.mp4")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      // the chapter ends 6 ms past f0: f1 would only play a clip the player drops
+      val chapters = listOf(chapter("c0", 0.0, 10.006))
+      val files = listOf(file("f0", 10.0), file("f1", 10.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body("bytes".toResponseBody("audio/mpeg".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f1"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      manager.cacheMediaItem(item(chapters, files), CurrentItemDownloadOption, channel, 0.0).toList()
+
+      verify(exactly = 0) { channel.provideFileUri(any(), "f1") }
+    }
+
+    @Test
+    fun `a file shared by two requested chapters is probed once`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4").apply { writeText("data") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val chapters = listOf(chapter("c0", 0.0, 10.0), chapter("c1", 10.0, 20.0))
+      val files = listOf(file("f0", 20.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+
+      manager.cacheMediaItem(item(chapters, files), AllItemsDownloadOption, channel, 0.0).toList()
+
+      verify(exactly = 1) { properties.provideMediaCachePatch("book", "f0") }
+    }
+
+    @Test
+    fun `a missing file shared by two requested chapters is probed and downloaded once`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val chapters = listOf(chapter("c0", 0.0, 10.0), chapter("c1", 10.0, 20.0))
+      val files = listOf(file("f0", 20.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body("bytes".toResponseBody("audio/mpeg".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      manager.cacheMediaItem(item(chapters, files), AllItemsDownloadOption, channel, 0.0).toList()
+
+      // one probe shared by both chapters, then three reads on the download path
+      // (pending filter, temp-file cleanup, destination): without the probe memoization it would be five
+      verify(exactly = 4) { properties.provideMediaCachePatch("book", "f0") }
+      verify(exactly = 1) { channel.provideFileUri("book", "f0") }
     }
   }
 }

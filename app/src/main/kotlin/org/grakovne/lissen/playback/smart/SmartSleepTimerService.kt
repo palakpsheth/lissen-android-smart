@@ -592,13 +592,17 @@ class SmartSleepTimerService
           targetOffsetMs = floored.chapterPositionMs
           targetBookSec = floored.totalPosition
         }
-        PlaybackGeometry
-          .resolveSeek(book, from = startBookSec, to = rawTargetSec, respectAvailability = false)
-          ?.let { seek ->
-            val floored = floorToIntro(book, seek)
-            lastAwakeBookSec = floored.totalPosition
-            lastAwakeChapterId = book.chapters.getOrNull(floored.chapterIndex)?.id
-          }
+        if (resolved.createLastAwakeBookmark) {
+          // the bookmark records where the listener was, not where playback could resume:
+          // chapter availability must not move it
+          PlaybackGeometry
+            .resolveSeek(book, from = startBookSec, to = rawTargetSec, respectAvailability = false)
+            ?.let { seek ->
+              val floored = floorToIntro(book, seek)
+              lastAwakeBookSec = floored.totalPosition
+              lastAwakeChapterId = book.chapters.getOrNull(floored.chapterIndex)?.id
+            }
+        }
       }
 
       telemetryRecorder.recordDiscreteEvent(

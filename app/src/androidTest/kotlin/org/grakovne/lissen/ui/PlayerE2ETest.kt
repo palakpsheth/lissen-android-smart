@@ -246,18 +246,24 @@ class PlayerE2ETest {
 
     // resumption sees the cached item, the state the report was filed from
     libraryPreferences.enableForceCache()
+    val cachedResult = kotlinx.coroutines.runBlocking { lissenMediaProvider.fetchBook(bookId) }
     val cached =
-      kotlinx.coroutines.runBlocking { lissenMediaProvider.fetchBook(bookId) } as OperationResult.Success
+      requireNotNull(cachedResult as? OperationResult.Success) {
+        "fetchBook($bookId) should succeed but was $cachedResult"
+      }
     composeRule.runOnUiThread { mediaRepository.registerPlayingBook(cached.data) }
 
     // the resumed player must be on the cache-derived item, not the server one
     assertTrue(mediaRepository.playingBook.value!!.localProvided)
     assertTrue(mediaRepository.totalPosition.value < 150.0)
+    assertEquals(0, mediaRepository.currentChapterIndex.value)
 
     captureScreenshot("11_before_tap")
     composeRule.onNodeWithTag("chapterListScroll").performScrollToNode(hasText("2 - Deep Sleep"))
     composeRule.onNodeWithText("2 - Deep Sleep").performClick()
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.totalPosition.value >= 150.0 }
+    composeRule.waitUntil(TIMEOUT_MS) {
+      mediaRepository.currentChapterIndex.value == 1 && mediaRepository.totalPosition.value >= 150.0
+    }
     captureScreenshot("11_after_tap")
   }
 

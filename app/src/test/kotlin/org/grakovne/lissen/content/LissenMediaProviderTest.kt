@@ -41,6 +41,7 @@ import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
@@ -376,7 +377,26 @@ class LissenMediaProviderTest {
         val result = provider.fetchBook("book-1") as OperationResult.Success
 
         assertEquals(listOf(true, false), result.data.chapters.map { it.available })
-        assertEquals(null, result.data.progress)
+        assertNull(result.data.progress)
+      }
+
+    @Test
+    fun `only files a chapter maps to are probed`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val item =
+          detailedItem(
+            chapters = listOf(chapter("c0", 0, 10.0)),
+            files = listOf(BookFile("f0", "01.mp3", 10.0, 0, "audio/mpeg"), BookFile("f1", "02.mp3", 10.0, 0, "audio/mpeg")),
+            localProvided = true,
+          )
+        coEvery { localCacheRepository.fetchBook("book-1") } returns item
+        every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
+        every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
+
+        provider.fetchBook("book-1")
+
+        verify(exactly = 0) { localCacheRepository.provideFileUri(any(), "f1") }
       }
 
     @Test
@@ -510,7 +530,7 @@ class LissenMediaProviderTest {
 
         val result = provider.withLatestProgress(stored)
 
-        assertEquals(null, result.progress)
+        assertNull(result.progress)
       }
   }
 

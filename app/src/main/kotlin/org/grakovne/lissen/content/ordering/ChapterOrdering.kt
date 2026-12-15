@@ -86,7 +86,12 @@ object ChapterOrdering {
 
   fun DetailedItem.end(): Double? = chapters.lastOrNull()?.end
 
-  /** Storage keeps whole seconds. A truncated second can fall into the neighbouring canonical episode, so the chosen second stays strictly inside the chapter. */
+  /**
+   * Storage keeps whole seconds. A truncated second can fall into the neighbouring canonical
+   * episode, so the chosen second stays strictly inside the chapter. A chapter shorter than one
+   * second has no whole second of its own (see [wholeSecondBounds]), so the floor can land in a
+   * neighbour: callers that need a free second must check the chapter bounds themselves.
+   */
   fun storedBookmarkPosition(
     item: DetailedItem,
     position: Double,

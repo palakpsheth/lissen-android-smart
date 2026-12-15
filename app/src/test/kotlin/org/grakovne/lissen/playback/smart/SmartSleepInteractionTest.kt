@@ -388,7 +388,6 @@ class SmartSleepInteractionTest {
           )
 
         // Simulate empty cache, server has a manual bookmark at 15s AND an old Last Awake at 60s
-        coEvery { mediaProvider.provideBookmarks("book-1") } returns emptyList()
         coEvery { mediaProvider.updateAndProvideBookmarks("book-1") } returns
           listOf(
             bookmark(position = 15.0, itemId = "book-1", title = "User Note"),
@@ -657,8 +656,6 @@ class SmartSleepInteractionTest {
             ambientSoundMode = AmbientSoundMode.OFF,
             createLastAwakeBookmark = true,
           )
-        coEvery { mediaProvider.provideBookmarks("book-6") } returns
-          listOf(bookmark(position = 5.0, itemId = "book-6", title = "manual"))
         coEvery { mediaProvider.updateAndProvideBookmarks("book-6") } returns
           listOf(
             bookmark(position = 5.0, itemId = "book-6", title = "manual"),
@@ -723,6 +720,59 @@ class SmartSleepInteractionTest {
         verify { exoPlayer.seekTo(1, 0L) }
         // ... but the bookmark records where the listener was: 110 s into c0
         coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-4", 110.0) }
+      }
+
+    @Test
+    fun `an intro floor in a gapped book stores the chapter start, not the cumulative file timeline`() =
+      runTest(scheduler) {
+        // c0 0..10, c1 12..20: the file timeline (durations) says c1 starts at 10
+        val book =
+          podcast(
+            id = "book-gap",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 10.0, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 8.0, publishedAt = 2L),
+              ),
+            progress = progress(15.0),
+          ).let {
+            it.copy(
+              chapters =
+                listOf(
+                  it.chapters[0].copy(start = 0.0, end = 10.0),
+                  it.chapters[1].copy(start = 12.0, end = 20.0),
+                ),
+            )
+          }
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-gap") } returns AutoSkipConfiguration(introSeconds = 5, outroSeconds = 0)
+        playerIndex = 1
+        playerPosMs = 5_000L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(0, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-gap") } returns emptyList()
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        // the seek target is 15 s on the file timeline, floored to 5 s into c1: 12 + 5 = 17 s
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-gap", 17.0) }
       }
 
     @Test

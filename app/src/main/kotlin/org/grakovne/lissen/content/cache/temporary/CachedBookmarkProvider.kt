@@ -94,11 +94,13 @@ class CachedBookmarkProvider
         .filter { r -> pendingDeletes.none { it.isSame(r) } }
         .forEach { localCacheRepository.upsertBookmark(it.copy(syncState = BookmarkSyncState.SYNCED)) }
 
-      val afterSyncLocal = localCacheRepository.fetchBookmarks(libraryItemId)
-
-      afterSyncLocal
+      // only rows seen before the fetch began can be judged orphans: a bookmark created during
+      // the fetch (e.g. a Last Awake upsert) is not in this snapshot and must survive
+      local
         .asSequence()
         .filter { it.syncState == BookmarkSyncState.SYNCED }
+        // a concurrent same-position upsert (e.g. a pending delete) must never be deleted as an orphan
+        .filter { l -> pendingDeletes.none { it.isSame(l) } }
         .filter { l -> remote.none { r -> r.isSame(l) } }
         .forEach { orphan -> localCacheRepository.deleteBookmark(orphan.libraryItemId, orphan.totalPosition) }
 

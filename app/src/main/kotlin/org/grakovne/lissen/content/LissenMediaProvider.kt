@@ -12,6 +12,7 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
+import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.withFileAvailability
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
@@ -397,9 +398,12 @@ class LissenMediaProvider
     private suspend fun reconcileAvailability(item: DetailedItem): DetailedItem {
       if (!item.localProvided || item.files.isEmpty()) return item
 
+      val relevantFileIds =
+        item.chapters.flatMap { findRelatedFiles(it, item.files) }.mapTo(mutableSetOf()) { it.id }
+
       val fileAvailability =
         withContext(Dispatchers.IO) {
-          item.files.associate { file -> file.id to (localCacheRepository.provideFileUri(item.id, file.id) != null) }
+          relevantFileIds.associateWith { fileId -> localCacheRepository.provideFileUri(item.id, fileId) != null }
         }
 
       return item.copy(

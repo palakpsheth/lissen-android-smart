@@ -44,6 +44,14 @@ class ReconcileChapterAvailabilityTest {
   }
 
   @Test
+  fun `a zero-duration mark at the very end of the audio keeps its stored flag`() {
+    val chapters = listOf(chapter("end", 20.0, 20.0, available = false))
+    val result = chapters.withFileAvailability(listOf(file("f0", 10.0), file("f1", 10.0))) { true }
+
+    assertEquals(listOf(false), result.map { it.available })
+  }
+
+  @Test
   fun `overlapping bounds are reconciled independently`() {
     val chapters = listOf(chapter("c0", 0.0, 12.0), chapter("c1", 10.0, 20.0))
     val result = chapters.withFileAvailability(listOf(file("f0", 20.0))) { true }

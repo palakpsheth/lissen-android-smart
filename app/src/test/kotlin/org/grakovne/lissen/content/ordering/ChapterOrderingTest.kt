@@ -556,6 +556,14 @@ class ChapterOrderingTest {
   }
 
   @Test
+  fun `a sub-second chapter has no whole second of its own, so a position inside it floors into the neighbour`() {
+    // a 0..0.5, b 0.5..0.9: 0.7 is inside b, but b has no whole second, so the stored second is 0.0, which belongs to a
+    val source = item(listOf(chapter("a", 0, duration = 0.5), chapter("b", 1, duration = 0.4)))
+
+    assertEquals(0.0, ChapterOrdering.storedBookmarkPosition(source, 0.7))
+  }
+
+  @Test
   fun `a chapter with no whole second of its own has no bounds`() {
     assertNull(ChapterOrdering.wholeSecondBounds(chapter("a", 0, duration = 0.4).copy(start = 0.5, end = 0.9)))
   }

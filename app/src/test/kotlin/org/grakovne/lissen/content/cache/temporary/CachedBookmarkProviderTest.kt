@@ -219,6 +219,42 @@ class CachedBookmarkProviderTest {
       }
 
     @Test
+    fun `a bookmark created during the fetch is not deleted as an orphan`() =
+      runBlocking {
+        val manual = bookmark(5.0, 1L, BookmarkSyncState.SYNCED, title = "manual")
+        val createdDuringFetch = bookmark(10.0, 2L, BookmarkSyncState.SYNCED, title = "new")
+        store += manual
+        // a Last Awake upsert lands between the pre-fetch snapshot and the orphan cleanup
+        coEvery { localCacheRepository.fetchBookmarks("book") } returnsMany
+          listOf(
+            listOf(manual),
+            listOf(manual),
+            listOf(manual, createdDuringFetch),
+            listOf(manual, createdDuringFetch),
+          )
+        coEvery { channel.fetchBookmarks("book") } returns OperationResult.Success(listOf(manual))
+
+        provider.fetchBookmarks("book")
+
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), 10.0) }
+      }
+
+    @Test
+    fun `a snapshot row turned pending delete is not deleted as an orphan`() =
+      runBlocking {
+        val synced = bookmark(5.0, 1L, BookmarkSyncState.SYNCED)
+        val pendingDelete = bookmark(5.0, 2L, BookmarkSyncState.PENDING_DELETE)
+        // the snapshot saw SYNCED; by cleanup time a concurrent upsert made it PENDING_DELETE
+        coEvery { localCacheRepository.fetchBookmarks("book") } returnsMany
+          listOf(listOf(synced), listOf(pendingDelete), listOf(pendingDelete))
+        coEvery { channel.fetchBookmarks("book") } returns OperationResult.Success(emptyList())
+
+        provider.fetchBookmarks("book")
+
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), 5.0) }
+      }
+
+    @Test
     fun `removes synced local bookmarks missing on the remote`() =
       runBlocking {
         store += bookmark(30.0, 1L, BookmarkSyncState.SYNCED, title = "orphan")
