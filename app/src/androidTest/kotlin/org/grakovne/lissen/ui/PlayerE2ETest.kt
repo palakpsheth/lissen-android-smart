@@ -250,11 +250,15 @@ class PlayerE2ETest {
       kotlinx.coroutines.runBlocking { lissenMediaProvider.fetchBook(bookId) } as OperationResult.Success
     composeRule.runOnUiThread { mediaRepository.registerPlayingBook(cached.data) }
 
-    captureScreenshot("11-before-tap")
+    // the resumed player must be on the cache-derived item, not the server one
+    assertTrue(mediaRepository.playingBook.value!!.localProvided)
+    assertTrue(mediaRepository.totalPosition.value < 150.0)
+
+    captureScreenshot("11_before_tap")
     composeRule.onNodeWithTag("chapterListScroll").performScrollToNode(hasText("2 - Deep Sleep"))
     composeRule.onNodeWithText("2 - Deep Sleep").performClick()
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.totalPosition.value >= 150.0 }
-    captureScreenshot("11-after-tap")
+    captureScreenshot("11_after_tap")
   }
 
   private fun captureScreenshot(name: String) {

@@ -752,10 +752,21 @@ class SmartSleepTimerService
                 }
 
                 true -> {
-                  bounds?.let { range ->
-                    ((second + 1)..range.last).firstOrNull { it !in manualBookmarkSeconds }
-                      ?: ((second - 1) downTo range.first).firstOrNull { it !in manualBookmarkSeconds }
-                  } ?: second
+                  val range = bounds
+                  if (range == null) {
+                    Timber.w(
+                      "Last Awake bookmark at ${second}s collides with a manual bookmark and the chapter has no free whole second; skipping",
+                    )
+                    return@launch
+                  }
+                  ((second + 1)..range.last).firstOrNull { it !in manualBookmarkSeconds }
+                    ?: ((second - 1) downTo range.first).firstOrNull { it !in manualBookmarkSeconds }
+                    ?: run {
+                      Timber.w(
+                        "Last Awake bookmark at ${second}s is fully occupied by manual bookmarks in ${range.first}..${range.last}; skipping",
+                      )
+                      return@launch
+                    }
                 }
               }
 

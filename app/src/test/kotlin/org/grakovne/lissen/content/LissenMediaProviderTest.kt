@@ -359,7 +359,7 @@ class LissenMediaProviderTest {
         every { preferences.isForceCache() } returns true
         val item =
           detailedItem(
-            chapters = listOf(chapter("c0", 0, 20.0), chapter("c1", 1, 20.0, available = false)),
+            chapters = listOf(chapter("c0", 0, 20.0), chapter("c1", 1, 20.0)),
             files = listOf(BookFile("f0", "01.mp3", 20.0, 0, "audio/mpeg"), BookFile("f1", "02.mp3", 20.0, 0, "audio/mpeg")),
             localProvided = true,
             progress = MediaProgress(currentTime = 25.0, isFinished = false, lastUpdate = 1L),
