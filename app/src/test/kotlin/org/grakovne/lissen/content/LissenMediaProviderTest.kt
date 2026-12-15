@@ -41,6 +41,7 @@ import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
@@ -330,6 +331,64 @@ class LissenMediaProviderTest {
         provider.fetchBook("book-1")
 
         coVerify(exactly = 0) { localCacheRepository.fetchBook(any()) }
+      }
+
+    @Test
+    fun `a cached shared file keeps progress in an unmarked chapter`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val item =
+          detailedItem(
+            chapters = listOf(chapter("c0", 0, 20.0), chapter("c1", 1, 20.0, available = false)),
+            files = listOf(BookFile("f0", "book.m4b", 40.0, 0, "audio/mp4")),
+            localProvided = true,
+            progress = MediaProgress(currentTime = 25.0, isFinished = false, lastUpdate = 1L),
+          )
+        coEvery { localCacheRepository.fetchBook("book-1") } returns item
+        every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
+
+        val result = provider.fetchBook("book-1") as OperationResult.Success
+
+        assertEquals(25.0, result.data.progress?.currentTime)
+        assertEquals(listOf(true, true), result.data.chapters.map { it.available })
+      }
+
+    @Test
+    fun `a cached multi-file book still redirects away from a missing file`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val item =
+          detailedItem(
+            chapters = listOf(chapter("c0", 0, 20.0), chapter("c1", 1, 20.0, available = false)),
+            files = listOf(BookFile("f0", "01.mp3", 20.0, 0, "audio/mpeg"), BookFile("f1", "02.mp3", 20.0, 0, "audio/mpeg")),
+            localProvided = true,
+            progress = MediaProgress(currentTime = 25.0, isFinished = false, lastUpdate = 1L),
+          )
+        coEvery { localCacheRepository.fetchBook("book-1") } returns item
+        every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
+        every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
+
+        val result = provider.fetchBook("book-1") as OperationResult.Success
+
+        assertEquals(listOf(true, false), result.data.chapters.map { it.available })
+        assertEquals(null, result.data.progress)
+      }
+
+    @Test
+    fun `a server item is not reconciled against the local cache`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        val item = detailedItem(chapters = listOf(chapter("c0", 0, 20.0)))
+        coEvery { mediaChannel.fetchBook("book-1") } returns OperationResult.Success(item)
+
+        val result = provider.fetchBook("book-1") as OperationResult.Success
+
+        assertTrue(
+          result.data.chapters
+            .single()
+            .available,
+        )
+        verify(exactly = 0) { localCacheRepository.provideFileUri(any(), any()) }
       }
   }
 
@@ -1104,6 +1163,9 @@ class LissenMediaProviderTest {
   private fun detailedItem(
     id: String = "book-1",
     chapters: List<PlayingChapter> = emptyList(),
+    files: List<BookFile> = chapters.map { BookFile(id = it.id, name = it.id, duration = it.duration, size = 0, mimeType = "audio/mpeg") },
+    localProvided: Boolean = false,
+    progress: MediaProgress? = null,
   ) = DetailedItem(
     id = id,
     title = "Test Book",
@@ -1114,11 +1176,11 @@ class LissenMediaProviderTest {
     series = emptyList(),
     year = null,
     abstract = null,
-    files = chapters.map { BookFile(id = it.id, name = it.id, duration = it.duration, size = 0, mimeType = "audio/mpeg") },
+    files = files,
     chapters = chapters,
-    progress = null,
+    progress = progress,
     libraryId = "lib-1",
-    localProvided = false,
+    localProvided = localProvided,
     createdAt = 0L,
     updatedAt = 0L,
   )
