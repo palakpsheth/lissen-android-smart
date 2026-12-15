@@ -147,13 +147,18 @@ class LissenMediaProviderTest {
       }
 
     @Test
-    fun `returns Error when no chapter remains available`() =
+    fun `a fully uncached book stays openable with its progress unchanged`() =
       runBlocking {
-        val item = detailedItem(chapters = listOf(chapter("c0", 0, 10.0, available = false)))
+        val item =
+          detailedItem(chapters = listOf(chapter("c0", 0, 10.0, available = false)))
+            .copy(progress = MediaProgress(currentTime = 5.0, isFinished = false, lastUpdate = 1L))
         every { preferences.isForceCache() } returns true
         coEvery { localCacheRepository.fetchBook("book-1") } returns item
 
-        assertInstanceOf(OperationResult.Error::class.java, provider.fetchBook("book-1"))
+        val result = provider.fetchBook("book-1")
+
+        assertInstanceOf(OperationResult.Success::class.java, result)
+        assertEquals(5.0, (result as OperationResult.Success).data.progress?.currentTime)
       }
 
     @Test
@@ -372,6 +377,33 @@ class LissenMediaProviderTest {
 
         assertEquals(listOf(true, false), result.data.chapters.map { it.available })
         assertEquals(null, result.data.progress)
+      }
+
+    @Test
+    fun `a clip below the player epsilon does not make the chapter unavailable`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val item =
+          detailedItem(
+            chapters = listOf(chapter("c0", 0, 10.006)),
+            files =
+              listOf(
+                BookFile("f0", "01.mp3", 10.0, 0, "audio/mpeg"),
+                BookFile("f1", "02.mp3", 10.0, 0, "audio/mpeg"),
+              ),
+            localProvided = true,
+          )
+        coEvery { localCacheRepository.fetchBook("book-1") } returns item
+        every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
+        every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
+
+        val result = provider.fetchBook("book-1") as OperationResult.Success
+
+        assertTrue(
+          result.data.chapters
+            .single()
+            .available,
+        )
       }
 
     @Test

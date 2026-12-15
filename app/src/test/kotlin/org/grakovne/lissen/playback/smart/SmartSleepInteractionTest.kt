@@ -596,6 +596,54 @@ class SmartSleepInteractionTest {
       }
 
     @Test
+    fun `a bookmark target in a sub-second chapter is never moved into a neighbour`() =
+      runTest(scheduler) {
+        // c1 is shorter than one second: 10.7 s floors to the stored second 10.0, which lies in c0.
+        val book =
+          podcast(
+            id = "book-8",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 10.5, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 0.4, publishedAt = 2L),
+                chapter(id = "c2", index = 2, duration = 109.1, publishedAt = 3L),
+              ),
+            progress = progress(10.7),
+          )
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-8") } returns AutoSkipConfiguration.disabled
+        playerIndex = 1
+        playerPosMs = 200L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(0, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-8") } returns
+          listOf(
+            bookmark(position = 10.0, itemId = "book-8", title = "manual"),
+            bookmark(position = 20.0, itemId = "book-8", title = "Last Awake · 22:15"),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { mediaProvider.createBookmark(any(), any(), any()) }
+        coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
+      }
+
+    @Test
     fun `a prior last awake missing from the cache is still dropped`() =
       runTest(scheduler) {
         val book = podcast(id = "book-6")

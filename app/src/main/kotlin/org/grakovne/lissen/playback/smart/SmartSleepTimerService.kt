@@ -583,6 +583,7 @@ class SmartSleepTimerService
       var targetOffsetMs = fadeStartPositionMs
       var targetBookSec = rawTargetSec
       var lastAwakeBookSec = rawTargetSec
+      var lastAwakeChapterId: String? = null
 
       if (book != null && book.chapters.isNotEmpty()) {
         PlaybackGeometry.resolveSeek(book, from = startBookSec, to = rawTargetSec)?.let { seek ->
@@ -593,7 +594,11 @@ class SmartSleepTimerService
         }
         PlaybackGeometry
           .resolveSeek(book, from = startBookSec, to = rawTargetSec, respectAvailability = false)
-          ?.let { seek -> lastAwakeBookSec = floorToIntro(book, seek).totalPosition }
+          ?.let { seek ->
+            val floored = floorToIntro(book, seek)
+            lastAwakeBookSec = floored.totalPosition
+            lastAwakeChapterId = book.chapters.getOrNull(floored.chapterIndex)?.id
+          }
       }
 
       telemetryRecorder.recordDiscreteEvent(
@@ -648,7 +653,7 @@ class SmartSleepTimerService
               }
 
               if (resolved.createLastAwakeBookmark) {
-                launchLastAwakeBookmarkUpsert(book = book, targetBookSec = lastAwakeBookSec)
+                launchLastAwakeBookmarkUpsert(book = book, targetBookSec = lastAwakeBookSec, targetChapterId = lastAwakeChapterId)
               }
             }
 
@@ -718,6 +723,7 @@ class SmartSleepTimerService
     private fun launchLastAwakeBookmarkUpsert(
       book: DetailedItem,
       targetBookSec: Double,
+      targetChapterId: String?,
     ) {
       val timeLabel = ZonedDateTime.now(clock).format(LAST_AWAKE_TIME_FORMATTER)
       val title = "$LAST_AWAKE_BOOKMARK_PREFIX · $timeLabel"
@@ -737,10 +743,9 @@ class SmartSleepTimerService
                 .toSet()
 
             val canonical = ChapterOrdering.canonical(book)
+            // the stored second can fall into a neighbouring chapter, so bounds come from the chapter the target is in
             val bounds =
-              ChapterOrdering
-                .locate(canonical, draft.storedPosition)
-                ?.chapterId
+              targetChapterId
                 ?.let { id -> canonical.chapters.firstOrNull { it.id == id } }
                 ?.let(ChapterOrdering::wholeSecondBounds)
 

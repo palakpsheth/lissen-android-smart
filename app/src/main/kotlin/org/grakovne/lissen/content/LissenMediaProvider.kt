@@ -11,6 +11,7 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.withFileAvailability
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
@@ -401,7 +402,12 @@ class LissenMediaProvider
           item.files.associate { file -> file.id to (localCacheRepository.provideFileUri(item.id, file.id) != null) }
         }
 
-      return item.copy(chapters = item.chapters.withFileAvailability(item.files) { fileAvailability[it] == true })
+      return item.copy(
+        chapters =
+          item.chapters.withFileAvailability(item.files, CHAPTER_FILE_OVERLAP_EPSILON) {
+            fileAvailability[it] == true
+          },
+      )
     }
 
     private fun applyOrdering(detailedItem: DetailedItem): DetailedItem {
@@ -423,9 +429,10 @@ class LissenMediaProvider
         return OperationResult.Success(detailedItem)
       }
 
+      // nothing on the device to move to: streaming and caching must stay possible
       val fallback =
         detailedItem.chapters.firstOrNull { it.available }
-          ?: return OperationResult.Error(OperationError.InternalError)
+          ?: return OperationResult.Success(detailedItem)
 
       return OperationResult.Success(
         detailedItem.copy(

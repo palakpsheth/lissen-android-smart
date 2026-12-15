@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.content.ExternalCoverProvider
+import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.PlayingChapter
@@ -232,17 +233,16 @@ class PlaybackService : MediaLibraryService() {
       var currentFile = filesIterator.next()
 
       var allocatedFilesEnd = 0.0
-      val epsilon = 0.01
 
       chapters.forEachIndexed { index, chapter ->
         val chapterClips = ArrayList<FileClip>(1)
         var outstandingPartStart = chapter.start
 
-        while (outstandingPartStart < chapter.end - epsilon) {
+        while (outstandingPartStart < chapter.end - CHAPTER_FILE_OVERLAP_EPSILON) {
           val currentFileEnd = allocatedFilesEnd + currentFile.duration
           val overlapEnd = minOf(chapter.end, currentFileEnd)
 
-          if (epsilon < overlapEnd - outstandingPartStart) {
+          if (CHAPTER_FILE_OVERLAP_EPSILON < overlapEnd - outstandingPartStart) {
             chapterClips.add(
               FileClip(
                 fileId = currentFile.id,

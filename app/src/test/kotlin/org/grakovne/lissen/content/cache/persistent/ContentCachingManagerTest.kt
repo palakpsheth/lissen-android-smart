@@ -251,6 +251,39 @@ class ContentCachingManagerTest {
   @Nested
   inner class CacheMediaItem {
     @Test
+    fun `a shared file is probed once for the requested chapter`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4").apply { writeText("data") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val chapters = listOf(chapter("c0", 0.0, 10.0), chapter("c1", 10.0, 20.0), chapter("c2", 20.0, 30.0))
+      val files = listOf(file("f0", 30.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+
+      manager.cacheMediaItem(item(chapters, files), CurrentItemDownloadOption, channel, 25.0).toList()
+
+      verify(exactly = 1) { properties.provideMediaCachePatch("book", "f0") }
+    }
+
+    @Test
+    fun `files outside the requested chapters are not probed`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      val f1 = File(dir, "f1.mp4").apply { writeText("data") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      val chapters = listOf(chapter("c0", 0.0, 10.0), chapter("c1", 10.0, 20.0), chapter("c2", 20.0, 30.0))
+      val files = listOf(file("f0", 10.0), file("f1", 20.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+
+      manager.cacheMediaItem(item(chapters, files), CurrentItemDownloadOption, channel, 25.0).toList()
+
+      verify(exactly = 0) { properties.provideMediaCachePatch("book", "f0") }
+      verify(exactly = 1) { properties.provideMediaCachePatch("book", "f1") }
+    }
+
+    @Test
     fun `a chapter marked cached whose file is gone is downloaded again`(
       @TempDir dir: File,
     ) = runBlocking {

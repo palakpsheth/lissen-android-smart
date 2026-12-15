@@ -10,6 +10,7 @@ import org.grakovne.lissen.domain.PlayingChapter
  */
 fun List<PlayingChapter>.withFileAvailability(
   files: List<BookFile>,
+  minOverlap: Double = 0.0,
   isFileAvailable: (String) -> Boolean,
 ): List<PlayingChapter> =
   when (files.isEmpty()) {
@@ -19,7 +20,7 @@ fun List<PlayingChapter>.withFileAvailability(
 
     false -> {
       map { chapter ->
-        val related = findRelatedFiles(chapter, files)
+        val related = findRelatedFiles(chapter, files, minOverlap)
         when (related.isEmpty()) {
           true -> chapter
           false -> chapter.copy(available = related.all { isFileAvailable(it.id) })

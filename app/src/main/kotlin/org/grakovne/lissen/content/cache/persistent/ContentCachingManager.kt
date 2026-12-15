@@ -53,19 +53,27 @@ class ContentCachingManager
 
       // compare by id: the cached item is canonical, while the playing one may be reordered with different bounds
       val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id)
-      val existingChapterIds =
-        cachedBook
-          ?.chapters
-          ?.filter { it.available }
-          ?.filter { chapter ->
-            findRelatedFiles(chapter, cachedBook.files).all { file ->
-              properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
-            }
-          }?.map { it.id }
-          ?.toSet()
-          ?: emptySet()
 
-      val cachingChapters = requestedChapters.filterNot { it.id in existingChapterIds }
+      // probe only the chapters this request asks for: existence checks are disk I/O and the
+      // collector may run on the main thread. The cached chapter owns the canonical bounds;
+      // one probe per file, shared files are probed once.
+      val requestedExistingChapterIds =
+        withContext(Dispatchers.IO) {
+          val cached = cachedBook ?: return@withContext emptySet<String>()
+          val requestedIds = requestedChapters.mapTo(mutableSetOf()) { it.id }
+          val fileExists = mutableMapOf<String, Boolean>()
+
+          cached.chapters
+            .filter { it.id in requestedIds && it.available }
+            .filter { chapter ->
+              findRelatedFiles(chapter, cached.files).all { file ->
+                fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
+              }
+            }.map { it.id }
+            .toSet()
+        }
+
+      val cachingChapters = requestedChapters.filterNot { it.id in requestedExistingChapterIds }
 
       val requestedFiles = findRequestedFiles(mediaItem, cachingChapters)
 
@@ -93,6 +101,20 @@ class ContentCachingManager
         emit(CacheState(CacheStatus.Completed))
       } else {
         // keep files a cached chapter still needs; never write a zero-chapter book row
+        val existingChapterIds =
+          withContext(Dispatchers.IO) {
+            val cached = cachedBook ?: return@withContext emptySet<String>()
+
+            cached.chapters
+              .filter { it.available }
+              .filter { chapter ->
+                findRelatedFiles(chapter, cached.files).all { file ->
+                  properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+                }
+              }.map { it.id }
+              .toSet()
+          }
+
         val protectedFileIds =
           findRequestedFiles(
             mediaItem,
