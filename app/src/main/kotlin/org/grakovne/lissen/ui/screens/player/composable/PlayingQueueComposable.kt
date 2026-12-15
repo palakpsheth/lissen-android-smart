@@ -264,6 +264,7 @@ fun PlayingQueueComposable(
         modifier =
           Modifier
             .fillMaxHeight()
+            .testTag("chapterListScroll")
             .scrollable(
               state = rememberScrollState(),
               orientation = Orientation.Vertical,
