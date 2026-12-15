@@ -363,6 +363,42 @@ class ContentCachingManagerTest {
     }
 
     @Test
+    fun `a failed download does not delete a file this request never downloaded`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      val f1 = File(dir, "f1.mp4").apply { writeText("keep") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      val chapters = listOf(chapter("c0", 0.0, 10.006))
+      val files = listOf(file("f0", 10.0), file("f1", 10.0))
+      coEvery { bookRepository.fetchBook("book") } returns item(chapters, files)
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(500)
+              .message("Server Error")
+              .body("".toResponseBody("audio/mpeg".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val states = manager.cacheMediaItem(item(chapters, files), CurrentItemDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Error, states.last().status)
+      assertTrue(f1.exists(), "the rollback must not delete a file the request never downloaded")
+    }
+
+    @Test
     fun `a file shared by two requested chapters is probed once`(
       @TempDir dir: File,
     ) = runBlocking {

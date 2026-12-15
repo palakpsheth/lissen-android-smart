@@ -12,6 +12,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.Bookmark
+import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
@@ -292,4 +293,11 @@ class LocalCacheRepository
     ) {
       cachedBookmarkRepository.deleteBookmark(libraryItemId, totalPosition)
     }
+
+    suspend fun deleteIfUnchanged(
+      libraryItemId: String,
+      totalPosition: Double,
+      syncState: BookmarkSyncState,
+      createdAt: Long,
+    ): Boolean = cachedBookmarkRepository.deleteIfUnchanged(libraryItemId, totalPosition, syncState, createdAt)
   }

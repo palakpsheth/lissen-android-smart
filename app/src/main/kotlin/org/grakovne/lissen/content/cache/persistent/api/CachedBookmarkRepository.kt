@@ -4,6 +4,7 @@ import org.grakovne.lissen.content.cache.persistent.converter.CachedBookmarkEnti
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookmarkDao
 import org.grakovne.lissen.content.cache.persistent.entity.CachedBookmarkEntity
 import org.grakovne.lissen.domain.Bookmark
+import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.asBookmarkSyncState
 import org.grakovne.lissen.domain.asInteger
 import javax.inject.Inject
@@ -41,5 +42,19 @@ class CachedBookmarkRepository
       dao.deleteByLibraryItemIdAndTotalPosition(
         libraryItemId = libraryItemId,
         totalPosition = totalPosition.toLong(),
+      ) > 0
+
+    /** Deletes the row only if it still carries the snapshot's state and creation time. */
+    suspend fun deleteIfUnchanged(
+      libraryItemId: String,
+      totalPosition: Double,
+      syncState: BookmarkSyncState,
+      createdAt: Long,
+    ): Boolean =
+      dao.deleteIfUnchanged(
+        libraryItemId = libraryItemId,
+        totalPosition = totalPosition.toLong(),
+        syncState = syncState.asInteger(),
+        createdAt = createdAt,
       ) > 0
   }

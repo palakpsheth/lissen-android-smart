@@ -102,7 +102,15 @@ class CachedBookmarkProvider
         // a concurrent same-position upsert (e.g. a pending delete) must never be deleted as an orphan
         .filter { l -> pendingDeletes.none { it.isSame(l) } }
         .filter { l -> remote.none { r -> r.isSame(l) } }
-        .forEach { orphan -> localCacheRepository.deleteBookmark(orphan.libraryItemId, orphan.totalPosition) }
+        // delete only the row the snapshot saw: one replaced at the same position survives
+        .forEach { orphan ->
+          localCacheRepository.deleteIfUnchanged(
+            libraryItemId = orphan.libraryItemId,
+            totalPosition = orphan.totalPosition,
+            syncState = orphan.syncState,
+            createdAt = orphan.createdAt,
+          )
+        }
 
       return provideBookmarks(libraryItemId)
     }

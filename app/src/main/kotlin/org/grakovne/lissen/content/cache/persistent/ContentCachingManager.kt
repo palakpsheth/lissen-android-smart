@@ -127,7 +127,7 @@ class ContentCachingManager
           .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
           .mapTo(protectedFileIds) { it.id }
 
-        deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds)
+        deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
         emit(CacheState(CacheStatus.Error))
       }
     }
@@ -164,8 +164,9 @@ class ContentCachingManager
       item: DetailedItem,
       chapters: List<PlayingChapter>,
       skipFileIds: Set<String> = emptySet(),
+      minOverlap: Double = 0.0,
     ) {
-      findRequestedFiles(item, chapters)
+      findRequestedFiles(item, chapters, minOverlap)
         .filterNot { it.id in skipFileIds }
         .forEach { file ->
           val binaryContent = properties.provideMediaCachePatch(item.id, file.id)

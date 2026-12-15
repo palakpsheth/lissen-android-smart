@@ -33,4 +33,21 @@ interface CachedBookmarkDao {
     libraryItemId: String,
     totalPosition: Long,
   ): Int
+
+  @Query(
+    """
+    DELETE
+    FROM cached_bookmark
+    WHERE libraryItemId = :libraryItemId
+      AND totalPosition = :totalPosition
+      AND syncState = :syncState
+      AND createdAt = :createdAt
+    """,
+  )
+  suspend fun deleteIfUnchanged(
+    libraryItemId: String,
+    totalPosition: Long,
+    syncState: Int,
+    createdAt: Long,
+  ): Int
 }

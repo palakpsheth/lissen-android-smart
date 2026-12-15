@@ -70,6 +70,15 @@ class CachedBookmarkRepositoryTest {
     }
 
   @Test
+  fun `deleteIfUnchanged passes the snapshot state and creation time to the dao`() =
+    runBlocking {
+      coEvery { dao.deleteIfUnchanged("book-1", 10L, 1, 100L) } returns 1
+
+      assertTrue(repository.deleteIfUnchanged("book-1", 10.0, BookmarkSyncState.SYNCED, 100L))
+      coVerify { dao.deleteIfUnchanged("book-1", 10L, 1, 100L) }
+    }
+
+  @Test
   fun `deleteBookmark returns true when a row was deleted`() =
     runBlocking {
       coEvery { dao.deleteByLibraryItemIdAndTotalPosition("book-1", 10L) } returns 1
