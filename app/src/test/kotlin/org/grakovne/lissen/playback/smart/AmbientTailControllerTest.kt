@@ -70,7 +70,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
-import java.time.Clock
 import java.util.concurrent.CopyOnWriteArrayList
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -418,7 +417,6 @@ class AmbientTailControllerTest {
               override fun cancel(runnable: Runnable) = Unit
             },
           steps = PlaybackSteps(),
-          clock = Clock.systemUTC(),
           smartSleepTimerService = mockk(relaxed = true),
           smartSleepTelemetryRecorder = mockk(relaxed = true),
           ambientTailController = controller,

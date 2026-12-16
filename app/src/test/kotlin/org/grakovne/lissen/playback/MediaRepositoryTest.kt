@@ -44,7 +44,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
-import java.time.Clock
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MediaRepositoryTest {
@@ -157,11 +156,10 @@ class MediaRepositoryTest {
         autoSkipPreferences,
         mediaChannel,
         eventBus,
-        DefaultTimerActivator(preferences, Clock.systemDefaultZone(), mockk(relaxed = true)),
+        DefaultTimerActivator(preferences, mockk(relaxed = true)),
         player,
         mainThread,
         steps,
-        Clock.systemDefaultZone(),
         smartSleepTimerService,
         smartSleepTelemetryRecorder,
         ambientTailController,
@@ -743,32 +741,5 @@ class MediaRepositoryTest {
 
         assertNull(repository.timerRemaining.value)
       }
-  }
-
-  @Nested
-  inner class BoundaryRetryDelay {
-    @Test
-    fun `a per-book timer retries every 30s instead of sleeping to bedtime`() {
-      assertEquals(
-        30_000L,
-        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = 3_600_000L, hasPerBookOption = true),
-      )
-    }
-
-    @Test
-    fun `the app default still sleeps to bedtime`() {
-      assertEquals(
-        3_600_000L,
-        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = 3_600_000L, hasPerBookOption = false),
-      )
-    }
-
-    @Test
-    fun `no schedule boundary retries every 30s`() {
-      assertEquals(
-        30_000L,
-        MediaRepository.boundaryRetryDelayMs(scheduleDelayMs = null, hasPerBookOption = false),
-      )
-    }
   }
 }

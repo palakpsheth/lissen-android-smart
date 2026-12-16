@@ -42,8 +42,6 @@ import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import timber.log.Timber
-import java.time.Clock
-import java.time.ZonedDateTime
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -60,13 +58,12 @@ class MediaRepository
     private val player: PlayerConnection,
     private val mainThread: MainThread,
     private val steps: PlaybackSteps,
-    private val clock: Clock,
     private val smartSleepTimerService: SmartSleepTimerService,
     private val smartSleepTelemetryRecorder: SmartSleepTelemetryRecorder,
     private val ambientTailController: AmbientTailController,
   ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var scheduleBoundaryJob: Job? = null
+    private var defaultTimerRetryJob: Job? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -145,11 +142,11 @@ class MediaRepository
               defaultTimerActivator.onPlaybackStarted(
                 playingBook.value?.id,
               ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
-              scheduleDefaultTimerBoundaryCheck()
+              scheduleDefaultTimerRetry()
             }
 
             false -> {
-              cancelScheduleBoundaryCheck()
+              cancelDefaultTimerRetry()
               progressPoller.stop()
               updateProgressWhenReady()
             }
@@ -173,7 +170,7 @@ class MediaRepository
 
         override fun onError(error: PlaybackException) {
           Timber.e(error, "Playback error: ${error.errorCodeName}")
-          cancelScheduleBoundaryCheck()
+          cancelDefaultTimerRetry()
           queueRebuildInFlight = false
           progressPoller.stop()
           _isPlaying.value = false
@@ -252,7 +249,7 @@ class MediaRepository
       position: Double? = null,
     ) {
       defaultTimerActivator.onTimerManuallySet()
-      cancelScheduleBoundaryCheck()
+      cancelDefaultTimerRetry()
       applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
     }
 
@@ -506,7 +503,7 @@ class MediaRepository
     }
 
     fun clearPreparedItem() {
-      cancelScheduleBoundaryCheck()
+      cancelDefaultTimerRetry()
       clearActiveTimer()
 
       defaultTimerActivator.onNewBookPrepared()
@@ -566,7 +563,7 @@ class MediaRepository
 
     @VisibleForTesting
     fun release() {
-      cancelScheduleBoundaryCheck()
+      cancelDefaultTimerRetry()
       progressPoller.stop()
       player.release()
     }
@@ -673,12 +670,12 @@ class MediaRepository
       )
     }
 
-    private fun scheduleDefaultTimerBoundaryCheck() {
-      cancelScheduleBoundaryCheck()
+    private fun scheduleDefaultTimerRetry() {
+      cancelDefaultTimerRetry()
       if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
       if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
 
-      scheduleBoundaryJob =
+      defaultTimerRetryJob =
         scope.launch {
           var retryCount = 0
           while (
@@ -689,21 +686,9 @@ class MediaRepository
             defaultTimerActivator.isPending()
           ) {
             if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
-            val delayMs =
-              defaultTimerActivator.millisUntilScheduleStart(
-                now = ZonedDateTime.now(clock),
-                settings = preferences.getSleepTimerSettings(),
-                learned = preferences.getSmartSleepLearnedState(),
-              )
-            val hasPerBookOption = playingBook.value?.id?.let(preferences::getPerBookTimerOption) != null
-            val retrying = delayMs == null || hasPerBookOption
-            if (retrying) {
-              if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
-              retryCount++
-            } else {
-              retryCount = 0
-            }
-            delay(boundaryRetryDelayMs(delayMs, hasPerBookOption))
+            if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
+            retryCount++
+            delay(SUPPRESSION_RETRY_INTERVAL_MS)
             if (
               isActive &&
               _isPlaying.value &&
@@ -719,9 +704,9 @@ class MediaRepository
         }
     }
 
-    private fun cancelScheduleBoundaryCheck() {
-      scheduleBoundaryJob?.cancel()
-      scheduleBoundaryJob = null
+    private fun cancelDefaultTimerRetry() {
+      defaultTimerRetryJob?.cancel()
+      defaultTimerRetryJob = null
     }
 
     private fun isAmbientTailActive(): Boolean =
@@ -740,15 +725,10 @@ class MediaRepository
       }
     }
 
-    companion object {
+    private companion object {
       private const val PROGRESS_UPDATE_INTERVAL_MS = 500L
       private const val SUPPRESSION_RETRY_INTERVAL_MS = 30_000L
       private const val MAX_SUPPRESSION_RETRY_ATTEMPTS = 2_880
-
-      internal fun boundaryRetryDelayMs(
-        scheduleDelayMs: Long?,
-        hasPerBookOption: Boolean,
-      ): Long = if (scheduleDelayMs != null && !hasPerBookOption) scheduleDelayMs else SUPPRESSION_RETRY_INTERVAL_MS
 
       private fun getSeekTime(seconds: Int?): Long = seconds?.toLong() ?: 30L
     }

@@ -872,35 +872,19 @@ class SmartSleepInteractionTest {
   @Nested
   inner class ScheduleBoundaryAndBusIsolation {
     @Test
-    fun `21_45 playback crosses 22_00 schedule boundary and arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
+    fun `21_45 playback arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
       runTest(scheduler) {
-        val start2145 = ZonedDateTime.of(2026, 12, 13, 21, 45, 0, 0, utcZone).toInstant()
-        val boundaryClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2145.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
 
-        val activator = DefaultTimerActivator(repoPrefs, boundaryClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -913,7 +897,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = boundaryClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -937,13 +920,7 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // At 21:45, timer is NOT armed yet
-        assertNull(repo.timerOption.value)
-
-        // Advance 15 minutes to 22:00 -> boundary coroutine fires and arms SmartTimerOption as SCHEDULED!
-        advanceTimeBy(15L * 60_000L)
-        runCurrent()
-
+        // 21:45 is outside the bedtime window, but the schedule no longer gates arming.
         assertEquals(SmartTimerOption, repo.timerOption.value)
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
         assertEquals(900L, repo.timerRemaining.value)
@@ -952,36 +929,20 @@ class SmartSleepInteractionTest {
       }
 
     @Test
-    fun `playback inside bedtime window while driving retries periodically and auto-arms once parked`() =
+    fun `playback while driving retries periodically and auto-arms once parked`() =
       runTest(scheduler) {
-        val start2230 = ZonedDateTime.of(2026, 12, 13, 22, 30, 0, 0, utcZone).toInstant()
-        val drivingClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2230.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
 
-        val activator = DefaultTimerActivator(repoPrefs, drivingClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -994,7 +955,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = drivingClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -1006,11 +966,11 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // Started at 22:30 inside schedule while driving -> blocked and still pending
+        // Started while driving -> blocked and still pending
         assertNull(repo.timerOption.value)
         assertTrue(activator.isPending())
 
-        // Still driving at 22:30:30 -> stays unarmed
+        // Still driving 30s later -> stays unarmed
         advanceTimeBy(30_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
@@ -1028,36 +988,20 @@ class SmartSleepInteractionTest {
       }
 
     @Test
-    fun `driving blocking schedule boundary retries until parked and cancels retry cleanly on pause`() =
+    fun `driving suppression retries until parked and cancels retry cleanly on pause`() =
       runTest(scheduler) {
-        val start2145 = ZonedDateTime.of(2026, 12, 13, 21, 45, 0, 0, utcZone).toInstant()
-        val boundaryClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2145.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
 
-        val activator = DefaultTimerActivator(repoPrefs, boundaryClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -1070,7 +1014,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = boundaryClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -1082,18 +1025,17 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // Cross 22:00 boundary while still driving -> blocked, remains pending
+        // Driving keeps the default blocked and pending across retry ticks
         advanceTimeBy(15L * 60_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
         assertTrue(activator.isPending())
 
-        // Still driving at 22:00:30 -> still pending
         advanceTimeBy(30_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
 
-        // Park before 22:01:00 -> retry loop arms SmartTimerOption as SCHEDULED
+        // Park -> retry loop arms SmartTimerOption as SCHEDULED
         driving = false
         advanceTimeBy(30_000L)
         runCurrent()

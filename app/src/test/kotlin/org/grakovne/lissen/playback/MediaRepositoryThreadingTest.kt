@@ -28,7 +28,6 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.time.Clock
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -123,11 +122,10 @@ class MediaRepositoryThreadingTest {
             autoSkipPreferences,
             mediaChannel,
             PlaybackEventBus(),
-            DefaultTimerActivator(preferences, Clock.systemDefaultZone(), mockk(relaxed = true)),
+            DefaultTimerActivator(preferences, mockk(relaxed = true)),
             player,
             InlineMainThread(),
             PlaybackSteps(),
-            Clock.systemDefaultZone(),
             smartSleepTimerService,
             smartSleepTelemetryRecorder,
             ambientTailController,
