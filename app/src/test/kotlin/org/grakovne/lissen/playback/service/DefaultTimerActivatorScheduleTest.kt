@@ -34,12 +34,12 @@ class DefaultTimerActivatorScheduleTest {
   }
 
   @Test
-  fun `arms the default timer even outside the bedtime window`() {
+  fun `arms the default timer when the bedtime schedule is enabled`() {
     every { preferences.getSleepTimerSettings() } returns
       SleepTimerSettings.Default.copy(
         scheduleEnabled = true,
-        scheduleStartMinutes = LearnableInt(22 * 60),
-        scheduleEndMinutes = LearnableInt(6 * 60),
+        scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
+        scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
       )
 
     val applied = mutableListOf<TimerOption>()

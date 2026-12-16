@@ -43,14 +43,14 @@ class DefaultTimerActivatorBookTimerTest {
   }
 
   @Test
-  fun `a per-book timer and the app default both apply outside the bedtime window`() {
+  fun `a per-book timer and the app default both apply while the bedtime schedule is enabled`() {
     every { preferences.getPerBookTimerOption("book-1") } returns SmartTimerOption
     every { preferences.getDefaultTimerOption() } returns DurationTimerOption(30)
     every { preferences.getSleepTimerSettings() } returns
       SleepTimerSettings.Default.copy(
         scheduleEnabled = true,
-        scheduleStartMinutes = LearnableInt(22 * 60),
-        scheduleEndMinutes = LearnableInt(6 * 60),
+        scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
+        scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
       )
 
     val perBook = DefaultTimerActivator(preferences, travelContextProvider)

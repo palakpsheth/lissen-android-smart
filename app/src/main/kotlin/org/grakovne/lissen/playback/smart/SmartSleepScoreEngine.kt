@@ -306,6 +306,7 @@ class SmartSleepScoreEngine(
     updateLightHysteresis(hasLux, lux, dtSeconds)
 
     val onCellular = networkTransportOrdinal == NETWORK_CELLULAR_ORDINAL
+    // SCHEDULED means auto-armed by the default timer, not necessarily inside the bedtime window
     val drivingSuppressed =
       activationSource == TimerActivationSource.SCHEDULED &&
         (inCarMode || (hasLocationPermission && speedNullable != null)) &&

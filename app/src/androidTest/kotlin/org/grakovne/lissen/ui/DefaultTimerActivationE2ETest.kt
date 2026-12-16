@@ -68,6 +68,8 @@ class DefaultTimerActivationE2ETest {
       }
 
       override fun after() {
+        playbackPreferences.saveDefaultTimerOption(null)
+        playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         playbackTeardown.run()
       }
     }
@@ -85,8 +87,8 @@ class DefaultTimerActivationE2ETest {
     playbackPreferences.saveSleepTimerSettings(
       SleepTimerSettings.Default.copy(
         scheduleEnabled = true,
-        scheduleStartMinutes = LearnableInt((nowMinute + 120) % 1440),
-        scheduleEndMinutes = LearnableInt((nowMinute + 180) % 1440),
+        scheduleStartMinutes = LearnableInt((nowMinute + 120) % 1440, learnEnabled = false),
+        scheduleEndMinutes = LearnableInt((nowMinute + 180) % 1440, learnEnabled = false),
       ),
     )
 
@@ -94,6 +96,10 @@ class DefaultTimerActivationE2ETest {
     composeRule.waitUntilBookItemsExist()
     composeRule.onAllNodes(bookItemMatcher)[0].performClick()
     composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value != null }
+    // pin the app-default path: a restored per-book entry would bypass it
+    val bookId = mediaRepository.playingBook.value?.id
+    if (bookId != null) playbackPreferences.savePerBookTimerOption(bookId, null)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaybackReady.value }
     composeRule.waitForIdle()
     if (!mediaRepository.isPlaying.value) {
@@ -101,10 +107,8 @@ class DefaultTimerActivationE2ETest {
       composeRule.onNodeWithContentDescription("Play").performClick()
     }
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaying.value }
-    // let the isPlaying listener and the activator callback settle before capturing
-    Thread.sleep(2_000)
-    captureScreenshot("timer_default_after_play")
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value != null }
+    captureScreenshot("timer_default_after_play")
 
     val timerOption = mediaRepository.timerOption.value
     assertEquals(

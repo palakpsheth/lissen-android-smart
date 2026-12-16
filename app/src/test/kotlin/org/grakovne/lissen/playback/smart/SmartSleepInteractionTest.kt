@@ -872,7 +872,7 @@ class SmartSleepInteractionTest {
   @Nested
   inner class ScheduleBoundaryAndBusIsolation {
     @Test
-    fun `21_45 playback arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
+    fun `playback arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
       runTest(scheduler) {
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
@@ -920,7 +920,7 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // 21:45 is outside the bedtime window, but the schedule no longer gates arming.
+        // The bedtime schedule no longer gates arming: the default applies immediately.
         assertEquals(SmartTimerOption, repo.timerOption.value)
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
         assertEquals(900L, repo.timerRemaining.value)

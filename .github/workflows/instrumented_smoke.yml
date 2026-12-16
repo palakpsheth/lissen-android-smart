@@ -31,9 +31,9 @@ jobs:
           # the exact observed count.
           - shard: compose-ui
             ui_shard: compose
-            # 105 tests: Compose UI/visual, combinatorial, live learning, old
+            # 106 tests: Compose UI/visual, combinatorial, live learning, old
             # settings & playback androidTest.
-            min_tests: "105"
+            min_tests: "106"
           - shard: r8-settings
             ui_shard: e2e-settings
             # 20 tests: R8 settings & smart-sleep E2E. All 8 R8 audit
