@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.time.ZonedDateTime
 
 class DefaultTimerActivatorScheduleTest {
   private val preferences = mockk<PlaybackPreferences>(relaxed = true)
@@ -35,11 +36,13 @@ class DefaultTimerActivatorScheduleTest {
 
   @Test
   fun `arms the default timer when the bedtime schedule is enabled`() {
+    val nowMinute = ZonedDateTime.now().let { it.hour * 60 + it.minute }
     every { preferences.getSleepTimerSettings() } returns
       SleepTimerSettings.Default.copy(
         scheduleEnabled = true,
-        scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-        scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
+        // a window that excludes the current time, so a reintroduced gate would fail this test
+        scheduleStartMinutes = LearnableInt((nowMinute + 120) % 1440, learnEnabled = false),
+        scheduleEndMinutes = LearnableInt((nowMinute + 180) % 1440, learnEnabled = false),
       )
 
     val applied = mutableListOf<TimerOption>()

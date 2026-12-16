@@ -686,7 +686,10 @@ class MediaRepository
             defaultTimerActivator.isPending()
           ) {
             if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
-            if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) break
+            if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) {
+              Timber.w("Default timer retry cap reached; the next playback event re-arms it")
+              break
+            }
             retryCount++
             delay(SUPPRESSION_RETRY_INTERVAL_MS)
             if (
