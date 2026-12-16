@@ -79,6 +79,10 @@ class DefaultTimerActivationE2ETest {
 
   @Test
   fun defaultSmartTimer_isAppliedOutsideTheBedtimeSchedule() {
+    // log in before writing preferences: E2ESession snapshots secure prefs on first login
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+
     val now = ZonedDateTime.now()
     val nowMinute = now.hour * 60 + now.minute
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
@@ -92,8 +96,6 @@ class DefaultTimerActivationE2ETest {
       ),
     )
 
-    composeRule.loginToLibrary()
-    composeRule.waitUntilBookItemsExist()
     composeRule.onAllNodes(bookItemMatcher)[0].performClick()
     composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value != null }
