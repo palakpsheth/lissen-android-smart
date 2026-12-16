@@ -482,6 +482,24 @@ class SmartSleepScoreEngineTest {
     }
 
     @Test
+    fun `disabling the bedtime schedule drops the circadian multiplier`() {
+      fun multiplierAt(
+        minuteOfDay: Int,
+        scheduleEnabled: Boolean,
+      ): Float {
+        val engine = SmartSleepScoreEngine(SleepTimerSettings(scheduleEnabled = scheduleEnabled))
+        engine.onSignal(quietStillSnapshot(elapsedMs = 0L, localMinuteOfDay = minuteOfDay))
+        engine.onSignal(quietStillSnapshot(elapsedMs = 1_000L, localMinuteOfDay = minuteOfDay))
+        return engine.lastMultiplier
+      }
+
+      assertEquals(0.85f, multiplierAt(minuteOfDay = 13 * 60, scheduleEnabled = true), 1e-4f)
+      assertEquals(1.0f, multiplierAt(minuteOfDay = 13 * 60, scheduleEnabled = false), 1e-4f)
+      assertEquals(1.25f, multiplierAt(minuteOfDay = 2 * 60, scheduleEnabled = true), 1e-4f)
+      assertEquals(1.0f, multiplierAt(minuteOfDay = 2 * 60, scheduleEnabled = false), 1e-4f)
+    }
+
+    @Test
     fun `clamps combined multiplier product to 0_25 through 2_50 and dt to 30s`() {
       val extremeBoostSettings =
         SleepTimerSettings(

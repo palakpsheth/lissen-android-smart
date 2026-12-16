@@ -515,10 +515,14 @@ class SmartSleepScoreEngine(
       }
 
     val circadianMult =
-      when {
-        resolved.isCoreNight(localMinuteOfDay) -> resolved.circadianNightBoost
-        resolved.isWithinSchedule(localMinuteOfDay) -> 1.0f
-        else -> resolved.daytimeSlowdown
+      if (!resolved.scheduleEnabled) {
+        1.0f
+      } else {
+        when {
+          resolved.isCoreNight(localMinuteOfDay) -> resolved.circadianNightBoost
+          resolved.isWithinSchedule(localMinuteOfDay) -> 1.0f
+          else -> resolved.daytimeSlowdown
+        }
       }
 
     val chargingMult = if (chargingTypeOrdinal != 0) resolved.chargingBoost else 1.0f
