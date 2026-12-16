@@ -22,7 +22,7 @@ Every change to `palakpsheth/lissen-android-smart` lands via a feature branch of
 | PR Scope | `.githooks/pre-push` Classification | Required Verification & PR Template Policy |
 | :--- | :--- | :--- |
 | Docs-only (`README.md`, `docs/`, `AGENTS.md`) | Docs-only (`CODE_CHANGES` empty) | `gitleaks detect --source . --no-git --config .gitleaks.toml --no-banner` and `gitleaks detect --source . --log-opts="origin/main..HEAD" --config .gitleaks.toml --no-banner` + attribution check. Android build checkboxes in `.github/pull_request_template.md` may be marked `N/A` with a 1-line justification. |
-| Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 7-Stage Pre-PR Gate:** Run `bash scripts/pr_check.sh` (7/7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite, debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution guard, `gitleaks` + forbidden artifact check, and Stage 7 live KVM Android 14 emulator UX/UI + combinatorial old/new settings + live learning + R8 E2E via `scripts/ui_emulator_check.sh`) PLUS visual inspection of captured PNG screenshots (`build/ui-audit/screenshots/*.png`). |
+| Feature, Bugfix, UI, Media3, Telemetry, Build, CI, Hook, or Skill PR (`CODE_CHANGES` non-empty) | `CODE_CHANGES` non-empty | **Full 7-Stage Gate (final, after all reviews and fixes):** Run `bash scripts/pr_check.sh` (7/7: `lintKotlin`, full JUnit 5 + multi-night simulated-learning suite, debug + `androidTest` build, R8 `minified` + `minifiedTest` build, manifest/privacy/attribution guard, `gitleaks` + forbidden artifact check, and Stage 7 live KVM Android 14 emulator UX/UI + combinatorial old/new settings + live learning + R8 E2E via `scripts/ui_emulator_check.sh`) PLUS visual inspection of captured PNG screenshots (`build/ui-audit/screenshots/*.png`). Run it on the final code, after `/adversarial-review`, `/ponytail-review`, `/caveman-review`, and Copilot findings are fixed - not before. |
 | Release Cut (`release/vX.Y.Z` / tag `v*`) | `CODE_CHANGES` non-empty | All 7 `scripts/pr_check.sh` stages + visual PNG screenshot audit PLUS signed `:app:bundleRelease` (`.aab`) + `:app:assembleRelease` (`.apk`) with `ORG_GRADLE_PROJECT_*` env vars & `--no-configuration-cache` verified by `apksigner verify --print-certs`. |
 
 ---
@@ -40,12 +40,8 @@ git checkout -b <type>/<slug> origin/main
 - **Validation statement:** Every code PR must include:
   `validated on palakpsheth/lissen-android-smart, Zulu JDK 25 / compileSdk 37.1 / KVM API 34, cmd: bash scripts/pr_check.sh (7/7 PASS)`
 
-### 2. Pre-PR Verification Sequence
-Commit your changes first, then run:
-```bash
-bash scripts/pr_check.sh
-```
-Confirm all 7 stages exit `0` with zero lint warnings, zero skipped/disabled unit or simulated-learning tests, 100% live KVM emulator `androidTest` + R8 `minifiedTest` pass, visual inspection of `build/ui-audit/screenshots/*.png` (Light/Dark/OLED Black, Portrait/Landscape, real OS `1.3x` font scale, R8 E2E flows), zero secret leaks, and zero forbidden tracked artifacts (`*.jks`, `*.keystore`, `*.aab`, `*.apk`, `*.pepk`, `keystore.env`, `keystore.properties`, `local.properties`, `.gradle-user-home/`, `.gradle-wt/`, `.superpowers/`).
+### 2. Focused Verification Before Opening the PR
+Commit your changes first, then run the fast, focused checks that cover the change (`./gradlew lintKotlin` plus the affected unit tests, and a focused emulator run when UI/playback behavior changed). Do **not** run the full 7-stage gate yet: it runs once, on the final code, after every review finding is fixed (Section 4).
 
 ### 3. Push & Open Pull Request (`gh pr create`)
 Complete every section of `.github/pull_request_template.md` (store ephemeral PR/squash bodies outside the repo tree, e.g., `/tmp/pr_body.md`, and always set `GH_PROMPT_DISABLED=1 GH_PAGER=cat`):
@@ -72,7 +68,7 @@ Every PR in `palakpsheth/lissen-android-smart` **must** complete both multi-skil
      --jq '.[] | {id: .id, path: .path, line: .line, user: .user.login, body: .body}'
    ```
 3. **Refute or Fix, Reply Inline, and Resolve Every Review Thread (`resolveReviewThread`):**
-   Verify each review comment technically. Fix valid findings (or refute invalid ones with code/test evidence), push and re-verify `bash scripts/pr_check.sh`, reply **inline** to each comment ID, and resolve every review thread via GraphQL:
+   Verify each review comment technically. Fix valid findings (or refute invalid ones with code/test evidence). Once every adversarial, ponytail, caveman, and Copilot finding is fixed, run the full 7-stage `bash scripts/pr_check.sh` (+ visual PNG audit) on that final code, then reply **inline** to each comment ID and resolve every review thread via GraphQL:
    ```bash
    gh api -X POST repos/palakpsheth/lissen-android-smart/pulls/<PR>/comments/<COMMENT_ID>/replies \
      -f body="Fixed in \`<commit-sha>\` — <concise technical explanation and verification receipt>."
