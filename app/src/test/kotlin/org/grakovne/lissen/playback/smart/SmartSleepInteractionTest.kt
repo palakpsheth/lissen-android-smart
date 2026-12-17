@@ -879,6 +879,7 @@ class SmartSleepInteractionTest {
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
@@ -936,6 +937,7 @@ class SmartSleepInteractionTest {
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
@@ -968,20 +970,21 @@ class SmartSleepInteractionTest {
 
         // Started while driving -> blocked and still pending
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         // Still driving 30s later -> stays unarmed
         advanceTimeBy(30_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         // User parks -> next retry tick auto-arms SmartTimerOption as SCHEDULED
         driving = false
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(SmartTimerOption, repo.timerOption.value)
-        assertFalse(activator.isPending())
+        // arming stops the retry loop through _timerOption, not by consuming eligibility
+        assertTrue(activator.isEligible())
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
 
         repo.release()
@@ -995,6 +998,7 @@ class SmartSleepInteractionTest {
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
         every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
@@ -1029,7 +1033,7 @@ class SmartSleepInteractionTest {
         advanceTimeBy(15L * 60_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         advanceTimeBy(30_000L)
         runCurrent()
@@ -1040,14 +1044,15 @@ class SmartSleepInteractionTest {
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(SmartTimerOption, repo.timerOption.value)
-        assertFalse(activator.isPending())
+        // arming stops the retry loop through _timerOption, not by consuming eligibility
+        assertTrue(activator.isEligible())
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
 
         // Reset pending via TimerExpired and verify pause cancels the retry loop cleanly
         bus.emit(PlaybackEvent.TimerExpired)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         driving = true
         fakePlayer.isPlaying = true
@@ -1064,7 +1069,7 @@ class SmartSleepInteractionTest {
         advanceTimeBy(90_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         repo.release()
       }

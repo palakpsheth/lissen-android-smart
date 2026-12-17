@@ -676,7 +676,7 @@ class MediaRepositoryTest {
       runTest {
         playing(podcast(id = "book-42", progress = progress(10.0)), playing = true)
 
-        verify { preferences.getPerBookTimerOption("book-42") }
+        verify { preferences.getEffectiveTimerOption("book-42") }
       }
 
     @Test
@@ -692,7 +692,7 @@ class MediaRepositoryTest {
         assertEquals(PlaybackCommand.CancelTimer, eventBus.commands.first())
 
         player.listener.onIsPlayingChanged(true)
-        verify { preferences.getPerBookTimerOption("book-2") }
+        verify { preferences.getEffectiveTimerOption("book-2") }
       }
   }
 

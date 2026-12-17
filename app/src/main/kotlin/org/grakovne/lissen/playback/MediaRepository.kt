@@ -248,7 +248,7 @@ class MediaRepository
       timerOption: TimerOption?,
       position: Double? = null,
     ) {
-      defaultTimerActivator.onTimerManuallySet()
+      defaultTimerActivator.onTimerManuallySet(timerOption)
       cancelDefaultTimerRetry()
       applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
     }
@@ -672,7 +672,7 @@ class MediaRepository
 
     private fun scheduleDefaultTimerRetry() {
       cancelDefaultTimerRetry()
-      if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
+      if (!defaultTimerActivator.isEligible() || _timerOption.value != null) return
       if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
 
       defaultTimerRetryJob =
@@ -683,7 +683,7 @@ class MediaRepository
             _isPlaying.value &&
             !isAmbientTailActive() &&
             _timerOption.value == null &&
-            defaultTimerActivator.isPending()
+            defaultTimerActivator.isEligible()
           ) {
             if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
             if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) {
@@ -697,7 +697,7 @@ class MediaRepository
               _isPlaying.value &&
               !isAmbientTailActive() &&
               _timerOption.value == null &&
-              defaultTimerActivator.isPending()
+              defaultTimerActivator.isEligible()
             ) {
               defaultTimerActivator.onPlaybackStarted(
                 playingBook.value?.id,

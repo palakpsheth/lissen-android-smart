@@ -26,7 +26,7 @@ class DefaultTimerActivatorScheduleTest {
 
   @BeforeEach
   fun setUp() {
-    every { preferences.getDefaultTimerOption() } returns defaultOption
+    every { preferences.getEffectiveTimerOption(any()) } returns defaultOption
     every { preferences.getSleepTimerSettings() } returns SleepTimerSettings.Default
     every { preferences.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
@@ -50,28 +50,23 @@ class DefaultTimerActivatorScheduleTest {
     activator.onPlaybackStarted(null) { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
-    assertFalse(activator.isPending())
   }
 
   @Test
-  fun `arms only once until the timer expires or a new book is prepared`() {
+  fun `resolves on every call and leaves single-arming to the repository`() {
+    // supersedes `arms only once until the timer expires or a new book is prepared`:
+    // the old pending latch made the second call a no-op; MediaRepository now arms only
+    // while _timerOption == null, so the activator itself must stay stateless.
     val applied = mutableListOf<TimerOption>()
 
     activator.onPlaybackStarted(null) { applied.add(it) }
     activator.onPlaybackStarted(null) { applied.add(it) }
-    assertEquals(1, applied.size)
 
-    activator.onTimerExpired()
-    activator.onPlaybackStarted(null) { applied.add(it) }
     assertEquals(2, applied.size)
-
-    activator.onNewBookPrepared()
-    activator.onPlaybackStarted(null) { applied.add(it) }
-    assertEquals(3, applied.size)
   }
 
   @Test
-  fun `CarMode or driving suppression keeps pending true and arms once driving ends`() {
+  fun `driving suppression applies nothing and arms once driving ends`() {
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns true
     val learned = SmartSleepLearnedState(localGroundPressureHpa = 1008f)
     every { preferences.getSmartSleepLearnedState() } returns learned
@@ -80,47 +75,53 @@ class DefaultTimerActivatorScheduleTest {
     activator.onPlaybackStarted(null) { applied.add(it) }
 
     assertTrue(applied.isEmpty())
-    assertTrue(activator.isPending())
+    assertTrue(activator.isEligible())
     verifyDrivingSuppressionQuery(learned)
 
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
     activator.onPlaybackStarted(null) { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
-    assertFalse(activator.isPending())
   }
 
   @Test
-  fun `manual timer prevents re-arming`() {
+  fun `a manual cancel prevents arming until an expiry or a new book`() {
     val applied = mutableListOf<TimerOption>()
 
-    activator.onTimerManuallySet()
-    assertFalse(activator.isPending())
+    activator.onTimerManuallySet(null)
+    assertFalse(activator.isEligible())
 
     activator.onPlaybackStarted(null) { applied.add(it) }
-
     assertTrue(applied.isEmpty())
-    assertFalse(activator.isPending())
-  }
-
-  @Test
-  fun `missing default timer clears pending and expiry or new book resets pending`() {
-    every { preferences.getDefaultTimerOption() } returns null
-    val applied = mutableListOf<TimerOption>()
-
-    activator.onPlaybackStarted(null) { applied.add(it) }
-
-    assertTrue(applied.isEmpty())
-    assertFalse(activator.isPending())
 
     activator.onTimerExpired()
-    assertTrue(activator.isPending())
+    activator.onPlaybackStarted(null) { applied.add(it) }
+    assertEquals(1, applied.size)
+  }
 
-    activator.onTimerManuallySet()
-    assertFalse(activator.isPending())
+  @Test
+  fun `a manual non-null set keeps the resolver eligible`() {
+    activator.onTimerManuallySet(DurationTimerOption(10))
 
-    activator.onNewBookPrepared()
-    assertTrue(activator.isPending())
+    assertTrue(activator.isEligible())
+  }
+
+  @Test
+  fun `a missing option applies nothing and stays eligible for a later one`() {
+    // supersedes `missing default timer clears pending and expiry or new book resets pending`:
+    // a missing default is not a user decision, so it must not suppress a later one.
+    every { preferences.getEffectiveTimerOption(any()) } returns null
+    val applied = mutableListOf<TimerOption>()
+
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertTrue(applied.isEmpty())
+    assertTrue(activator.isEligible())
+
+    every { preferences.getEffectiveTimerOption(any()) } returns defaultOption
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertEquals(listOf<TimerOption>(defaultOption), applied)
   }
 
   private fun verifyDrivingSuppressionQuery(learned: SmartSleepLearnedState) {

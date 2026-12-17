@@ -326,7 +326,7 @@ class AmbientTailControllerTest {
     controller.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
 
     verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
-    verify(exactly = 1) { defaultTimerActivator.onTimerManuallySet() }
+    verify(exactly = 1) { defaultTimerActivator.onTimerManuallySet(null) }
   }
 
   @Nested

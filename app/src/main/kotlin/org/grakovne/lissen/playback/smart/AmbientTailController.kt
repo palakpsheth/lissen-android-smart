@@ -208,7 +208,7 @@ class AmbientTailController
         if (rearmDefaultTimer) {
           defaultTimerActivator.onTimerExpired()
         } else {
-          defaultTimerActivator.onTimerManuallySet()
+          defaultTimerActivator.onTimerManuallySet(null)
         }
         if (earlyStop) {
           earlyCallback?.invoke()

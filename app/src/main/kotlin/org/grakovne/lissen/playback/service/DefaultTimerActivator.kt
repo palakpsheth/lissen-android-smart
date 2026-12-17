@@ -13,37 +13,21 @@ class DefaultTimerActivator
     private val preferences: PlaybackPreferences,
     private val travelContextProvider: TravelContextProvider,
   ) {
-    private var pending = true
-    private var isNewBook = true
+    /**
+     * Set by an explicit cancel and cleared by a book open, an expiry or a new manual choice.
+     * It is the only memory: whether to arm is otherwise a function of the current state.
+     */
+    private var explicitlyCancelled = false
 
-    fun isPending(): Boolean = pending
+    fun isEligible(): Boolean = !explicitlyCancelled
 
     fun onPlaybackStarted(
       bookId: String?,
       applyTimer: (TimerOption) -> Unit,
     ) {
-      if (!pending) return
+      if (explicitlyCancelled) return
 
-      val bookOption = bookId?.let(preferences::getPerBookTimerOption)
-      val option =
-        when {
-          // a remembered per-book timer belongs to opening the book, not to every resume
-          bookOption != null && isNewBook -> {
-            bookOption
-          }
-
-          bookOption != null -> {
-            pending = false
-            return
-          }
-
-          else -> {
-            preferences.getDefaultTimerOption() ?: run {
-              pending = false
-              return
-            }
-          }
-        }
+      val option = preferences.getEffectiveTimerOption(bookId) ?: return
 
       val learned = preferences.getSmartSleepLearnedState()
       val resolved = preferences.getSleepTimerSettings().resolve(learned)
@@ -59,22 +43,18 @@ class DefaultTimerActivator
         return
       }
 
-      pending = false
-      isNewBook = false
       applyTimer(option)
     }
 
-    fun onTimerManuallySet() {
-      pending = false
-      isNewBook = false
+    fun onTimerManuallySet(option: TimerOption?) {
+      explicitlyCancelled = option == null
     }
 
     fun onTimerExpired() {
-      pending = true
+      explicitlyCancelled = false
     }
 
     fun onNewBookPrepared() {
-      pending = true
-      isNewBook = true
+      explicitlyCancelled = false
     }
   }
