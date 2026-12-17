@@ -38,9 +38,10 @@ class ChapterAudioEndTest {
   }
 
   @Test
-  fun `a chapter whose duration differs from its span is not recomputed at the boundary`() {
-    // a real chapter can carry a duration that is not exactly end - start; the boundary
-    // case must hand back the original object, not a recomputed copy
+  fun `a chapter whose duration differs from its span is repaired`() {
+    // superseded: this used to hand back the original object with duration 55 for span 60.
+    // duration is consumed independently of the span (auto-skip, permutability), so a stale
+    // value is repaired to end - start instead of being preserved.
     val boundary =
       PlayingChapter(
         available = true,
@@ -54,16 +55,17 @@ class ChapterAudioEndTest {
 
     val extended = listOf(boundary).extendedToAudioEnd(audioDuration = 60.0)
 
-    assertEquals(55.0, extended.single().duration, 0.001)
+    assertEquals(60.0, extended.single().duration, 0.001)
   }
 
   @Test
-  fun `a chapter list that outlasts the audio is returned unchanged`() {
+  fun `a chapter list that outlasts the audio keeps its bounds`() {
     val chapters = listOf(chapter(0.0, 60.0), chapter(60.0, 130.0))
 
     val extended = chapters.extendedToAudioEnd(audioDuration = 100.0)
 
-    assertEquals(chapters, extended)
+    // bounds unchanged; the normalizer renumbers the chapter indices (0, 1)
+    assertEquals(chapters.map { it.start to it.end }, extended.map { it.start to it.end })
   }
 
   @Test

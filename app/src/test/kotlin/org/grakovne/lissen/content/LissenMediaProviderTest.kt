@@ -381,7 +381,7 @@ class LissenMediaProviderTest {
       }
 
     @Test
-    fun `only files a chapter maps to are probed`() =
+    fun `the unmarked tail is probed with the last chapter`() =
       runBlocking {
         every { preferences.isForceCache() } returns true
         val item =
@@ -394,9 +394,12 @@ class LissenMediaProviderTest {
         every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
         every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
 
-        provider.fetchBook("book-1")
+        val result = provider.fetchBook("book-1") as OperationResult.Success
 
-        verify(exactly = 0) { localCacheRepository.provideFileUri(any(), "f1") }
+        // the 10s chapter is extended to the 20s of files, so f1 is part of it and its
+        // absence makes the chapter unavailable instead of silently truncating the audio
+        verify(exactly = 1) { localCacheRepository.provideFileUri(any(), "f1") }
+        assertEquals(listOf(false), result.data.chapters.map { it.available })
       }
 
     @Test
@@ -405,7 +408,7 @@ class LissenMediaProviderTest {
         every { preferences.isForceCache() } returns true
         val item =
           detailedItem(
-            chapters = listOf(chapter("c0", 0, 10.006)),
+            chapters = listOf(chapter("c0", 0, 10.006), chapter("c1", 1, 9.994)),
             files =
               listOf(
                 BookFile("f0", "01.mp3", 10.0, 0, "audio/mpeg"),
@@ -415,13 +418,13 @@ class LissenMediaProviderTest {
           )
         coEvery { localCacheRepository.fetchBook("book-1") } returns item
         every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
-        every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
+        every { localCacheRepository.provideFileUri("book-1", "f1") } returns mockk(relaxed = true)
 
         val result = provider.fetchBook("book-1") as OperationResult.Success
 
         assertTrue(
           result.data.chapters
-            .single()
+            .first()
             .available,
         )
       }
@@ -519,6 +522,24 @@ class LissenMediaProviderTest {
         val result = provider.withLatestProgress(partial)
 
         assertEquals(0.0, result.progress?.currentTime ?: 0.0)
+      }
+
+    @Test
+    fun `a leading gap does not reset an unfinished position`() =
+      runBlocking {
+        val gapped =
+          detailedItem(
+            chapters =
+              listOf(
+                chapter("c0", 0, 40.0).copy(start = 10.0, end = 50.0),
+                chapter("c1", 1, 40.0).copy(start = 50.0, end = 90.0),
+              ),
+          ).copy(progress = MediaProgress(currentTime = 85.0, isFinished = false, lastUpdate = 1_000L))
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val result = provider.withLatestProgress(gapped)
+
+        assertEquals(85.0, result.progress?.currentTime)
       }
 
     @Test

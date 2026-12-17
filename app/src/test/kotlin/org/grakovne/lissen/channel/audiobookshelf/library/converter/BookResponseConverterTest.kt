@@ -181,6 +181,55 @@ class BookResponseConverterTest {
     }
 
     @Test
+    fun `unsorted server chapters are sorted by start`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c2", 100.0, 200.0, "Two"), chapter("c1", 0.0, 100.0, "One")),
+            audioFiles = listOf(audioFile(0, 200.0)),
+          ),
+        )
+      assertEquals(listOf("c1", "c2"), item.chapters.map { it.id })
+    }
+
+    @Test
+    fun `overlapping server chapters are clamped and their duration recomputed`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c1", 0.0, 100.0, "One"), chapter("c2", 50.0, 150.0, "Two")),
+            audioFiles = listOf(audioFile(0, 150.0)),
+          ),
+        )
+      assertEquals(100.0, item.chapters[1].start, 0.001)
+      assertEquals(50.0, item.chapters[1].duration, 0.001)
+    }
+
+    @Test
+    fun `chapters survive a missing audio file list`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c1", 0.0, 100.0, "One")),
+            audioFiles = null,
+          ),
+        )
+      assertEquals(1, item.chapters.size)
+    }
+
+    @Test
+    fun `duplicate chapter ids keep every chapter`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("dup", 0.0, 50.0, "One"), chapter("dup", 50.0, 100.0, "Two")),
+            audioFiles = listOf(audioFile(0, 100.0)),
+          ),
+        )
+      assertEquals(2, item.chapters.size)
+    }
+
+    @Test
     fun `last chapter extends to the audio end when the files outlast the chapters`() {
       val item =
         converter.apply(

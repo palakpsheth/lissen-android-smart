@@ -8,9 +8,12 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.normalize
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class ChapterOrderingTest {
@@ -92,6 +95,21 @@ class ChapterOrderingTest {
 
     // nulls first at every level, exactly as every version of the app has sorted
     assertEquals(listOf("e5", "e4", "e3", "e2", "e1"), result.chapters.map { it.id })
+  }
+
+  @Test
+  fun `normalization restores permutability when a stale duration broke it`() {
+    val stale =
+      item(listOf(chapter("e1", 0), chapter("e2", 1)))
+        .let { source ->
+          source.copy(chapters = source.chapters.map { it.copy(duration = it.duration - 1.0) })
+        }
+
+    assertFalse(ChapterOrdering.isReorderable(stale))
+
+    val normalized = stale.copy(chapters = stale.chapters.normalize(stale.files.sumOf { it.duration }).chapters)
+
+    assertTrue(ChapterOrdering.isReorderable(normalized))
   }
 
   @Test

@@ -20,12 +20,13 @@ data class ChapterIntegrityReport(
   val extendedToAudioEnd: Boolean = false,
   val excessOverAudio: Double = 0.0,
   val renumbered: Boolean = false,
+  val durationsRepaired: Boolean = false,
   val keptOriginal: Boolean = false,
 ) {
   val changed: Boolean
     get() =
       droppedInvalid > 0 || wasUnsorted || clampedStarts > 0 || filledGaps > 0 ||
-        extendedToAudioEnd || renumbered || keptOriginal
+        extendedToAudioEnd || renumbered || durationsRepaired || keptOriginal
 }
 
 data class NormalizedChapters(
@@ -144,6 +145,8 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
     }
 
   val renumbered = bounded.withIndex().any { (index, chapter) -> chapter.index != index }
+  val durationsRepaired =
+    bounded.any { chapter -> kotlin.math.abs(chapter.duration - (chapter.end - chapter.start)) > CHAPTER_EPSILON }
   val normalized =
     bounded.mapIndexed { index, chapter ->
       chapter.copy(index = index, duration = chapter.end - chapter.start)
@@ -160,6 +163,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
       extendedToAudioEnd = extendedToAudioEnd,
       excessOverAudio = excessOverAudio,
       renumbered = renumbered,
+      durationsRepaired = durationsRepaired,
     )
 
   return when (report.changed) {
