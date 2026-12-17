@@ -258,6 +258,7 @@ class MediaRepository
       position: Double? = null,
     ) {
       defaultTimerActivator.onTimerManuallySet(timerOption)
+      playingBook.value?.id?.let { preferences.savePerBookTimerOption(it, timerOption) }
       cancelDefaultTimerRetry()
 
       val applied = applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)

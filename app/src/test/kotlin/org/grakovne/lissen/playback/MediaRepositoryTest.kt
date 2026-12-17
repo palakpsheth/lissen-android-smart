@@ -792,6 +792,41 @@ class MediaRepositoryTest {
   }
 
   @Nested
+  inner class TimerPersistence {
+    @Test
+    fun `updateTimer persists the option for the playing book`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        val option = DurationTimerOption(5)
+
+        repository.updateTimer(option)
+
+        verify { preferences.savePerBookTimerOption("podcast", option) }
+      }
+
+    @Test
+    fun `cancelling removes the book entry`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+
+        repository.updateTimer(null)
+
+        verify { preferences.savePerBookTimerOption("podcast", null) }
+      }
+
+    @Test
+    fun `a seek does not rewrite the book entry`() =
+      runTest {
+        playing(podcast(progress = progress(35.0)), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        repository.setTotalPosition(50.0)
+
+        verify(exactly = 1) { preferences.savePerBookTimerOption("podcast", any()) }
+      }
+  }
+
+  @Nested
   inner class SmartCountdownRetention {
     @Test
     fun `keeps the last projection while handheld and clears for ended phases`() =
