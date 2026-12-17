@@ -82,7 +82,29 @@ WAV_BYTES = build_wav_bytes()
 COVERS = {
     "book-1": build_cover_png((235, 118, 52)),
     "book-2": build_cover_png((56, 114, 178)),
+    "book-3": build_cover_png((120, 160, 90)),
 }
+
+# Deliberately inconsistent server chapter metadata: unsorted, one inverted span, one
+# overlap, one zero-length mark, a duplicate id, and a list ending before the audio.
+# This mirrors what Audiobookshelf can return when embedded marks are stale or partial.
+PATHOLOGICAL_CHAPTERS = [
+    {"id": "p0", "start": 0.0, "end": 40.0, "title": "Opening"},
+    {"id": "p1", "start": 90.0, "end": 60.0, "title": "Inverted"},
+    {"id": "p2", "start": 40.0, "end": 90.0, "title": "Overlap"},
+    {"id": "p3", "start": 90.0, "end": 90.0, "title": "Zero"},
+    {"id": "p4", "start": 90.0, "end": 200.0, "title": "Middle"},
+    {"id": "p4", "start": 200.0, "end": 290.0, "title": "Duplicate id"},
+]
+
+
+def chapters_for(b: dict) -> list:
+    if b["id"] == "book-3":
+        return list(PATHOLOGICAL_CHAPTERS)
+    return [
+        {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
+        {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
+    ]
 
 LIBRARY_ID = "lib-audiobooks-1"
 USER_ID = "user-demo-1"
@@ -127,6 +149,25 @@ BOOKS = [
         "description": "Second deterministic test audiobook for E2E library and progress checks.",
         "fileIno": "file-book-2-main",
         "filename": "zephyr_nights.wav",
+    },
+    {
+        "id": "book-3",
+        "ino": "1003",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000200000,
+        "ctimeMs": 1700000200000,
+        "title": "Zzz Pathological Chapters",
+        "subtitle": "Inconsistent Chapter Metadata",
+        "authorId": "author-3",
+        "authorName": "Fixture Author",
+        "narrator": "Local Narrator",
+        "genre": "Fiction",
+        "seriesId": "series-1",
+        "seriesName": "Midnight Tales",
+        "seriesSeq": "3",
+        "description": "Deterministic audiobook with inconsistent chapter metadata.",
+        "fileIno": "file-book-3-main",
+        "filename": "pathological.wav",
     },
 ]
 BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
@@ -219,7 +260,7 @@ def book_to_library_item(b: dict) -> dict:
     return {
         "id": b["id"],
         "media": {
-            "numChapters": 2,
+            "numChapters": len(chapters_for(b)),
             "metadata": {
                 "title": b["title"],
                 "subtitle": b["subtitle"],
@@ -264,10 +305,7 @@ def book_to_detail(b: dict) -> dict:
                     "mimeType": "audio/wav",
                 }
             ],
-            "chapters": [
-                {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
-                {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
-            ],
+            "chapters": chapters_for(b),
         },
     }
 
@@ -726,10 +764,17 @@ def run_selftest() -> None:
         st, raw, _ = req("GET", "/api/libraries")
         assert st == 200 and json.loads(raw)["libraries"][0]["id"] == LIBRARY_ID
         st, raw, _ = req("GET", f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0")
-        assert st == 200 and len(json.loads(raw)["results"]) == 2
+        assert st == 200 and len(json.loads(raw)["results"]) == 3
         st, raw, _ = req("GET", "/api/items/book-1")
         detail = json.loads(raw)
         assert st == 200 and len(detail["media"]["chapters"]) == 2 and detail["media"]["chapters"][1]["end"] == 300.0
+        st, raw, _ = req("GET", "/api/items/book-3")
+        pathological = json.loads(raw)["media"]["chapters"]
+        assert st == 200 and len(pathological) == 6
+        assert any(c["end"] <= c["start"] for c in pathological)
+        assert any(pathological[i]["start"] > pathological[i + 1]["start"] for i in range(len(pathological) - 1))
+        assert len({c["id"] for c in pathological}) < len(pathological)
+        assert pathological[-1]["end"] < AUDIO_DURATION_SEC
         st, raw, _ = req("POST", "/api/items/book-1/play", {"deviceInfo": {}})
         sid = json.loads(raw)["id"]
         assert st == 200 and sid
@@ -755,7 +800,7 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw)["currentTime"] == 0.0
         st, raw, _ = req("GET", "/api/me")
         assert st == 200 and json.loads(raw)["bookmarks"] == []
-        print("mock_abs_server selftest PASS (19/19 checks verified)")
+        print("mock_abs_server selftest PASS")
     finally:
         server.shutdown()
         server.server_close()

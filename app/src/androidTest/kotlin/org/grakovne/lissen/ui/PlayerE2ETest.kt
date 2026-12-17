@@ -163,6 +163,29 @@ class PlayerE2ETest {
   }
 
   @Test
+  fun player_normalizesInconsistentServerChapters() {
+    login()
+
+    composeRule.onNodeWithTag("libraryGrid").performScrollToNode(hasText("Zzz Pathological Chapters"))
+    composeRule.onNodeWithText("Zzz Pathological Chapters").performClick()
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value?.id == "book-3" }
+
+    val chapters = mediaRepository.playingBook.value!!.chapters
+    // raw fixture: 6 marks with an inverted span, an overlap, a zero-length mark, a duplicate
+    // id and a last end of 290s on a 300s file -> 4 sorted, contiguous marks ending at 300
+    assertEquals(4, chapters.size)
+    assertEquals(chapters.map { it.start }.sorted(), chapters.map { it.start })
+    chapters.zipWithNext { first, second -> assertEquals(first.end, second.start, 0.01) }
+    chapters.forEach { assertEquals(it.end - it.start, it.duration, 0.01) }
+    assertEquals(300.0, chapters.last().end, 0.01)
+
+    composeRule.onNodeWithTag("chapterListScroll").performScrollToIndex(2)
+    composeRule.onNodeWithText("Middle").performClick()
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.currentChapterIndex.value == 2 }
+  }
+
+  @Test
   fun player_continuePlaybackStartsOnceAndKeepsThePauseAcrossSettings() {
     loginAndOpenBook()
     composeRule.onNodeWithTag("playerBackButton").performClick()
