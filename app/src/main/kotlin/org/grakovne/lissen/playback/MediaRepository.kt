@@ -643,6 +643,10 @@ class MediaRepository
       position: Double,
       step: Boolean = false,
     ) {
+      if (isAmbientTailActive()) {
+        Timber.w("Ignoring seek to ${position.toInt()}s: the ambient tail owns the player")
+        return
+      }
       val book = playingBook.value ?: return
 
       if (queueRebuildInFlight) {

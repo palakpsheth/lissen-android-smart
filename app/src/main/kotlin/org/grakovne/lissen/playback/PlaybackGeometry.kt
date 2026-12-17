@@ -16,6 +16,8 @@ data class SeekTarget(
   val totalPosition: Double,
   val chapterIndex: Int,
   val chapterPositionMs: Long,
+  /** Set when the requested chapter was unavailable and another one was chosen. */
+  val redirectedFrom: Int? = null,
 )
 
 enum class ScrollingDirection {
@@ -94,18 +96,27 @@ object PlaybackGeometry {
       }
 
     val requestedIndex = calculateChapterIndex(book, clamped)
-    val safePosition =
-      when (respectAvailability && chapters.getOrNull(requestedIndex)?.available == false) {
-        true -> nearestAvailable(book, requestedIndex, direction)?.let { chapters[it].start } ?: clamped
-        false -> clamped
-      }
+    val requestedAvailable = chapters.getOrNull(requestedIndex)?.available != false
+    if (!respectAvailability || requestedAvailable) {
+      val (chapterIndex, chapterPosition) = calculateChapterIndexAndPosition(book, clamped)
+      return SeekTarget(
+        totalPosition = clamped,
+        chapterIndex = chapterIndex,
+        chapterPositionMs = (chapterPosition * 1000).toLong(),
+      )
+    }
 
+    // Never jump silently to a distant chapter (the old backward-first search could land on
+    // chapter 0): pick the nearest available one in either direction, or refuse.
+    val nearest = nearestAvailable(book, requestedIndex, direction) ?: return null
+    val safePosition = chapters[nearest].start
     val (chapterIndex, chapterPosition) = calculateChapterIndexAndPosition(book, safePosition)
 
     return SeekTarget(
       totalPosition = safePosition,
       chapterIndex = chapterIndex,
       chapterPositionMs = (chapterPosition * 1000).toLong(),
+      redirectedFrom = requestedIndex,
     )
   }
 
@@ -118,10 +129,11 @@ object PlaybackGeometry {
     val forward = (index..chapters.lastIndex).firstOrNull { chapters[it].available }
     val backward = (index downTo 0).firstOrNull { chapters[it].available }
 
-    return when (direction) {
-      ScrollingDirection.FORWARD -> forward ?: backward
-      ScrollingDirection.BACKWARD -> backward ?: forward
-    }
+    return listOfNotNull(forward, backward)
+      .minWithOrNull(
+        compareBy<Int> { kotlin.math.abs(it - index) }
+          .thenBy { if (direction == ScrollingDirection.FORWARD) -it else it },
+      )
   }
 
   fun nextChapter(

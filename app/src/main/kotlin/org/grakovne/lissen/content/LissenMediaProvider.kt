@@ -446,7 +446,11 @@ class LissenMediaProvider
 
       // nothing on the device to move to: streaming and caching must stay possible
       val fallback =
-        detailedItem.chapters.firstOrNull { it.available }
+        detailedItem.chapters
+          .withIndex()
+          .filter { it.value.available }
+          .minByOrNull { kotlin.math.abs(it.index - currentChapter) }
+          ?.value
           ?: return OperationResult.Success(detailedItem)
 
       return OperationResult.Success(

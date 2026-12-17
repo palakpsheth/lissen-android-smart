@@ -148,6 +148,29 @@ class LissenMediaProviderTest {
       }
 
     @Test
+    fun `moving to an available chapter prefers the nearest one over the first`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val item =
+          detailedItem(
+            chapters = (0 until 5).map { chapter("c$it", it, 20.0) },
+            files = (0 until 5).map { BookFile("c$it", "0$it.mp3", 20.0, 0, "audio/mpeg") },
+            localProvided = true,
+            progress = MediaProgress(currentTime = 45.0, isFinished = false, lastUpdate = 1L),
+          )
+        coEvery { localCacheRepository.fetchBook("book-1") } returns item
+        (0 until 5).forEach { i ->
+          every { localCacheRepository.provideFileUri("book-1", "c$i") } returns
+            if (i == 2) null else mockk(relaxed = true)
+        }
+
+        val result = provider.fetchBook("book-1") as OperationResult.Success
+
+        // c2 is missing; c1 (one away) wins over c0 (two away)
+        assertEquals(20.0, result.data.progress?.currentTime)
+      }
+
+    @Test
     fun `a fully uncached book stays openable with its progress unchanged`() =
       runBlocking {
         val item =

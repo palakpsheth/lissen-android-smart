@@ -54,6 +54,33 @@ class PlaybackGeometryTest {
     }
 
     @Test
+    fun `a backward seek into a missing chapter prefers the nearest chapter over the first one`() {
+      val five =
+        podcast(
+          chapters =
+            (0 until 5).map { i ->
+              chapter(id = "c$i", index = i, duration = 10.0, publishedAt = i.toLong(), available = i == 0 || i == 4)
+            },
+        )
+
+      // position 35 is inside c3 (unavailable): c4 is one away, c0 is three away
+      val target = PlaybackGeometry.resolveSeek(five, from = 45.0, to = 35.0)
+
+      assertEquals(4, target?.chapterIndex)
+      assertEquals(3, target?.redirectedFrom)
+    }
+
+    @Test
+    fun `a seek with nothing available anywhere is refused instead of jumping to the start`() {
+      val none =
+        podcast(
+          chapters = (0 until 3).map { i -> chapter(id = "c$i", index = i, duration = 10.0, publishedAt = i.toLong(), available = false) },
+        )
+
+      assertNull(PlaybackGeometry.resolveSeek(none, from = 5.0, to = 5.0))
+    }
+
+    @Test
     fun `a bookmark target ignores chapter availability`() {
       val target = PlaybackGeometry.resolveSeek(withUnavailable("c1"), from = 10.0, to = 35.0, respectAvailability = false)
 
