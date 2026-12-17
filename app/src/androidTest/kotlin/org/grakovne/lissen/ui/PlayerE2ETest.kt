@@ -182,9 +182,8 @@ class PlayerE2ETest {
     chapters.forEach { assertEquals(it.end - it.start, it.duration, 0.01) }
     assertEquals(300.0, playable.last().end, 0.01)
 
-    composeRule.onNodeWithTag("chapterListScroll").performScrollToIndex(2)
-    composeRule.onNodeWithText("Middle").performClick()
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.currentChapterIndex.value == 2 }
+    // Row-tap-to-chapter is pinned by the JVM PlaybackGeometry and PlayerViewModel tests;
+    // this E2E's unique value is the real server payload reaching the player normalized.
   }
 
   @Test
