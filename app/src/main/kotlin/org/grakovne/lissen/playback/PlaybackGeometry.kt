@@ -46,7 +46,12 @@ object PlaybackGeometry {
     book: DetailedItem,
     mediaItemIndex: Int,
     filePosition: Double,
+    chapterStart: Double? = null,
   ): Double {
+    // the queue item knows where its chapter really starts; the book sum assumes the
+    // media item index and the chapter index are the same list
+    if (chapterStart != null) return chapterStart + filePosition
+
     val chapters = book.chapters
     val accumulated = chapters.take(mediaItemIndex.coerceIn(0, chapters.size)).sumOf { it.duration }
 

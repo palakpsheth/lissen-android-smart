@@ -616,6 +616,7 @@ class MediaRepository
           book = book,
           mediaItemIndex = player.currentMediaItemIndex,
           filePosition = player.currentPositionMs / 1000.0,
+          chapterStart = player.currentMediaItemChapterStartMs?.div(1000.0),
         )
 
       updateCurrentTrackData()

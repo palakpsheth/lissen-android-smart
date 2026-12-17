@@ -90,6 +90,16 @@ class PlaybackGeometryTest {
     }
 
     @Test
+    fun `the playing media item's chapter start wins over the book sum`() {
+      // chapters[1] starts at 30, but the queue item was built from a chapter starting at 40:
+      // the extra describes what is actually playing, so the drift cannot corrupt the position
+      assertEquals(
+        45.0,
+        PlaybackGeometry.totalPosition(book, mediaItemIndex = 1, filePosition = 5.0, chapterStart = 40.0),
+      )
+    }
+
+    @Test
     fun `an absolute position is the current chapter start plus the offset`() {
       assertEquals(40.0, PlaybackGeometry.absolutePosition(book, totalPosition = 35.0, chapterPosition = 10.0))
       assertNull(PlaybackGeometry.absolutePosition(podcast(chapters = emptyList()), totalPosition = 0.0, chapterPosition = 10.0))

@@ -49,6 +49,7 @@ import org.grakovne.lissen.playback.autoskip.skippable
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.service.chapterStartMs
 import timber.log.Timber
 import java.time.Clock
 import java.time.ZonedDateTime
@@ -507,7 +508,12 @@ class SmartSleepTimerService
       fadeStartBook = currentBook()
       fadeStartBookSec =
         fadeStartBook?.let { book ->
-          PlaybackGeometry.totalPosition(book, fadeStartChapterIndex, fadeStartPositionMs / 1000.0)
+          PlaybackGeometry.totalPosition(
+            book = book,
+            mediaItemIndex = fadeStartChapterIndex,
+            filePosition = fadeStartPositionMs / 1000.0,
+            chapterStart = exoPlayer.currentMediaItem?.chapterStartMs()?.div(1000.0),
+          )
         } ?: (fadeStartPositionMs / 1000.0)
       fadeStartOriginalVolume = exoPlayer.volume
       fadeStartElapsedMs = safeElapsedRealtime()
@@ -938,6 +944,7 @@ class SmartSleepTimerService
           book = book,
           mediaItemIndex = exoPlayer.currentMediaItemIndex,
           filePosition = exoPlayer.currentPosition / 1000.0,
+          chapterStart = exoPlayer.currentMediaItem?.chapterStartMs()?.div(1000.0),
         )
       }.getOrDefault(0.0)
     }
