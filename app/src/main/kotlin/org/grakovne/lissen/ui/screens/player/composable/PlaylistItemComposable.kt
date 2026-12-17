@@ -43,6 +43,7 @@ fun PlaylistItemComposable(
   modifier: Modifier,
   maxDuration: Double,
   isCached: Boolean,
+  positionLabel: String? = null,
 ) {
   val fontScale = LocalDensity.current.fontScale
   val textMeasurer = rememberTextMeasurer()
@@ -103,6 +104,16 @@ fun PlaylistItemComposable(
     }
 
     Spacer(modifier = Modifier.width(8.dp))
+
+    positionLabel?.let { label ->
+      Text(
+        text = label,
+        style = MaterialTheme.typography.bodySmall,
+        color = colorScheme.onBackground.copy(alpha = 0.5f),
+        modifier = Modifier.widthIn(min = 20.dp),
+      )
+      Spacer(modifier = Modifier.width(6.dp))
+    }
 
     Text(
       text = track.title,

@@ -191,11 +191,11 @@ class PlayerViewModel
           )
         } else {
           chapterId
-            ?.let { id -> currentBook?.chapters?.firstOrNull { it.id == id } }
-            ?.let { chapter ->
+            ?.let { id -> currentBook?.chapters?.indexOfFirst { it.id == id }?.takeIf { it >= 0 } }
+            ?.let { index ->
 
               mediaRepository.isPlaybackReady.first { it }
-              setChapter(chapter)
+              setChapter(index)
             }
           true
         }
@@ -227,9 +227,9 @@ class PlayerViewModel
       mediaRepository.setTotalPosition(totalPosition)
     }
 
-    fun setChapter(chapter: PlayingChapter) {
+    fun setChapter(index: Int) {
+      val chapter = book.value?.chapters?.getOrNull(index) ?: return
       if (chapter.available) {
-        val index = book.value?.chapters?.indexOf(chapter) ?: -1
         Timber.d("User action: setChapter '${chapter.title}' index=$index")
         mediaRepository.setChapter(index)
       }
