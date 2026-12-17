@@ -5,8 +5,14 @@ import android.content.SharedPreferences
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.TimerOption
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.BeforeEach
@@ -105,4 +111,25 @@ class PlaybackPreferencesBookTimerTest {
       (preferences.getEffectiveTimerOption("book-1") as DurationTimerOption).duration,
     )
   }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `default timer flow emits the new option when the preference changes`() =
+    runTest {
+      val fake = FakeSharedPreferences()
+      every { context.getSharedPreferences(any(), any()) } returns fake
+      val local = PlaybackPreferences(SecurePreferenceStore(context), LibraryPreferences(SecurePreferenceStore(context)))
+
+      val values = mutableListOf<TimerOption?>()
+      val job =
+        launch(UnconfinedTestDispatcher(testScheduler)) {
+          local.defaultTimerOptionFlow.collect { values += it }
+        }
+
+      local.saveDefaultTimerOption(SmartTimerOption)
+      runCurrent()
+      job.cancel()
+
+      assertEquals(listOf<TimerOption?>(null, SmartTimerOption), values)
+    }
 }

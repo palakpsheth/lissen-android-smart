@@ -13,15 +13,21 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.playback.MediaRepository
+import org.grakovne.lissen.playback.PlaybackEvent
+import org.grakovne.lissen.playback.PlaybackEventBus
+import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -55,6 +61,12 @@ class DefaultTimerActivationE2ETest {
   @Inject
   lateinit var playbackTeardown: PlaybackGraphTeardown
 
+  @Inject
+  lateinit var eventBus: PlaybackEventBus
+
+  @Inject
+  lateinit var defaultTimerActivator: DefaultTimerActivator
+
   @get:Rule(order = 2)
   val setupRule =
     object : ExternalResource() {
@@ -68,6 +80,9 @@ class DefaultTimerActivationE2ETest {
       }
 
       override fun after() {
+        mediaRepository.playingBook.value
+          ?.id
+          ?.let { playbackPreferences.savePerBookTimerOption(it, null) }
         playbackPreferences.saveDefaultTimerOption(null)
         playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         playbackTeardown.run()
@@ -119,6 +134,110 @@ class DefaultTimerActivationE2ETest {
       timerOption,
     )
   }
+
+  @Test
+  fun perBookTimer_winsOverTheAppDefault() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    val bookId = openFirstBookAndPlay()
+
+    runOnMain { mediaRepository.updateTimer(DurationTimerOption(15)) }
+    pauseIfPlaying()
+    runOnMain { mediaRepository.clearPreparedItem() }
+    playIfPaused()
+
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value != null }
+    assertEquals(
+      "the remembered per-book timer must win over the app default",
+      15,
+      (mediaRepository.timerOption.value as DurationTimerOption).duration,
+    )
+  }
+
+  @Test
+  fun changedDefault_appliesWhileAlreadyPlaying() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(null)
+    openFirstBookAndPlay()
+    assertNull(mediaRepository.timerOption.value)
+
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+  }
+
+  @Test
+  fun expiredTimer_rearmsOnTheNextResume() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(DurationTimerOption(60))
+    val bookId = openFirstBookAndPlay()
+    // a remembered per-book timer is the case the latch used to disarm
+    runOnMain { playbackPreferences.savePerBookTimerOption(bookId, DurationTimerOption(60)) }
+    pauseIfPlaying()
+    runOnMain { mediaRepository.clearPreparedItem() }
+    playIfPaused()
+    composeRule.waitUntil(TIMEOUT_MS) { (mediaRepository.timerOption.value as? DurationTimerOption)?.duration == 60 }
+
+    runOnMain { eventBus.emit(PlaybackEvent.TimerExpired) }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == null }
+
+    pauseIfPlaying()
+    playIfPaused()
+
+    composeRule.waitUntil(TIMEOUT_MS) { (mediaRepository.timerOption.value as? DurationTimerOption)?.duration == 60 }
+  }
+
+  @Test
+  fun cancelledTimer_staysOffUntilTheBookIsReopened() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    openFirstBookAndPlay()
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+
+    runOnMain { mediaRepository.updateTimer(null) }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == null }
+
+    pauseIfPlaying()
+    playIfPaused()
+    var eligible = true
+    runOnMain { eligible = defaultTimerActivator.isEligible() }
+    assertFalse("an explicit cancel must not re-arm on resume", eligible)
+    assertNull(mediaRepository.timerOption.value)
+
+    pauseIfPlaying()
+    runOnMain { mediaRepository.clearPreparedItem() }
+    playIfPaused()
+
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+  }
+
+  private fun openFirstBookAndPlay(): String {
+    composeRule.onAllNodes(bookItemMatcher)[0].performClick()
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value != null }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaybackReady.value }
+    composeRule.waitForIdle()
+    playIfPaused()
+    return mediaRepository.playingBook.value!!.id
+  }
+
+  private fun playIfPaused() {
+    if (mediaRepository.isPlaying.value) return
+    runOnMain { mediaRepository.togglePlayPause() }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaying.value }
+  }
+
+  private fun pauseIfPlaying() {
+    if (mediaRepository.isPlaying.value.not()) return
+    runOnMain { mediaRepository.togglePlayPause() }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaying.value.not() }
+  }
+
+  private fun runOnMain(block: () -> Unit) = InstrumentationRegistry.getInstrumentation().runOnMainSync(block)
 
   private fun captureScreenshot(name: String) {
     composeRule.waitForIdle()

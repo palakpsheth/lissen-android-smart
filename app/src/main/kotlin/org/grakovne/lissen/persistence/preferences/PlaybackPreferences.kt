@@ -35,6 +35,7 @@ class PlaybackPreferences
     val seekTimeFlow: Flow<SeekTime> = store.asFlow(KEY_PREFERRED_SEEK_TIME, ::getSeekTime)
     val equalizerFlow: Flow<EqualizerSettings> = store.asFlow(KEY_EQUALIZER, ::getEqualizer)
     val sleepTimerSettingsFlow: Flow<SleepTimerSettings> = store.asFlow(KEY_SLEEP_TIMER_SETTINGS, ::getSleepTimerSettings)
+    val defaultTimerOptionFlow: Flow<TimerOption?> = store.asFlow(KEY_DEFAULT_SLEEP_TIMER, ::getDefaultTimerOption)
     val smartSleepLearnedStateFlow: Flow<SmartSleepLearnedState> =
       store.asFlow(KEY_SMART_SLEEP_LEARNED_STATE, ::getSmartSleepLearnedState)
 

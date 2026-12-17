@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +76,13 @@ class MediaRepository
     val timerRemaining: StateFlow<Long?> = _timerRemaining.asStateFlow()
 
     private var playWhenReady = false
+
+    private data class DeferredTimer(
+      val bookId: String?,
+      val option: TimerOption,
+    )
+
+    private var deferredTimer: DeferredTimer? = null
     private val _isPlaybackReady = MutableStateFlow(false)
     val isPlaybackReady: StateFlow<Boolean> = _isPlaybackReady.asStateFlow()
 
@@ -139,10 +147,7 @@ class MediaRepository
           when (isPlaying) {
             true -> {
               progressPoller.start()
-              defaultTimerActivator.onPlaybackStarted(
-                playingBook.value?.id,
-              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
-              scheduleDefaultTimerRetry()
+              reconcileDefaultTimer()
             }
 
             false -> {
@@ -185,6 +190,15 @@ class MediaRepository
         scope.launch { eventBus.events.collect(::onPlaybackEvent) }
         scope.launch {
           eventBus.smartSleepProjection.collect(::onSmartSleepProjection)
+        }
+        // a default chosen in settings applies to playback already in progress
+        scope.launch {
+          preferences.defaultTimerOptionFlow.collect { reconcileDefaultTimer() }
+        }
+        // MediaController does not replay onIsPlayingChanged for playback that is already
+        // running when the controller connects, so seed the state and try to arm once.
+        scope.launch {
+          playerListener.onIsPlayingChanged(player.isPlaying)
         }
       }
     }
@@ -232,6 +246,7 @@ class MediaRepository
 
       if (rebuilt.not()) updateProgress(book)
       completePlaybackPreparation()
+      reconcileDefaultTimer()
     }
 
     private fun completePlaybackPreparation() {
@@ -248,17 +263,62 @@ class MediaRepository
       timerOption: TimerOption?,
       position: Double? = null,
     ) {
-      defaultTimerActivator.onTimerManuallySet()
+      defaultTimerActivator.onTimerManuallySet(timerOption)
+      playingBook.value?.id?.let { preferences.savePerBookTimerOption(it, timerOption) }
       cancelDefaultTimerRetry()
-      applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
+
+      val applied = applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
+      deferredTimer = timerOption.takeIf { !applied }?.let { DeferredTimer(playingBook.value?.id, it) }
+      if (!applied) scheduleDefaultTimerRetry()
     }
 
     private fun applyTimer(
       timerOption: TimerOption?,
       position: Double? = null,
       activationSource: TimerActivationSource = TimerActivationSource.MANUAL,
-    ) {
+    ): Boolean {
       val previous = _timerOption.value
+
+      // an expression, so a future TimerOption subtype is a compile error, not a silent
+      // "applied" with nothing scheduled
+      val scheduled: Boolean =
+        when (timerOption) {
+          is DurationTimerOption -> {
+            scheduleServiceTimer(timerOption.duration * 60.0, timerOption)
+            true
+          }
+
+          is CurrentEpisodeTimerOption -> {
+            val book = playingBook.value ?: return false
+            val delay =
+              PlaybackGeometry
+                .remainingInChapter(
+                  book = book,
+                  totalPosition = position ?: totalPosition.value,
+                  speed = preferences.getPlaybackSpeed(),
+                  autoSkip = autoSkipPreferences.get(book.id),
+                ) ?: return false
+
+            // a zero delay is valid (seeking into the outro): the timer expires at once
+            scheduleServiceTimer(delay.coerceAtLeast(0.0), timerOption)
+            true
+          }
+
+          SmartTimerOption -> {
+            eventBus.send(PlaybackCommand.StartSmartTimer(activationSource))
+            true
+          }
+
+          null -> {
+            if (previous != SmartTimerOption) {
+              cancelServiceTimer()
+            }
+            true
+          }
+        }
+
+      if (!scheduled) return false
+
       _timerOption.value = timerOption
 
       if (previous == SmartTimerOption && timerOption != SmartTimerOption) {
@@ -267,35 +327,18 @@ class MediaRepository
       }
 
       when (timerOption) {
-        is DurationTimerOption -> {
-          scheduleServiceTimer(timerOption.duration * 60.0, timerOption)
-        }
-
-        is CurrentEpisodeTimerOption -> {
-          val book = playingBook.value ?: return
-          val delay =
-            PlaybackGeometry.remainingInChapter(
-              book = book,
-              totalPosition = position ?: totalPosition.value,
-              speed = preferences.getPlaybackSpeed(),
-              autoSkip = autoSkipPreferences.get(book.id),
-            ) ?: return
-
-          scheduleServiceTimer(delay, timerOption)
-        }
-
         SmartTimerOption -> {
-          eventBus.send(PlaybackCommand.StartSmartTimer(activationSource))
           onSmartSleepProjection(eventBus.smartSleepProjection.value)
         }
 
         null -> {
           _timerRemaining.value = null
-          if (previous != SmartTimerOption) {
-            cancelServiceTimer()
-          }
         }
+
+        else -> {}
       }
+
+      return true
     }
 
     fun stopAmbientTail() {
@@ -505,6 +548,8 @@ class MediaRepository
     fun clearPreparedItem() {
       cancelDefaultTimerRetry()
       clearActiveTimer()
+      // a choice made before any book existed still applies to the next one
+      deferredTimer = deferredTimer?.takeIf { it.bookId == null }
 
       defaultTimerActivator.onNewBookPrepared()
       _mediaPreparingError.value = false
@@ -539,6 +584,7 @@ class MediaRepository
         if (current?.id != book.id) {
           _timerRemaining.value = null
           clearActiveTimer()
+          deferredTimer = deferredTimer?.takeIf { it.bookId == null }
           defaultTimerActivator.onNewBookPrepared()
         }
         _totalPosition.value = book.progress?.currentTime ?: 0.0
@@ -548,6 +594,7 @@ class MediaRepository
         queueBuildingItemId = null
         _isPlaybackReady.value = true
         playingBookmarks.refreshFromServerAsync()
+        reconcileDefaultTimer()
       }
     }
 
@@ -566,6 +613,7 @@ class MediaRepository
       cancelDefaultTimerRetry()
       progressPoller.stop()
       player.release()
+      scope.cancel()
     }
 
     private fun scheduleServiceTimer(
@@ -678,10 +726,47 @@ class MediaRepository
       )
     }
 
+    /**
+     * Arms the sleep timer from the current state: the deferred manual choice first, then the
+     * per-book/app default. Returns true when a timer was actually scheduled.
+     */
+    private fun armDefaultTimerOnce(): Boolean {
+      if (_timerOption.value != null) return false
+      if (!_isPlaying.value || isAmbientTailActive()) return false
+      // without a registered book we cannot tell the per-book option from the default
+      val bookId = playingBook.value?.id ?: return false
+
+      if (!defaultTimerActivator.isEligible()) return false
+
+      deferredTimer?.let { deferred ->
+        when (deferred.bookId == null || deferred.bookId == bookId) {
+          false -> {
+            deferredTimer = null
+          }
+
+          true -> {
+            if (!applyTimer(deferred.option, activationSource = TimerActivationSource.MANUAL)) return false
+            deferredTimer = null
+            return true
+          }
+        }
+      }
+
+      return defaultTimerActivator.onPlaybackStarted(bookId) {
+        applyTimer(it, activationSource = TimerActivationSource.SCHEDULED)
+      }
+    }
+
+    private fun reconcileDefaultTimer() {
+      if (armDefaultTimerOnce()) return
+      if (defaultTimerActivator.isEligible()) scheduleDefaultTimerRetry()
+    }
+
     private fun scheduleDefaultTimerRetry() {
       cancelDefaultTimerRetry()
-      if (!defaultTimerActivator.isPending() || _timerOption.value != null) return
-      if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
+      if (_timerOption.value != null) return
+      if (!defaultTimerActivator.isEligible()) return
+      if (deferredTimer == null && preferences.getEffectiveTimerOption(playingBook.value?.id) == null) return
 
       defaultTimerRetryJob =
         scope.launch {
@@ -690,10 +775,8 @@ class MediaRepository
             isActive &&
             _isPlaying.value &&
             !isAmbientTailActive() &&
-            _timerOption.value == null &&
-            defaultTimerActivator.isPending()
+            _timerOption.value == null
           ) {
-            if (preferences.getEffectiveTimerOption(playingBook.value?.id) == null) break
             if (retryCount >= MAX_SUPPRESSION_RETRY_ATTEMPTS) {
               Timber.w("Default timer retry cap reached; the next playback event re-arms it")
               break
@@ -705,11 +788,9 @@ class MediaRepository
               _isPlaying.value &&
               !isAmbientTailActive() &&
               _timerOption.value == null &&
-              defaultTimerActivator.isPending()
+              armDefaultTimerOnce()
             ) {
-              defaultTimerActivator.onPlaybackStarted(
-                playingBook.value?.id,
-              ) { applyTimer(it, activationSource = TimerActivationSource.SCHEDULED) }
+              break
             }
           }
         }
@@ -729,7 +810,8 @@ class MediaRepository
     private fun adjustTimer(position: Double) {
       when (val option = _timerOption.value) {
         is CurrentEpisodeTimerOption -> {
-          updateTimer(timerOption = option, position = position)
+          // a seek re-arms the running timer; it is not a manual timer decision
+          applyTimer(option, position)
         }
 
         is DurationTimerOption, SmartTimerOption, null -> {}

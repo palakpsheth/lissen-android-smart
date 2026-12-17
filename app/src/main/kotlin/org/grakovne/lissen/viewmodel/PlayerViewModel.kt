@@ -124,9 +124,6 @@ class PlayerViewModel
     fun setTimer(option: TimerOption?) {
       Timber.d("User action: setTimer option=$option")
       mediaRepository.updateTimer(option)
-      mediaRepository.playingBook.value
-        ?.id
-        ?.let { preferences.savePerBookTimerOption(it, option) }
     }
 
     fun collapsePlayingQueue() {

@@ -5,9 +5,11 @@ import androidx.media3.common.Player
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -24,6 +26,7 @@ import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.bookmark
 import org.grakovne.lissen.playback.PlaybackFixtures.descending
@@ -36,6 +39,7 @@ import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
+import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -129,7 +133,10 @@ class MediaRepositoryTest {
     mockk<AmbientTailController>(relaxed = true) {
       every { isAmbientTailPlaying } returns MutableStateFlow(false)
     }
+  private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
+  private val defaultTimerOptionFlow = MutableSharedFlow<TimerOption?>(replay = 1, extraBufferCapacity = 1)
 
+  private lateinit var activator: DefaultTimerActivator
   private lateinit var repository: MediaRepository
 
   @BeforeEach
@@ -142,28 +149,33 @@ class MediaRepositoryTest {
     every { preferences.getDefaultTimerOption() } returns null
     every { preferences.getPerBookTimerOption(any()) } returns null
     every { preferences.getPlayingItem() } returns null
+    every { preferences.defaultTimerOptionFlow } returns defaultTimerOptionFlow
     every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
+    activator = spyk(DefaultTimerActivator(preferences, travelContextProvider))
+    repository = buildRepository()
+  }
+
+  private fun buildRepository(): MediaRepository {
     val smartSleepTimerService =
       mockk<SmartSleepTimerService>(relaxed = true) {
         every { smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
       }
     val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
 
-    repository =
-      MediaRepository(
-        preferences,
-        autoSkipPreferences,
-        mediaChannel,
-        eventBus,
-        DefaultTimerActivator(preferences, mockk(relaxed = true)),
-        player,
-        mainThread,
-        steps,
-        smartSleepTimerService,
-        smartSleepTelemetryRecorder,
-        ambientTailController,
-      ).apply { ioDispatcher = UnconfinedTestDispatcher() }
+    return MediaRepository(
+      preferences,
+      autoSkipPreferences,
+      mediaChannel,
+      eventBus,
+      activator,
+      player,
+      mainThread,
+      steps,
+      smartSleepTimerService,
+      smartSleepTelemetryRecorder,
+      ambientTailController,
+    ).apply { ioDispatcher = UnconfinedTestDispatcher() }
   }
 
   @AfterEach
@@ -690,7 +702,7 @@ class MediaRepositoryTest {
       runTest {
         playing(podcast(id = "book-42", progress = progress(10.0)), playing = true)
 
-        verify { preferences.getPerBookTimerOption("book-42") }
+        verify { preferences.getEffectiveTimerOption("book-42") }
       }
 
     @Test
@@ -706,7 +718,176 @@ class MediaRepositoryTest {
         assertEquals(PlaybackCommand.CancelTimer, eventBus.commands.first())
 
         player.listener.onIsPlayingChanged(true)
-        verify { preferences.getPerBookTimerOption("book-2") }
+        verify { preferences.getEffectiveTimerOption("book-2") }
+      }
+  }
+
+  @Nested
+  inner class DefaultTimerReconciliation {
+    @Test
+    fun `ready re-checks arming without a new isPlaying event`() =
+      runTest {
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = true)
+        assertNull(repository.timerOption.value)
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        eventBus.emit(PlaybackEvent.PlaybackReady("book-1"))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a failed apply does not publish a timer option`() =
+      runTest {
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        assertNull(repository.timerOption.value)
+      }
+
+    @Test
+    fun `a failed manual option is retried when playback starts`() =
+      runTest {
+        repository.updateTimer(CurrentEpisodeTimerOption)
+        assertNull(repository.timerOption.value)
+
+        playing(podcast(progress = progress(10.0)), playing = true)
+
+        assertEquals(CurrentEpisodeTimerOption, repository.timerOption.value)
+      }
+
+    @Test
+    fun `a seek adjustment does not count as a manual timer decision`() =
+      runTest {
+        playing(podcast(progress = progress(35.0)), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        repository.setTotalPosition(50.0)
+
+        // exactly one: the explicit update above. The seek-driven re-arm must not call it.
+        verify(exactly = 1) { activator.onTimerManuallySet(any()) }
+      }
+
+    @Test
+    fun `registering a book in an already playing session arms the timer`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption(null) } returns DurationTimerOption(5)
+        every { preferences.getEffectiveTimerOption("book-1") } returns DurationTimerOption(7)
+        player.isPlaying = true
+        val alreadyPlaying = buildRepository()
+
+        alreadyPlaying.registerPlayingBook(podcast(id = "book-1", progress = progress(10.0)))
+
+        assertEquals(7, (alreadyPlaying.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a changed default timer arms while playing`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        assertNull(repository.timerOption.value)
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        defaultTimerOptionFlow.tryEmit(DurationTimerOption(5))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a changed default timer does not restart a running timer`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        repository.updateTimer(DurationTimerOption(5))
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(10)
+        defaultTimerOptionFlow.tryEmit(DurationTimerOption(10))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `an expiry followed by a resume re-arms the default`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        playing(podcast(progress = progress(10.0)), playing = true)
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+
+        eventBus.emit(PlaybackEvent.TimerExpired)
+        assertNull(repository.timerOption.value)
+
+        player.listener.onIsPlayingChanged(true)
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a zero remaining episode timer expires instead of leaving a phantom`() =
+      runTest {
+        // inconsistent bounds: duration smaller than the span, so the remaining time is zero
+        val inconsistent =
+          podcast(progress = progress(50.0)).let { book ->
+            book.copy(chapters = book.chapters.map { it.copy(duration = 1.0) })
+          }
+        playing(inconsistent, playing = true)
+
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        assertEquals(CurrentEpisodeTimerOption, repository.timerOption.value)
+        assertEquals(PlaybackCommand.SetTimer(0.0, CurrentEpisodeTimerOption), eventBus.commands.first())
+      }
+
+    @Test
+    fun `a deferred manual option is scoped to its book`() =
+      runTest {
+        playing(podcast(id = "book-1", chapters = emptyList()), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+        assertNull(repository.timerOption.value)
+
+        playing(podcast(id = "book-2", progress = progress(10.0)), playing = true)
+
+        assertNull(repository.timerOption.value)
+      }
+  }
+
+  @Nested
+  inner class TimerPersistence {
+    @Test
+    fun `updateTimer persists the option for the playing book`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        val option = DurationTimerOption(5)
+
+        repository.updateTimer(option)
+
+        verify { preferences.savePerBookTimerOption("podcast", option) }
+      }
+
+    @Test
+    fun `no book playing persists nothing`() =
+      runTest {
+        repository.updateTimer(DurationTimerOption(5))
+
+        verify(exactly = 0) { preferences.savePerBookTimerOption(any(), any()) }
+      }
+
+    @Test
+    fun `cancelling removes the book entry`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+
+        repository.updateTimer(null)
+
+        verify { preferences.savePerBookTimerOption("podcast", null) }
+      }
+
+    @Test
+    fun `a seek does not rewrite the book entry`() =
+      runTest {
+        playing(podcast(progress = progress(35.0)), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        repository.setTotalPosition(50.0)
+
+        verify(exactly = 1) { preferences.savePerBookTimerOption("podcast", any()) }
       }
   }
 
