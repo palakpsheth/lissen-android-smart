@@ -772,7 +772,8 @@ def run_selftest() -> None:
         pathological = json.loads(raw)["media"]["chapters"]
         assert st == 200 and len(pathological) == 6
         assert pathological[1]["end"] < pathological[1]["start"]          # inverted span
-        assert pathological[0]["start"] > pathological[3]["start"]        # unsorted
+        starts = [c["start"] for c in pathological]
+        assert starts != sorted(starts)                                  # unsorted
         assert pathological[0]["end"] > pathological[2]["start"]          # overlap
         assert pathological[3]["end"] == pathological[3]["start"]         # zero-length mark
         assert len({c["id"] for c in pathological}) < len(pathological)   # duplicate id
