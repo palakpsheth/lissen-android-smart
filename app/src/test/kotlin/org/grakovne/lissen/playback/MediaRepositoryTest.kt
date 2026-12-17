@@ -2,9 +2,11 @@ package org.grakovne.lissen.playback
 
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -36,6 +38,7 @@ import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.grakovne.lissen.playback.smart.SmartSleepTelemetryRecorder
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
+import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -125,7 +128,9 @@ class MediaRepositoryTest {
   private val autoSkipPreferences = mockk<AutoSkipPreferences>(relaxed = true)
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val steps = PlaybackSteps()
+  private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
 
+  private lateinit var activator: DefaultTimerActivator
   private lateinit var repository: MediaRepository
 
   @BeforeEach
@@ -140,6 +145,11 @@ class MediaRepositoryTest {
     every { preferences.getPlayingItem() } returns null
     every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
+    activator = spyk(DefaultTimerActivator(preferences, travelContextProvider))
+    repository = buildRepository()
+  }
+
+  private fun buildRepository(): MediaRepository {
     val smartSleepTimerService =
       mockk<SmartSleepTimerService>(relaxed = true) {
         every { smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
@@ -150,20 +160,19 @@ class MediaRepositoryTest {
         every { isAmbientTailPlaying } returns MutableStateFlow(false)
       }
 
-    repository =
-      MediaRepository(
-        preferences,
-        autoSkipPreferences,
-        mediaChannel,
-        eventBus,
-        DefaultTimerActivator(preferences, mockk(relaxed = true)),
-        player,
-        mainThread,
-        steps,
-        smartSleepTimerService,
-        smartSleepTelemetryRecorder,
-        ambientTailController,
-      ).apply { ioDispatcher = UnconfinedTestDispatcher() }
+    return MediaRepository(
+      preferences,
+      autoSkipPreferences,
+      mediaChannel,
+      eventBus,
+      activator,
+      player,
+      mainThread,
+      steps,
+      smartSleepTimerService,
+      smartSleepTelemetryRecorder,
+      ambientTailController,
+    ).apply { ioDispatcher = UnconfinedTestDispatcher() }
   }
 
   @AfterEach
@@ -693,6 +702,64 @@ class MediaRepositoryTest {
 
         player.listener.onIsPlayingChanged(true)
         verify { preferences.getEffectiveTimerOption("book-2") }
+      }
+  }
+
+  @Nested
+  inner class DefaultTimerReconciliation {
+    @Test
+    fun `ready re-checks arming without a new isPlaying event`() =
+      runTest {
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = true)
+        assertNull(repository.timerOption.value)
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        eventBus.emit(PlaybackEvent.PlaybackReady("book-1"))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a failed apply does not publish a timer option`() =
+      runTest {
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        assertNull(repository.timerOption.value)
+      }
+
+    @Test
+    fun `a failed manual option is retried when playback starts`() =
+      runTest {
+        repository.updateTimer(CurrentEpisodeTimerOption)
+        assertNull(repository.timerOption.value)
+
+        playing(podcast(progress = progress(10.0)), playing = true)
+
+        assertEquals(CurrentEpisodeTimerOption, repository.timerOption.value)
+      }
+
+    @Test
+    fun `a seek adjustment does not count as a manual timer decision`() =
+      runTest {
+        playing(podcast(progress = progress(35.0)), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        repository.setTotalPosition(50.0)
+
+        // exactly one: the explicit update above. The seek-driven re-arm must not call it.
+        verify(exactly = 1) { activator.onTimerManuallySet(any()) }
+      }
+
+    @Test
+    fun `registering a book in an already playing session arms the timer`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        player.isPlaying = true
+        val alreadyPlaying = buildRepository()
+
+        alreadyPlaying.registerPlayingBook(podcast(id = "book-1", progress = progress(10.0)))
+
+        assertEquals(5, (alreadyPlaying.timerOption.value as DurationTimerOption).duration)
       }
   }
 

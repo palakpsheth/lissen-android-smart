@@ -23,11 +23,11 @@ class DefaultTimerActivator
 
     fun onPlaybackStarted(
       bookId: String?,
-      applyTimer: (TimerOption) -> Unit,
-    ) {
-      if (explicitlyCancelled) return
+      applyTimer: (TimerOption) -> Boolean,
+    ): Boolean {
+      if (explicitlyCancelled) return false
 
-      val option = preferences.getEffectiveTimerOption(bookId) ?: return
+      val option = preferences.getEffectiveTimerOption(bookId) ?: return false
 
       val learned = preferences.getSmartSleepLearnedState()
       val resolved = preferences.getSleepTimerSettings().resolve(learned)
@@ -40,10 +40,10 @@ class DefaultTimerActivator
           localGroundHpa = learned.localGroundPressureHpa,
         )
       ) {
-        return
+        return false
       }
 
-      applyTimer(option)
+      return applyTimer(option)
     }
 
     fun onTimerManuallySet(option: TimerOption?) {

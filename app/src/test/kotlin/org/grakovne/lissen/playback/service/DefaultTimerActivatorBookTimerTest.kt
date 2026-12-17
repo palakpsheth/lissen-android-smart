@@ -34,7 +34,7 @@ class DefaultTimerActivatorBookTimerTest {
     val activator = DefaultTimerActivator(preferences, travelContextProvider)
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(1, applied.size)
     assertEquals(15, (applied.single() as DurationTimerOption).duration)
@@ -54,7 +54,7 @@ class DefaultTimerActivatorBookTimerTest {
     val activator = DefaultTimerActivator(preferences, travelContextProvider)
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(1, applied.size)
   }
@@ -66,9 +66,9 @@ class DefaultTimerActivatorBookTimerTest {
     val activator = DefaultTimerActivator(preferences, travelContextProvider)
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
     activator.onTimerExpired()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(2, applied.size)
   }
@@ -80,12 +80,12 @@ class DefaultTimerActivatorBookTimerTest {
 
     val applied = mutableListOf<TimerOption>()
     activator.onTimerManuallySet(null)
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
 
     activator.onNewBookPrepared()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(1, applied.size)
   }
@@ -101,7 +101,7 @@ class DefaultTimerActivatorBookTimerTest {
     activator.onTimerExpired()
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(20, (applied.single() as DurationTimerOption).duration)
   }
@@ -112,13 +112,13 @@ class DefaultTimerActivatorBookTimerTest {
     val activator = DefaultTimerActivator(preferences, travelContextProvider)
 
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertTrue(applied.isEmpty())
     assertTrue(activator.isEligible())
 
     every { preferences.getEffectiveTimerOption("book-1") } returns DurationTimerOption(10)
-    activator.onPlaybackStarted("book-1") { applied += it }
+    activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(1, applied.size)
   }
