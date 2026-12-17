@@ -84,9 +84,7 @@ fun PlayingQueueComposable(
   val searchToken by viewModel.searchToken.collectAsState()
 
   val chapters = book?.chapters ?: emptyList()
-  val showingChapterIndices by remember {
-    derivedStateOf { chapterRowIndices(chapters, searchToken) }
-  }
+  val showingChapterIndices = remember(chapters, searchToken) { chapterRowIndices(chapters, searchToken) }
 
   val currentTrackIndex by viewModel.currentChapterIndex.collectAsState()
 

@@ -89,6 +89,18 @@ class ResolveChapterToFilesTest {
     )
 
   @Test
+  fun `a short chapter at a file boundary clips the next file`() =
+    assertFileResolution(
+      chapterDurations = listOf(10, 0.005),
+      fileDurations = listOf(10, 10),
+      expected =
+        listOf(
+          listOf(Clip("F0", 0, 10)),
+          listOf(Clip("F1", 0, 0.005)),
+        ),
+    )
+
+  @Test
   fun `floating point inaccuracies`() =
     assertFileResolution(
       chapterDurations = listOf(10.000, 10.000),

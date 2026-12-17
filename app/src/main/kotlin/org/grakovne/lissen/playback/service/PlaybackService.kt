@@ -262,6 +262,14 @@ class PlaybackService : MediaLibraryService() {
           outstandingPartStart = overlapEnd
         }
 
+        while (currentFile.duration > 0.0 &&
+          allocatedFilesEnd + currentFile.duration <= chapter.start + CHAPTER_FILE_OVERLAP_EPSILON &&
+          filesIterator.hasNext()
+        ) {
+          allocatedFilesEnd += currentFile.duration
+          currentFile = filesIterator.next()
+        }
+
         if (chapterClips.isEmpty() && currentFile.duration > 0.0) {
           // a chapter shorter than the epsilon yields no clip in the walk above; keep the
           // piece it really covers of the file it sits on instead of an empty media item

@@ -60,13 +60,15 @@ class ChapterTimelineTest {
   }
 
   @Test
-  fun `zero and negative length marks are dropped`() {
+  fun `negative spans are dropped while zero length marks are preserved`() {
     val source = listOf(chapter(0.0, 50.0), chapter(50.0, 50.0), chapter(80.0, 70.0), chapter(50.0, 100.0))
 
     val result = source.normalize(audioDuration = 100.0)
 
-    assertEquals(2, result.chapters.size)
-    assertEquals(2, result.report.droppedInvalid)
+    // a zero-length chapter is a real mark (an unknown-duration podcast episode is one):
+    // dropping it removes the episode from the queue while its file stays
+    assertEquals(listOf(0.0, 50.0, 50.0), result.chapters.map { it.start })
+    assertEquals(1, result.report.droppedInvalid)
   }
 
   @Test
@@ -125,6 +127,16 @@ class ChapterTimelineTest {
 
     assertEquals(once.chapters, twice.chapters)
     assertFalse(twice.report.changed)
+  }
+
+  @Test
+  fun `a NaN duration is repaired even when the bounds are valid`() {
+    val source = listOf(chapter(0.0, 100.0).copy(duration = Double.NaN))
+
+    val result = source.normalize(audioDuration = 100.0)
+
+    assertEquals(100.0, result.chapters.single().duration, 0.001)
+    assertTrue(result.report.durationsRepaired)
   }
 
   @Test
@@ -199,22 +211,24 @@ class ChapterTimelineTest {
       // nothing survived: the original list is returned untouched by contract
       if (result.report.keptOriginal) return@repeat
 
-      result.chapters.zipWithNext { first, second ->
+      result.chapters.filter { it.end > it.start }.zipWithNext { first, second ->
         assertTrue(first.end <= second.start + CHAPTER_EPSILON, "overlap in $result")
       }
       result.chapters.forEach {
-        assertTrue(it.end > it.start, "non-positive chapter in $result")
+        // zero-length marks are preserved by design
+        assertTrue(it.end >= it.start, "negative chapter in $result")
         assertEquals(it.end - it.start, it.duration, 1e-9, "stale duration in $result")
       }
 
-      val playable = source.filter { it.start.isFinite() && it.end.isFinite() && it.end > it.start && it.end > 0.0 }
-      if (playable.isNotEmpty()) {
-        val expectedStart = max(0.0, playable.minOf { it.start })
-        val expectedEnd = playable.maxOf { it.end }
+      val sourcePlayable = source.filter { it.start.isFinite() && it.end.isFinite() && it.end > it.start && it.end > 0.0 }
+      val playable = result.chapters.filter { it.end > it.start }
+      if (sourcePlayable.isNotEmpty()) {
+        val expectedStart = max(0.0, sourcePlayable.minOf { it.start })
+        val expectedEnd = sourcePlayable.maxOf { it.end }
         val audioEnd = audio?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
 
-        assertEquals(expectedStart, result.chapters.first().start, 1e-6, "lost the head for $source")
-        assertEquals(max(expectedEnd, audioEnd), result.chapters.last().end, 1e-6, "lost audio for $source")
+        assertEquals(expectedStart, playable.first().start, 1e-6, "lost the head for $source")
+        assertEquals(max(expectedEnd, audioEnd), playable.last().end, 1e-6, "lost audio for $source")
       }
     }
   }

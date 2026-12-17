@@ -245,6 +245,32 @@ class CalculateChapterPositionTest {
     }
 
     @Test
+    fun `a mark-only book with negative bounds does not throw`() {
+      val book =
+        createBook().let {
+          it.copy(
+            chapters =
+              listOf(
+                PlayingChapter(
+                  available = true,
+                  podcastEpisodeState = null,
+                  duration = 0.0,
+                  start = -20.0,
+                  end = -10.0,
+                  title = "mark",
+                  id = "m",
+                ),
+              ),
+          )
+        }
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 0.0)
+
+      Assertions.assertEquals(0, index)
+      Assertions.assertEquals(0.0, position, 0.001)
+    }
+
+    @Test
     fun `zero position`() {
       val book = createBook(50.0, 50.0)
       assertCorrectIndexAndPosition(book, 0.0, 0, 0.0)

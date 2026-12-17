@@ -591,7 +591,7 @@ class LissenMediaProvider
         timelineEnd > 0.0 && progress.currentTime >= timelineEnd -> {
           // An unfinished position past the declared end stays, pinned inside the timeline:
           // the chapter sum can under-report the audio and must not silently reset the book.
-          detailedItem.copy(progress = progress.copy(currentTime = (timelineEnd - 0.5).coerceAtLeast(0.0)))
+          detailedItem.copy(progress = progress.copy(currentTime = timelineEnd))
         }
 
         else -> {

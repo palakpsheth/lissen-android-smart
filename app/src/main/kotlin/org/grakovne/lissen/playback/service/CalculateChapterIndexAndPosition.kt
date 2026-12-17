@@ -31,7 +31,8 @@ fun calculateChapterIndexAndPosition(
   val chapters = book.chapters
   if (chapters.isEmpty()) return ChapterPosition(-1, 0.0)
 
-  val end = chapters.last().end
+  // an all-invalid list is returned untouched by the normalizer, so the last end can be negative
+  val end = chapters.last().end.coerceAtLeast(0.0)
   val position = overallPosition.coerceIn(0.0, end)
 
   if (position >= end - BOUNDARY_EPSILON) return ChapterPosition(chapters.lastIndex, 0.0)

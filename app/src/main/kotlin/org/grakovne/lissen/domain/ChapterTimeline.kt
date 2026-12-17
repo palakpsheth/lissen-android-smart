@@ -1,9 +1,13 @@
 package org.grakovne.lissen.domain
 
+import kotlin.math.abs
 import kotlin.math.max
 
 /** Bounds closer than this are treated as the same point. */
 const val CHAPTER_EPSILON = 0.01
+
+/** ChapterOrdering treats durations within this tolerance as matching the span. */
+private const val DURATION_EPSILON = 1e-3
 
 /**
  * What [normalize] had to repair. [excessOverAudio] is informational only: an outlasting chapter
@@ -35,13 +39,15 @@ data class NormalizedChapters(
 )
 
 /**
- * The single place chapter bounds are made trustworthy: sorted, non-overlapping, positive,
- * gap-free, ending at (or past) the audio, with [PlayingChapter.duration] equal to the span.
+ * The single place chapter bounds are made trustworthy: sorted, non-overlapping, gap-free and
+ * ending at (or past) the audio, with [PlayingChapter.duration] equal to the span.
  *
- * - Non-finite starts, NaN or -Infinity ends, and non-positive spans are dropped; a +Infinity end
- *   is clamped to a known audio duration, or dropped without one.
- * - Interior gaps are absorbed by the preceding chapter, so a position in a gap still maps to a
- *   chapter that contains it.
+ * - Non-finite starts, NaN or -Infinity ends, and negative spans are dropped; a +Infinity end is
+ *   clamped to a known audio duration, or dropped without one.
+ * - Zero-length chapters are marks, not spans: they are preserved (an unknown-duration podcast
+ *   episode is one) and never consume the timeline.
+ * - Interior gaps between playable chapters are absorbed by the preceding chapter, so a position
+ *   in a gap still maps to a chapter that contains it.
  * - A list that ends before the audio is extended; a list that outlasts it is kept and reported,
  *   never shrunk (clipping playback to a short file-duration sum would lose real audio).
  * - If nothing survives, the original list is returned untouched.
@@ -62,7 +68,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
     val start = chapter.start
     var end = chapter.end
 
-    if (!start.isFinite() || end.isNaN() || end == Double.NEGATIVE_INFINITY || end <= start) {
+    if (!start.isFinite() || end.isNaN() || end == Double.NEGATIVE_INFINITY || end < start) {
       droppedInvalid++
       continue
     }
@@ -75,7 +81,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
     }
 
     val clampedStart = start.coerceAtLeast(0.0)
-    if (end <= clampedStart) {
+    if (end < clampedStart) {
       droppedInvalid++
       continue
     }
@@ -99,18 +105,46 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
   val sorted = cleaned.sortedBy { it.start }
   val wasUnsorted = sorted != cleaned
 
+  val marks = sorted.filter { it.end - it.start <= 0.0 }
+  val playable = sorted.filter { it.end > it.start }
+
   val withoutOverlaps = mutableListOf<PlayingChapter>()
-  for (chapter in sorted) {
+  for (chapter in playable) {
     val previousEnd = withoutOverlaps.lastOrNull()?.end ?: chapter.start
     val start = max(chapter.start, previousEnd)
 
-    if (chapter.end - start <= CHAPTER_EPSILON) {
+    if (chapter.end - start <= 0.0) {
       clampedStarts++
       continue
     }
     if (start != chapter.start) clampedStarts++
 
     withoutOverlaps += chapter.copy(start = start)
+  }
+
+  if (withoutOverlaps.isEmpty()) {
+    if (marks.isEmpty()) {
+      return NormalizedChapters(
+        original,
+        ChapterIntegrityReport(
+          audioDuration = safeAudio,
+          originalCount = original.size,
+          droppedInvalid = droppedInvalid,
+          keptOriginal = true,
+        ),
+      )
+    }
+
+    val onlyMarks = marks.mapIndexed { index, chapter -> chapter.copy(index = index, duration = 0.0) }
+    return NormalizedChapters(
+      onlyMarks,
+      ChapterIntegrityReport(
+        audioDuration = safeAudio,
+        originalCount = original.size,
+        droppedInvalid = droppedInvalid,
+        renumbered = marks.withIndex().any { (index, chapter) -> chapter.index != index },
+      ),
+    )
   }
 
   var filledGaps = 0
@@ -144,11 +178,13 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
       gapFilled
     }
 
-  val renumbered = bounded.withIndex().any { (index, chapter) -> chapter.index != index }
+  val merged = (bounded + marks).sortedBy { it.start }
+
+  val renumbered = merged.withIndex().any { (index, chapter) -> chapter.index != index }
   val durationsRepaired =
-    bounded.any { chapter -> kotlin.math.abs(chapter.duration - (chapter.end - chapter.start)) > CHAPTER_EPSILON }
+    merged.any { chapter -> !(abs(chapter.duration - (chapter.end - chapter.start)) <= DURATION_EPSILON) }
   val normalized =
-    bounded.mapIndexed { index, chapter ->
+    merged.mapIndexed { index, chapter ->
       chapter.copy(index = index, duration = chapter.end - chapter.start)
     }
 
