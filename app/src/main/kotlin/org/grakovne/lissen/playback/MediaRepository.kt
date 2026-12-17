@@ -184,6 +184,10 @@ class MediaRepository
         scope.launch {
           eventBus.smartSleepProjection.collect(::onSmartSleepProjection)
         }
+        // a default chosen in settings applies to playback already in progress
+        scope.launch {
+          preferences.defaultTimerOptionFlow.collect { reconcileDefaultTimer() }
+        }
         // MediaController does not replay onIsPlayingChanged for playback that is already
         // running when the controller connects, so seed the state and try to arm once.
         scope.launch {

@@ -10,6 +10,7 @@ import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -26,6 +27,7 @@ import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.PlaybackFixtures.bookmark
 import org.grakovne.lissen.playback.PlaybackFixtures.descending
@@ -129,6 +131,7 @@ class MediaRepositoryTest {
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val steps = PlaybackSteps()
   private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
+  private val defaultTimerOptionFlow = MutableSharedFlow<TimerOption?>(extraBufferCapacity = 1)
 
   private lateinit var activator: DefaultTimerActivator
   private lateinit var repository: MediaRepository
@@ -143,6 +146,7 @@ class MediaRepositoryTest {
     every { preferences.getDefaultTimerOption() } returns null
     every { preferences.getPerBookTimerOption(any()) } returns null
     every { preferences.getPlayingItem() } returns null
+    every { preferences.defaultTimerOptionFlow } returns defaultTimerOptionFlow
     every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
     activator = spyk(DefaultTimerActivator(preferences, travelContextProvider))
@@ -760,6 +764,30 @@ class MediaRepositoryTest {
         alreadyPlaying.registerPlayingBook(podcast(id = "book-1", progress = progress(10.0)))
 
         assertEquals(5, (alreadyPlaying.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a changed default timer arms while playing`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        assertNull(repository.timerOption.value)
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        defaultTimerOptionFlow.tryEmit(DurationTimerOption(5))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a changed default timer does not restart a running timer`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = true)
+        repository.updateTimer(DurationTimerOption(5))
+
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(10)
+        defaultTimerOptionFlow.tryEmit(DurationTimerOption(10))
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
       }
   }
 
