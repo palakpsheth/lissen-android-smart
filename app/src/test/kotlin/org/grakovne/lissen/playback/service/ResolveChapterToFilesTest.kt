@@ -101,6 +101,35 @@ class ResolveChapterToFilesTest {
     )
 
   @Test
+  fun `a chapter starting after a leading gap maps to the right file`() {
+    val chapters =
+      listOf(
+        PlayingChapter(
+          id = "C0",
+          title = "C0",
+          start = 100.0,
+          end = 200.0,
+          duration = 100.0,
+          available = true,
+          podcastEpisodeState = null,
+        ),
+      )
+    val files =
+      listOf(
+        BookFile(id = "F0", name = "f0", duration = 10.0, size = 0, mimeType = "audio/mpeg"),
+        BookFile(id = "F1", name = "f1", duration = 10.0, size = 0, mimeType = "audio/mpeg"),
+        BookFile(id = "F2", name = "f2", duration = 200.0, size = 0, mimeType = "audio/mpeg"),
+      )
+
+    val clips = PlaybackService.resolveChapterToFiles(chapters, files).single()
+
+    assertEquals(1, clips.size)
+    assertEquals("F2", clips.single().fileId)
+    assertEquals(80.0, clips.single().clipStart, 0.001)
+    assertEquals(180.0, clips.single().clipEnd, 0.001)
+  }
+
+  @Test
   fun `floating point inaccuracies`() =
     assertFileResolution(
       chapterDurations = listOf(10.000, 10.000),

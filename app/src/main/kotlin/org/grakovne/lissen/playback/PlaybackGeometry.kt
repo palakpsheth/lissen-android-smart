@@ -73,8 +73,9 @@ object PlaybackGeometry {
       ?.let { it.start + chapterPosition }
 
   /**
-   * A seek into a chapter that is not on the device moves to the nearest chapter that is:
-   * first in the direction of the seek, and the other way round when nothing lies ahead.
+   * A seek into a chapter that is not on the device moves to the nearest available chapter in
+   * either direction (the seek direction only breaks ties), and is refused when nothing is
+   * available. The target reports [SeekTarget.redirectedFrom] when it moved.
    *
    * @param respectAvailability true ([from]..[to] playback seek) lands on the nearest available
    *   chapter; false (bookmark target) keeps the exact target even when its chapter is missing.

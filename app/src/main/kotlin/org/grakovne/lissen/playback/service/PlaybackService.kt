@@ -235,8 +235,17 @@ class PlaybackService : MediaLibraryService() {
       var allocatedFilesEnd = 0.0
 
       chapters.forEachIndexed { index, chapter ->
+        // exact comparison: advancing on an epsilon would skip a file a chapter still overlaps
+        while (currentFile.duration > 0.0 &&
+          allocatedFilesEnd + currentFile.duration <= chapter.start &&
+          filesIterator.hasNext()
+        ) {
+          allocatedFilesEnd += currentFile.duration
+          currentFile = filesIterator.next()
+        }
+
         val chapterClips = ArrayList<FileClip>(1)
-        var outstandingPartStart = chapter.start
+        var outstandingPartStart = maxOf(chapter.start, allocatedFilesEnd)
 
         while (outstandingPartStart < chapter.end - CHAPTER_FILE_OVERLAP_EPSILON) {
           val currentFileEnd = allocatedFilesEnd + currentFile.duration
@@ -259,15 +268,7 @@ class PlaybackService : MediaLibraryService() {
             break
           }
 
-          outstandingPartStart = overlapEnd
-        }
-
-        while (currentFile.duration > 0.0 &&
-          allocatedFilesEnd + currentFile.duration <= chapter.start + CHAPTER_FILE_OVERLAP_EPSILON &&
-          filesIterator.hasNext()
-        ) {
-          allocatedFilesEnd += currentFile.duration
-          currentFile = filesIterator.next()
+          outstandingPartStart = maxOf(outstandingPartStart, overlapEnd)
         }
 
         if (chapterClips.isEmpty() && currentFile.duration > 0.0) {

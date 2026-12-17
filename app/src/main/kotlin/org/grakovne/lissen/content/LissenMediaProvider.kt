@@ -34,6 +34,7 @@ import org.grakovne.lissen.domain.PlaybackSessionSource
 import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.domain.normalize
+import org.grakovne.lissen.domain.timelineEnd
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.playback.service.calculateChapterIndex
 import timber.log.Timber
@@ -577,10 +578,14 @@ class LissenMediaProvider
 
     private fun trimProgress(detailedItem: DetailedItem): DetailedItem {
       val progress = detailedItem.progress ?: return detailedItem
-      val timelineEnd = detailedItem.chapters.lastOrNull()?.end ?: detailedItem.files.sumOf { it.duration }
+      val timelineEnd =
+        detailedItem.chapters
+          .timelineEnd()
+          .takeIf { it > 0.0 }
+          ?: detailedItem.files.sumOf { it.duration }
 
       return when {
-        progress.currentTime <= 0.0 -> {
+        !progress.currentTime.isFinite() || progress.currentTime <= 0.0 -> {
           detailedItem.copy(progress = null)
         }
 

@@ -341,10 +341,7 @@ class PlaybackSynchronizationService
 
     private fun getProgress(exoPlayer: ExoPlayer): PlaybackProgress? =
       exoPlayer.currentMediaItem
-        ?.mediaMetadata
-        ?.extras
-        ?.getLong(CHAPTER_START_MS, -1)
-        ?.takeIf { it >= 0 }
+        ?.chapterStartMs()
         ?.let { currentChapterOffsetMs ->
           PlaybackProgress(
             currentTotalTime = (currentChapterOffsetMs + exoPlayer.currentPosition) / 1000.0,

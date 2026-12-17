@@ -18,7 +18,6 @@ import org.grakovne.lissen.common.EpisodeOrderingConfiguration
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
-import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -191,12 +190,14 @@ class PlayerViewModel
           )
         } else {
           chapterId
-            ?.let { id -> currentBook?.chapters?.indexOfFirst { it.id == id }?.takeIf { it >= 0 } }
-            ?.let { index ->
-
+            ?.let { id ->
               mediaRepository.isPlaybackReady.first { it }
-              setChapter(index)
-            }
+              // resolve after the wait: the chapter list can be rebuilt while preparing
+              book.value
+                ?.chapters
+                ?.indexOfFirst { it.id == id }
+                ?.takeIf { it >= 0 }
+            }?.let { index -> setChapter(index) }
           true
         }
 

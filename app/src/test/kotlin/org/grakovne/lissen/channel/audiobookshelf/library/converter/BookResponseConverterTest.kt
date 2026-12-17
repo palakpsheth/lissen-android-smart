@@ -287,8 +287,9 @@ class BookResponseConverterTest {
 
     /**
      * Real-data provenance: Audiobookshelf absdatabase.sqlite on 2026-12-17,
-     * books.id=7a4b8c93-6631-405c-a6fc-e67bf4c04017 ("Dominion of Blades"), one 45204.37551s m4b
-     * and 29 embedded chapter marks whose titles are numbered 1..45 with gaps. The marks cover
+     * books.id=7a4b8c93-6631-405c-a6fc-e67bf4c04017 ("Dominion of Blades"), one 45204.37551s audio
+     * file (a single m4b on the server; the fixture helper models a generic audio file) and 29
+     * embedded chapter marks whose titles are numbered 1..45 with gaps. The marks cover
      * only the first 24822.289s, so the unmarked tail (20382.09s, 5h39m42s) belongs to the last
      * mark after extension - the 05:40:12 row and the 27-of-29 header in the bug report.
      */

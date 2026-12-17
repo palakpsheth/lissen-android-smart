@@ -230,8 +230,8 @@ class CalculateChapterPositionTest {
 
       val (index, position) = calculateChapterIndexAndPosition(book, 60.0)
 
-      Assertions.assertTrue(index in book.chapters.indices)
-      Assertions.assertTrue(position >= 0.0)
+      Assertions.assertEquals(2, index)
+      Assertions.assertEquals(10.0, position, 0.001)
     }
 
     @Test
@@ -240,8 +240,21 @@ class CalculateChapterPositionTest {
 
       val (index, position) = calculateChapterIndexAndPosition(book, 25.0)
 
-      Assertions.assertTrue(index in book.chapters.indices)
-      Assertions.assertTrue(position >= 0.0)
+      Assertions.assertEquals(1, index)
+      Assertions.assertEquals(25.0, position, 0.001)
+    }
+
+    @Test
+    fun `a trailing mark does not cap the position`() {
+      val book =
+        createBook(100.0, 50.0).let { b ->
+          b.copy(chapters = b.chapters + b.chapters[0].copy(id = "mark", start = 100.0, end = 100.0, duration = 0.0))
+        }
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 120.0)
+
+      Assertions.assertEquals(1, index)
+      Assertions.assertEquals(20.0, position, 0.001)
     }
 
     @Test

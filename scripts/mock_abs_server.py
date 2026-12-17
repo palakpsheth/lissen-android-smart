@@ -91,7 +91,7 @@ COVERS = {
 PATHOLOGICAL_CHAPTERS = [
     {"id": "p0", "start": 0.0, "end": 40.0, "title": "Opening"},
     {"id": "p1", "start": 90.0, "end": 60.0, "title": "Inverted"},
-    {"id": "p2", "start": 40.0, "end": 90.0, "title": "Overlap"},
+    {"id": "p2", "start": 30.0, "end": 90.0, "title": "Overlap"},
     {"id": "p3", "start": 90.0, "end": 90.0, "title": "Zero"},
     {"id": "p4", "start": 90.0, "end": 200.0, "title": "Middle"},
     {"id": "p4", "start": 200.0, "end": 290.0, "title": "Duplicate id"},
@@ -771,10 +771,12 @@ def run_selftest() -> None:
         st, raw, _ = req("GET", "/api/items/book-3")
         pathological = json.loads(raw)["media"]["chapters"]
         assert st == 200 and len(pathological) == 6
-        assert any(c["end"] <= c["start"] for c in pathological)
-        assert any(pathological[i]["start"] > pathological[i + 1]["start"] for i in range(len(pathological) - 1))
-        assert len({c["id"] for c in pathological}) < len(pathological)
-        assert pathological[-1]["end"] < AUDIO_DURATION_SEC
+        assert pathological[1]["end"] < pathological[1]["start"]          # inverted span
+        assert pathological[0]["start"] > pathological[3]["start"]        # unsorted
+        assert pathological[0]["end"] > pathological[2]["start"]          # overlap
+        assert pathological[3]["end"] == pathological[3]["start"]         # zero-length mark
+        assert len({c["id"] for c in pathological}) < len(pathological)   # duplicate id
+        assert pathological[-1]["end"] < AUDIO_DURATION_SEC               # short of the audio
         st, raw, _ = req("POST", "/api/items/book-1/play", {"deviceInfo": {}})
         sid = json.loads(raw)["id"]
         assert st == 200 and sid

@@ -173,12 +173,14 @@ class PlayerE2ETest {
 
     val chapters = mediaRepository.playingBook.value!!.chapters
     // raw fixture: 6 marks with an inverted span, an overlap, a zero-length mark, a duplicate
-    // id and a last end of 290s on a 300s file -> 4 sorted, contiguous marks ending at 300
-    assertEquals(4, chapters.size)
-    assertEquals(chapters.map { it.start }.sorted(), chapters.map { it.start })
-    chapters.zipWithNext { first, second -> assertEquals(first.end, second.start, 0.01) }
+    // id and a last end of 290s on a 300s file -> 4 playable marks ending at 300 plus the
+    // preserved zero-length mark
+    assertEquals(5, chapters.size)
+    val playable = chapters.filter { it.end > it.start }
+    assertEquals(playable.map { it.start }.sorted(), playable.map { it.start })
+    playable.zipWithNext { first, second -> assertEquals(first.end, second.start, 0.01) }
     chapters.forEach { assertEquals(it.end - it.start, it.duration, 0.01) }
-    assertEquals(300.0, chapters.last().end, 0.01)
+    assertEquals(300.0, playable.last().end, 0.01)
 
     composeRule.onNodeWithTag("chapterListScroll").performScrollToIndex(2)
     composeRule.onNodeWithText("Middle").performClick()

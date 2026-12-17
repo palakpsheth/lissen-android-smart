@@ -22,6 +22,7 @@ data class ChapterIntegrityReport(
   val clampedStarts: Int = 0,
   val filledGaps: Int = 0,
   val extendedToAudioEnd: Boolean = false,
+  val clampedEnds: Int = 0,
   val excessOverAudio: Double = 0.0,
   val renumbered: Boolean = false,
   val durationsRepaired: Boolean = false,
@@ -30,7 +31,7 @@ data class ChapterIntegrityReport(
   val changed: Boolean
     get() =
       droppedInvalid > 0 || wasUnsorted || clampedStarts > 0 || filledGaps > 0 ||
-        extendedToAudioEnd || renumbered || durationsRepaired || keptOriginal
+        extendedToAudioEnd || clampedEnds > 0 || renumbered || durationsRepaired || keptOriginal
 }
 
 data class NormalizedChapters(
@@ -61,6 +62,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
   }
 
   var droppedInvalid = 0
+  var clampedEnds = 0
   var clampedStarts = 0
   val cleaned = mutableListOf<PlayingChapter>()
 
@@ -78,6 +80,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
         continue
       }
       end = safeAudio
+      clampedEnds++
     }
 
     val clampedStart = start.coerceAtLeast(0.0)
@@ -135,13 +138,23 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
       )
     }
 
-    val onlyMarks = marks.mapIndexed { index, chapter -> chapter.copy(index = index, duration = 0.0) }
+    val orderedMarks = marks.sortedBy { it.start }
+    val lastMark = orderedMarks.last()
+    val extendLast = safeAudio != null && lastMark.start < safeAudio - CHAPTER_EPSILON
+    val boundedMarks =
+      if (extendLast) {
+        orderedMarks.dropLast(1) + lastMark.copy(end = safeAudio!!)
+      } else {
+        orderedMarks
+      }
+    val onlyMarks = boundedMarks.mapIndexed { index, chapter -> chapter.copy(index = index, duration = chapter.end - chapter.start) }
     return NormalizedChapters(
       onlyMarks,
       ChapterIntegrityReport(
         audioDuration = safeAudio,
         originalCount = original.size,
         droppedInvalid = droppedInvalid,
+        extendedToAudioEnd = extendLast,
         renumbered = marks.withIndex().any { (index, chapter) -> chapter.index != index },
       ),
     )
@@ -178,7 +191,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
       gapFilled
     }
 
-  val merged = (bounded + marks).sortedBy { it.start }
+  val merged = (bounded + marks).sortedWith(compareBy({ it.start }, { it.end }))
 
   val renumbered = merged.withIndex().any { (index, chapter) -> chapter.index != index }
   val durationsRepaired =
@@ -197,6 +210,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
       clampedStarts = clampedStarts,
       filledGaps = filledGaps,
       extendedToAudioEnd = extendedToAudioEnd,
+      clampedEnds = clampedEnds,
       excessOverAudio = excessOverAudio,
       renumbered = renumbered,
       durationsRepaired = durationsRepaired,
@@ -206,4 +220,10 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
     true -> NormalizedChapters(normalized, report)
     false -> NormalizedChapters(original, report)
   }
+}
+
+/** The furthest playable end, ignoring zero-length marks: the timeline consumers must clamp to. */
+fun List<PlayingChapter>.timelineEnd(): Double {
+  val playable = filter { it.duration > 0.0 }.maxOfOrNull { it.end }
+  return (playable ?: maxOfOrNull { it.end } ?: 0.0).coerceAtLeast(0.0)
 }

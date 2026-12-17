@@ -67,7 +67,7 @@ class ChapterTimelineTest {
 
     // a zero-length chapter is a real mark (an unknown-duration podcast episode is one):
     // dropping it removes the episode from the queue while its file stays
-    assertEquals(listOf(0.0, 50.0, 50.0), result.chapters.map { it.start })
+    assertEquals(listOf(0.0 to 50.0, 50.0 to 50.0, 50.0 to 100.0), result.chapters.map { it.start to it.end })
     assertEquals(1, result.report.droppedInvalid)
   }
 
@@ -180,6 +180,30 @@ class ChapterTimelineTest {
   }
 
   @Test
+  fun `a mark-only list is extended to the audio end`() {
+    val result = listOf(chapter(50.0, 50.0)).normalize(audioDuration = 100.0)
+
+    assertEquals(50.0, result.chapters.single().start)
+    assertEquals(100.0, result.chapters.single().end)
+    assertTrue(result.report.extendedToAudioEnd)
+  }
+
+  @Test
+  fun `the timeline end ignores trailing marks`() {
+    assertEquals(100.0, listOf(chapter(0.0, 100.0), chapter(50.0, 50.0)).timelineEnd(), 0.001)
+  }
+
+  @Test
+  fun `an infinite end clamped to the audio is reported`() {
+    val source = listOf(chapter(0.0, Double.POSITIVE_INFINITY).copy(duration = 100.0))
+
+    val result = source.normalize(audioDuration = 100.0)
+
+    assertEquals(100.0, result.chapters.single().end, 0.001)
+    assertEquals(1, result.report.clampedEnds)
+  }
+
+  @Test
   fun `an all-invalid list is returned untouched`() {
     val source = listOf(chapter(10.0, 5.0), chapter(Double.NaN, 5.0))
 
@@ -228,7 +252,16 @@ class ChapterTimelineTest {
         val audioEnd = audio?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
 
         assertEquals(expectedStart, playable.first().start, 1e-6, "lost the head for $source")
-        assertEquals(max(expectedEnd, audioEnd), playable.last().end, 1e-6, "lost audio for $source")
+        assertTrue(playable.last().end >= max(expectedEnd, audioEnd) - CHAPTER_EPSILON, "lost audio for $source")
+        playable.zipWithNext { first, second ->
+          assertTrue(second.start - first.end <= CHAPTER_EPSILON, "interior hole in $result")
+        }
+        assertEquals(
+          playable.last().end - playable.first().start,
+          playable.sumOf { it.duration },
+          CHAPTER_EPSILON * playable.size,
+          "chapter durations do not add up in $result",
+        )
       }
     }
   }

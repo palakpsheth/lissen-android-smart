@@ -40,6 +40,7 @@ import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -441,15 +442,27 @@ class LissenMediaProviderTest {
           )
         coEvery { localCacheRepository.fetchBook("book-1") } returns item
         every { localCacheRepository.provideFileUri("book-1", "f0") } returns mockk(relaxed = true)
-        every { localCacheRepository.provideFileUri("book-1", "f1") } returns mockk(relaxed = true)
+        every { localCacheRepository.provideFileUri("book-1", "f1") } returns null
 
         val result = provider.fetchBook("book-1") as OperationResult.Success
 
-        assertTrue(
-          result.data.chapters
-            .first()
-            .available,
-        )
+        // the 6 ms tail of c0 in f1 is below the player epsilon, so only c1 is unavailable
+        assertTrue(result.data.chapters[0].available)
+        assertFalse(result.data.chapters[1].available)
+      }
+
+    @Test
+    fun `an unfinished position past the timeline end is pinned and kept`() =
+      runBlocking {
+        val stored =
+          detailedItem(chapters = listOf(chapter("c0", 0, 100.0)))
+            .copy(progress = MediaProgress(currentTime = 150.0, isFinished = false, lastUpdate = 1_000L))
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val result = provider.withLatestProgress(stored)
+
+        assertEquals(100.0, result.progress?.currentTime)
+        assertFalse(result.progress?.isFinished == true)
       }
 
     @Test
@@ -563,6 +576,37 @@ class LissenMediaProviderTest {
         val result = provider.withLatestProgress(gapped)
 
         assertEquals(85.0, result.progress?.currentTime)
+      }
+
+    @Test
+    fun `a trailing mark does not pin an unfinished position backwards`() =
+      runBlocking {
+        val stored =
+          detailedItem(
+            chapters =
+              listOf(
+                chapter("c0", 0, 100.0),
+                chapter("mark", 1, 0.0).copy(start = 50.0, end = 50.0),
+              ),
+          ).copy(progress = MediaProgress(currentTime = 70.0, isFinished = false, lastUpdate = 1_000L))
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val result = provider.withLatestProgress(stored)
+
+        assertEquals(70.0, result.progress?.currentTime)
+      }
+
+    @Test
+    fun `a non-finite position is dropped`() =
+      runBlocking {
+        val stored =
+          detailedItem(chapters = listOf(chapter("c0", 0, 100.0)))
+            .copy(progress = MediaProgress(currentTime = Double.NaN, isFinished = false, lastUpdate = 1_000L))
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val result = provider.withLatestProgress(stored)
+
+        assertNull(result.progress)
       }
 
     @Test

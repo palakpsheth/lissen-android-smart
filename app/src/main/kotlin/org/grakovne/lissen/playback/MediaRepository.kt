@@ -660,6 +660,9 @@ class MediaRepository
         Timber.d("Tried to seek on the empty book")
         return
       }
+      target.redirectedFrom?.let { from ->
+        Timber.w("Seek to ${position.toInt()}s redirected from chapter $from to ${target.chapterIndex}: the target is not on the device")
+      }
 
       mainThread.run {
         if (step) steps.expect(target.chapterIndex, target.chapterPositionMs)

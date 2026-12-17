@@ -1,6 +1,7 @@
 package org.grakovne.lissen.playback.service
 
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.timelineEnd
 
 fun calculateChapterPosition(
   book: DetailedItem,
@@ -31,11 +32,15 @@ fun calculateChapterIndexAndPosition(
   val chapters = book.chapters
   if (chapters.isEmpty()) return ChapterPosition(-1, 0.0)
 
-  // an all-invalid list is returned untouched by the normalizer, so the last end can be negative
-  val end = chapters.last().end.coerceAtLeast(0.0)
+  // A trailing zero-length mark can have a smaller end than an earlier chapter, and an
+  // all-invalid list is returned untouched, so the bound is the playable maximum (or any end).
+  val end = chapters.timelineEnd()
   val position = overallPosition.coerceIn(0.0, end)
 
-  if (position >= end - BOUNDARY_EPSILON) return ChapterPosition(chapters.lastIndex, 0.0)
+  if (position >= end - BOUNDARY_EPSILON) {
+    val lastPlayable = chapters.indexOfLast { it.duration > 0.0 }
+    return ChapterPosition(if (lastPlayable >= 0) lastPlayable else chapters.lastIndex, 0.0)
+  }
 
   var index = -1
   chapters.forEachIndexed { i, chapter ->
