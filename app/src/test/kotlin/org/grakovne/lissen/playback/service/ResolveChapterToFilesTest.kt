@@ -77,6 +77,18 @@ class ResolveChapterToFilesTest {
     )
 
   @Test
+  fun `a chapter shorter than the overlap epsilon still gets its clip`() =
+    assertFileResolution(
+      chapterDurations = listOf(0.005, 10),
+      fileDurations = listOf(10),
+      expected =
+        listOf(
+          listOf(Clip("F0", 0, 0.005)),
+          listOf(Clip("F0", 0.005, 10)),
+        ),
+    )
+
+  @Test
   fun `floating point inaccuracies`() =
     assertFileResolution(
       chapterDurations = listOf(10.000, 10.000),

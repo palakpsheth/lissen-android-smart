@@ -261,6 +261,16 @@ class PlaybackService : MediaLibraryService() {
 
           outstandingPartStart = overlapEnd
         }
+
+        if (chapterClips.isEmpty() && currentFile.duration > 0.0) {
+          // a chapter shorter than the epsilon yields no clip in the walk above; keep the
+          // piece it really covers of the file it sits on instead of an empty media item
+          val clipStart = (chapter.start - allocatedFilesEnd).coerceIn(0.0, currentFile.duration)
+          val clipEnd = (chapter.end - allocatedFilesEnd).coerceIn(clipStart, currentFile.duration)
+          if (clipEnd > clipStart) {
+            chapterClips.add(FileClip(fileId = currentFile.id, clipStart = clipStart, clipEnd = clipEnd))
+          }
+        }
         result.add(resolvedFilesConsumer(index, chapter, chapterClips))
       }
 
