@@ -2,7 +2,6 @@ package org.grakovne.lissen.playback
 
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -131,7 +130,7 @@ class MediaRepositoryTest {
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val steps = PlaybackSteps()
   private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
-  private val defaultTimerOptionFlow = MutableSharedFlow<TimerOption?>(extraBufferCapacity = 1)
+  private val defaultTimerOptionFlow = MutableSharedFlow<TimerOption?>(replay = 1, extraBufferCapacity = 1)
 
   private lateinit var activator: DefaultTimerActivator
   private lateinit var repository: MediaRepository
@@ -757,13 +756,14 @@ class MediaRepositoryTest {
     @Test
     fun `registering a book in an already playing session arms the timer`() =
       runTest {
-        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        every { preferences.getEffectiveTimerOption(null) } returns DurationTimerOption(5)
+        every { preferences.getEffectiveTimerOption("book-1") } returns DurationTimerOption(7)
         player.isPlaying = true
         val alreadyPlaying = buildRepository()
 
         alreadyPlaying.registerPlayingBook(podcast(id = "book-1", progress = progress(10.0)))
 
-        assertEquals(5, (alreadyPlaying.timerOption.value as DurationTimerOption).duration)
+        assertEquals(7, (alreadyPlaying.timerOption.value as DurationTimerOption).duration)
       }
 
     @Test
@@ -789,6 +789,49 @@ class MediaRepositoryTest {
 
         assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
       }
+
+    @Test
+    fun `an expiry followed by a resume re-arms the default`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption(any()) } returns DurationTimerOption(5)
+        playing(podcast(progress = progress(10.0)), playing = true)
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+
+        eventBus.emit(PlaybackEvent.TimerExpired)
+        assertNull(repository.timerOption.value)
+
+        player.listener.onIsPlayingChanged(true)
+
+        assertEquals(5, (repository.timerOption.value as DurationTimerOption).duration)
+      }
+
+    @Test
+    fun `a zero remaining episode timer expires instead of leaving a phantom`() =
+      runTest {
+        // inconsistent bounds: duration smaller than the span, so the remaining time is zero
+        val inconsistent =
+          podcast(progress = progress(50.0)).let { book ->
+            book.copy(chapters = book.chapters.map { it.copy(duration = 1.0) })
+          }
+        playing(inconsistent, playing = true)
+
+        repository.updateTimer(CurrentEpisodeTimerOption)
+
+        assertEquals(CurrentEpisodeTimerOption, repository.timerOption.value)
+        assertEquals(PlaybackCommand.SetTimer(0.0, CurrentEpisodeTimerOption), eventBus.commands.first())
+      }
+
+    @Test
+    fun `a deferred manual option is scoped to its book`() =
+      runTest {
+        playing(podcast(id = "book-1", chapters = emptyList()), playing = true)
+        repository.updateTimer(CurrentEpisodeTimerOption)
+        assertNull(repository.timerOption.value)
+
+        playing(podcast(id = "book-2", progress = progress(10.0)), playing = true)
+
+        assertNull(repository.timerOption.value)
+      }
   }
 
   @Nested
@@ -802,6 +845,14 @@ class MediaRepositoryTest {
         repository.updateTimer(option)
 
         verify { preferences.savePerBookTimerOption("podcast", option) }
+      }
+
+    @Test
+    fun `no book playing persists nothing`() =
+      runTest {
+        repository.updateTimer(DurationTimerOption(5))
+
+        verify(exactly = 0) { preferences.savePerBookTimerOption(any(), any()) }
       }
 
     @Test

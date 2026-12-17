@@ -22,8 +22,10 @@ import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
+import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -62,6 +64,9 @@ class DefaultTimerActivationE2ETest {
   @Inject
   lateinit var eventBus: PlaybackEventBus
 
+  @Inject
+  lateinit var defaultTimerActivator: DefaultTimerActivator
+
   @get:Rule(order = 2)
   val setupRule =
     object : ExternalResource() {
@@ -75,6 +80,9 @@ class DefaultTimerActivationE2ETest {
       }
 
       override fun after() {
+        mediaRepository.playingBook.value
+          ?.id
+          ?.let { playbackPreferences.savePerBookTimerOption(it, null) }
         playbackPreferences.saveDefaultTimerOption(null)
         playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
         playbackTeardown.run()
@@ -134,10 +142,7 @@ class DefaultTimerActivationE2ETest {
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
     val bookId = openFirstBookAndPlay()
 
-    runOnMain {
-      mediaRepository.updateTimer(null)
-      playbackPreferences.savePerBookTimerOption(bookId, DurationTimerOption(15))
-    }
+    runOnMain { mediaRepository.updateTimer(DurationTimerOption(15)) }
     pauseIfPlaying()
     runOnMain { mediaRepository.clearPreparedItem() }
     playIfPaused()
@@ -167,9 +172,14 @@ class DefaultTimerActivationE2ETest {
   fun expiredTimer_rearmsOnTheNextResume() {
     composeRule.loginToLibrary()
     composeRule.waitUntilBookItemsExist()
-    playbackPreferences.saveDefaultTimerOption(DurationTimerOption(1))
-    openFirstBookAndPlay()
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value != null }
+    playbackPreferences.saveDefaultTimerOption(DurationTimerOption(60))
+    val bookId = openFirstBookAndPlay()
+    // a remembered per-book timer is the case the latch used to disarm
+    runOnMain { playbackPreferences.savePerBookTimerOption(bookId, DurationTimerOption(60)) }
+    pauseIfPlaying()
+    runOnMain { mediaRepository.clearPreparedItem() }
+    playIfPaused()
+    composeRule.waitUntil(TIMEOUT_MS) { (mediaRepository.timerOption.value as? DurationTimerOption)?.duration == 60 }
 
     runOnMain { eventBus.emit(PlaybackEvent.TimerExpired) }
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == null }
@@ -177,7 +187,7 @@ class DefaultTimerActivationE2ETest {
     pauseIfPlaying()
     playIfPaused()
 
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value != null }
+    composeRule.waitUntil(TIMEOUT_MS) { (mediaRepository.timerOption.value as? DurationTimerOption)?.duration == 60 }
   }
 
   @Test
@@ -193,8 +203,10 @@ class DefaultTimerActivationE2ETest {
 
     pauseIfPlaying()
     playIfPaused()
-    Thread.sleep(SETTLE_MS)
-    assertNull("an explicit cancel must not re-arm on resume", mediaRepository.timerOption.value)
+    var eligible = true
+    runOnMain { eligible = defaultTimerActivator.isEligible() }
+    assertFalse("an explicit cancel must not re-arm on resume", eligible)
+    assertNull(mediaRepository.timerOption.value)
 
     pauseIfPlaying()
     runOnMain { mediaRepository.clearPreparedItem() }
@@ -240,9 +252,5 @@ class DefaultTimerActivationE2ETest {
       assertTrue("Failed to compress $name.png", bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, stream))
     }
     assertTrue("Screenshot $name.png missing or tiny (${outFile.length()} bytes)", outFile.exists() && outFile.length() > 1024L)
-  }
-
-  private companion object {
-    private const val SETTLE_MS = 400L
   }
 }

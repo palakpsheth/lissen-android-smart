@@ -11,6 +11,7 @@ import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -91,7 +92,8 @@ class DefaultTimerActivatorBookTimerTest {
   }
 
   @Test
-  fun `a manual timer set stays eligible and the saved option is what re-arms`() {
+  fun `a manual timer set stays eligible across an expiry`() {
+    // supersedes `a manually set timer is not re-armed after expiry until the book is reopened`
     val activator = DefaultTimerActivator(preferences, travelContextProvider)
 
     activator.onTimerManuallySet(DurationTimerOption(20))
@@ -104,6 +106,17 @@ class DefaultTimerActivatorBookTimerTest {
     activator.onPlaybackStarted("book-1") { applied.add(it) }
 
     assertEquals(20, (applied.single() as DurationTimerOption).duration)
+  }
+
+  @Test
+  fun `a failed apply keeps the activator eligible`() {
+    every { preferences.getEffectiveTimerOption("book-1") } returns DurationTimerOption(15)
+    val activator = DefaultTimerActivator(preferences, travelContextProvider)
+
+    val applied = activator.onPlaybackStarted("book-1") { false }
+
+    assertFalse(applied)
+    assertTrue(activator.isEligible())
   }
 
   @Test
