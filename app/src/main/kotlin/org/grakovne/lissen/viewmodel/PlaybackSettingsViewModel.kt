@@ -225,6 +225,17 @@ class PlaybackSettingsViewModel internal constructor(
     }
   }
 
+  fun preferMaxProjection(minutes: Int?) {
+    val value =
+      minutes?.coerceIn(
+        SleepTimerSettings.MIN_MAX_PROJECTION_MINUTES,
+        SleepTimerSettings.MAX_MAX_PROJECTION_MINUTES,
+      )
+    if (sleepTimerSettings.value.maxProjectionMinutes == value) return
+    Timber.d("User action: preferMaxProjection $value")
+    updateSleepTimerSettings { it.copy(maxProjectionMinutes = value) }
+  }
+
   fun preferScheduleEnabled(enabled: Boolean) {
     Timber.d("User action: preferScheduleEnabled $enabled")
     updateSleepTimerSettings { it.copy(scheduleEnabled = enabled) }

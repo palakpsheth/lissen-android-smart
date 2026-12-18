@@ -317,6 +317,24 @@ class PlaybackSettingsViewModelTest {
   }
 
   @Nested
+  inner class ProjectionCap {
+    @Test
+    fun `prefer max projection clamps and persists`() {
+      viewModel.preferMaxProjection(null)
+      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == null }) }
+
+      viewModel.preferMaxProjection(240)
+      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == 240 }) }
+
+      viewModel.preferMaxProjection(5)
+      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == 15 }) }
+
+      viewModel.preferMaxProjection(10_000)
+      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == 480 }) }
+    }
+  }
+
+  @Nested
   inner class Toggles {
     @Test
     fun `saveDefaultTimerOption updates StateFlow and preferences`() {
