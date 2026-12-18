@@ -32,6 +32,7 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.playback.smart.SpeedUnitFormatter
+import org.grakovne.lissen.ui.extensions.formatTime
 import org.grakovne.lissen.ui.screens.settings.composable.DefaultTimerSettingsComposable
 import org.grakovne.lissen.ui.screens.settings.composable.DisableableTimeBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsSectionHeaderComposable
@@ -87,6 +88,7 @@ internal fun SleepTimerSettingsScreenContent(
   val context = LocalContext.current
 
   var fadeExpanded by remember { mutableStateOf(false) }
+  var maxProjectionExpanded by remember { mutableStateOf(false) }
   var activeSheet by remember { mutableStateOf<SmartSleepSettingsSheet?>(null) }
   var permissionRefreshTick by remember { mutableIntStateOf(0) }
 
@@ -252,6 +254,15 @@ internal fun SleepTimerSettingsScreenContent(
         )
 
         AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_max_projection_title),
+          description =
+            settings.maxProjectionMinutes
+              ?.let { stringResource(R.string.smart_sleep_max_projection_summary, (it * 60).formatTime(false)) }
+              ?: stringResource(R.string.smart_sleep_max_projection_off),
+          onclick = { maxProjectionExpanded = true },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
           title = stringResource(R.string.smart_sleep_multipliers_title),
           description = multipliersDescription,
           onclick = { activeSheet = SmartSleepSettingsSheet.MULTIPLIERS },
@@ -280,6 +291,19 @@ internal fun SleepTimerSettingsScreenContent(
       }
     },
   )
+
+  if (maxProjectionExpanded) {
+    DisableableTimeBottomSheet(
+      title = stringResource(R.string.smart_sleep_max_projection_title),
+      seconds = settings.maxProjectionMinutes,
+      maxSeconds = SleepTimerSettings.MAX_MAX_PROJECTION_MINUTES,
+      presets = listOf(60, 120, 240, 480),
+      secondsLabel = R.plurals.projection_cap_minutes,
+      offLabel = R.string.smart_sleep_max_projection_off,
+      onDismissRequest = { maxProjectionExpanded = false },
+      onUpdate = { viewModel.preferMaxProjection(it) },
+    )
+  }
 
   if (fadeExpanded) {
     DisableableTimeBottomSheet(

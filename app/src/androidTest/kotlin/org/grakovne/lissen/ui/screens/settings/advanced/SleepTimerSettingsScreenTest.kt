@@ -69,6 +69,33 @@ class SleepTimerSettingsScreenTest {
   }
 
   @Test
+  fun timerSettingsScreen_maxProjectionRowShowsTheCap() {
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel = viewModelWith(null, sleepTimerSettings = SleepTimerSettings(maxProjectionMinutes = 120)),
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule.onNodeWithText("Maximum sleep timer estimate").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithText("Capped at 02:00:00").assertIsDisplayed()
+  }
+
+  @Test
+  fun timerSettingsScreen_maxProjectionRowShowsNoCapWhenOff() {
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel = viewModelWith(null, sleepTimerSettings = SleepTimerSettings(maxProjectionMinutes = null)),
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule.onNodeWithText("No cap").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
   fun timerSettingsScreen_defaultTimerRowShowsStoredDuration() {
     composeRule.setContent {
       SleepTimerSettingsScreenContent(
