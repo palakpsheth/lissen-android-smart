@@ -86,7 +86,7 @@ class SleepTimerSettingsScreenTest {
   fun timerSettingsScreen_maxProjectionRowShowsNoCapWhenOff() {
     composeRule.setContent {
       SleepTimerSettingsScreenContent(
-        viewModel = viewModelWith(null, sleepTimerSettings = SleepTimerSettings(maxProjectionMinutes = null)),
+        viewModel = viewModelWith(null, sleepTimerSettings = SleepTimerSettings(maxProjectionEnabled = false)),
         libraryType = LibraryType.LIBRARY,
         onBack = {},
       )

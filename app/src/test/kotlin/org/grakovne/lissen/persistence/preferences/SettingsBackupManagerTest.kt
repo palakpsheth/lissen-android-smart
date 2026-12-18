@@ -596,6 +596,26 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `round trips an off projection cap`() {
+      val jsonSlot = slot<String>()
+
+      preferences.importSettings(SettingsBackup(sleepTimerSettings = SleepTimerSettings(maxProjectionEnabled = false)))
+
+      verify { editor.putString("sleep_timer_settings", capture(jsonSlot)) }
+      assertEquals(false, moshi.adapter(SleepTimerSettings::class.java).fromJson(jsonSlot.captured)?.maxProjectionEnabled)
+    }
+
+    @Test
+    fun `round trips a custom projection cap`() {
+      val jsonSlot = slot<String>()
+
+      preferences.importSettings(SettingsBackup(sleepTimerSettings = SleepTimerSettings(maxProjectionMinutes = 240)))
+
+      verify { editor.putString("sleep_timer_settings", capture(jsonSlot)) }
+      assertEquals(240, moshi.adapter(SleepTimerSettings::class.java).fromJson(jsonSlot.captured)?.maxProjectionMinutes)
+    }
+
+    @Test
     fun `saves clamped smart sleep learned state when present`() {
       val jsonSlot = slot<String>()
       preferences.importSettings(

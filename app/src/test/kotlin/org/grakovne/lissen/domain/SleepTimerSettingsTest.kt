@@ -69,17 +69,18 @@ class SleepTimerSettingsTest {
   }
 
   @Test
-  fun `the projection cap defaults to two hours`() {
+  fun `the projection cap defaults to on at two hours`() {
+    assertTrue(SleepTimerSettings.Default.maxProjectionEnabled)
     assertEquals(120, SleepTimerSettings.Default.maxProjectionMinutes)
     assertEquals(120, SleepTimerSettings().resolve().maxProjectionSeconds?.div(60))
   }
 
   @Test
-  fun `the projection cap is clamped and off survives`() {
+  fun `the projection cap is clamped and off resolves to no cap`() {
     assertEquals(15, SleepTimerSettings(maxProjectionMinutes = 5).clamped().maxProjectionMinutes)
     assertEquals(480, SleepTimerSettings(maxProjectionMinutes = 10_000).clamped().maxProjectionMinutes)
-    assertNull(SleepTimerSettings(maxProjectionMinutes = null).clamped().maxProjectionMinutes)
-    assertNull(SleepTimerSettings(maxProjectionMinutes = null).resolve().maxProjectionSeconds)
+    assertNull(SleepTimerSettings(maxProjectionEnabled = false).resolve().maxProjectionSeconds)
+    assertEquals(7_200, SleepTimerSettings().resolve().maxProjectionSeconds)
   }
 
   @Test
@@ -90,9 +91,12 @@ class SleepTimerSettingsTest {
   }
 
   @Test
-  fun `an explicit null is off, not the default`() {
-    val json = """{"maxProjectionMinutes":null}"""
+  fun `an explicit disabled flag is off and keeps the minutes`() {
+    val json = """{"maxProjectionEnabled":false,"maxProjectionMinutes":90}"""
+    val settings = moshi.adapter(SleepTimerSettings::class.java).fromJson(json)!!
 
-    assertNull(moshi.adapter(SleepTimerSettings::class.java).fromJson(json)!!.maxProjectionMinutes)
+    assertEquals(false, settings.maxProjectionEnabled)
+    assertEquals(90, settings.maxProjectionMinutes)
+    assertNull(settings.resolve().maxProjectionSeconds)
   }
 }

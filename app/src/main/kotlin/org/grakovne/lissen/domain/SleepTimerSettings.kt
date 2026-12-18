@@ -8,8 +8,9 @@ import com.squareup.moshi.JsonClass
 data class SleepTimerSettings(
   val fadeEnabled: Boolean = false,
   val fadeSeconds: Int = DEFAULT_FADE_SECONDS,
-  /** Upper bound of the Smart Sleep projected countdown in minutes; null = no cap. */
-  val maxProjectionMinutes: Int? = DEFAULT_MAX_PROJECTION_MINUTES,
+  /** Caps the Smart Sleep projected countdown at [maxProjectionMinutes] when enabled. */
+  val maxProjectionEnabled: Boolean = true,
+  val maxProjectionMinutes: Int = DEFAULT_MAX_PROJECTION_MINUTES,
   val scheduleEnabled: Boolean = true,
   val shakeToExtendInFade: Boolean = true,
   val createLastAwakeBookmark: Boolean = true,
@@ -95,7 +96,7 @@ data class SleepTimerSettings(
 
     return copy(
       fadeSeconds = fadeSeconds.coerceIn(MIN_FADE_SECONDS, MAX_FADE_SECONDS),
-      maxProjectionMinutes = maxProjectionMinutes?.coerceIn(MIN_MAX_PROJECTION_MINUTES, MAX_MAX_PROJECTION_MINUTES),
+      maxProjectionMinutes = maxProjectionMinutes.coerceIn(MIN_MAX_PROJECTION_MINUTES, MAX_MAX_PROJECTION_MINUTES),
       ambientSoundMinutes = ambientSoundMinutes.coerceIn(MIN_AMBIENT_SOUND_MINUTES, MAX_AMBIENT_SOUND_MINUTES),
       ambientSoundVolume =
         ambientSoundVolume.finiteOrDefault(
@@ -246,7 +247,7 @@ data class SleepTimerSettings(
     return ResolvedSmartSleepThresholds(
       fadeEnabled = cleanSettings.fadeEnabled,
       fadeSeconds = cleanSettings.fadeSeconds,
-      maxProjectionSeconds = cleanSettings.maxProjectionMinutes?.times(60),
+      maxProjectionSeconds = if (cleanSettings.maxProjectionEnabled) cleanSettings.maxProjectionMinutes * 60 else null,
       scheduleEnabled = cleanSettings.scheduleEnabled,
       shakeToExtendInFade = cleanSettings.shakeToExtendInFade,
       createLastAwakeBookmark = cleanSettings.createLastAwakeBookmark,

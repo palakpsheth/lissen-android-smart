@@ -321,10 +321,10 @@ class PlaybackSettingsViewModelTest {
     @Test
     fun `prefer max projection clamps and persists`() {
       viewModel.preferMaxProjection(null)
-      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == null }) }
+      verify { playback.saveSleepTimerSettings(match { !it.maxProjectionEnabled && it.maxProjectionMinutes == 120 }) }
 
       viewModel.preferMaxProjection(240)
-      verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == 240 }) }
+      verify { playback.saveSleepTimerSettings(match { it.maxProjectionEnabled && it.maxProjectionMinutes == 240 }) }
 
       viewModel.preferMaxProjection(5)
       verify { playback.saveSleepTimerSettings(match { it.maxProjectionMinutes == 15 }) }

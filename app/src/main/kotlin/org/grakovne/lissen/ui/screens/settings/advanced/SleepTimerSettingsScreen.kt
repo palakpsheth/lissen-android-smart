@@ -256,9 +256,11 @@ internal fun SleepTimerSettingsScreenContent(
         AdvancedSettingsSimpleItemComposable(
           title = stringResource(R.string.smart_sleep_max_projection_title),
           description =
-            settings.maxProjectionMinutes
-              ?.let { stringResource(R.string.smart_sleep_max_projection_summary, (it * 60).formatTime(false)) }
-              ?: stringResource(R.string.smart_sleep_max_projection_off),
+            if (settings.maxProjectionEnabled) {
+              stringResource(R.string.smart_sleep_max_projection_summary, (settings.maxProjectionMinutes * 60).formatTime(false))
+            } else {
+              stringResource(R.string.smart_sleep_max_projection_off)
+            },
           onclick = { maxProjectionExpanded = true },
         )
 
@@ -295,7 +297,7 @@ internal fun SleepTimerSettingsScreenContent(
   if (maxProjectionExpanded) {
     DisableableTimeBottomSheet(
       title = stringResource(R.string.smart_sleep_max_projection_title),
-      seconds = settings.maxProjectionMinutes,
+      seconds = settings.maxProjectionMinutes.takeIf { settings.maxProjectionEnabled },
       maxSeconds = SleepTimerSettings.MAX_MAX_PROJECTION_MINUTES,
       presets = listOf(60, 120, 240, 480),
       secondsLabel = R.plurals.projection_cap_minutes,

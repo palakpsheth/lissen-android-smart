@@ -754,7 +754,8 @@ class SmartSleepScoreEngineTest {
       SmartSleepScoreEngine(
         settings =
           SleepTimerSettings(
-            maxProjectionMinutes = maxProjectionMinutes,
+            maxProjectionEnabled = maxProjectionMinutes != null,
+            maxProjectionMinutes = maxProjectionMinutes ?: SleepTimerSettings.DEFAULT_MAX_PROJECTION_MINUTES,
             nightstandBaseMinutes = LearnableInt(90, learnEnabled = false),
             brightLuxSlowdown = LearnableFloat(0.55f),
           ),
