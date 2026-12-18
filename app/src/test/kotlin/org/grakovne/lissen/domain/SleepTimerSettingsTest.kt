@@ -1,7 +1,9 @@
 package org.grakovne.lissen.domain
 
+import org.grakovne.lissen.common.moshi
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -64,5 +66,33 @@ class SleepTimerSettingsTest {
     assertTrue(off.darkLuxBoost.enabled)
     assertTrue(off.darkLuxThreshold.enabled)
     assertTrue(off.withThresholdEnabled(SmartSleepThresholdKey.DND_BOOST, true).dndBoost.enabled)
+  }
+
+  @Test
+  fun `the projection cap defaults to two hours`() {
+    assertEquals(120, SleepTimerSettings.Default.maxProjectionMinutes)
+    assertEquals(120, SleepTimerSettings().resolve().maxProjectionSeconds?.div(60))
+  }
+
+  @Test
+  fun `the projection cap is clamped and off survives`() {
+    assertEquals(15, SleepTimerSettings(maxProjectionMinutes = 5).clamped().maxProjectionMinutes)
+    assertEquals(480, SleepTimerSettings(maxProjectionMinutes = 10_000).clamped().maxProjectionMinutes)
+    assertNull(SleepTimerSettings(maxProjectionMinutes = null).clamped().maxProjectionMinutes)
+    assertNull(SleepTimerSettings(maxProjectionMinutes = null).resolve().maxProjectionSeconds)
+  }
+
+  @Test
+  fun `a stored setting without the field reads the default`() {
+    val legacy = """{"scheduleEnabled":true,"fadeEnabled":false}"""
+
+    assertEquals(120, moshi.adapter(SleepTimerSettings::class.java).fromJson(legacy)!!.maxProjectionMinutes)
+  }
+
+  @Test
+  fun `an explicit null is off, not the default`() {
+    val json = """{"maxProjectionMinutes":null}"""
+
+    assertNull(moshi.adapter(SleepTimerSettings::class.java).fromJson(json)!!.maxProjectionMinutes)
   }
 }

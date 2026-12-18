@@ -8,6 +8,8 @@ import com.squareup.moshi.JsonClass
 data class SleepTimerSettings(
   val fadeEnabled: Boolean = false,
   val fadeSeconds: Int = DEFAULT_FADE_SECONDS,
+  /** Upper bound of the Smart Sleep projected countdown in minutes; null = no cap. */
+  val maxProjectionMinutes: Int? = DEFAULT_MAX_PROJECTION_MINUTES,
   val scheduleEnabled: Boolean = true,
   val shakeToExtendInFade: Boolean = true,
   val createLastAwakeBookmark: Boolean = true,
@@ -93,6 +95,7 @@ data class SleepTimerSettings(
 
     return copy(
       fadeSeconds = fadeSeconds.coerceIn(MIN_FADE_SECONDS, MAX_FADE_SECONDS),
+      maxProjectionMinutes = maxProjectionMinutes?.coerceIn(MIN_MAX_PROJECTION_MINUTES, MAX_MAX_PROJECTION_MINUTES),
       ambientSoundMinutes = ambientSoundMinutes.coerceIn(MIN_AMBIENT_SOUND_MINUTES, MAX_AMBIENT_SOUND_MINUTES),
       ambientSoundVolume =
         ambientSoundVolume.finiteOrDefault(
@@ -243,6 +246,7 @@ data class SleepTimerSettings(
     return ResolvedSmartSleepThresholds(
       fadeEnabled = cleanSettings.fadeEnabled,
       fadeSeconds = cleanSettings.fadeSeconds,
+      maxProjectionSeconds = cleanSettings.maxProjectionMinutes?.times(60),
       scheduleEnabled = cleanSettings.scheduleEnabled,
       shakeToExtendInFade = cleanSettings.shakeToExtendInFade,
       createLastAwakeBookmark = cleanSettings.createLastAwakeBookmark,
@@ -488,6 +492,10 @@ data class SleepTimerSettings(
     const val MAX_FADE_SECONDS = 60
     const val DEFAULT_FADE_SECONDS = 30
 
+    const val MIN_MAX_PROJECTION_MINUTES = 15
+    const val MAX_MAX_PROJECTION_MINUTES = 480
+    const val DEFAULT_MAX_PROJECTION_MINUTES = 120
+
     const val MINUTES_PER_DAY = 1440
     const val MAX_MINUTE_OF_DAY = 1439
     const val DEFAULT_SCHEDULE_START_MINUTES = 1320
@@ -592,6 +600,7 @@ data class SleepTimerSettings(
 data class ResolvedSmartSleepThresholds(
   val fadeEnabled: Boolean,
   val fadeSeconds: Int,
+  val maxProjectionSeconds: Int?,
   val scheduleEnabled: Boolean,
   val shakeToExtendInFade: Boolean,
   val createLastAwakeBookmark: Boolean,
