@@ -226,7 +226,8 @@ class PlaybackSettingsViewModel internal constructor(
   }
 
   fun preferMaxProjection(minutes: Int?) {
-    val current = sleepTimerSettings.value
+    // the StateFlow lags the synchronous commit: read the store itself for the no-op check
+    val current = playback.getSleepTimerSettings()
     val enabled = minutes != null
     val value =
       (minutes ?: current.maxProjectionMinutes).coerceIn(

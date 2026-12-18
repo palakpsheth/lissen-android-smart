@@ -785,7 +785,9 @@ class SmartSleepScoreEngineTest {
 
     @Test
     fun `off leaves the projection uncapped`() {
-      assertTrue((projectionAt(engineWith(null), 20_000L).projectedRemainingSeconds ?: 0L) > 7_200L)
+      val raw = projectionAt(engineWith(null), 20_000L).projectedRemainingSeconds ?: 0L
+      // strictly between the 2h cap and the 8h cap, so the 480-minute comparison is not vacuous
+      assertTrue(raw in 7_201L until 28_800L, "raw projection $raw is not in the interesting range")
     }
 
     @Test
@@ -797,26 +799,29 @@ class SmartSleepScoreEngineTest {
     }
 
     @Test
-    fun `the cap never changes when the canary triggers`() {
-      fun triggerAt(maxProjectionMinutes: Int?): Long {
-        val engine = engineWith(maxProjectionMinutes)
-        var t = 0L
-        while (true) {
-          val snapshot =
-            quietStillSnapshot(
-              elapsedMs = t,
-              localMinuteOfDay = 12 * 60,
-              lux = 120f,
-              volumeFraction = 1.0f,
-              networkTransport = NetworkTransport.CELLULAR,
-            )
-          if (engine.onSignal(snapshot).any { it is SmartSleepAction.StartCanaryFade }) return t
-          t += 1_000L
-        }
-      }
+    fun `the cap only changes the projected seconds`() {
+      val capped = engineWith(15)
+      val uncapped = engineWith(null)
 
-      val reference = triggerAt(null)
-      listOf(15, 120, 480).forEach { assertEquals(reference, triggerAt(it), "cap $it changed the trigger") }
+      repeat(600) { i ->
+        val t = i * 1_000L
+
+        fun snap() =
+          quietStillSnapshot(
+            elapsedMs = t,
+            localMinuteOfDay = 12 * 60,
+            lux = 120f,
+            volumeFraction = 1.0f,
+            networkTransport = NetworkTransport.CELLULAR,
+          )
+
+        val a = capped.onSignal(snap()).filterIsInstance<SmartSleepAction.UpdateProjection>().lastOrNull()
+        val b = uncapped.onSignal(snap()).filterIsInstance<SmartSleepAction.UpdateProjection>().lastOrNull()
+
+        assertEquals(b?.readiness, a?.readiness)
+        assertEquals(b?.phase, a?.phase)
+        assertEquals(minOf(b?.projectedRemainingSeconds ?: 0L, 900L), a?.projectedRemainingSeconds)
+      }
     }
   }
 

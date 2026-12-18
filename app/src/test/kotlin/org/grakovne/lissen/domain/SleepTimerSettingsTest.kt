@@ -87,7 +87,9 @@ class SleepTimerSettingsTest {
   fun `a stored setting without the field reads the default`() {
     val legacy = """{"scheduleEnabled":true,"fadeEnabled":false}"""
 
-    assertEquals(120, moshi.adapter(SleepTimerSettings::class.java).fromJson(legacy)!!.maxProjectionMinutes)
+    val migrated = moshi.adapter(SleepTimerSettings::class.java).fromJson(legacy)!!
+    assertTrue(migrated.maxProjectionEnabled)
+    assertEquals(120, migrated.maxProjectionMinutes)
   }
 
   @Test
