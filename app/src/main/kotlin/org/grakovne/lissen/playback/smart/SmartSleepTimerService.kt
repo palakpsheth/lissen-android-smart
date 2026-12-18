@@ -293,7 +293,11 @@ class SmartSleepTimerService
       isActive = true
 
       updateProjectionState(
-        projectedRemainingSeconds = settings.resolve(learned).nightstandBaseMinutes * 60L,
+        projectedRemainingSeconds =
+          settings.resolve(learned).let { resolved ->
+            val seed = resolved.nightstandBaseMinutes * 60L
+            resolved.maxProjectionSeconds?.let { minOf(seed, it.toLong()) } ?: seed
+          },
         phase = SmartSleepPhase.CALIBRATING,
         surface = SmartSleepSurface.UNKNOWN,
         readiness = 0f,

@@ -1705,6 +1705,20 @@ class SmartSleepInteractionTest {
       assertEquals(expected, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
       assertEquals(SmartSleepPhase.CALIBRATING, eventBus.smartSleepProjection.value.phase)
     }
+
+    @Test
+    fun `the startup seed never exceeds the projection cap`() {
+      currentSettings =
+        currentSettings.copy(
+          maxProjectionEnabled = true,
+          maxProjectionMinutes = 15,
+          nightstandBaseMinutes = LearnableInt(90, learnEnabled = false),
+        )
+
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+
+      assertEquals(15L * 60L, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
+    }
   }
 
   @Nested

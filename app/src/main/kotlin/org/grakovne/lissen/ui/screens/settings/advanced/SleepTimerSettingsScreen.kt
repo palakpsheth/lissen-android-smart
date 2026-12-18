@@ -303,6 +303,7 @@ internal fun SleepTimerSettingsScreenContent(
       secondsLabel = R.plurals.projection_cap_minutes,
       offLabel = R.string.smart_sleep_max_projection_off,
       onDismissRequest = { maxProjectionExpanded = false },
+      minSeconds = SleepTimerSettings.MIN_MAX_PROJECTION_MINUTES,
       onUpdate = { viewModel.preferMaxProjection(it) },
     )
   }

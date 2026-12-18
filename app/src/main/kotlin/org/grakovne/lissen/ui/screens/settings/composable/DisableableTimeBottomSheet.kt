@@ -49,6 +49,7 @@ fun DisableableTimeBottomSheet(
   @PluralsRes secondsLabel: Int,
   @StringRes offLabel: Int,
   onDismissRequest: () -> Unit,
+  minSeconds: Int = 1,
   onUpdate: (Int?) -> Unit,
 ) {
   val view: View = LocalView.current
@@ -78,6 +79,7 @@ fun DisableableTimeBottomSheet(
           maxSeconds = maxSeconds,
           secondsLabel = secondsLabel,
           offLabel = offLabel,
+          minSeconds = minSeconds,
           modifier =
             Modifier
               .fillMaxWidth()
