@@ -748,6 +748,77 @@ class SmartSleepScoreEngineTest {
     }
   }
 
+  @Nested
+  inner class ProjectionCap {
+    private fun engineWith(maxProjectionMinutes: Int?) =
+      SmartSleepScoreEngine(
+        settings =
+          SleepTimerSettings(
+            maxProjectionMinutes = maxProjectionMinutes,
+            nightstandBaseMinutes = LearnableInt(90, learnEnabled = false),
+            brightLuxSlowdown = LearnableFloat(0.55f),
+          ),
+        learned = SmartSleepLearnedState.Empty,
+      )
+
+    private fun projectionAt(
+      engine: SmartSleepScoreEngine,
+      elapsedMs: Long,
+    ): SmartSleepAction.UpdateProjection =
+      engine
+        .onSignal(
+          quietStillSnapshot(
+            elapsedMs = elapsedMs,
+            localMinuteOfDay = 12 * 60,
+            lux = 120f,
+            volumeFraction = 1.0f,
+            networkTransport = NetworkTransport.CELLULAR,
+          ),
+        ).filterIsInstance<SmartSleepAction.UpdateProjection>()
+        .last()
+
+    @Test
+    fun `the projection is capped at the configured maximum`() {
+      assertEquals(7_200L, projectionAt(engineWith(120), 20_000L).projectedRemainingSeconds)
+    }
+
+    @Test
+    fun `off leaves the projection uncapped`() {
+      assertTrue((projectionAt(engineWith(null), 20_000L).projectedRemainingSeconds ?: 0L) > 7_200L)
+    }
+
+    @Test
+    fun `a value below the cap is unchanged`() {
+      assertEquals(
+        projectionAt(engineWith(null), 20_000L).projectedRemainingSeconds,
+        projectionAt(engineWith(480), 20_000L).projectedRemainingSeconds,
+      )
+    }
+
+    @Test
+    fun `the cap never changes when the canary triggers`() {
+      fun triggerAt(maxProjectionMinutes: Int?): Long {
+        val engine = engineWith(maxProjectionMinutes)
+        var t = 0L
+        while (true) {
+          val snapshot =
+            quietStillSnapshot(
+              elapsedMs = t,
+              localMinuteOfDay = 12 * 60,
+              lux = 120f,
+              volumeFraction = 1.0f,
+              networkTransport = NetworkTransport.CELLULAR,
+            )
+          if (engine.onSignal(snapshot).any { it is SmartSleepAction.StartCanaryFade }) return t
+          t += 1_000L
+        }
+      }
+
+      val reference = triggerAt(null)
+      listOf(15, 120, 480).forEach { assertEquals(reference, triggerAt(it), "cap $it changed the trigger") }
+    }
+  }
+
   private fun quietStillSnapshot(
     elapsedMs: Long,
     localMinuteOfDay: Int = 23 * 60,

@@ -911,7 +911,9 @@ class SmartSleepScoreEngine(
   ): Long {
     val safeMult = multiplier.toDouble().coerceIn(MIN_TOTAL_MULTIPLIER.toDouble(), MAX_TOTAL_MULTIPLIER.toDouble())
     val exactSeconds = (1.0 - readinessDouble) * baseMinutes.toDouble() * 60.0 / safeMult
-    return ceil(exactSeconds - CEIL_EPSILON)
+    val cappedSeconds = resolved.maxProjectionSeconds?.let { minOf(exactSeconds, it.toDouble()) } ?: exactSeconds
+
+    return ceil(cappedSeconds - CEIL_EPSILON)
       .toLong()
       .coerceAtLeast(0L)
   }
