@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -40,6 +41,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.BuildConfig
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.restartApplication
@@ -72,6 +76,7 @@ fun AdvancedSettingsComposable(
 
   val context = LocalContext.current
   val resolver = context.contentResolver
+  val scope = rememberCoroutineScope()
   val exportFolderNoPermission = stringResource(R.string.export_folder_no_permission)
 
   LaunchedEffect(uploadState) {
@@ -103,7 +108,11 @@ fun AdvancedSettingsComposable(
 
       if (granted) {
         exportFolderUri?.takeIf { it != uri.toString() }?.let { releasePersistedGrant(resolver, Uri.parse(it)) }
-        viewModel.selectExportFolder(uri.toString(), treeDisplayName(resolver, uri))
+        // a remote provider answers the display-name query over a slow binder call
+        scope.launch {
+          val name = withContext(Dispatchers.IO) { treeDisplayName(resolver, uri) }
+          viewModel.selectExportFolder(uri.toString(), name)
+        }
       } else {
         Toast.makeText(context, exportFolderNoPermission, Toast.LENGTH_SHORT).show()
       }
