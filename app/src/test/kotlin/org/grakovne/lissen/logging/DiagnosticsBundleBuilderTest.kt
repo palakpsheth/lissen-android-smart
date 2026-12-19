@@ -197,6 +197,27 @@ class DiagnosticsBundleBuilderTest {
     }
   }
 
+  @Test
+  fun `logging off with no telemetry produces no bundle`() {
+    val cacheDir = File(tempDir, "cache")
+    val tree = FileLoggingTree(File(tempDir, "logs/lissen_log.txt"))
+    val logProvider = mockk<LissenLogProvider>()
+    every { logProvider.provideLoggingTree() } returns tree
+    val store = SmartSleepTelemetryStore(File(tempDir, "telemetry")) { Long.MAX_VALUE }
+    val loggingOff =
+      mockk<DiagnosticsPreferences> {
+        every { isActivityLoggingEnabled() } returns false
+      }
+
+    try {
+      tree.d("a line")
+
+      assertNull(DiagnosticsBundleBuilder(logProvider, store, loggingOff, cacheDir).build())
+    } finally {
+      tree.close()
+    }
+  }
+
   private fun sampleFrame(elapsedMs: Long): TelemetryFrame1Hz =
     TelemetryFrame1Hz(
       elapsedMs = elapsedMs,
