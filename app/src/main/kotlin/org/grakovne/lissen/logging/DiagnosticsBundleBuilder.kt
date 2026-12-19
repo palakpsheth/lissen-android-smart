@@ -5,6 +5,7 @@ import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.CompressionLevel
 import net.lingala.zip4j.model.enums.CompressionMethod
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
+import timber.log.Timber
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -66,7 +67,8 @@ class DiagnosticsBundleBuilder
           includedTelemetryFiles = selected.size,
           truncated = selected.size < telemetryFiles.size,
         )
-      } catch (_: Exception) {
+      } catch (ex: Exception) {
+        Timber.w(ex, "Unable to build the diagnostics bundle")
         bundleFile.delete()
         return null
       } finally {
@@ -130,7 +132,7 @@ private val SECRET_ASSIGNMENT_PATTERN =
       "\\s*[=:]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;&]+)",
   )
 
-private val URL_PATTERN = Regex("([A-Za-z][A-Za-z0-9+.-]*://)([^/\\s]+)(\\S*)")
+private val URL_PATTERN = Regex("([A-Za-z][A-Za-z0-9+.-]*://)([^/?\\s#]+)(\\S*)")
 
 private const val LOG_SNAPSHOT_NAME = "lissen_log_snapshot.txt"
 private const val REDACTED_LOG_NAME = "lissen_log_redacted.txt"

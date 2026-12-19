@@ -45,6 +45,13 @@ class DiagnosticsBundleBuilderTest {
     assertFalse(redacted.contains("abc.def"))
     assertFalse(redacted.contains("zzz"))
     assertTrue(redacted.contains("https://abs.example.org"))
+
+    // a path-less URL must still lose its query and fragment
+    assertEquals("https://host", redactLog("https://host?key=SECRETVALUE"))
+    // credentials and the path/query must not survive in the authority
+    assertEquals("https://host", redactLog("https://user:pass@host/path?token=x"))
+    // content URIs share the scheme://authority shape, so they collapse to their authority
+    assertEquals("content://media", redactLog("content://media/external/audio/media/12"))
   }
 
   @Test

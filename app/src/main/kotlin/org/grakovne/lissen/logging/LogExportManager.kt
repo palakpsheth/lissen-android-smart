@@ -111,15 +111,57 @@ class SafExportFileSink
           resolver.openOutputStream(document, "w")
             ?: throw IOException("Unable to open $document")
         output.use { out -> source.inputStream().use { it.copyTo(out) } }
+        if (DocumentsContract.renameDocument(resolver, document, name) == null) {
+          deleteQuietly(resolver, document)
+          return false
+        }
       } catch (ex: Exception) {
         deleteQuietly(resolver, document)
         throw ex
       }
-      if (DocumentsContract.renameDocument(resolver, document, name) == null) {
-        deleteQuietly(resolver, document)
-        return false
-      }
+      // active sync runs forever, so the destination must not grow without bound
+      pruneOldExports(resolver, tree)
       return true
+    }
+
+    private fun pruneOldExports(
+      resolver: ContentResolver,
+      tree: Uri,
+    ) {
+      val children =
+        DocumentsContract.buildChildDocumentsUriUsingTree(
+          tree,
+          DocumentsContract.getDocumentId(tree),
+        )
+      val documents =
+        try {
+          resolver
+            .query(
+              children,
+              arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+              ),
+              null,
+              null,
+              null,
+            )?.use { cursor ->
+              buildList<Pair<String, String>> {
+                while (cursor.moveToNext()) {
+                  // display name first so the pure selection below stays name-based
+                  add(cursor.getString(1) to cursor.getString(0))
+                }
+              }
+            }
+        } catch (_: Exception) {
+          // pruning is best effort: a provider that cannot list children must not fail the export
+          null
+        } ?: return
+      val idsByName = documents.groupBy({ it.first }, { it.second }).mapValues { it.value.toMutableList() }
+      documentsToPrune(documents.map { it.first }).forEach { name ->
+        val id = idsByName[name]?.removeFirstOrNull() ?: return@forEach
+        deleteQuietly(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, id))
+      }
     }
 
     private fun deleteQuietly(
@@ -132,3 +174,20 @@ class SafExportFileSink
       }
     }
   }
+
+/**
+ * Picks the bundle documents to delete, keeping the newest [keepNewest]. Names sort newest first
+ * because the timestamp in [DIAGNOSTICS_BUNDLE_PREFIX] names is fixed width; anything that is not a
+ * finished diagnostics bundle is never selected.
+ */
+fun documentsToPrune(
+  names: List<String>,
+  keepNewest: Int = 2,
+): List<String> =
+  names
+    .filter { it.startsWith(DIAGNOSTICS_BUNDLE_PREFIX) && it.endsWith(".zip") }
+    .sortedDescending()
+    .drop(keepNewest)
+
+// mirrors diagnosticsBundleFileName() in DiagnosticsBundleBuilder without coupling the sink to it
+private const val DIAGNOSTICS_BUNDLE_PREFIX = "lissen_diagnostics_"
