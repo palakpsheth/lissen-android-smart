@@ -135,13 +135,33 @@ jobs:
           status: completed
           releaseName: ${{ github.ref_name }}
 
-      - name: Publish to Play (closed testing)
+      # The AAB is uploaded once: Play rejects a reused versionCode, so the
+      # closed-test release is promoted from internal through the API instead.
+      - name: Promote Play release to closed testing
         if: startsWith(github.ref, 'refs/tags/')
-        uses: r0adkll/upload-google-play@v1
-        with:
-          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
-          packageName: com.triplicatebio.lissen
-          releaseFiles: app/build/outputs/bundle/release/app-release.aab
-          track: alpha
-          status: completed
-          releaseName: ${{ github.ref_name }}
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          KEY=$(mktemp)
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$KEY"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW=$(date +%s)
+          HEADER=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          CLAIMS=$(jq -cn --arg iss "$(jq -r .client_email "$KEY")" \
+            --arg scope "https://www.googleapis.com/auth/androidpublisher" \
+            --arg aud "https://oauth2.googleapis.com/token" \
+            --argjson iat "$NOW" --argjson exp "$((NOW + 3600))" \
+            '{iss:$iss,scope:$scope,aud:$aud,iat:$iat,exp:$exp}' | b64url)
+          SIG=$(printf '%s' "$HEADER.$CLAIMS" | openssl dgst -sha256 -sign <(jq -r .private_key "$KEY") | b64url)
+          TOKEN=$(curl -sf -X POST https://oauth2.googleapis.com/token \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
+            --data-urlencode "assertion=$HEADER.$CLAIMS.$SIG" | jq -r .access_token)
+          API="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.triplicatebio.lissen"
+          EDIT=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" "$API/edits" | jq -r .id)
+          RELEASE=$(curl -sf -H "Authorization: Bearer $TOKEN" "$API/edits/$EDIT/tracks/internal" | jq -c '.releases[0]')
+          curl -sf -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            "$API/edits/$EDIT/tracks/alpha" --data "{\"track\":\"alpha\",\"releases\":[$RELEASE]}" > /dev/null
+          curl -sf -X POST -H "Authorization: Bearer $TOKEN" "$API/edits/$EDIT:commit" > /dev/null
+          echo "Promoted versionCode(s) $(jq -r '.versionCodes | join(",")' <<<"$RELEASE") from internal to alpha"
