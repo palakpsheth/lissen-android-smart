@@ -22,7 +22,7 @@ How fork builds are signed, released on GitHub and published to Google Play. Cre
 1. `lintKotlin` + JVM unit tests.
 2. Signed APK with `RELEASE_*`; signed AAB with `PLAY_UPLOAD_*`.
 3. GitHub Release containing the APK, the AAB and the R8 `mapping.txt`.
-4. Play upload of the AAB to the `internal` track, then an API promotion of that release to closed testing (`alpha`), using `PLAY_SERVICE_ACCOUNT_JSON`.
+4. Play upload of the AAB to the `internal` track, then an API promotion of that release to closed testing (`alpha`), using `PLAY_SERVICE_ACCOUNT_JSON`. The GitHub release body is trimmed to Play's 500-character limit and attached as `en-US` release notes; the promotion carries them to `alpha`.
 
 Secrets on `palakpsheth/lissen-android-smart`:
 
