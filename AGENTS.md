@@ -16,6 +16,7 @@
 3. **Surgical Changes:** Every modified line must trace directly to the task. Preserve existing comments and MIT attribution, never reformat untouched files, and remove only imports/symbols *your* diff made unused.
 4. **Goal-Driven Red-Green TDD:** Write a failing JUnit 5 or Compose test first, watch it fail for the expected reason, write minimal code to pass, then run full lint + unit tests before committing. Never claim pass without fresh command output.
 5. **Worktree Isolation:** Never implement directly on `main`. Isolate parallel tasks in separate `git worktree` checkouts with strictly disjoint file ownership per wave.
+6. **Multi-Skill Review Before Every PR:** Run `/adversarial-review`, `/ponytail-review`, `/caveman-review` and, for UI changes, the independent visual screenshot auditor on the PR diff; paste each verdict into the template's Review Receipts section. A checked box without a pasted verdict is a process violation.
 
 ## 3. Commands & Toolchain (Byte-Cap Verbose Output)
 - **Pinned Toolchain:** **Azul Zulu JDK 25** (`JavaVersion.VERSION_25`), Android SDK `platforms;android-37.0`, `platforms;android-37.1`, `build-tools;37.0.0` (`compileSdk = 37.1`, `targetSdk = 37`, `minSdk = 28`). Never use host OpenJDK 21.
