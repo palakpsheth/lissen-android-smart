@@ -34,10 +34,12 @@ class DiagnosticsSettingsViewModel
     val activityLoggingEnabled: StateFlow<Boolean> = _activityLoggingEnabled.asStateFlow()
     val activityLoggingEnabledOnStart: Boolean = diagnostics.isActivityLoggingEnabled()
 
-    private val _exportFolderName = MutableStateFlow(diagnostics.getExportFolder()?.name)
+    private val initialExportFolder = diagnostics.getExportFolder()
+
+    private val _exportFolderName = MutableStateFlow(initialExportFolder?.name)
     val exportFolderName: StateFlow<String?> = _exportFolderName.asStateFlow()
 
-    private val _exportFolderUri = MutableStateFlow(diagnostics.getExportFolder()?.uri)
+    private val _exportFolderUri = MutableStateFlow(initialExportFolder?.uri)
     val exportFolderUri: StateFlow<String?> = _exportFolderUri.asStateFlow()
 
     private val _activeSyncEnabled = MutableStateFlow(diagnostics.isActiveSyncEnabled())
@@ -45,6 +47,16 @@ class DiagnosticsSettingsViewModel
 
     private val _uploadState = MutableStateFlow<ExportResult?>(null)
     val uploadState: StateFlow<ExportResult?> = _uploadState.asStateFlow()
+
+    init {
+      // the export manager clears a revoked folder; the screen must follow that invalidation
+      viewModelScope.launch {
+        diagnostics.exportFolderFlow().collect { folder ->
+          _exportFolderName.value = folder?.name
+          _exportFolderUri.value = folder?.uri
+        }
+      }
+    }
 
     fun preferCrashReporting(value: Boolean) {
       Timber.d("User action: preferCrashReporting $value")

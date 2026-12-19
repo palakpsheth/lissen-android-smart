@@ -310,13 +310,14 @@
     <string name="export_logs_description">Share diagnostic data for troubleshooting</string>
     <string name="export_logs_no_logs">No logs available</string>
     <string name="export_folder_title">Export folder</string>
-    <string name="export_folder_select">Select folder</string>
     <string name="export_folder_none">No folder selected</string>
     <string name="export_folder_remove">Remove</string>
     <string name="export_folder_no_permission">Unable to access the selected folder</string>
     <string name="export_now_title">Upload now</string>
     <string name="export_now_success">Diagnostics uploaded</string>
     <string name="export_no_folder">Select an export folder first</string>
+    <string name="export_busy">An upload is already running</string>
+    <string name="export_empty">No diagnostics to upload</string>
     <string name="export_failed">Unable to upload diagnostics</string>
     <string name="active_sync_title">Active sync</string>
     <string name="active_sync_description">Upload diagnostics at most every 6 hours while the app runs</string>

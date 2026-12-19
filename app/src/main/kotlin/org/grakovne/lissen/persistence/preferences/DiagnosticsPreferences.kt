@@ -2,6 +2,7 @@ package org.grakovne.lissen.persistence.preferences
 
 import androidx.annotation.Keep
 import com.squareup.moshi.JsonClass
+import kotlinx.coroutines.flow.Flow
 import org.acra.ACRA
 import org.grakovne.lissen.common.moshi
 import javax.inject.Inject
@@ -38,6 +39,9 @@ class DiagnosticsPreferences
         null -> store.remove(KEY_EXPORT_FOLDER)
         else -> store.putString(KEY_EXPORT_FOLDER, moshi.adapter(ExportFolder::class.java).toJson(value))
       }
+
+    /** Emits on every change, including the invalidation done by the export manager. */
+    fun exportFolderFlow(): Flow<ExportFolder?> = store.asFlow(KEY_EXPORT_FOLDER) { getExportFolder() }
 
     fun isActiveSyncEnabled(): Boolean = store.getBoolean(KEY_ACTIVE_SYNC, false)
 

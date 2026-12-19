@@ -51,6 +51,7 @@ import org.grakovne.lissen.ui.screens.settings.composable.SettingsToggleItem
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsTopAppBar
 import org.grakovne.lissen.viewmodel.CachingModelView
 import org.grakovne.lissen.viewmodel.DiagnosticsSettingsViewModel
+import timber.log.Timber
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,7 +80,9 @@ fun AdvancedSettingsComposable(
       when (state) {
         is ExportResult.Success -> context.getString(R.string.export_now_success)
         ExportResult.NoDestination -> context.getString(R.string.export_no_folder)
-        else -> context.getString(R.string.export_failed)
+        ExportResult.Busy -> context.getString(R.string.export_busy)
+        ExportResult.Empty -> context.getString(R.string.export_empty)
+        is ExportResult.Failure -> state.message.ifBlank { context.getString(R.string.export_failed) }
       }
     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     viewModel.clearUploadState()
@@ -89,17 +92,17 @@ fun AdvancedSettingsComposable(
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
       uri ?: return@rememberLauncherForActivityResult
 
+      // the sink creates and renames documents, so a read-only grant is not a usable destination
       val granted =
         runCatching {
           resolver.takePersistableUriPermission(
             uri,
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
           )
-        }.recoverCatching {
-          resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }.isSuccess
 
       if (granted) {
+        exportFolderUri?.takeIf { it != uri.toString() }?.let { releasePersistedGrant(resolver, Uri.parse(it)) }
         viewModel.selectExportFolder(uri.toString(), treeDisplayName(resolver, uri))
       } else {
         Toast.makeText(context, exportFolderNoPermission, Toast.LENGTH_SHORT).show()
@@ -167,15 +170,7 @@ fun AdvancedSettingsComposable(
               title = stringResource(R.string.export_folder_remove),
               description = exportFolderName.orEmpty(),
               onclick = {
-                val uri = Uri.parse(folderUri)
-                runCatching {
-                  resolver.releasePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                  )
-                }.recoverCatching {
-                  resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }.getOrNull()
+                releasePersistedGrant(resolver, Uri.parse(folderUri))
                 viewModel.clearExportFolder()
               },
             )
@@ -184,6 +179,7 @@ fun AdvancedSettingsComposable(
           AdvancedSettingsSimpleItemComposable(
             title = stringResource(R.string.export_now_title),
             description = exportFolderName ?: stringResource(R.string.export_folder_none),
+            enabled = activityLoggingEnabledOnStart,
             onclick = { viewModel.uploadNow() },
           )
 
@@ -232,6 +228,22 @@ private fun shareLogs(
     .provideLogArchive()
     ?.let { context.shareFile(it, "application/zip", "Export logs", "${context.getString(R.string.app_name)} logs") }
     ?: Toast.makeText(context, context.getString(R.string.export_logs_no_logs), Toast.LENGTH_SHORT).show()
+}
+
+private fun releasePersistedGrant(
+  resolver: ContentResolver,
+  uri: Uri,
+) {
+  val released =
+    runCatching {
+      resolver.releasePersistableUriPermission(
+        uri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+      )
+    }.recoverCatching {
+      resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+  if (released.isFailure) Timber.w(released.exceptionOrNull(), "Unable to release the export folder grant")
 }
 
 private fun treeDisplayName(
