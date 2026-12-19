@@ -9,6 +9,11 @@ on:
 permissions:
   contents: write
 
+# One Play upload at a time: overlapping tag runs would race on the same edit.
+concurrency:
+  group: release-play-upload
+  cancel-in-progress: false
+
 jobs:
   release:
     name: release
