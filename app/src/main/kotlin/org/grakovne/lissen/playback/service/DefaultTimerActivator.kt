@@ -1,14 +1,8 @@
 package org.grakovne.lissen.playback.service
 
-import org.grakovne.lissen.domain.SleepTimerSettings
-import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.smart.TravelContextProvider
-import java.time.Clock
-import java.time.Duration
-import java.time.LocalTime
-import java.time.ZonedDateTime
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -17,29 +11,26 @@ class DefaultTimerActivator
   @Inject
   constructor(
     private val preferences: PlaybackPreferences,
-    private val clock: Clock,
     private val travelContextProvider: TravelContextProvider,
   ) {
-    private var pending = true
+    /**
+     * Set by an explicit cancel and cleared by a book open, an expiry or a new manual choice.
+     * It is the only memory: whether to arm is otherwise a function of the current state.
+     */
+    private var explicitlyCancelled = false
 
-    fun isPending(): Boolean = pending
+    fun isEligible(): Boolean = !explicitlyCancelled
 
-    fun onPlaybackStarted(applyTimer: (TimerOption) -> Unit) {
-      if (!pending) return
+    fun onPlaybackStarted(
+      bookId: String?,
+      applyTimer: (TimerOption) -> Boolean,
+    ): Boolean {
+      if (explicitlyCancelled) return false
 
-      val option =
-        preferences.getDefaultTimerOption() ?: run {
-          pending = false
-          return
-        }
+      val option = preferences.getEffectiveTimerOption(bookId) ?: return false
 
       val learned = preferences.getSmartSleepLearnedState()
       val resolved = preferences.getSleepTimerSettings().resolve(learned)
-      val localMinuteNow = ZonedDateTime.now(clock).let { it.hour * MINUTES_PER_HOUR + it.minute }
-
-      if (resolved.scheduleEnabled && !resolved.isWithinSchedule(localMinuteNow)) {
-        return
-      }
 
       if (
         travelContextProvider.isDrivingSuppressed(
@@ -49,65 +40,21 @@ class DefaultTimerActivator
           localGroundHpa = learned.localGroundPressureHpa,
         )
       ) {
-        return
+        return false
       }
 
-      pending = false
-      applyTimer(option)
+      return applyTimer(option)
     }
 
-    fun onTimerManuallySet() {
-      pending = false
+    fun onTimerManuallySet(option: TimerOption?) {
+      explicitlyCancelled = option == null
     }
 
     fun onTimerExpired() {
-      pending = true
+      explicitlyCancelled = false
     }
 
     fun onNewBookPrepared() {
-      pending = true
-    }
-
-    fun millisUntilScheduleStart(
-      now: ZonedDateTime,
-      settings: SleepTimerSettings,
-      learned: SmartSleepLearnedState = SmartSleepLearnedState.Empty,
-    ): Long? {
-      val resolved = settings.resolve(learned)
-      if (!resolved.scheduleEnabled) return null
-      if (resolved.scheduleStartMinutes == resolved.scheduleEndMinutes) return null
-
-      val localMinuteNow = now.hour * MINUTES_PER_HOUR + now.minute
-      if (resolved.isWithinSchedule(localMinuteNow)) return null
-
-      val startTime =
-        LocalTime.of(
-          resolved.scheduleStartMinutes / MINUTES_PER_HOUR,
-          resolved.scheduleStartMinutes % MINUTES_PER_HOUR,
-        )
-      val todayStart = now.toLocalDate().atTime(startTime).atZone(now.zone)
-      val nextStart =
-        when {
-          todayStart.isAfter(now) -> {
-            todayStart
-          }
-
-          todayStart.withLaterOffsetAtOverlap().isAfter(now) -> {
-            todayStart.withLaterOffsetAtOverlap()
-          }
-
-          else -> {
-            now
-              .toLocalDate()
-              .plusDays(1)
-              .atTime(startTime)
-              .atZone(now.zone)
-          }
-        }
-      return Duration.between(now, nextStart).toMillis().coerceAtLeast(1L)
-    }
-
-    private companion object {
-      private const val MINUTES_PER_HOUR = 60
+      explicitlyCancelled = false
     }
   }

@@ -636,7 +636,7 @@ class SmartSleepReplayOptimizer
         var max2 = 0f
         val startT = times[i]
         var j = i
-        while (j < mags.size && times[j] - startT <= SmartSleepScoreEngine.SHAKE_WINDOW_MS) {
+        while (j < mags.size && times[j] - startT <= ShakeDetector.SHAKE_WINDOW_MS) {
           val v = mags[j]
           if (v >= max1) {
             max2 = max1
@@ -1099,11 +1099,13 @@ class SmartSleepReplayOptimizer
         }
         if (f.inCarMode || f.speedKmh != null) signalMask = signalMask or MASK_DRIVING
         if (f.pressureHpa != null) signalMask = signalMask or MASK_PRESSURE
-        if (resolved.isCoreNight(f.localMinuteOfDay)) {
-          signalMask = signalMask or MASK_CORE_NIGHT
-        }
-        if (!resolved.isWithinSchedule(f.localMinuteOfDay)) {
-          signalMask = signalMask or MASK_DAYTIME
+        if (resolved.scheduleEnabled) {
+          if (resolved.isCoreNight(f.localMinuteOfDay)) {
+            signalMask = signalMask or MASK_CORE_NIGHT
+          }
+          if (!resolved.isWithinSchedule(f.localMinuteOfDay)) {
+            signalMask = signalMask or MASK_DAYTIME
+          }
         }
       }
 

@@ -181,6 +181,55 @@ class BookResponseConverterTest {
     }
 
     @Test
+    fun `unsorted server chapters are sorted by start`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c2", 100.0, 200.0, "Two"), chapter("c1", 0.0, 100.0, "One")),
+            audioFiles = listOf(audioFile(0, 200.0)),
+          ),
+        )
+      assertEquals(listOf("c1", "c2"), item.chapters.map { it.id })
+    }
+
+    @Test
+    fun `overlapping server chapters are clamped and their duration recomputed`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c1", 0.0, 100.0, "One"), chapter("c2", 50.0, 150.0, "Two")),
+            audioFiles = listOf(audioFile(0, 150.0)),
+          ),
+        )
+      assertEquals(100.0, item.chapters[1].start, 0.001)
+      assertEquals(50.0, item.chapters[1].duration, 0.001)
+    }
+
+    @Test
+    fun `chapters survive a missing audio file list`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("c1", 0.0, 100.0, "One")),
+            audioFiles = null,
+          ),
+        )
+      assertEquals(1, item.chapters.size)
+    }
+
+    @Test
+    fun `duplicate chapter ids keep every chapter`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters = listOf(chapter("dup", 0.0, 50.0, "One"), chapter("dup", 50.0, 100.0, "Two")),
+            audioFiles = listOf(audioFile(0, 100.0)),
+          ),
+        )
+      assertEquals(2, item.chapters.size)
+    }
+
+    @Test
     fun `last chapter extends to the audio end when the files outlast the chapters`() {
       val item =
         converter.apply(
@@ -234,6 +283,63 @@ class BookResponseConverterTest {
         )
       assertEquals(120.0, item.chapters[0].end, 0.001)
       assertEquals(120.0, item.chapters[0].duration, 0.001)
+    }
+
+    /**
+     * Real-data provenance: Audiobookshelf absdatabase.sqlite on 2026-12-17,
+     * books.id=7a4b8c93-6631-405c-a6fc-e67bf4c04017 ("Dominion of Blades"), one 45204.37551s audio
+     * file (a single m4b on the server; the fixture helper models a generic audio file) and 29
+     * embedded chapter marks whose titles are numbered 1..45 with gaps. The marks cover
+     * only the first 24822.289s, so the unmarked tail (20382.09s, 5h39m42s) belongs to the last
+     * mark after extension - the 05:40:12 row and the 27-of-29 header in the bug report.
+     */
+    @Test
+    fun `the reported Dominion of Blades book is extended to its real audio end`() {
+      val item =
+        converter.apply(
+          bookResponse(
+            chapters =
+              listOf(
+                chapter("0", 0.0, 14.583, "Chapter 1"),
+                chapter("1", 14.583, 148.377, "Chapter 2"),
+                chapter("2", 148.377, 1398.121, "Chapter 3"),
+                chapter("3", 1398.121, 2027.197, "Chapter 4"),
+                chapter("4", 2027.197, 3149.698, "Chapter 5"),
+                chapter("5", 3149.698, 4853.625, "Chapter 6"),
+                chapter("6", 4853.625, 5911.527, "Chapter 7"),
+                chapter("7", 5911.527, 7326.366, "Chapter 10"),
+                chapter("8", 7326.366, 8487.039, "Chapter 11"),
+                chapter("9", 8487.039, 9958.117, "Chapter 15"),
+                chapter("10", 9958.117, 10439.142, "Chapter 16"),
+                chapter("11", 10439.142, 10927.412, "Chapter 17"),
+                chapter("12", 10927.412, 11880.452, "Chapter 18"),
+                chapter("13", 11880.452, 12416.323, "Chapter 19"),
+                chapter("14", 12416.323, 12770.103, "Chapter 20"),
+                chapter("15", 12770.103, 14396.476, "Chapter 25"),
+                chapter("16", 14396.476, 15404.826, "Chapter 26"),
+                chapter("17", 15404.826, 16192.262, "Chapter 28"),
+                chapter("18", 16192.262, 16968.552, "Chapter 30"),
+                chapter("19", 16968.552, 18162.43, "Chapter 32"),
+                chapter("20", 18162.43, 19082.034, "Chapter 33"),
+                chapter("21", 19082.034, 20750.76, "Chapter 34"),
+                chapter("22", 20750.76, 21502.019, "Chapter 35"),
+                chapter("23", 21502.019, 22391.901, "Chapter 36"),
+                chapter("24", 22391.901, 23071.317, "Chapter 37"),
+                chapter("25", 23071.317, 23952.561, "Chapter 40"),
+                chapter("26", 23952.561, 24244.343, "Chapter 43"),
+                chapter("27", 24244.343, 24791.545, "Chapter 44"),
+                chapter("28", 24791.545, 24822.289, "Chapter 45"),
+              ),
+            audioFiles = listOf(audioFile(0, 45_204.37551)),
+          ),
+        )
+
+      assertEquals(29, item.chapters.size)
+      assertEquals(24_791.54, item.chapters.last().start, 0.01)
+      assertEquals(45_204.37551, item.chapters.last().end, 0.01)
+      assertEquals(item.chapters.last().end, item.chapters.sumOf { it.duration }, 0.01)
+      assertEquals("Chapter 45", item.chapters.last().title)
+      assertEquals(item.chapters.map { it.end - it.start }, item.chapters.map { it.duration })
     }
   }
 

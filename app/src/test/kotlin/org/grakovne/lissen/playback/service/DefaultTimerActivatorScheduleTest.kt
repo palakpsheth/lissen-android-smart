@@ -12,132 +12,119 @@ import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
 import java.time.ZonedDateTime
 
 class DefaultTimerActivatorScheduleTest {
-  private val clockZone = ZoneId.of("UTC")
   private val preferences = mockk<PlaybackPreferences>(relaxed = true)
   private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
   private val defaultOption = DurationTimerOption(30)
-
-  private var currentTime: ZonedDateTime = ZonedDateTime.of(2026, 6, 15, 21, 45, 0, 0, clockZone)
-
-  private val mutableClock =
-    object : Clock() {
-      override fun getZone(): ZoneId = clockZone
-
-      override fun withZone(zone: ZoneId): Clock = this
-
-      override fun instant(): Instant = currentTime.toInstant()
-    }
 
   private lateinit var activator: DefaultTimerActivator
 
   @BeforeEach
   fun setUp() {
-    every { preferences.getDefaultTimerOption() } returns defaultOption
+    every { preferences.getEffectiveTimerOption(any()) } returns defaultOption
     every { preferences.getSleepTimerSettings() } returns SleepTimerSettings.Default
     every { preferences.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
     every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
 
-    activator = DefaultTimerActivator(preferences, mutableClock, travelContextProvider)
+    activator = DefaultTimerActivator(preferences, travelContextProvider)
   }
 
   @Test
-  fun `outside bedtime window keeps pending true and computes exact 15-minute delay to 22_00`() {
+  fun `arms the default timer when the bedtime schedule is enabled`() {
+    val nowMinute = ZonedDateTime.now().let { it.hour * 60 + it.minute }
+    every { preferences.getSleepTimerSettings() } returns
+      SleepTimerSettings.Default.copy(
+        scheduleEnabled = true,
+        // a window that excludes the current time, so a reintroduced gate would fail this test
+        scheduleStartMinutes = LearnableInt((nowMinute + 120) % 1440, learnEnabled = false),
+        scheduleEndMinutes = LearnableInt((nowMinute + 180) % 1440, learnEnabled = false),
+      )
+
     val applied = mutableListOf<TimerOption>()
 
-    activator.onPlaybackStarted { applied.add(it) }
-
-    assertTrue(applied.isEmpty())
-    assertTrue(activator.isPending())
-    assertEquals(
-      15 * 60_000L,
-      activator.millisUntilScheduleStart(
-        now = currentTime,
-        settings = SleepTimerSettings.Default,
-        learned = SmartSleepLearnedState.Empty,
-      ),
-    )
-  }
-
-  @Test
-  fun `crossing into 22_00 arms timer once and clears pending`() {
-    val applied = mutableListOf<TimerOption>()
-
-    activator.onPlaybackStarted { applied.add(it) }
-    assertTrue(applied.isEmpty())
-    assertTrue(activator.isPending())
-
-    currentTime = ZonedDateTime.of(2026, 6, 15, 22, 0, 0, 0, clockZone)
-    activator.onPlaybackStarted { applied.add(it) }
+    activator.onPlaybackStarted(null) { applied.add(it) }
 
     assertEquals(listOf<TimerOption>(defaultOption), applied)
-    assertFalse(activator.isPending())
-    assertNull(
-      activator.millisUntilScheduleStart(
-        now = currentTime,
-        settings = SleepTimerSettings.Default,
-        learned = SmartSleepLearnedState.Empty,
-      ),
-    )
+  }
 
-    activator.onPlaybackStarted { applied.add(it) }
+  @Test
+  fun `resolves on every call and leaves single-arming to the repository`() {
+    // supersedes `arms only once until the timer expires or a new book is prepared`:
+    // the old pending latch made the second call a no-op; MediaRepository now arms only
+    // while _timerOption == null, so the activator itself must stay stateless.
+    val applied = mutableListOf<TimerOption>()
+
+    activator.onPlaybackStarted(null) { applied.add(it) }
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertEquals(2, applied.size)
+  }
+
+  @Test
+  fun `driving suppression applies nothing and arms once driving ends`() {
+    every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns true
+    val learned = SmartSleepLearnedState(localGroundPressureHpa = 1008f)
+    every { preferences.getSmartSleepLearnedState() } returns learned
+
+    val applied = mutableListOf<TimerOption>()
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertTrue(applied.isEmpty())
+    assertTrue(activator.isEligible())
+    verifyDrivingSuppressionQuery(learned)
+
+    every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertEquals(listOf<TimerOption>(defaultOption), applied)
+  }
+
+  @Test
+  fun `a manual cancel prevents arming until an expiry or a new book`() {
+    val applied = mutableListOf<TimerOption>()
+
+    activator.onTimerManuallySet(null)
+    assertFalse(activator.isEligible())
+
+    activator.onPlaybackStarted(null) { applied.add(it) }
+    assertTrue(applied.isEmpty())
+
+    activator.onTimerExpired()
+    activator.onPlaybackStarted(null) { applied.add(it) }
     assertEquals(1, applied.size)
   }
 
   @Test
-  fun `millisUntilScheduleStart returns null when disabled, equal start and end, or already inside schedule`() {
-    val disabled = SleepTimerSettings.Default.copy(scheduleEnabled = false)
-    assertNull(activator.millisUntilScheduleStart(currentTime, disabled, SmartSleepLearnedState.Empty))
+  fun `a manual non-null set keeps the resolver eligible`() {
+    activator.onTimerManuallySet(DurationTimerOption(10))
 
-    val fullDay =
-      SleepTimerSettings.Default.copy(
-        scheduleStartMinutes = LearnableInt(1320),
-        scheduleEndMinutes = LearnableInt(1320),
-      )
-    assertNull(activator.millisUntilScheduleStart(currentTime, fullDay, SmartSleepLearnedState.Empty))
-
-    val learnedInside = SmartSleepLearnedState(scheduleStartMinutes = 21 * 60)
-    assertNull(activator.millisUntilScheduleStart(currentTime, SleepTimerSettings.Default, learnedInside))
-
-    val subMillisecondBeforeStart = ZonedDateTime.of(2026, 6, 15, 21, 59, 59, 999_999_999, clockZone)
-    assertEquals(
-      1L,
-      activator.millisUntilScheduleStart(subMillisecondBeforeStart, SleepTimerSettings.Default, SmartSleepLearnedState.Empty),
-    )
-
-    val eveningAfterSameDayWindow = ZonedDateTime.of(2026, 6, 15, 18, 0, 0, 0, clockZone)
-    val sameDaySettings =
-      SleepTimerSettings.Default.copy(
-        scheduleStartMinutes = LearnableInt(9 * 60),
-        scheduleEndMinutes = LearnableInt(17 * 60),
-      )
-    assertEquals(
-      15 * 3_600_000L,
-      activator.millisUntilScheduleStart(eveningAfterSameDayWindow, sameDaySettings, SmartSleepLearnedState.Empty),
-    )
+    assertTrue(activator.isEligible())
   }
 
   @Test
-  fun `CarMode or driving suppression keeps pending true and arms once driving ends`() {
-    currentTime = ZonedDateTime.of(2026, 6, 15, 22, 30, 0, 0, clockZone)
-    val learned = SmartSleepLearnedState(localGroundPressureHpa = 1008f)
-    every { preferences.getSmartSleepLearnedState() } returns learned
-    every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns true
-
+  fun `a missing option applies nothing and stays eligible for a later one`() {
+    // supersedes `missing default timer clears pending and expiry or new book resets pending`:
+    // a missing default is not a user decision, so it must not suppress a later one.
+    every { preferences.getEffectiveTimerOption(any()) } returns null
     val applied = mutableListOf<TimerOption>()
-    activator.onPlaybackStarted { applied.add(it) }
+
+    activator.onPlaybackStarted(null) { applied.add(it) }
 
     assertTrue(applied.isEmpty())
-    assertTrue(activator.isPending())
+    assertTrue(activator.isEligible())
+
+    every { preferences.getEffectiveTimerOption(any()) } returns defaultOption
+    activator.onPlaybackStarted(null) { applied.add(it) }
+
+    assertEquals(listOf<TimerOption>(defaultOption), applied)
+  }
+
+  private fun verifyDrivingSuppressionQuery(learned: SmartSleepLearnedState) {
     verify {
       travelContextProvider.isDrivingSuppressed(
         resolved = SleepTimerSettings.Default.resolve(learned),
@@ -147,57 +134,5 @@ class DefaultTimerActivatorScheduleTest {
         speedKmh = null,
       )
     }
-
-    every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
-    activator.onPlaybackStarted { applied.add(it) }
-
-    assertEquals(listOf<TimerOption>(defaultOption), applied)
-    assertFalse(activator.isPending())
-  }
-
-  @Test
-  fun `manual timer prevents re-arming when bedtime boundary arrives`() {
-    val applied = mutableListOf<TimerOption>()
-
-    activator.onTimerManuallySet()
-    assertFalse(activator.isPending())
-
-    currentTime = ZonedDateTime.of(2026, 6, 15, 22, 0, 0, 0, clockZone)
-    activator.onPlaybackStarted { applied.add(it) }
-
-    assertTrue(applied.isEmpty())
-    assertFalse(activator.isPending())
-  }
-
-  @Test
-  fun `missing default timer clears pending and expiry or new book resets pending`() {
-    every { preferences.getDefaultTimerOption() } returns null
-    val applied = mutableListOf<TimerOption>()
-
-    activator.onPlaybackStarted { applied.add(it) }
-
-    assertTrue(applied.isEmpty())
-    assertFalse(activator.isPending())
-
-    activator.onTimerExpired()
-    assertTrue(activator.isPending())
-
-    activator.onTimerManuallySet()
-    assertFalse(activator.isPending())
-
-    activator.onNewBookPrepared()
-    assertTrue(activator.isPending())
-  }
-
-  @Test
-  fun `disabled schedule arms timer immediately during daytime unless driving`() {
-    currentTime = ZonedDateTime.of(2026, 6, 15, 14, 0, 0, 0, clockZone)
-    every { preferences.getSleepTimerSettings() } returns SleepTimerSettings.Default.copy(scheduleEnabled = false)
-    val applied = mutableListOf<TimerOption>()
-
-    activator.onPlaybackStarted { applied.add(it) }
-
-    assertEquals(listOf<TimerOption>(defaultOption), applied)
-    assertFalse(activator.isPending())
   }
 }

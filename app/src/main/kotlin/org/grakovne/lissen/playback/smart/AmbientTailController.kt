@@ -6,13 +6,20 @@ import androidx.annotation.OptIn
 import androidx.annotation.VisibleForTesting
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -39,11 +46,15 @@ class AmbientTailController
     private val _isAmbientTailPlaying = MutableStateFlow(false)
     val isAmbientTailPlaying: StateFlow<Boolean> = _isAmbientTailPlaying.asStateFlow()
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var fadeInJob: Job? = null
+
     @VisibleForTesting
     internal var uriParser: (String) -> Uri = Uri::parse
 
     private var restoreSnapshot: RestoreSnapshot? = null
     private var onEarlyStopCallback: (() -> Unit)? = null
+    private var onStoppedCallback: (() -> Unit)? = null
     private var listenerAttached = false
     private var handlingStop = false
 
@@ -63,6 +74,12 @@ class AmbientTailController
             stopAndRestorePausedBook(earlyStop = true)
           }
         }
+
+        override fun onPlayerError(error: PlaybackException) {
+          if (_isAmbientTailPlaying.value) {
+            stopAndRestorePausedBook(earlyStop = false)
+          }
+        }
       }
 
     fun startAmbientTail(
@@ -74,6 +91,7 @@ class AmbientTailController
       restorePositionMs: Long,
       originalVolume: Float,
       onEarlyStop: (() -> Unit)? = null,
+      onStopped: (() -> Unit)? = null,
     ) {
       if (mode == AmbientSoundMode.OFF) return
 
@@ -101,6 +119,9 @@ class AmbientTailController
           originalVolume = safeOriginalVolume,
         )
       onEarlyStopCallback = onEarlyStop
+      // a restarted tail must not strand the previous wake lease
+      onStoppedCallback?.invoke()
+      onStoppedCallback = onStopped
 
       val uriString = "$AMBIENT_URI_SCHEME://${mode.name}/${clampedMinutes * SECONDS_PER_MINUTE}"
       val title = resolveTitle(mode)
@@ -128,24 +149,41 @@ class AmbientTailController
 
       Timber.d("Starting ambient tail: mode=$mode, minutes=$clampedMinutes, volume=$clampedVolume")
       exoPlayer.setMediaItem(mediaItem)
-      exoPlayer.volume = clampedVolume
+      exoPlayer.volume = 0f
+      fadeInJob?.cancel()
+      fadeInJob =
+        scope.launch {
+          val steps = (AMBIENT_FADE_IN_MS / AMBIENT_FADE_STEP_MS).toInt()
+          repeat(steps) { step ->
+            delay(AMBIENT_FADE_STEP_MS)
+            exoPlayer.volume = clampedVolume * (step + 1) / steps
+          }
+          exoPlayer.volume = clampedVolume
+        }
       exoPlayer.setPlaybackSpeed(1f)
       exoPlayer.prepare()
       exoPlayer.playWhenReady = true
       attachListener()
     }
 
-    fun stopAndRestorePausedBook(earlyStop: Boolean = true) {
+    fun stopAndRestorePausedBook(
+      earlyStop: Boolean = true,
+      rearmDefaultTimer: Boolean = true,
+    ) {
       if (!_isAmbientTailPlaying.value || handlingStop) return
       handlingStop = true
 
       val snapshot = restoreSnapshot
       val earlyCallback = onEarlyStopCallback
+      val stoppedCallback = onStoppedCallback
       restoreSnapshot = null
       onEarlyStopCallback = null
+      onStoppedCallback = null
 
       try {
         detachListener()
+        fadeInJob?.cancel()
+        fadeInJob = null
         exoPlayer.playWhenReady = false
         exoPlayer.stop()
         if (snapshot != null) {
@@ -167,30 +205,43 @@ class AmbientTailController
             phase = SmartSleepPhase.INACTIVE,
           ),
         )
-        defaultTimerActivator.onTimerExpired()
+        if (rearmDefaultTimer) {
+          defaultTimerActivator.onTimerExpired()
+        } else {
+          defaultTimerActivator.onTimerManuallySet(null)
+        }
         if (earlyStop) {
           earlyCallback?.invoke()
         }
+        stoppedCallback?.invoke()
       }
     }
 
     fun cancelWithoutRestore() {
       if (!_isAmbientTailPlaying.value && restoreSnapshot == null) return
       val snapshot = restoreSnapshot
+      val stoppedCallback = onStoppedCallback
       restoreSnapshot = null
       onEarlyStopCallback = null
-      detachListener()
-      if (snapshot != null) {
-        exoPlayer.volume = snapshot.originalVolume
-        exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+      onStoppedCallback = null
+      fadeInJob?.cancel()
+      fadeInJob = null
+      try {
+        detachListener()
+        if (snapshot != null) {
+          exoPlayer.volume = snapshot.originalVolume
+          exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
+        }
+      } finally {
+        _isAmbientTailPlaying.value = false
+        playbackEventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(
+            projectedRemainingSeconds = null,
+            phase = SmartSleepPhase.INACTIVE,
+          ),
+        )
+        stoppedCallback?.invoke()
       }
-      _isAmbientTailPlaying.value = false
-      playbackEventBus.updateSmartSleepProjection(
-        SmartSleepProjectionState(
-          projectedRemainingSeconds = null,
-          phase = SmartSleepPhase.INACTIVE,
-        ),
-      )
     }
 
     private fun attachListener() {
@@ -226,5 +277,7 @@ class AmbientTailController
 
     private companion object {
       private const val SECONDS_PER_MINUTE = 60
+      private const val AMBIENT_FADE_IN_MS = 3_000L
+      private const val AMBIENT_FADE_STEP_MS = 100L
     }
   }

@@ -318,24 +318,29 @@ class PlayerViewModelTest {
   @Nested
   inner class ChapterNavigation {
     @Test
-    fun `setChapter with available chapter delegates to mediaRepository at correct index`() {
-      val chapter1 = chapter(id = "c1", available = true)
-      val chapter2 = chapter(id = "c2", available = true)
-      val detailedItem = detailedItem(chapters = listOf(chapter1, chapter2))
+    fun `setChapter with an available chapter delegates at that index`() {
+      val detailedItem = detailedItem(chapters = listOf(chapter(id = "c1", available = true), chapter(id = "c2", available = true)))
       playingBook.value = detailedItem
 
-      viewModel.setChapter(chapter2)
+      viewModel.setChapter(1)
 
       verify { mediaRepository.setChapter(1) }
     }
 
     @Test
-    fun `setChapter with unavailable chapter does not delegate`() {
-      val chapter = chapter(id = "c1", available = false)
-      val detailedItem = detailedItem(chapters = listOf(chapter))
-      playingBook.value = detailedItem
+    fun `setChapter with an unavailable chapter does not delegate`() {
+      playingBook.value = detailedItem(chapters = listOf(chapter(id = "c1", available = false)))
 
-      viewModel.setChapter(chapter)
+      viewModel.setChapter(0)
+
+      verify(exactly = 0) { mediaRepository.setChapter(any()) }
+    }
+
+    @Test
+    fun `setChapter out of range does not delegate`() {
+      playingBook.value = detailedItem(chapters = listOf(chapter(id = "c1", available = true)))
+
+      viewModel.setChapter(5)
 
       verify(exactly = 0) { mediaRepository.setChapter(any()) }
     }
@@ -355,6 +360,9 @@ class PlayerViewModelTest {
       viewModel.setTimer(null)
       verify { mediaRepository.updateTimer(null) }
     }
+
+    // Persistence moved to MediaRepository.updateTimer (the one owner of timer changes);
+    // its scenarios are covered in MediaRepositoryTest.TimerPersistence.
   }
 
   private fun chapter(

@@ -12,7 +12,8 @@ import org.grakovne.lissen.domain.BookSeries
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
-import org.grakovne.lissen.domain.extendedToAudioEnd
+import org.grakovne.lissen.domain.normalize
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -76,7 +77,12 @@ class CachedBookEntityDetailedConverter
                 episode = chapterEntity.episode,
                 fileName = chapterEntity.fileName,
               )
-            }.extendedToAudioEnd(files.sumOf { it.duration }),
+            }.normalize(files.sumOf { it.duration }.takeIf { it > 0.0 })
+            .also { normalized ->
+              if (normalized.report.changed) {
+                Timber.w("Cached chapter timeline of ${entity.detailedBook.id} normalized: ${normalized.report}")
+              }
+            }.chapters,
         abstract = entity.detailedBook.abstract,
         publisher = entity.detailedBook.publisher,
         year = entity.detailedBook.year,

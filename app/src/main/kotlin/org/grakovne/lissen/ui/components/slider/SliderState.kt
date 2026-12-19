@@ -21,8 +21,15 @@ class SliderState(
     animState.stop()
   }
 
+  /**
+   * Jumps to [value] and reports it, but only when it differs from the current position:
+   * callers rely on "no report without a move", so the initial sync from CommonSlider is a no-op
+   * when the slider already starts at that value.
+   */
   suspend fun snapTo(value: Float) {
     val limited = value.coerceIn(floatBounds)
+    if (limited == animState.value) return
+
     animState.snapTo(limited)
     onUpdate(limited)
   }

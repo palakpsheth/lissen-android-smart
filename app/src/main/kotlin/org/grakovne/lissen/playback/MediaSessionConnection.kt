@@ -13,6 +13,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.grakovne.lissen.playback.service.PlaybackService
+import org.grakovne.lissen.playback.service.chapterStartMs
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -36,6 +37,7 @@ class MediaSessionConnection
     override val currentMediaItemIndex: Int get() = controller?.currentMediaItemIndex ?: 0
     override val currentPositionMs: Long get() = controller?.currentPosition ?: 0L
     override val currentMediaId: String? get() = controller?.currentMediaItem?.mediaId
+    override val currentMediaItemChapterStartMs: Long? get() = controller?.currentMediaItem?.chapterStartMs()
 
     override fun connect(
       listener: PlayerConnection.Listener,

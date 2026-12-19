@@ -5,7 +5,9 @@
 ## 1. Identity & Upstream Lineage
 - **Fork:** `palakpsheth/lissen-android-smart` — MIT fork of `GrakovNe/lissen-android` (`1.13.11-release`, Kotlin `2.5.0`, AGP `9.5.3`, Media3 `1.11.1`, Hilt `2.61`, Compose BOM `2026.12.00`, Room `2.8.5`, Moshi `1.15.2`).
 - **Packaging:** `applicationId = "com.triplicatebio.lissen"` (`minifiedTest` -> `com.triplicatebio.lissen.minified`), `app_name = "Lissen Smart"`, OAuth scheme `lissensmart://oauth`, monotonic `versionCode = upstreamVersionCode * 100 + forkPatch`.
+- **Play Store:** `com.triplicatebio.lissen` on Google Play under Play App Signing (Google holds the app signing key). Local signing identities: the GitHub-release APK key (`RELEASE_*` GitHub secrets) and the Play upload key (`PLAY_UPLOAD_*` secrets; local copy `~/.config/lissen/play-upload.jks`). Tags `v*` run `.github/workflows/release_smart.yml` -> GitHub Release + Play `internal` and closed testing (`alpha`) tracks. Setup, tracks and API commands: `docs/release-publishing.md`.
 - **Upstream Sync Discipline:** `origin` = fork, `upstream` = `GrakovNe/lissen-android`. Keep fork additions isolated in modular files (`playback/smart/`, dedicated Compose sheets) so syncs stay conflict-free. `main` is protected (no force-push): sync it via a PR from a branch containing `upstream/main`, merged with a merge commit (never squash) so upstream commits become ancestors of fork main. Rebase only short-lived feature branches meant for upstream. Tag the pre-sync state (`backup/pre-sync-<date>`), verify rebases with `git range-diff`, and run `scripts/pr_check.sh` after every sync.
+- **Upstream Contributions (cherry-pick back):** Branch from `upstream/main`, cherry-pick only fork commits containing no fork-only packaging (`applicationId`, OAuth scheme, Play signing, ACRA), verify with `git range-diff`, and open a PR against `GrakovNe/lissen-android` from a fork branch. Never push to upstream `main`, and never include fork credentials, store listing metadata, or Play configuration in an upstream PR.
 - **Upstream Sync Log:** Last sync: `upstream/main` `176092a5` on 2026-12-13 (Russian translation #609; fork `1.13.12-smart.1`).
 
 ## 2. Behavioral Discipline (Karpathy + Cherny Rules)
@@ -38,7 +40,7 @@
   init_wt_gradle_home "$PWD/.gradle-user-home"
   ./gradlew $GRADLE_OFFLINE_FLAGS lintKotlin :app:testDebugUnitTest 2>&1 | tail -c 4000
   ```
-- **Signed Release Build (BYOK Play Internal Testing + APK):** Pass secrets strictly via `ORG_GRADLE_PROJECT_RELEASE_*` env vars + `--no-configuration-cache` (never `-PRELEASE_STORE_PASSWORD` CLI args), then verify with `apksigner verify --print-certs`.
+- **Signed Release Build (APK + Play AAB):** Pass `ORG_GRADLE_PROJECT_RELEASE_STORE_FILE/_STORE_PASSWORD/_KEY_ALIAS/_KEY_PASSWORD` via env vars + `--no-configuration-cache` (never `-P` CLI args). The GitHub-release APK uses the `RELEASE_*` secrets; the Play AAB uses the `PLAY_UPLOAD_*` secrets. Verify the APK with `apksigner verify --print-certs` and the AAB with `keytool -printcert -jarfile`.
 
 ## 4. Architecture & Reuse Map
 - **`domain/`:** Immutable value objects annotated `@Keep @JsonClass(generateAdapter = true)` with backward-compatible defaults and `.clamped()`. Adding a subtype to `sealed interface TimerOption` requires updating ALL exhaustive `when` sites: `MediaRepository`, `DefaultTimerSettingsComposable`, `TimerComposable`, `SleepTimerSlider`, `NavigationBarComposable`, and `TimerOptionDto` (`PlaybackPreferences` + `SettingsBackupManager`).
@@ -67,6 +69,7 @@
 - ❌ **Never push directly to `main` or add `Co-Authored-By` trailers:** Every change lands via a feature branch PR following `.agents/skills/lissen-smart-pr/SKILL.md` (`bash scripts/pr_check.sh`, `.githooks/pre-push`, `.github/pull_request_template.md`, `/adversarial-review` + `/ponytail-review`, Copilot review thread resolution, explicit squash-merge; upstream-sync PRs per §1 merge with a merge commit instead).
 - ❌ **Never change OAuth schemes** without syncing Audiobookshelf `authOpenIDMobileRedirectURIs` (`lissensmart://oauth`).
 
-## 7. Deep Docs & Self-Updating Rule
-- Read on demand only (do not preload): `docs/sleep-timer-fade-plan.md`, `docs/e2e-test-plan.md`, `docs/minified-e2e-coverage-map.md`, `docs/test-coverage-gaps.md`, `docs/player-settings/`, `scripts/ci-instrumented-parallel.sh`.
+## 7. Deep Docs, Memory & Self-Updating Rule
+- Read on demand only (do not preload): `docs/release-publishing.md`, `docs/sleep-timer-fade-plan.md`, `docs/e2e-test-plan.md`, `docs/minified-e2e-coverage-map.md`, `docs/test-coverage-gaps.md`, `docs/player-settings/`, `scripts/ci-instrumented-parallel.sh`.
+- **Session Memory (MemPalace MCP):** call `mempalace_status` on wake, verify past-work facts with `mempalace_search`/`mempalace_kg_query` before answering, and `mempalace_diary_write` after each session. The Lissen wing is `lissen`; never store secrets or PII in the palace.
 - **Living Memory Rule:** Whenever an agent trips on a non-obvious build, Media3, R8, or Android OS pitfall, append a 1-line deterministic rule to Section 5 and delete any rule that becomes obsolete.

@@ -197,6 +197,13 @@
     <string name="settings_screen_default_sleep_timer_title">Default sleep timer while playing</string>
     <string name="sleep_timer_settings_title">Timer settings</string>
     <string name="sleep_timer_settings_description">Configure timer controls</string>
+    <string name="smart_sleep_max_projection_title">Maximum sleep timer estimate</string>
+    <string name="smart_sleep_max_projection_summary">Capped at %1$s</string>
+    <string name="smart_sleep_max_projection_off">No cap</string>
+    <plurals name="projection_cap_minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
     <string name="sleep_timer_fade_title">Fade out</string>
     <string name="sleep_timer_fade_disabled">Disabled</string>
     <string name="rewind_interval">Rewind interval</string>
@@ -231,6 +238,7 @@
     <string name="settings_screen_audio_focus_loss_policy_option_pause">Pause</string>
     <string name="settings_screen_audio_focus_loss_policy_option_lower_volume">Lower volume</string>
     <string name="settings_download_automatically_title">Download automatically</string>
+    <string name="settings_download_automatically_all">All</string>
     <string name="download_settings_title">Downloads</string>
     <string name="download_settings_description">Define downloads and manage content</string>
     <string name="download_settings_network_type_title">Use for automatic downloads</string>
@@ -363,7 +371,7 @@
     <string name="smart_sleep_time_picker_confirm">Set</string>
     <string name="smart_sleep_time_picker_cancel">Cancel</string>
     <string name="smart_sleep_schedule_enabled_title">Bedtime schedule</string>
-    <string name="smart_sleep_schedule_enabled_description">Auto-arm Smart sleep during your bedtime window</string>
+    <string name="smart_sleep_schedule_enabled_description">Shape Smart sleep scoring around your bedtime window</string>
     <string name="smart_sleep_shake_extend_title">Shake to extend during fade</string>
     <string name="smart_sleep_shake_extend_description">Gently shake phone during canary fade to keep listening</string>
     <string name="smart_sleep_bookmark_title">Create Last Awake bookmark</string>

@@ -59,3 +59,21 @@ fun DownloadOption?.makeText(
       }
     }
   }
+
+const val DOWNLOAD_OPTION_OFF: Int = 0
+const val DOWNLOAD_OPTION_ALL: Int = 999
+
+fun Int.toDownloadOption(): DownloadOption? =
+  when {
+    this <= DOWNLOAD_OPTION_OFF -> null
+    this >= DOWNLOAD_OPTION_ALL -> AllItemsDownloadOption
+    else -> NumberItemDownloadOption(this)
+  }
+
+fun DownloadOption?.toSliderValue(): Int =
+  when (this) {
+    null -> DOWNLOAD_OPTION_OFF
+    is NumberItemDownloadOption -> itemsNumber.coerceIn(1, DOWNLOAD_OPTION_ALL)
+    CurrentItemDownloadOption -> 1
+    RemainingItemsDownloadOption, AllItemsDownloadOption -> DOWNLOAD_OPTION_ALL
+  }

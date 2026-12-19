@@ -28,7 +28,6 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.time.Clock
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -103,7 +102,7 @@ class MediaRepositoryThreadingTest {
         val preferences = mockk<PlaybackPreferences>(relaxed = true)
         every { preferences.getPlaybackSpeed() } returns 1f
         every { preferences.getSeekTime() } returns SeekTime.Default
-        every { preferences.getDefaultTimerOption() } returns null
+        every { preferences.getEffectiveTimerOption(any()) } returns null
         val autoSkipPreferences = mockk<AutoSkipPreferences>(relaxed = true)
         every { autoSkipPreferences.get(any()) } returns AutoSkipConfiguration.disabled
 
@@ -123,11 +122,10 @@ class MediaRepositoryThreadingTest {
             autoSkipPreferences,
             mediaChannel,
             PlaybackEventBus(),
-            DefaultTimerActivator(preferences, Clock.systemDefaultZone(), mockk(relaxed = true)),
+            DefaultTimerActivator(preferences, mockk(relaxed = true)),
             player,
             InlineMainThread(),
             PlaybackSteps(),
-            Clock.systemDefaultZone(),
             smartSleepTimerService,
             smartSleepTelemetryRecorder,
             ambientTailController,

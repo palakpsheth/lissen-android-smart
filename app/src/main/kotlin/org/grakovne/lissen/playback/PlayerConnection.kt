@@ -15,6 +15,10 @@ interface PlayerConnection {
   val currentMediaId: String?
     get() = null
 
+  /** Chapter start of the playing media item in ms, or null when the queue did not provide it. */
+  val currentMediaItemChapterStartMs: Long?
+    get() = null
+
   fun connect(
     listener: Listener,
     onConnected: () -> Unit,

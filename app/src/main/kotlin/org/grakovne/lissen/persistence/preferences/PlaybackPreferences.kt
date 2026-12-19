@@ -25,6 +25,7 @@ class PlaybackPreferences
   ) {
     private val playingItemLock = Any()
     private val learnedStateLock = Any()
+    private val perBookTimerLock = Any()
     private val playingItems = CachedValue { readPlayingItems() }
 
     val hasLastPlayingItemFlow: Flow<Boolean> = store.asFlow(KEY_PLAYING_ITEM) { getLastPlayingItem() != null }
@@ -34,6 +35,7 @@ class PlaybackPreferences
     val seekTimeFlow: Flow<SeekTime> = store.asFlow(KEY_PREFERRED_SEEK_TIME, ::getSeekTime)
     val equalizerFlow: Flow<EqualizerSettings> = store.asFlow(KEY_EQUALIZER, ::getEqualizer)
     val sleepTimerSettingsFlow: Flow<SleepTimerSettings> = store.asFlow(KEY_SLEEP_TIMER_SETTINGS, ::getSleepTimerSettings)
+    val defaultTimerOptionFlow: Flow<TimerOption?> = store.asFlow(KEY_DEFAULT_SLEEP_TIMER, ::getDefaultTimerOption)
     val smartSleepLearnedStateFlow: Flow<SmartSleepLearnedState> =
       store.asFlow(KEY_SMART_SLEEP_LEARNED_STATE, ::getSmartSleepLearnedState)
 
@@ -157,6 +159,21 @@ class PlaybackPreferences
         else -> store.putString(KEY_DEFAULT_SLEEP_TIMER, moshi.adapter(TimerOptionDto::class.java).toJson(option.toDto()))
       }
     }
+
+    fun getPerBookTimerOption(bookId: String): TimerOption? = perBookTimerOptions()[bookId]?.toTimerOption()
+
+    fun savePerBookTimerOption(
+      bookId: String,
+      option: TimerOption?,
+    ) = synchronized(perBookTimerLock) {
+      val current = perBookTimerOptions()
+      val updated = if (option == null) current - bookId else current + (bookId to option.toDto())
+      store.putPerItem(KEY_BOOK_SLEEP_TIMER, updated, timerOptionDtoAdapter)
+    }
+
+    fun getEffectiveTimerOption(bookId: String?): TimerOption? = bookId?.let(::getPerBookTimerOption) ?: getDefaultTimerOption()
+
+    private fun perBookTimerOptions(): Map<String, TimerOptionDto> = store.getPerItem(KEY_BOOK_SLEEP_TIMER, timerOptionDtoAdapter)
 
     fun getSleepTimerSettings(): SleepTimerSettings {
       val json = store.getString(KEY_SLEEP_TIMER_SETTINGS) ?: return SleepTimerSettings.Default
@@ -542,12 +559,15 @@ class PlaybackPreferences
       private const val KEY_AUDIO_FOCUS_LOSS_POLICY = "audio_focus_loss_policy"
       private const val KEY_EQUALIZER = "equalizer"
       private const val KEY_DEFAULT_SLEEP_TIMER = "default_sleep_timer"
+      private const val KEY_BOOK_SLEEP_TIMER = "book_sleep_timer"
       private const val KEY_SLEEP_TIMER_SETTINGS = "sleep_timer_settings"
       private const val KEY_SMART_SLEEP_LEARNED_STATE = "smart_sleep_learned_state"
       private const val KEY_SMART_SLEEP_PERMISSIONS_PROMPTED = "smart_sleep_permissions_prompted"
 
       // 1.4.5 to 1.6.0 left {"enabled":…,"time":"SEEK_5"} under "rewind_on_pause", which would load as enabled
       private const val KEY_REWIND_ON_PAUSE = "rewind_on_pause_settings"
+
+      private val timerOptionDtoAdapter = moshi.adapter(TimerOptionDto::class.java)
 
       private val playingItemsType =
         Types.newParameterizedType(

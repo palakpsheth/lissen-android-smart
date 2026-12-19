@@ -6,9 +6,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -26,36 +28,37 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.withHaptic
-import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.LibraryType
-import org.grakovne.lissen.domain.NumberItemDownloadOption
-import org.grakovne.lissen.domain.RemainingItemsDownloadOption
 import org.grakovne.lissen.domain.makeId
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.components.slider.CommonSlider
+import org.grakovne.lissen.ui.screens.common.DOWNLOAD_OPTION_ALL
+import org.grakovne.lissen.ui.screens.common.DOWNLOAD_OPTION_OFF
 import org.grakovne.lissen.ui.screens.common.makeText
+import org.grakovne.lissen.ui.screens.common.toDownloadOption
+import org.grakovne.lissen.ui.screens.common.toSliderValue
 import org.grakovne.lissen.ui.screens.settings.composable.CommonSettingsItem
 import org.grakovne.lissen.viewmodel.DownloadSettingsViewModel
 import kotlin.math.roundToInt
 
-private const val OFF_VALUE = 0
-private const val MAX_VALUE = 999
 private val presetCounts = listOf(1, 3, 5, 10)
-private val presetButtons = listOf<Int?>(null) + presetCounts
-private val sliderLabeledIndexes = listOf(OFF_VALUE, 1) + (5..MAX_VALUE step 5)
+private val presetButtons = listOf<Int?>(null) + presetCounts + DOWNLOAD_OPTION_ALL
+private val sliderLabeledIndexes = (listOf(DOWNLOAD_OPTION_OFF, 1) + (5..DOWNLOAD_OPTION_ALL step 5) + DOWNLOAD_OPTION_ALL).distinct()
 
 @Composable
 fun AutoCacheSettingsComposable(
@@ -63,7 +66,7 @@ fun AutoCacheSettingsComposable(
   libraryType: LibraryType,
 ) {
   val context = LocalContext.current
-  var autoCacheExpanded by remember { mutableStateOf(false) }
+  var autoCacheExpanded by rememberSaveable { mutableStateOf(false) }
   val preferredDownloadOption by viewModel.preferredAutoDownloadOption.collectAsState()
 
   Row(
@@ -71,6 +74,7 @@ fun AutoCacheSettingsComposable(
       Modifier
         .fillMaxWidth()
         .clickable { autoCacheExpanded = true }
+        .testTag("autoDownloadOptionRow")
         .padding(horizontal = 24.dp, vertical = 12.dp),
   ) {
     Column(
@@ -109,8 +113,12 @@ private fun AutoCacheOptionsSheet(
 ) {
   val context = LocalContext.current
   val view = LocalView.current
+  val allPresetLabel = stringResource(R.string.settings_download_automatically_all)
 
-  var value by remember { mutableIntStateOf(selectedOption.toSliderValue()) }
+  var value by rememberSaveable { mutableIntStateOf(selectedOption.toSliderValue()) }
+  // the exact saved option, so tapping the preset that maps to the same slider value
+  // (e.g. remaining chapters vs All) does not silently rewrite it to a different option
+  var currentOption by remember { mutableStateOf(selectedOption) }
 
   LissenModalBottomSheet(
     containerColor = colorScheme.background,
@@ -131,16 +139,20 @@ private fun AutoCacheOptionsSheet(
 
         CommonSlider(
           internalValue = value,
-          range = OFF_VALUE..MAX_VALUE,
+          range = DOWNLOAD_OPTION_OFF..DOWNLOAD_OPTION_ALL,
           formatHeader = { current ->
             current
               .roundToInt()
-              .coerceIn(OFF_VALUE, MAX_VALUE)
+              .coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
               .toDownloadOption()
               .makeText(context, libraryType)
           },
           formatIndex = { index ->
-            if (index <= OFF_VALUE) Icons.Outlined.Close else index
+            when {
+              index <= DOWNLOAD_OPTION_OFF -> Icons.Outlined.Close
+              index >= DOWNLOAD_OPTION_ALL -> allPresetLabel
+              else -> index
+            }
           },
           labeledIndexes = sliderLabeledIndexes,
           modifier =
@@ -148,30 +160,41 @@ private fun AutoCacheOptionsSheet(
               .fillMaxWidth()
               .padding(vertical = 16.dp),
           onUpdate = {
-            value = it.roundToInt().coerceIn(OFF_VALUE, MAX_VALUE)
-            onOptionSelected(value.toDownloadOption())
+            val rounded = it.roundToInt().coerceIn(DOWNLOAD_OPTION_OFF, DOWNLOAD_OPTION_ALL)
+            if (rounded != value) {
+              value = rounded
+              currentOption = rounded.toDownloadOption()
+              onOptionSelected(currentOption)
+            }
           },
         )
 
         Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceEvenly,
+          modifier = Modifier.widthIn(max = 336.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           presetButtons.forEach { preset ->
             val selected =
               when (preset) {
-                null -> value <= OFF_VALUE
-                else -> value == preset
+                null -> currentOption == null
+                else -> currentOption.toSliderValue() == preset
               }
 
             FilledTonalButton(
               onClick = {
                 withHaptic(view) {
-                  value = preset ?: OFF_VALUE
-                  onOptionSelected(value.toDownloadOption())
+                  val target = preset ?: DOWNLOAD_OPTION_OFF
+                  value = target
+                  currentOption =
+                    if (target == currentOption.toSliderValue()) {
+                      currentOption
+                    } else {
+                      target.toDownloadOption()
+                    }
+                  onOptionSelected(currentOption)
                 }
               },
-              modifier = Modifier.size(56.dp),
+              modifier = Modifier.weight(1f).aspectRatio(1f),
               shape = CircleShape,
               colors =
                 ButtonDefaults.filledTonalButtonColors(
@@ -193,7 +216,7 @@ private fun AutoCacheOptionsSheet(
                 )
               } else {
                 Text(
-                  text = "$preset",
+                  text = if (preset == DOWNLOAD_OPTION_ALL) allPresetLabel else "$preset",
                   style =
                     if (selected) {
                       typography.labelMedium.copy(fontWeight = FontWeight.Bold)
@@ -211,20 +234,6 @@ private fun AutoCacheOptionsSheet(
     },
   )
 }
-
-private fun Int.toDownloadOption(): DownloadOption? =
-  when {
-    this <= OFF_VALUE -> null
-    else -> NumberItemDownloadOption(this)
-  }
-
-private fun DownloadOption?.toSliderValue(): Int =
-  when (this) {
-    null -> OFF_VALUE
-    is NumberItemDownloadOption -> itemsNumber.coerceIn(1, MAX_VALUE)
-    RemainingItemsDownloadOption, AllItemsDownloadOption -> MAX_VALUE
-    else -> 1
-  }
 
 private fun DownloadOption?.toSettingsItem(
   context: Context,

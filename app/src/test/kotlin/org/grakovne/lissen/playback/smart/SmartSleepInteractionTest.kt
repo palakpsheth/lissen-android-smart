@@ -344,6 +344,8 @@ class SmartSleepInteractionTest {
           restorePositionMs = 5_000L,
           originalVolume = 1.0f,
         )
+        advanceTimeBy(3_000L)
+        runCurrent()
         assertEquals(0.15f, playerVolume, 0.001f)
 
         // Late onIsPlayingChanged(false) must NOT blast 1.0f over 0.15f ambient audio
@@ -386,7 +388,6 @@ class SmartSleepInteractionTest {
           )
 
         // Simulate empty cache, server has a manual bookmark at 15s AND an old Last Awake at 60s
-        coEvery { mediaProvider.provideBookmarks("book-1") } returns emptyList()
         coEvery { mediaProvider.updateAndProvideBookmarks("book-1") } returns
           listOf(
             bookmark(position = 15.0, itemId = "book-1", title = "User Note"),
@@ -481,7 +482,7 @@ class SmartSleepInteractionTest {
             createLastAwakeBookmark = true,
           )
 
-        coEvery { mediaProvider.provideBookmarks("book-2") } returns
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-2") } returns
           listOf(bookmark(position = 110.0, itemId = "book-2", title = "Last Awake · 23:00"))
 
         service.startSmartTimer(TimerActivationSource.MANUAL)
@@ -509,6 +510,269 @@ class SmartSleepInteractionTest {
         // Same-second Last Awake match -> MUST skip dropBookmark and overwrite in place via createBookmark!
         coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
         coVerify(exactly = 1) { mediaProvider.createBookmark("Last Awake · 23:30", "book-2", 110.0) }
+      }
+
+    @Test
+    fun `collision offset walks down instead of leaving the chapter`() =
+      runTest(scheduler) {
+        // default fixture: c0 0..30, c1 30..70, c2 70..120; wake at 89.5, rewind 60 -> 29.5
+        val book = podcast(id = "book-5", progress = progress(89.5))
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-5") } returns AutoSkipConfiguration.disabled
+        playerIndex = 2
+        playerPosMs = 19_500L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-5") } returns
+          listOf(bookmark(position = 29.0, itemId = "book-5", title = "manual"))
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-5", 28.0) }
+      }
+
+    @Test
+    fun `a manual bookmark in a sub-second chapter is never clobbered`() =
+      runTest(scheduler) {
+        // c0 is shorter than one second, so 0 is its only whole second. Wake at 59.8 s into
+        // c1 (total 60.2), rewind 60 s -> target 0.2 s, inside c0, colliding with the manual 0.0.
+        val book =
+          podcast(
+            id = "book-7",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 0.4, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 120.0, publishedAt = 2L),
+              ),
+            progress = progress(60.2),
+          )
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-7") } returns AutoSkipConfiguration.disabled
+        playerIndex = 1
+        playerPosMs = 59_800L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-7") } returns
+          listOf(
+            bookmark(position = 0.0, itemId = "book-7", title = "manual"),
+            bookmark(position = 20.0, itemId = "book-7", title = "Last Awake · 22:15"),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { mediaProvider.createBookmark(any(), any(), any()) }
+        coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
+      }
+
+    @Test
+    fun `a bookmark target in a sub-second chapter is never moved into a neighbour`() =
+      runTest(scheduler) {
+        // c1 is shorter than one second: 10.7 s floors to the stored second 10.0, which lies in c0.
+        val book =
+          podcast(
+            id = "book-8",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 10.5, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 0.4, publishedAt = 2L),
+                chapter(id = "c2", index = 2, duration = 109.1, publishedAt = 3L),
+              ),
+            progress = progress(10.7),
+          )
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-8") } returns AutoSkipConfiguration.disabled
+        playerIndex = 1
+        playerPosMs = 200L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(0, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-8") } returns
+          listOf(
+            bookmark(position = 10.0, itemId = "book-8", title = "manual"),
+            bookmark(position = 20.0, itemId = "book-8", title = "Last Awake · 22:15"),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { mediaProvider.createBookmark(any(), any(), any()) }
+        coVerify(exactly = 0) { mediaProvider.dropBookmark(any()) }
+      }
+
+    @Test
+    fun `a prior last awake missing from the cache is still dropped`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-6")
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-6") } returns AutoSkipConfiguration.disabled
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-6") } returns
+          listOf(
+            bookmark(position = 5.0, itemId = "book-6", title = "manual"),
+            bookmark(position = 20.0, itemId = "book-6", title = "Last Awake · 22:15"),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { mediaProvider.dropBookmark(match { it.title == "Last Awake · 22:15" }) }
+      }
+
+    @Test
+    fun `last awake bookmark records the rewound chapter even when it is not on the device`() =
+      runTest(scheduler) {
+        val book =
+          podcast(
+            id = "book-4",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 120.0, publishedAt = 1L, available = false),
+                chapter(id = "c1", index = 1, duration = 120.0, publishedAt = 2L),
+              ),
+            progress = progress(170.0),
+          )
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-4") } returns AutoSkipConfiguration.disabled
+        playerIndex = 1
+        playerPosMs = 50_000L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(1, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-4") } returns emptyList()
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        // playback cannot enter c0 offline and stays in c1 ...
+        verify { exoPlayer.seekTo(1, 0L) }
+        // ... but the bookmark records where the listener was: 110 s into c0
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-4", 110.0) }
+      }
+
+    @Test
+    fun `an intro floor in a gapped book stores the chapter start, not the cumulative file timeline`() =
+      runTest(scheduler) {
+        // c0 0..10, c1 12..20: the file timeline (durations) says c1 starts at 10
+        val book =
+          podcast(
+            id = "book-gap",
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 10.0, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 8.0, publishedAt = 2L),
+              ),
+            progress = progress(15.0),
+          ).let {
+            it.copy(
+              chapters =
+                listOf(
+                  it.chapters[0].copy(start = 0.0, end = 10.0),
+                  it.chapters[1].copy(start = 12.0, end = 20.0),
+                ),
+            )
+          }
+        syncState.update { it.start(book) }
+        every { autoSkipPreferences.get("book-gap") } returns AutoSkipConfiguration(introSeconds = 5, outroSeconds = 0)
+        playerIndex = 1
+        playerPosMs = 5_000L
+        currentSettings =
+          currentSettings.copy(
+            nightstandBaseMinutes = LearnableInt(5, learnEnabled = false),
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            extraPreFadeRewindMinutes = LearnableInt(0, learnEnabled = false),
+            ambientSoundMode = AmbientSoundMode.OFF,
+            createLastAwakeBookmark = true,
+          )
+        coEvery { mediaProvider.updateAndProvideBookmarks("book-gap") } returns emptyList()
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        // the seek target is 15 s on the file timeline, floored to 5 s into c1: 12 + 5 = 17 s
+        coVerify(exactly = 1) { mediaProvider.createBookmark(any(), "book-gap", 17.0) }
       }
 
     @Test
@@ -608,34 +872,20 @@ class SmartSleepInteractionTest {
   @Nested
   inner class ScheduleBoundaryAndBusIsolation {
     @Test
-    fun `21_45 playback crosses 22_00 schedule boundary and arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
+    fun `playback arms SmartTimerOption as SCHEDULED without evicting PlaybackReady`() =
       runTest(scheduler) {
-        val start2145 = ZonedDateTime.of(2026, 12, 13, 21, 45, 0, 0, utcZone).toInstant()
-        val boundaryClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2145.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
 
-        val activator = DefaultTimerActivator(repoPrefs, boundaryClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -648,7 +898,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = boundaryClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -672,13 +921,7 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // At 21:45, timer is NOT armed yet
-        assertNull(repo.timerOption.value)
-
-        // Advance 15 minutes to 22:00 -> boundary coroutine fires and arms SmartTimerOption as SCHEDULED!
-        advanceTimeBy(15L * 60_000L)
-        runCurrent()
-
+        // The bedtime schedule no longer gates arming: the default applies immediately.
         assertEquals(SmartTimerOption, repo.timerOption.value)
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
         assertEquals(900L, repo.timerRemaining.value)
@@ -687,35 +930,21 @@ class SmartSleepInteractionTest {
       }
 
     @Test
-    fun `playback inside bedtime window while driving retries periodically and auto-arms once parked`() =
+    fun `playback while driving retries periodically and auto-arms once parked`() =
       runTest(scheduler) {
-        val start2230 = ZonedDateTime.of(2026, 12, 13, 22, 30, 0, 0, utcZone).toInstant()
-        val drivingClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2230.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
 
-        val activator = DefaultTimerActivator(repoPrefs, drivingClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -728,7 +957,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = drivingClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -740,57 +968,44 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // Started at 22:30 inside schedule while driving -> blocked and still pending
+        // Started while driving -> blocked and still pending
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
-        // Still driving at 22:30:30 -> stays unarmed
+        // Still driving 30s later -> stays unarmed
         advanceTimeBy(30_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         // User parks -> next retry tick auto-arms SmartTimerOption as SCHEDULED
         driving = false
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(SmartTimerOption, repo.timerOption.value)
-        assertFalse(activator.isPending())
+        // arming stops the retry loop through _timerOption, not by consuming eligibility
+        assertTrue(activator.isEligible())
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
 
         repo.release()
       }
 
     @Test
-    fun `driving blocking schedule boundary retries until parked and cancels retry cleanly on pause`() =
+    fun `driving suppression retries until parked and cancels retry cleanly on pause`() =
       runTest(scheduler) {
-        val start2145 = ZonedDateTime.of(2026, 12, 13, 21, 45, 0, 0, utcZone).toInstant()
-        val boundaryClock =
-          object : Clock() {
-            override fun getZone(): ZoneId = utcZone
-
-            override fun withZone(zone: ZoneId): Clock = this
-
-            override fun instant(): Instant = start2145.plusMillis(scheduler.currentTime)
-          }
-
         val repoPrefs = mockk<PlaybackPreferences>(relaxed = true)
         every { repoPrefs.getPlaybackSpeed() } returns 1f
         every { repoPrefs.getSeekTime() } returns SeekTime.Default
+        every { repoPrefs.getPerBookTimerOption(any()) } returns null
         every { repoPrefs.getDefaultTimerOption() } returns SmartTimerOption
-        every { repoPrefs.getSleepTimerSettings() } returns
-          SleepTimerSettings(
-            scheduleEnabled = true,
-            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = false),
-            scheduleEndMinutes = LearnableInt(6 * 60, learnEnabled = false),
-          )
+        every { repoPrefs.getEffectiveTimerOption(any()) } returns SmartTimerOption
         every { repoPrefs.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
 
         var driving = true
         val travelProvider = mockk<TravelContextProvider>(relaxed = true)
         every { travelProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { driving }
 
-        val activator = DefaultTimerActivator(repoPrefs, boundaryClock, travelProvider)
+        val activator = DefaultTimerActivator(repoPrefs, travelProvider)
         val bus = PlaybackEventBus()
         val fakePlayer = SimpleFakePlayer()
         val repo =
@@ -803,7 +1018,6 @@ class SmartSleepInteractionTest {
             player = fakePlayer,
             mainThread = InlineMainThread(),
             steps = PlaybackSteps(),
-            clock = boundaryClock,
             smartSleepTimerService = service,
             smartSleepTelemetryRecorder = telemetryRecorder,
             ambientTailController = ambientTailController,
@@ -815,30 +1029,30 @@ class SmartSleepInteractionTest {
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
 
-        // Cross 22:00 boundary while still driving -> blocked, remains pending
+        // Driving keeps the default blocked and pending across retry ticks
         advanceTimeBy(15L * 60_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
-        // Still driving at 22:00:30 -> still pending
         advanceTimeBy(30_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
 
-        // Park before 22:01:00 -> retry loop arms SmartTimerOption as SCHEDULED
+        // Park -> retry loop arms SmartTimerOption as SCHEDULED
         driving = false
         advanceTimeBy(30_000L)
         runCurrent()
         assertEquals(SmartTimerOption, repo.timerOption.value)
-        assertFalse(activator.isPending())
+        // arming stops the retry loop through _timerOption, not by consuming eligibility
+        assertTrue(activator.isEligible())
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
 
         // Reset pending via TimerExpired and verify pause cancels the retry loop cleanly
         bus.emit(PlaybackEvent.TimerExpired)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         driving = true
         fakePlayer.isPlaying = true
@@ -855,7 +1069,7 @@ class SmartSleepInteractionTest {
         advanceTimeBy(90_000L)
         runCurrent()
         assertNull(repo.timerOption.value)
-        assertTrue(activator.isPending())
+        assertTrue(activator.isEligible())
 
         repo.release()
       }
@@ -1479,6 +1693,114 @@ class SmartSleepInteractionTest {
       assertTrue(SmartSleepEventType.AMBIENT_TAIL_EARLY_STOP in events, "AMBIENT_TAIL_EARLY_STOP must attach to expired session")
       recorder.destroy()
     }
+  }
+
+  @Nested
+  inner class SmartCountdown {
+    @Test
+    fun `starting the smart timer seeds the countdown before the first signal tick`() {
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+
+      val expected = currentSettings.resolve(currentLearned).nightstandBaseMinutes * 60L
+      assertEquals(expected, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
+      assertEquals(SmartSleepPhase.CALIBRATING, eventBus.smartSleepProjection.value.phase)
+    }
+
+    @Test
+    fun `the startup seed never exceeds the projection cap`() {
+      currentSettings =
+        currentSettings.copy(
+          maxProjectionEnabled = true,
+          maxProjectionMinutes = 15,
+          nightstandBaseMinutes = LearnableInt(90, learnEnabled = false),
+        )
+
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+
+      assertEquals(15L * 60L, eventBus.smartSleepProjection.value.projectedRemainingSeconds)
+    }
+  }
+
+  @Nested
+  inner class AmbientWake {
+    @Test
+    fun `shake during the ambient tail stops the noise, restores the book, resumes once, and does not rearm the timer`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-wake", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        every { exoPlayer.play() } answers {
+          playerPlayWhenReady = true
+          playerIsPlaying = true
+        }
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        repeat(4) { index ->
+          signalListeners.forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        assertTrue(playerPlayWhenReady)
+        verify(exactly = 1) { exoPlayer.play() }
+        verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
+        verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+      }
+
+    @Test
+    fun `a queued wake does not resume playback when the tail already stopped`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-race", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+
+        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.forEach {
+          it.onRawImuSample(currentElapsedMs + 100L, sample, 7.0f)
+          it.onRawImuSample(currentElapsedMs + 350L, sample, 7.0f)
+        }
+
+        // the tail ends before the queued wake coroutine runs
+        ambientTailController.stopAndRestorePausedBook(earlyStop = false)
+        runCurrent()
+
+        verify(exactly = 0) { exoPlayer.play() }
+      }
   }
 
   private fun fakeSensorEvent(

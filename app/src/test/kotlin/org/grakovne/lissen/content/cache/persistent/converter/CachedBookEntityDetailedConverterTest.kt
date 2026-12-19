@@ -234,6 +234,51 @@ class CachedBookEntityDetailedConverterTest {
   }
 
   @Test
+  fun `unsorted overlapping cached chapters are normalized`() {
+    val chapters =
+      listOf(
+        BookChapterEntity(
+          bookChapterId = "c1",
+          duration = 100.0,
+          start = 50.0,
+          end = 150.0,
+          title = "Two",
+          bookId = "book-1",
+          isCached = true,
+          chapterIndex = 1,
+        ),
+        BookChapterEntity(
+          bookChapterId = "c0",
+          duration = 100.0,
+          start = 0.0,
+          end = 100.0,
+          title = "One",
+          bookId = "book-1",
+          isCached = true,
+          chapterIndex = 0,
+        ),
+      )
+    val files =
+      listOf(
+        BookFileEntity(
+          bookFileId = "f0",
+          name = "one",
+          size = 0L,
+          duration = 150.0,
+          mimeType = "audio/mpeg",
+          bookId = "book-1",
+          fileIndex = 0,
+        ),
+      )
+
+    val result = converter.apply(entity(chapters = chapters, files = files)).chapters
+
+    assertEquals(listOf("c0", "c1"), result.map { it.id })
+    assertEquals(100.0, result[1].start, 0.001)
+    assertEquals(50.0, result[1].duration, 0.001)
+  }
+
+  @Test
   fun `maps the ordering keys onto the chapters`() {
     val chapters =
       listOf(

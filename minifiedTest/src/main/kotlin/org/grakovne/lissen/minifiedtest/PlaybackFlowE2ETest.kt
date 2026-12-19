@@ -68,7 +68,7 @@ class PlaybackFlowE2ETest {
 
   @Test
   fun playback_gapBook_showsTheChapterThatIsPlayingWhenPaused() = loggedInApp {
-    openBook(By.res("bookItem_book-3"))
+    openBook(By.res("bookItem_book-4"))
     waitForElement(By.res("chapterList"), PLAYBACK_TIMEOUT_MS)
     // Pause first: the assertion then reads a frozen label instead of racing the progress poller.
     if (elementExists(By.desc("Pause"), SHORT_MS)) {

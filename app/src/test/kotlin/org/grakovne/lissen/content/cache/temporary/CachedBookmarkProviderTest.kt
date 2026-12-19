@@ -41,6 +41,19 @@ class CachedBookmarkProviderTest {
     coEvery { localCacheRepository.deleteBookmark(any(), any()) } answers {
       store.removeAll { it.libraryItemId == firstArg<String>() && it.totalPosition == secondArg<Double>() }
     }
+    coEvery {
+      localCacheRepository.deleteIfUnchanged(any(), any(), any(), any())
+    } answers {
+      val matches =
+        store.filter {
+          it.libraryItemId == firstArg<String>() &&
+            it.totalPosition == secondArg<Double>() &&
+            it.syncState == thirdArg<BookmarkSyncState>() &&
+            it.createdAt == arg<Long>(3)
+        }
+      store.removeAll(matches)
+      matches.isNotEmpty()
+    }
 
     every { channelProvider.provideMediaChannel() } returns channel
 
@@ -216,6 +229,88 @@ class CachedBookmarkProviderTest {
 
         assertEquals(listOf(20.0), result.map { it.totalPosition })
         assertEquals(listOf(BookmarkSyncState.SYNCED), store.map { it.syncState })
+      }
+
+    @Test
+    fun `a bookmark created during the fetch is not deleted as an orphan`() =
+      runBlocking {
+        val manual = bookmark(5.0, 1L, BookmarkSyncState.SYNCED, title = "manual")
+        val createdDuringFetch = bookmark(10.0, 2L, BookmarkSyncState.SYNCED, title = "new")
+        store += manual
+        // a Last Awake upsert lands between the pre-fetch snapshot and the orphan cleanup
+        coEvery { localCacheRepository.fetchBookmarks("book") } returnsMany
+          listOf(
+            listOf(manual),
+            listOf(manual),
+            listOf(manual, createdDuringFetch),
+            listOf(manual, createdDuringFetch),
+          )
+        coEvery { channel.fetchBookmarks("book") } returns OperationResult.Success(listOf(manual))
+
+        provider.fetchBookmarks("book")
+
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), 10.0) }
+      }
+
+    @Test
+    fun `a snapshot row turned pending delete is not deleted as an orphan`() =
+      runBlocking {
+        val synced = bookmark(5.0, 1L, BookmarkSyncState.SYNCED)
+        val pendingDelete = bookmark(5.0, 2L, BookmarkSyncState.PENDING_DELETE)
+        // the snapshot saw SYNCED; by cleanup time a concurrent upsert made it PENDING_DELETE
+        coEvery { localCacheRepository.fetchBookmarks("book") } returnsMany
+          listOf(listOf(synced), listOf(pendingDelete), listOf(pendingDelete))
+        coEvery { channel.fetchBookmarks("book") } returns OperationResult.Success(emptyList())
+
+        provider.fetchBookmarks("book")
+
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), 5.0) }
+      }
+
+    @Test
+    fun `an orphan row replaced by a pending create during the fetch survives`() =
+      runBlocking {
+        store += bookmark(5.0, 1L, BookmarkSyncState.SYNCED)
+        coEvery { channel.fetchBookmarks("book") } coAnswers {
+          // a concurrent Last Awake upsert replaces the row at the same position
+          store.removeAll { it.totalPosition == 5.0 }
+          store += bookmark(5.0, 2L, BookmarkSyncState.PENDING_CREATE)
+          OperationResult.Success(emptyList())
+        }
+
+        provider.fetchBookmarks("book")
+
+        assertEquals(listOf(BookmarkSyncState.PENDING_CREATE), store.map { it.syncState })
+        coVerify(exactly = 1) {
+          localCacheRepository.deleteIfUnchanged("book", 5.0, BookmarkSyncState.SYNCED, 1L)
+        }
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
+      }
+
+    @Test
+    fun `an orphan row turned pending delete after the pending deletes read survives`() =
+      runBlocking {
+        store += bookmark(5.0, 1L, BookmarkSyncState.SYNCED)
+        var reads = 0
+        coEvery { localCacheRepository.fetchBookmarks("book") } coAnswers {
+          reads++
+          val result = store.filter { it.libraryItemId == firstArg<String>() }
+          if (reads == 2) {
+            // right after the pending-delete read: a concurrent drop flips the row, keeping its createdAt
+            store.removeAll { it.totalPosition == 5.0 }
+            store += bookmark(5.0, 1L, BookmarkSyncState.PENDING_DELETE)
+          }
+          result
+        }
+        coEvery { channel.fetchBookmarks("book") } returns OperationResult.Success(emptyList())
+
+        provider.fetchBookmarks("book")
+
+        assertEquals(listOf(BookmarkSyncState.PENDING_DELETE), store.map { it.syncState })
+        coVerify(exactly = 1) {
+          localCacheRepository.deleteIfUnchanged("book", 5.0, BookmarkSyncState.SYNCED, 1L)
+        }
+        coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
       }
 
     @Test

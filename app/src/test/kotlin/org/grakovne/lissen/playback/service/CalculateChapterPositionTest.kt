@@ -101,7 +101,7 @@ class CalculateChapterPositionTest {
 
     @Test
     fun `position at boundary of first chapter`() = assertCorrectIndexAndPosition(book, 99.95, 1, 0.0)
-    // 99.95 >= 100 - 0.1 falls through to chapter 1; its negative offset is clamped to 0
+    // was (1, -0.05): a boundary position now enters the next chapter at 0, never negative
 
     @Test
     fun `position exactly at chapter boundary`() = assertCorrectIndexAndPosition(book, 100.0, 1, 0.0)
@@ -138,6 +138,7 @@ class CalculateChapterPositionTest {
     @Test
     fun `just before first chapter boundary`() = assertCorrectIndexAndPosition(book, 29.5, 0, 29.5)
 
+    // was (1, -0.09): the boundary offset is clamped to 0
     @Test
     fun `at first chapter boundary threshold`() = assertCorrectIndexAndPosition(book, 29.91, 1, 0.0)
 
@@ -150,6 +151,7 @@ class CalculateChapterPositionTest {
     @Test
     fun `just before second chapter boundary`() = assertCorrectIndexAndPosition(book, 89.5, 1, 59.5)
 
+    // was (2, -0.09): the boundary offset is clamped to 0
     @Test
     fun `at second chapter boundary threshold`() = assertCorrectIndexAndPosition(book, 89.91, 2, 0.0)
 
@@ -170,6 +172,7 @@ class CalculateChapterPositionTest {
   inner class BoundaryThreshold {
     private val book = createBook(50.0, 50.0)
 
+    // was (1, -0.1): the boundary offset is clamped to 0
     @Test
     fun `exactly 0_1 before end`() = assertCorrectIndexAndPosition(book, 49.9, 1, 0.0)
 
@@ -179,6 +182,7 @@ class CalculateChapterPositionTest {
     @Test
     fun `0_11 before end stays in chapter`() = assertCorrectIndexAndPosition(book, 49.89, 0, 49.89)
 
+    // was (1, -0.09): the boundary offset is clamped to 0
     @Test
     fun `0_09 before end crosses threshold`() = assertCorrectIndexAndPosition(book, 49.91, 1, 0.0)
   }
@@ -213,9 +217,70 @@ class CalculateChapterPositionTest {
     @Test
     fun `very small chapter durations`() {
       val book = createBook(0.05, 0.05, 100.0)
+      // was (2, -0.1): a chapter shorter than the boundary bias must stay selectable
       val (newIndex, newPosition) = calculateChapterIndexAndPosition(book, 0.0)
-      Assertions.assertEquals(2, newIndex)
+      Assertions.assertEquals(0, newIndex)
       Assertions.assertEquals(0.0, newPosition, 0.001)
+    }
+
+    @Test
+    fun `a zero length mark in the middle keeps the index inside the list`() {
+      val book =
+        createBook(50.0, 0.0, 50.0)
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 60.0)
+
+      Assertions.assertEquals(2, index)
+      Assertions.assertEquals(10.0, position, 0.001)
+    }
+
+    @Test
+    fun `unsorted input stays total`() {
+      val book = createBook(50.0, 50.0).let { it.copy(chapters = it.chapters.reversed().mapIndexed { i, c -> c.copy(index = i) }) }
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 25.0)
+
+      Assertions.assertEquals(1, index)
+      Assertions.assertEquals(25.0, position, 0.001)
+    }
+
+    @Test
+    fun `a trailing mark does not cap the position`() {
+      val book =
+        createBook(100.0, 50.0).let { b ->
+          b.copy(chapters = b.chapters + b.chapters[0].copy(id = "mark", start = 100.0, end = 100.0, duration = 0.0))
+        }
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 120.0)
+
+      Assertions.assertEquals(1, index)
+      Assertions.assertEquals(20.0, position, 0.001)
+    }
+
+    @Test
+    fun `a mark-only book with negative bounds does not throw`() {
+      val book =
+        createBook().let {
+          it.copy(
+            chapters =
+              listOf(
+                PlayingChapter(
+                  available = true,
+                  podcastEpisodeState = null,
+                  duration = 0.0,
+                  start = -20.0,
+                  end = -10.0,
+                  title = "mark",
+                  id = "m",
+                ),
+              ),
+          )
+        }
+
+      val (index, position) = calculateChapterIndexAndPosition(book, 0.0)
+
+      Assertions.assertEquals(0, index)
+      Assertions.assertEquals(0.0, position, 0.001)
     }
 
     @Test
@@ -234,6 +299,7 @@ class CalculateChapterPositionTest {
     fun `negative position`() {
       val book = createBook(50.0, 50.0)
       val pos = -5.0
+      // was (0, -5.0): a negative position is clamped, never returned
       val (index, position) = calculateChapterIndexAndPosition(book, pos)
       Assertions.assertEquals(0, index)
       Assertions.assertEquals(0.0, position, 0.001)

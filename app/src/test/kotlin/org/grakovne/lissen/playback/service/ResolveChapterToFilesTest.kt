@@ -77,6 +77,59 @@ class ResolveChapterToFilesTest {
     )
 
   @Test
+  fun `a chapter shorter than the overlap epsilon still gets its clip`() =
+    assertFileResolution(
+      chapterDurations = listOf(0.005, 10),
+      fileDurations = listOf(10),
+      expected =
+        listOf(
+          listOf(Clip("F0", 0, 0.005)),
+          listOf(Clip("F0", 0.005, 10)),
+        ),
+    )
+
+  @Test
+  fun `a short chapter at a file boundary clips the next file`() =
+    assertFileResolution(
+      chapterDurations = listOf(10, 0.005),
+      fileDurations = listOf(10, 10),
+      expected =
+        listOf(
+          listOf(Clip("F0", 0, 10)),
+          listOf(Clip("F1", 0, 0.005)),
+        ),
+    )
+
+  @Test
+  fun `a chapter starting after a leading gap maps to the right file`() {
+    val chapters =
+      listOf(
+        PlayingChapter(
+          id = "C0",
+          title = "C0",
+          start = 100.0,
+          end = 200.0,
+          duration = 100.0,
+          available = true,
+          podcastEpisodeState = null,
+        ),
+      )
+    val files =
+      listOf(
+        BookFile(id = "F0", name = "f0", duration = 10.0, size = 0, mimeType = "audio/mpeg"),
+        BookFile(id = "F1", name = "f1", duration = 10.0, size = 0, mimeType = "audio/mpeg"),
+        BookFile(id = "F2", name = "f2", duration = 200.0, size = 0, mimeType = "audio/mpeg"),
+      )
+
+    val clips = PlaybackService.resolveChapterToFiles(chapters, files).single()
+
+    assertEquals(1, clips.size)
+    assertEquals("F2", clips.single().fileId)
+    assertEquals(80.0, clips.single().clipStart, 0.001)
+    assertEquals(180.0, clips.single().clipEnd, 0.001)
+  }
+
+  @Test
   fun `floating point inaccuracies`() =
     assertFileResolution(
       chapterDurations = listOf(10.000, 10.000),

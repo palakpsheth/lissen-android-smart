@@ -97,6 +97,22 @@ class FindRelatedFilesTest {
       val chapter = chapter("C0", start = 99.5, end = 100.5)
       assertEquals(listOf("F0", "F1"), findRelatedFiles(chapter, files).map { it.id })
     }
+
+    @Test
+    fun `a clip shorter than the player epsilon does not require the next file`() {
+      val files =
+        listOf(
+          file("F0", 100.0),
+          file("F1", 100.0),
+        )
+      val chapter = chapter("C0", start = 50.0, end = 100.006)
+
+      assertEquals(listOf("F0", "F1"), findRelatedFiles(chapter, files).map { it.id })
+      assertEquals(
+        listOf("F0"),
+        findRelatedFiles(chapter, files, minOverlap = CHAPTER_FILE_OVERLAP_EPSILON).map { it.id },
+      )
+    }
   }
 
   @Nested

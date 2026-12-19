@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -83,31 +83,10 @@ fun PlayingQueueComposable(
   val book by viewModel.book.collectAsState()
   val searchToken by viewModel.searchToken.collectAsState()
 
-  val showingChapters by remember {
-    derivedStateOf {
-      when (searchToken.isEmpty()) {
-        true -> {
-          book
-            ?.chapters
-            ?: emptyList()
-        }
-
-        false -> {
-          book
-            ?.chapters
-            ?.filter { it.title.lowercase().contains(searchToken.lowercase()) }
-            ?: emptyList()
-        }
-      }
-    }
-  }
+  val chapters = book?.chapters ?: emptyList()
+  val showingChapterIndices = remember(chapters, searchToken) { chapterRowIndices(chapters, searchToken) }
 
   val currentTrackIndex by viewModel.currentChapterIndex.collectAsState()
-  val currentTrackId by remember {
-    derivedStateOf {
-      book?.chapters?.getOrNull(currentTrackIndex)
-    }
-  }
 
   val bookId = book?.id ?: ""
   val cachedChapterIdsFlow =
@@ -204,7 +183,7 @@ fun PlayingQueueComposable(
       }
     }
 
-  LaunchedEffect(currentTrackIndex) {
+  LaunchedEffect(currentTrackIndex, searchToken) {
     awaitFrame()
     scrollPlayingQueue(
       currentTrackIndex = currentTrackIndex,
@@ -212,6 +191,7 @@ fun PlayingQueueComposable(
       playbackReady = playbackReady,
       animate = true,
       playingQueueExpanded = playingQueueExpanded,
+      searchActive = searchToken.isNotEmpty(),
     )
   }
 
@@ -232,7 +212,7 @@ fun PlayingQueueComposable(
                 it.withScrollbar(
                   state = listState,
                   color = colorScheme.onBackground.copy(alpha = scrollbarAlpha),
-                  totalItems = showingChapters.size,
+                  totalItems = showingChapterIndices.size,
                   ignoreItems = emptyList(),
                 )
               }
@@ -264,6 +244,7 @@ fun PlayingQueueComposable(
         modifier =
           Modifier
             .fillMaxHeight()
+            .testTag("chapterListScroll")
             .scrollable(
               state = rememberScrollState(),
               orientation = Orientation.Vertical,
@@ -282,6 +263,7 @@ fun PlayingQueueComposable(
                     playbackReady = playbackReady,
                     animate = false,
                     playingQueueExpanded = playingQueueExpanded,
+                    searchActive = searchToken.isNotEmpty(),
                   )
                 }
               }
@@ -304,22 +286,24 @@ fun PlayingQueueComposable(
             ),
         state = listState,
       ) {
-        val maxDuration = showingChapters.maxOfOrNull { it.duration } ?: 0.0
+        val maxDuration = chapters.maxOfOrNull { it.duration } ?: 0.0
 
-        itemsIndexed(
-          showingChapters,
-          key = { _, chapter -> chapter.id },
-        ) { index, chapter ->
+        items(
+          showingChapterIndices,
+          key = { index -> index },
+        ) { index ->
+          val chapter = chapters[index]
           PlaylistItemComposable(
             track = chapter,
-            onClick = { viewModel.setChapter(chapter) },
-            isSelected = chapter.id == currentTrackId?.id,
+            onClick = { viewModel.setChapter(index) },
+            isSelected = index == currentTrackIndex,
+            positionLabel = if (libraryType == LibraryType.LIBRARY && chapters.size > 1) "${index + 1}" else null,
             modifier = Modifier.wrapContentWidth(),
             maxDuration = maxDuration,
             isCached = chapter.id in cachedChapterIds,
           )
 
-          if (index < showingChapters.size - 1) {
+          if (index != showingChapterIndices.last()) {
             HorizontalDivider(
               thickness = 1.dp,
               modifier =
@@ -363,8 +347,9 @@ private suspend fun scrollPlayingQueue(
   playbackReady: Boolean,
   animate: Boolean,
   playingQueueExpanded: Boolean,
+  searchActive: Boolean,
 ) {
-  if (playingQueueExpanded) {
+  if (playingQueueExpanded || searchActive) {
     return
   }
 

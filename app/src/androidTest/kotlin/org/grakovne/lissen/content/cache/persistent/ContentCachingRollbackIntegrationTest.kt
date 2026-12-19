@@ -234,11 +234,15 @@ class ContentCachingRollbackIntegrationTest {
     runBlocking {
       val sharedFileBook =
         book.copy(
-          files = listOf(BookFile("f0", "f0.mp3", 40.0, 100, "audio/mpeg")),
+          files =
+            listOf(
+              BookFile("f0", "f0.mp3", 40.0, 100, "audio/mpeg"),
+              BookFile("f1", "f1.mp3", 20.0, 100, "audio/mpeg"),
+            ),
           chapters =
             listOf(
               PlayingChapter(true, null, 20.0, 0.0, 20.0, "Chapter 1", "c0"),
-              PlayingChapter(true, null, 20.0, 20.0, 40.0, "Chapter 2", "c1"),
+              PlayingChapter(true, null, 40.0, 20.0, 60.0, "Chapter 2", "c1"),
             ),
         )
 
@@ -248,7 +252,7 @@ class ContentCachingRollbackIntegrationTest {
 
       assertEquals(listOf("c0"), bookRepository.provideCachedChapterIds(book.id).first())
 
-      val failingChannel = simulatedChannel(failingFileIds = setOf("f0"))
+      val failingChannel = simulatedChannel(failingFileIds = setOf("f1"))
 
       val states =
         manager
@@ -260,7 +264,36 @@ class ContentCachingRollbackIntegrationTest {
         "a failed download must not delete a file the cached chapter c0 still needs",
         properties.provideMediaCachePatch(book.id, "f0").exists(),
       )
+      assertFalse(
+        "the file whose download failed must be rolled back",
+        properties.provideMediaCachePatch(book.id, "f1").exists(),
+      )
       assertEquals(listOf("c0"), bookRepository.provideCachedChapterIds(book.id).first())
+      assertEquals(
+        "the shared file must not be re-downloaded, and the new file must be requested once",
+        listOf("f0", "f1"),
+        servedFileIds,
+      )
+    }
+
+  @Test
+  fun failedDownloadKeepsFilesResumedFromDisk() =
+    runBlocking {
+      val resumed = properties.provideMediaCachePatch(book.id, "f0")
+      resumed.parentFile?.mkdirs()
+      resumed.writeText("resumed-bytes")
+
+      val states =
+        manager
+          .cacheMediaItem(book, AllItemsDownloadOption, simulatedChannel(failingFileIds = setOf("f1")), 0.0)
+          .toList()
+
+      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertTrue(
+        "a failed download must not delete files a previous run already downloaded",
+        resumed.exists(),
+      )
+      assertEquals("resumed-bytes", resumed.readText())
     }
 
   private fun simulatedChannel(failingFileIds: Set<String> = emptySet()): MediaChannel {

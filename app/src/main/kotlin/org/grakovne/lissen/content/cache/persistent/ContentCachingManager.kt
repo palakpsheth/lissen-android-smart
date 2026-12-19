@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.common.copyTo
+import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.withBlur
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
@@ -52,18 +53,30 @@ class ContentCachingManager
         )
 
       // compare by id: the cached item is canonical, while the playing one may be reordered with different bounds
-      val existingChapterIds =
-        bookRepository
-          .fetchBook(bookId = mediaItem.id)
-          ?.chapters
-          ?.filter { it.available }
-          ?.map { it.id }
-          ?.toSet()
-          ?: emptySet()
+      val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id)
 
-      val cachingChapters = requestedChapters.filterNot { it.id in existingChapterIds }
+      // probe only the chapters this request asks for: existence checks are disk I/O and the
+      // collector may run on the main thread. The cached chapter owns the canonical bounds;
+      // one probe per file, shared files are probed once.
+      val requestedExistingChapterIds =
+        withContext(Dispatchers.IO) {
+          val cached = cachedBook ?: return@withContext emptySet<String>()
+          val requestedIds = requestedChapters.mapTo(mutableSetOf()) { it.id }
+          val fileExists = mutableMapOf<String, Boolean>()
 
-      val requestedFiles = findRequestedFiles(mediaItem, cachingChapters)
+          cached.chapters
+            .filter { it.id in requestedIds && it.available }
+            .filter { chapter ->
+              findRelatedFiles(chapter, cached.files).all { file ->
+                fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
+              }
+            }.map { it.id }
+            .toSet()
+        }
+
+      val cachingChapters = requestedChapters.filterNot { it.id in requestedExistingChapterIds }
+
+      val requestedFiles = findRequestedFiles(mediaItem, cachingChapters, CHAPTER_FILE_OVERLAP_EPSILON)
 
       if (requestedFiles.isEmpty()) {
         emit(CacheState(CacheStatus.Completed))
@@ -89,13 +102,32 @@ class ContentCachingManager
         emit(CacheState(CacheStatus.Completed))
       } else {
         // keep files a cached chapter still needs; never write a zero-chapter book row
+        val existingChapterIds =
+          withContext(Dispatchers.IO) {
+            val cached = cachedBook ?: return@withContext emptySet<String>()
+
+            cached.chapters
+              .filter { it.available }
+              .filter { chapter ->
+                findRelatedFiles(chapter, cached.files).all { file ->
+                  properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+                }
+              }.map { it.id }
+              .toSet()
+          }
+
         val protectedFileIds =
           findRequestedFiles(
             mediaItem,
             mediaItem.chapters.filter { it.id in existingChapterIds },
           ).mapTo(mutableSetOf()) { it.id }
 
-        deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds)
+        // resumed files are progress too: a later failure must not delete files an earlier attempt already wrote
+        requestedFiles
+          .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
+          .mapTo(protectedFileIds) { it.id }
+
+        deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
         emit(CacheState(CacheStatus.Error))
       }
     }
@@ -132,8 +164,9 @@ class ContentCachingManager
       item: DetailedItem,
       chapters: List<PlayingChapter>,
       skipFileIds: Set<String> = emptySet(),
+      minOverlap: Double = 0.0,
     ) {
-      findRequestedFiles(item, chapters)
+      findRequestedFiles(item, chapters, minOverlap)
         .filterNot { it.id in skipFileIds }
         .forEach { file ->
           val binaryContent = properties.provideMediaCachePatch(item.id, file.id)
@@ -196,11 +229,33 @@ class ContentCachingManager
               return@withContext CacheState(CacheStatus.Error)
             }
 
-        val totalFileSize = files.mapNotNull { it.size }.sum()
-        val reportingSizeThreshold = totalFileSize / 100.0
-        var fetchedFileSize = 0.0
+        val pendingFiles = files.filterNot { properties.provideMediaCachePatch(bookId, it.id).exists() }
 
-        files.forEach { file ->
+        // a killed process leaves <name>.tmp files behind; only stale ones are removed, so a live
+        // writer's fresh temp file is never deleted by a replacement download
+        val orphanCutoff = System.currentTimeMillis() - TEMP_FILE_MAX_AGE_MS
+        files
+          .mapNotNull { properties.provideMediaCachePatch(bookId, it.id).parentFile }
+          .distinct()
+          .forEach { dir ->
+            dir
+              .listFiles { f -> f.isFile && f.name.endsWith(TEMP_FILE_SUFFIX) && f.lastModified() < orphanCutoff }
+              ?.forEach { it.delete() }
+          }
+
+        if (pendingFiles.isEmpty()) return@withContext CacheState(CacheStatus.Completed)
+
+        // resumed files are progress too: the fraction must span every requested file, not only the pending ones
+        val skippedFileSize = files.filterNot { it in pendingFiles }.mapNotNull { it.size }.sum()
+        val totalFileSize = skippedFileSize + pendingFiles.mapNotNull { it.size }.sum()
+        val reportingSizeThreshold = totalFileSize / 100.0
+        var fetchedFileSize = skippedFileSize.toDouble()
+
+        if (totalFileSize > 0 && fetchedFileSize > 0) {
+          onProgress(fetchedFileSize / totalFileSize.toDouble())
+        }
+
+        pendingFiles.forEach { file ->
           val uri = channel.provideFileUri(bookId, file.id)
           val request = Request.Builder().url(uri.toString()).build()
           val response =
@@ -219,8 +274,15 @@ class ContentCachingManager
 
           val body = response.body
           val dest = properties.provideMediaCachePatch(bookId, file.id)
-          val tempDest = File(dest.parent, "${dest.name}.tmp")
           dest.parentFile?.mkdirs()
+          val tempDest =
+            try {
+              cacheTempFile(dest)
+            } catch (ex: Exception) {
+              Timber.e(ex, "Unable to prepare a temp file for ${file.id} in $bookId")
+              response.close()
+              return@withContext CacheState(CacheStatus.Error)
+            }
 
           try {
             tempDest.outputStream().use { output ->
@@ -332,8 +394,14 @@ class ContentCachingManager
     private fun findRequestedFiles(
       book: DetailedItem,
       requestedChapters: List<PlayingChapter>,
+      minOverlap: Double = 0.0,
     ): List<BookFile> =
       requestedChapters
-        .flatMap { findRelatedFiles(it, book.files) }
+        .flatMap { findRelatedFiles(it, book.files, minOverlap) }
         .distinctBy { it.id }
   }
+
+internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, TEMP_FILE_SUFFIX, dest.parentFile)
+
+internal const val TEMP_FILE_SUFFIX = ".tmp"
+private const val TEMP_FILE_MAX_AGE_MS = 60L * 60L * 1000L

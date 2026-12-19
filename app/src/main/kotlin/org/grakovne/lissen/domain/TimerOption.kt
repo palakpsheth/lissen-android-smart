@@ -16,5 +16,7 @@ data object SmartTimerOption : TimerOption
 @Keep
 enum class TimerActivationSource {
   MANUAL,
+
+  // auto-armed by the default timer, not necessarily at the bedtime boundary
   SCHEDULED,
 }

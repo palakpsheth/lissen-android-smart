@@ -18,7 +18,6 @@ import org.grakovne.lissen.common.EpisodeOrderingConfiguration
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
-import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -188,12 +187,14 @@ class PlayerViewModel
           )
         } else {
           chapterId
-            ?.let { id -> currentBook?.chapters?.firstOrNull { it.id == id } }
-            ?.let { chapter ->
-
+            ?.let { id ->
               mediaRepository.isPlaybackReady.first { it }
-              setChapter(chapter)
-            }
+              // resolve after the wait: the chapter list can be rebuilt while preparing
+              book.value
+                ?.chapters
+                ?.indexOfFirst { it.id == id }
+                ?.takeIf { it >= 0 }
+            }?.let { index -> setChapter(index) }
           true
         }
 
@@ -224,9 +225,9 @@ class PlayerViewModel
       mediaRepository.setTotalPosition(totalPosition)
     }
 
-    fun setChapter(chapter: PlayingChapter) {
+    fun setChapter(index: Int) {
+      val chapter = book.value?.chapters?.getOrNull(index) ?: return
       if (chapter.available) {
-        val index = book.value?.chapters?.indexOf(chapter) ?: -1
         Timber.d("User action: setChapter '${chapter.title}' index=$index")
         mediaRepository.setChapter(index)
       }

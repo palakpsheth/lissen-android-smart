@@ -225,6 +225,20 @@ class PlaybackSettingsViewModel internal constructor(
     }
   }
 
+  fun preferMaxProjection(minutes: Int?) {
+    // the StateFlow lags the synchronous commit: read the store itself for the no-op check
+    val current = playback.getSleepTimerSettings()
+    val enabled = minutes != null
+    val value =
+      (minutes ?: current.maxProjectionMinutes).coerceIn(
+        SleepTimerSettings.MIN_MAX_PROJECTION_MINUTES,
+        SleepTimerSettings.MAX_MAX_PROJECTION_MINUTES,
+      )
+    if (current.maxProjectionEnabled == enabled && current.maxProjectionMinutes == value) return
+    Timber.d("User action: preferMaxProjection enabled=$enabled minutes=$value")
+    updateSleepTimerSettings { it.copy(maxProjectionEnabled = enabled, maxProjectionMinutes = value) }
+  }
+
   fun preferScheduleEnabled(enabled: Boolean) {
     Timber.d("User action: preferScheduleEnabled $enabled")
     updateSleepTimerSettings { it.copy(scheduleEnabled = enabled) }

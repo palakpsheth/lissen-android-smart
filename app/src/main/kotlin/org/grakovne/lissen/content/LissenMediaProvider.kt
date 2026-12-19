@@ -1,6 +1,8 @@
 package org.grakovne.lissen.content
 
 import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
 import org.grakovne.lissen.channel.common.ChannelAuthService
@@ -9,6 +11,9 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
+import org.grakovne.lissen.content.cache.common.findRelatedFiles
+import org.grakovne.lissen.content.cache.common.withFileAvailability
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
@@ -28,6 +33,8 @@ import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.PlaybackSessionSource
 import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.UserAccount
+import org.grakovne.lissen.domain.normalize
+import org.grakovne.lissen.domain.timelineEnd
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.playback.service.calculateChapterIndex
 import timber.log.Timber
@@ -383,7 +390,41 @@ class LissenMediaProvider
         .fold(onSuccess = { it }, onFailure = { item })
 
     private suspend fun prepareForPlayback(canonical: DetailedItem): OperationResult<DetailedItem> =
-      moveToAvailableChapter(applyOrdering(canonical)).map { trimProgress(it) }
+      moveToAvailableChapter(applyOrdering(reconcileAvailability(canonical.normalizedChapters()))).map { trimProgress(it) }
+
+    private fun DetailedItem.normalizedChapters(): DetailedItem =
+      chapters
+        .normalize(files.sumOf { it.duration }.takeIf { it > 0.0 })
+        .also { normalized ->
+          if (normalized.report.changed) {
+            Timber.w("Chapter timeline of $id normalized: ${normalized.report}")
+          }
+        }.chapters
+        .let { copy(chapters = it) }
+
+    /**
+     * Cache rows are recorded per chapter while audio is stored per file: a chapter whose files are
+     * all on the device is playable even when its own row is not marked cached. Server items already
+     * carry the server's availability and are left untouched.
+     */
+    private suspend fun reconcileAvailability(item: DetailedItem): DetailedItem {
+      if (!item.localProvided || item.files.isEmpty()) return item
+
+      val relevantFileIds =
+        item.chapters.flatMap { findRelatedFiles(it, item.files) }.mapTo(mutableSetOf()) { it.id }
+
+      val fileAvailability =
+        withContext(Dispatchers.IO) {
+          relevantFileIds.associateWith { fileId -> localCacheRepository.provideFileUri(item.id, fileId) != null }
+        }
+
+      return item.copy(
+        chapters =
+          item.chapters.withFileAvailability(item.files, CHAPTER_FILE_OVERLAP_EPSILON) {
+            fileAvailability[it] == true
+          },
+      )
+    }
 
     private fun applyOrdering(detailedItem: DetailedItem): DetailedItem {
       val canonical = ChapterOrdering.canonical(detailedItem)
@@ -404,9 +445,14 @@ class LissenMediaProvider
         return OperationResult.Success(detailedItem)
       }
 
+      // nothing on the device to move to: streaming and caching must stay possible
       val fallback =
-        detailedItem.chapters.firstOrNull { it.available }
-          ?: return OperationResult.Error(OperationError.InternalError)
+        detailedItem.chapters
+          .withIndex()
+          .filter { it.value.available }
+          .minByOrNull { kotlin.math.abs(it.index - currentChapter) }
+          ?.value
+          ?: return OperationResult.Success(detailedItem)
 
       return OperationResult.Success(
         detailedItem.copy(
@@ -531,13 +577,31 @@ class LissenMediaProvider
     }
 
     private fun trimProgress(detailedItem: DetailedItem): DetailedItem {
-      val totalDuration = detailedItem.chapters.sumOf { it.duration }
-      val progress = detailedItem.progress?.currentTime ?: return detailedItem
+      val progress = detailedItem.progress ?: return detailedItem
+      val timelineEnd =
+        detailedItem.chapters
+          .timelineEnd()
+          .takeIf { it > 0.0 }
+          ?: detailedItem.files.sumOf { it.duration }
 
       return when {
-        progress <= 0 -> detailedItem.copy(progress = null)
-        progress >= totalDuration -> detailedItem.copy(progress = null)
-        else -> detailedItem
+        !progress.currentTime.isFinite() || progress.currentTime <= 0.0 -> {
+          detailedItem.copy(progress = null)
+        }
+
+        progress.isFinished -> {
+          detailedItem.copy(progress = null)
+        }
+
+        timelineEnd > 0.0 && progress.currentTime >= timelineEnd -> {
+          // An unfinished position past the declared end stays, pinned inside the timeline:
+          // the chapter sum can under-report the audio and must not silently reset the book.
+          detailedItem.copy(progress = progress.copy(currentTime = timelineEnd))
+        }
+
+        else -> {
+          detailedItem
+        }
       }
     }
 

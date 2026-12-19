@@ -19,6 +19,7 @@ fun DisableableTimeSlider(
   @PluralsRes secondsLabel: Int,
   @StringRes offLabel: Int,
   modifier: Modifier = Modifier,
+  minSeconds: Int = 1,
   onUpdate: (Int?) -> Unit,
 ) {
   val labeledIndexes = remember(maxSeconds) { listOf(OFF) + (5..maxSeconds step 5) }
@@ -29,13 +30,16 @@ fun DisableableTimeSlider(
     formatHeader = { value ->
       when (val v = value.roundToInt().coerceIn(OFF, maxSeconds)) {
         OFF -> context.getString(offLabel)
-        else -> context.resources.getQuantityString(secondsLabel, v, v)
+        else -> context.resources.getQuantityString(secondsLabel, v.coerceAtLeast(minSeconds), v.coerceAtLeast(minSeconds))
       }
     },
     formatIndex = { if (it == OFF) Icons.Outlined.Close else it },
     modifier = modifier,
     labeledIndexes = labeledIndexes,
-    onUpdate = { onUpdate(it.roundToInt().coerceIn(OFF, maxSeconds).takeUnless { v -> v == OFF }) },
+    onUpdate = { raw ->
+      val v = raw.roundToInt()
+      onUpdate(if (v == OFF) null else v.coerceIn(minSeconds, maxSeconds))
+    },
   )
 }
 

@@ -79,6 +79,17 @@ class SliderStateTest {
   }
 
   @Test
+  fun `snapTo does not report when the value is unchanged`() {
+    val updates = mutableListOf<Float>()
+    val state = state(current = 7, bounds = 0..10, onUpdate = { updates += it })
+
+    runBlocking { state.snapTo(7f) }
+
+    assertEquals(7f, state.current)
+    assertTrue(updates.isEmpty())
+  }
+
+  @Test
   fun `snapToNearest rounds down to the nearest integer`() =
     runWithFrames {
       val updates = mutableListOf<Float>()

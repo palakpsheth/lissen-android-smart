@@ -10,7 +10,8 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlayingChapter
-import org.grakovne.lissen.domain.extendedToAudioEnd
+import org.grakovne.lissen.domain.normalize
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -83,7 +84,14 @@ class BookResponseConverter
           }
           ?: emptyList()
 
-      val chapters = maybeChapters?.extendedToAudioEnd(files.sumOf { it.duration }) ?: filesAsChapters()
+      val chapters =
+        (maybeChapters ?: filesAsChapters())
+          .normalize(files.sumOf { it.duration }.takeIf { it > 0.0 })
+          .also { normalized ->
+            if (normalized.report.changed) {
+              Timber.w("Chapter timeline of ${item.id} normalized: ${normalized.report}")
+            }
+          }.chapters
 
       return DetailedItem(
         id = item.id,

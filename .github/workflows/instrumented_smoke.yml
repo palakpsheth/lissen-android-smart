@@ -17,6 +17,8 @@ concurrency:
 
 jobs:
   emulator-smoke:
+    # Title shows only the shard name; min_tests/min_pngs are gate knobs, not labels.
+    name: emulator-smoke (${{ matrix.shard }})
     strategy:
       # A failing shard must not cancel the others: their timings are what the
       # shard plan is rebalanced from.

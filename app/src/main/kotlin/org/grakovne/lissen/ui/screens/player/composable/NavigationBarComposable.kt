@@ -1,7 +1,6 @@
 package org.grakovne.lissen.ui.screens.player.composable
 
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -28,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -82,7 +82,7 @@ fun NavigationBarComposable(
 
   Surface(
     shadowElevation = 4.dp,
-    modifier = modifier.height(64.dp),
+    modifier = modifier.testTag("playerNavBar"),
   ) {
     NavigationBar(
       containerColor = Color.Transparent,
