@@ -301,6 +301,13 @@
     <string name="export_logs_title">Export logs</string>
     <string name="export_logs_description">Share diagnostic data for troubleshooting</string>
     <string name="export_logs_no_logs">No logs available</string>
+    <string name="export_folder_title">Export folder</string>
+    <string name="export_folder_select">Select folder</string>
+    <string name="export_folder_none">No folder selected</string>
+    <string name="export_folder_remove">Remove</string>
+    <string name="export_folder_no_permission">Unable to access the selected folder</string>
+    <string name="active_sync_title">Active sync</string>
+    <string name="active_sync_description">Upload diagnostics at most every 6 hours while the app runs</string>
     <string name="settings_screen_user_agent_title">Change User Agent</string>
     <string name="settings_screen_user_agent_hint">Customize the application User-Agent header</string>
     <string name="settings_screen_user_agent_restore_default">Restore Default</string>

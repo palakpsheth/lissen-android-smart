@@ -1,8 +1,18 @@
 package org.grakovne.lissen.persistence.preferences
 
+import androidx.annotation.Keep
+import com.squareup.moshi.JsonClass
 import org.acra.ACRA
+import org.grakovne.lissen.common.moshi
 import javax.inject.Inject
 import javax.inject.Singleton
+
+@Keep
+@JsonClass(generateAdapter = true)
+data class ExportFolder(
+  val uri: String,
+  val name: String,
+)
 
 @Singleton
 class DiagnosticsPreferences
@@ -18,7 +28,29 @@ class DiagnosticsPreferences
 
     fun saveActivityLoggingEnabled(value: Boolean) = store.putBoolean(KEY_ACTIVITY_LOGGING, value)
 
+    fun getExportFolder(): ExportFolder? =
+      store
+        .getString(KEY_EXPORT_FOLDER)
+        ?.let { runCatching { moshi.adapter(ExportFolder::class.java).fromJson(it) }.getOrNull() }
+
+    fun saveExportFolder(value: ExportFolder?) =
+      when (value) {
+        null -> store.remove(KEY_EXPORT_FOLDER)
+        else -> store.putString(KEY_EXPORT_FOLDER, moshi.adapter(ExportFolder::class.java).toJson(value))
+      }
+
+    fun isActiveSyncEnabled(): Boolean = store.getBoolean(KEY_ACTIVE_SYNC, false)
+
+    fun saveActiveSyncEnabled(value: Boolean) = store.putBoolean(KEY_ACTIVE_SYNC, value)
+
+    fun getLastExportAt(): Long = store.getString(KEY_LAST_EXPORT_AT)?.toLongOrNull() ?: 0L
+
+    fun saveLastExportAt(value: Long) = store.putString(KEY_LAST_EXPORT_AT, value.toString())
+
     companion object {
       private const val KEY_ACTIVITY_LOGGING = "activity_logging_enabled"
+      private const val KEY_EXPORT_FOLDER = "export_folder"
+      private const val KEY_ACTIVE_SYNC = "active_sync_enabled"
+      private const val KEY_LAST_EXPORT_AT = "last_export_at"
     }
   }

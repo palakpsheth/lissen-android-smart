@@ -1,7 +1,13 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
+import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -56,7 +62,34 @@ fun AdvancedSettingsComposable(
   val activityLoggingEnabled by viewModel.activityLoggingEnabled.collectAsState()
   val activityLoggingEnabledOnStart = viewModel.activityLoggingEnabledOnStart
 
+  val exportFolderName by viewModel.exportFolderName.collectAsState()
+  val exportFolderUri by viewModel.exportFolderUri.collectAsState()
+  val activeSyncEnabled by viewModel.activeSyncEnabled.collectAsState()
+
   val context = LocalContext.current
+  val resolver = context.contentResolver
+  val exportFolderNoPermission = stringResource(R.string.export_folder_no_permission)
+
+  val exportFolderLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      uri ?: return@rememberLauncherForActivityResult
+
+      val granted =
+        runCatching {
+          resolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+          )
+        }.recoverCatching {
+          resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isSuccess
+
+      if (granted) {
+        viewModel.selectExportFolder(uri.toString(), treeDisplayName(resolver, uri))
+      } else {
+        Toast.makeText(context, exportFolderNoPermission, Toast.LENGTH_SHORT).show()
+      }
+    }
 
   Scaffold(
     topBar = {
@@ -108,6 +141,37 @@ fun AdvancedSettingsComposable(
             onclick = { shareLogs(context, viewModel) },
           )
 
+          AdvancedSettingsSimpleItemComposable(
+            title = stringResource(R.string.export_folder_title),
+            description = exportFolderName ?: stringResource(R.string.export_folder_none),
+            onclick = { exportFolderLauncher.launch(null) },
+          )
+
+          exportFolderUri?.let { folderUri ->
+            AdvancedSettingsSimpleItemComposable(
+              title = stringResource(R.string.export_folder_remove),
+              description = exportFolderName.orEmpty(),
+              onclick = {
+                val uri = Uri.parse(folderUri)
+                runCatching {
+                  resolver.releasePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                  )
+                }.recoverCatching {
+                  resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }.getOrNull()
+                viewModel.clearExportFolder()
+              },
+            )
+          }
+
+          SettingsToggleItem(
+            title = stringResource(R.string.active_sync_title),
+            description = stringResource(R.string.active_sync_description),
+            initialState = activeSyncEnabled,
+          ) { viewModel.setActiveSyncEnabled(it) }
+
           AdvancedSettingsNavigationItemComposable(
             title = stringResource(R.string.config_backup_title),
             description = stringResource(R.string.config_backup_description),
@@ -147,4 +211,20 @@ private fun shareLogs(
     .provideLogArchive()
     ?.let { context.shareFile(it, "application/zip", "Export logs", "${context.getString(R.string.app_name)} logs") }
     ?: Toast.makeText(context, context.getString(R.string.export_logs_no_logs), Toast.LENGTH_SHORT).show()
+}
+
+private fun treeDisplayName(
+  resolver: ContentResolver,
+  uri: Uri,
+): String {
+  val documentUri =
+    runCatching {
+      DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+    }.getOrDefault(uri)
+
+  return runCatching {
+    resolver
+      .query(documentUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)
+      ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+  }.getOrNull() ?: uri.lastPathSegment.orEmpty()
 }

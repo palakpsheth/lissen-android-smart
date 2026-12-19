@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -218,6 +219,18 @@ class SettingsE2ETest {
       timeoutMillis = TIMEOUT_MS,
     )
     composeRule.onNodeWithText("Restore Default").assertIsDisplayed()
+  }
+
+  @Test
+  fun advancedSettings_exportFolderItemIsVisible() {
+    navigateToGeneralAdvancedSettings()
+    composeRule.onNodeWithText("Export folder").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun advancedSettings_activeSyncToggleIsVisible() {
+    navigateToGeneralAdvancedSettings()
+    composeRule.onNodeWithText("Active sync").performScrollTo().assertIsDisplayed()
   }
 
   @Test
