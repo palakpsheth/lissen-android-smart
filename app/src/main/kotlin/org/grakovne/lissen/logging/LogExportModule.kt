@@ -8,6 +8,9 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import dagger.multibindings.IntoSet
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.grakovne.lissen.common.RunningComponent
 import javax.inject.Singleton
 
@@ -34,4 +37,8 @@ object LogExportProvidersModule {
   fun provideNetworkMetering(
     @ApplicationContext context: Context,
   ): NetworkMetering = ConnectivityNetworkMetering(context)
+
+  @Provides
+  @Singleton
+  fun provideLogExportScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 }

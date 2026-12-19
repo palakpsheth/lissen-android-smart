@@ -67,8 +67,7 @@ class LogExportSchedulerTest {
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
       coEvery { manager.export() } returns ExportResult.Success("bundle.zip")
-      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity)
-      scheduler.scope = this
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
 
       scheduler.onAppBackgrounded()
       scheduler.onAppBackgrounded()
@@ -86,8 +85,7 @@ class LogExportSchedulerTest {
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
       coEvery { manager.export() } returns ExportResult.Failure("boom")
-      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity)
-      scheduler.scope = this
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
@@ -103,8 +101,7 @@ class LogExportSchedulerTest {
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
       coEvery { manager.export() } throws IllegalStateException("provider exploded")
-      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity)
-      scheduler.scope = this
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
@@ -120,8 +117,7 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns NOW
       every { connectivity.isActiveNetworkMetered() } returns false
-      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity)
-      scheduler.scope = this
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()

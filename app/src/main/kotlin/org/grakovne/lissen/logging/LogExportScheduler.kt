@@ -2,7 +2,6 @@ package org.grakovne.lissen.logging
 
 import android.content.Context
 import android.net.ConnectivityManager
-import androidx.annotation.VisibleForTesting
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -59,10 +58,8 @@ class LogExportScheduler
     private val preferences: DiagnosticsPreferences,
     private val nowMsProvider: () -> Long,
     private val connectivity: NetworkMetering,
+    private val scope: CoroutineScope,
   ) : RunningComponent {
-    @VisibleForTesting
-    internal var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     private var job: Job? = null
 
     override fun onCreate() = Unit
