@@ -72,7 +72,7 @@ class DiagnosticsBundleBuilder
       } catch (ex: Exception) {
         Timber.w(ex, "Unable to build the diagnostics bundle")
         bundleFile.delete()
-        return null
+        throw ex
       } finally {
         snapshot.delete()
         redactedLog.delete()

@@ -179,7 +179,8 @@ fun AdvancedSettingsComposable(
           AdvancedSettingsSimpleItemComposable(
             title = stringResource(R.string.export_now_title),
             description = exportFolderName ?: stringResource(R.string.export_folder_none),
-            enabled = activityLoggingEnabledOnStart,
+            // telemetry can be exported without activity logging, so only the destination gates this
+            enabled = exportFolderUri != null,
             onclick = { viewModel.uploadNow() },
           )
 

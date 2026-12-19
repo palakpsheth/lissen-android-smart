@@ -13,10 +13,12 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import java.time.LocalDateTime
 
 class DiagnosticsBundleBuilderTest {
@@ -135,6 +137,26 @@ class DiagnosticsBundleBuilderTest {
 
     try {
       assertNull(DiagnosticsBundleBuilder(logProvider, store, cacheDir).build())
+    } finally {
+      tree.close()
+    }
+  }
+
+  @Test
+  fun `a packaging failure is rethrown instead of reported as an empty bundle`() {
+    val cacheDir = File(tempDir, "cache")
+    val tree = FileLoggingTree(File(tempDir, "logs/lissen_log.txt"))
+    val logProvider = mockk<LissenLogProvider>()
+    every { logProvider.provideLoggingTree() } returns tree
+    val store = mockk<SmartSleepTelemetryStore>()
+    every { store.listTelemetryFiles() } returns listOf("sessions/1_a/frame.bin" to 10L)
+    every { store.snapshotTelemetryFiles(any(), any()) } throws IOException("disk full")
+
+    try {
+      tree.d("a line")
+
+      assertThrows(IOException::class.java) { DiagnosticsBundleBuilder(logProvider, store, cacheDir).build() }
+      assertEquals(emptyList<File>(), cacheDir.listFiles()!!.toList())
     } finally {
       tree.close()
     }

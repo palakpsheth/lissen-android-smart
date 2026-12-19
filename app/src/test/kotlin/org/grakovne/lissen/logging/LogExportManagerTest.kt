@@ -128,6 +128,36 @@ class LogExportManagerTest {
     }
 
   @Test
+  fun `a packaging failure returns Failure instead of Empty`() =
+    runBlocking {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { bundleBuilder.build() } throws java.io.IOException("disk full")
+
+      val result = manager().export()
+
+      assertTrue(result is ExportResult.Failure)
+      assertEquals("disk full", (result as ExportResult.Failure).message)
+    }
+
+  @Test
+  fun `a revoked folder is not cleared when the user already selected another one`() =
+    runBlocking {
+      val bundle = bundleFile()
+      every { preferences.getExportFolder() } returnsMany
+        listOf(
+          ExportFolder(uri = "content://tree/a", name = "Old"),
+          ExportFolder(uri = "content://tree/b", name = "New"),
+        )
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { sink.write(any(), any(), any()) } throws SecurityException("denied")
+
+      assertTrue(manager().export() is ExportResult.Failure)
+
+      verify(exactly = 0) { preferences.saveExportFolder(null) }
+      assertFalse(bundle.exists())
+    }
+
+  @Test
   fun `a second export while the first runs returns Busy`() =
     runBlocking {
       val bundle = bundleFile()

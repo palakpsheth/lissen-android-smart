@@ -5,10 +5,12 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import org.grakovne.lissen.persistence.preferences.ExportFolder
 import timber.log.Timber
 import java.io.File
 import java.io.FileNotFoundException
@@ -59,31 +61,49 @@ class LogExportManager
         if (!mutex.tryLock()) return@withContext ExportResult.Busy
         try {
           val folder = preferences.getExportFolder() ?: return@withContext ExportResult.NoDestination
-          val bundle = bundleBuilder.build() ?: return@withContext ExportResult.Empty
-          try {
-            if (sink.write(folder.uri, bundle.file.name, bundle.file)) {
-              preferences.saveLastExportAt(System.currentTimeMillis())
-              ExportResult.Success(bundle.file.name)
-            } else {
-              ExportResult.Failure("The export folder refused ${bundle.file.name}")
-            }
-          } finally {
-            bundle.file.delete()
-          }
-        } catch (ex: SecurityException) {
-          Timber.w("Export folder permission revoked: ${ex.message}")
-          preferences.saveExportFolder(null)
-          ExportResult.Failure(ex.message ?: "Access to the export folder was revoked")
-        } catch (ex: FileNotFoundException) {
-          ExportResult.Failure(ex.message ?: "The export folder no longer exists")
-        } catch (ex: IllegalArgumentException) {
-          ExportResult.Failure(ex.message ?: "The export folder is invalid")
-        } catch (ex: IOException) {
-          ExportResult.Failure(ex.message ?: "Unable to write the diagnostics bundle")
+          upload(folder)
         } finally {
           mutex.unlock()
         }
       }
+
+    private fun upload(folder: ExportFolder): ExportResult {
+      val bundle =
+        try {
+          bundleBuilder.build() ?: return ExportResult.Empty
+        } catch (ex: Exception) {
+          return ex.toExportFailure()
+        }
+
+      return try {
+        if (sink.write(folder.uri, bundle.file.name, bundle.file)) {
+          preferences.saveLastExportAt(System.currentTimeMillis())
+          ExportResult.Success(bundle.file.name)
+        } else {
+          ExportResult.Failure("The export folder refused ${bundle.file.name}")
+        }
+      } catch (ex: SecurityException) {
+        Timber.w("Export folder permission revoked: ${ex.message}")
+        // the user may already have picked another folder while this upload was running
+        if (preferences.getExportFolder()?.uri == folder.uri) preferences.saveExportFolder(null)
+        ExportResult.Failure(ex.message ?: "Access to the export folder was revoked")
+      } catch (ex: Exception) {
+        ex.toExportFailure()
+      } finally {
+        bundle.file.delete()
+      }
+    }
+
+    private fun Exception.toExportFailure(): ExportResult {
+      if (this is CancellationException) throw this
+      val detail = message
+      return when (this) {
+        is FileNotFoundException -> ExportResult.Failure(detail ?: "The export folder no longer exists")
+        is IllegalArgumentException -> ExportResult.Failure(detail ?: "The export folder is invalid")
+        is IOException -> ExportResult.Failure(detail ?: "Unable to write the diagnostics bundle")
+        else -> ExportResult.Failure(detail ?: "Unable to export the diagnostics")
+      }
+    }
   }
 
 class SafExportFileSink
@@ -207,7 +227,7 @@ class SafExportFileSink
 
 /**
  * Picks the bundle documents to delete, keeping the newest [keepNewest]. Names sort newest first
- * because the timestamp in [DIAGNOSTICS_BUNDLE_PREFIX] names is fixed width; anything that is not a
+ * because the timestamp in [DIAGNOSTICS_BUNDLE_NAME] is fixed width; anything that is not a
  * finished diagnostics bundle is never selected. [keepName] is never selected: a clock change can
  * make the just-uploaded bundle sort older than existing ones.
  */
@@ -217,12 +237,12 @@ fun documentsToPrune(
   keepName: String? = null,
 ): List<String> =
   names
-    .filter { it.startsWith(DIAGNOSTICS_BUNDLE_PREFIX) && it.endsWith(".zip") }
+    .filter { DIAGNOSTICS_BUNDLE_NAME.matches(it) }
     .sortedDescending()
     .drop(keepNewest)
     .filter { it != keepName }
 
 // mirrors diagnosticsBundleFileName() in DiagnosticsBundleBuilder without coupling the sink to it
-private const val DIAGNOSTICS_BUNDLE_PREFIX = "lissen_diagnostics_"
+private val DIAGNOSTICS_BUNDLE_NAME = Regex("^lissen_diagnostics_\\d{8}_\\d{6}_\\d{3}\\.zip$")
 
 private const val MIME_TYPE_ZIP = "application/zip"

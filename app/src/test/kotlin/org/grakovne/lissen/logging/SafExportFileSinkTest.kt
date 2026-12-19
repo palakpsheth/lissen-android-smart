@@ -25,9 +25,11 @@ class SafExportFileSinkTest {
       documentsToPrune(
         listOf(
           "lissen_diagnostics_20261219_121500_000.zip",
+          "lissen_diagnostics_20261219_121500_00.zip",
           "holiday_photo.zip",
           "notes.txt",
           "lissen_diagnostics_20261219_121500_000.zip.part",
+          "lissen_diagnostics_2025_archive.zip",
           "backup_lissen_diagnostics_20260101_000000_000.zip",
         ),
       ),
