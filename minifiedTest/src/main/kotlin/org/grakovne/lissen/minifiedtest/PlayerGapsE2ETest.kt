@@ -123,9 +123,6 @@ class PlayerGapsE2ETest {
     assertTrue("the tab label must return to Speed", elementExists(By.text("Speed"), 15_000))
   }
 
-  private fun UiAutomatorTestScope.chapterNumber(): Int =
-    Regex("Chapter (\\d+) of").find(textOf(By.res("playerChapterNumber"), 10_000))?.groupValues?.get(1)?.toInt() ?: -1
-
   private fun UiAutomatorTestScope.speedCurrent(): String =
     textOf(By.text(Pattern.compile("^\\d\\.\\d\\dx$")), 10_000)
 

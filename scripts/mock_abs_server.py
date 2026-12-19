@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Deterministic local mock Audiobookshelf server for Lissen Smart KVM emulator UI/E2E tests.
 
-Pure Python 3 standard library; serves two multi-chapter audiobooks backed by a
-generated 300-second 24 kHz 16-bit mono RIFF/WAVE stream (with HTTP Range
+Pure Python 3 standard library; serves three multi-chapter audiobooks backed by
+a generated 300-second 24 kHz 16-bit mono RIFF/WAVE stream (with HTTP Range
 support) and valid PNG cover art so ExoPlayer buffers, plays, seeks, syncs,
-and bookmarks 100% offline with zero external network dependency.
+and bookmarks 100% offline with zero external network dependency. book-3's
+chapter marks leave a 40 s gap, the shape that used to desync the player.
 """
 
 from __future__ import annotations
@@ -108,6 +109,10 @@ BOOKS = [
         "description": "Deterministic two-chapter audiobook for Lissen Smart KVM UI/E2E verification.",
         "fileIno": "file-book-1-main",
         "filename": "sleepy_hollow.wav",
+        "chapters": [
+            {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
+            {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
+        ],
     },
     {
         "id": "book-2",
@@ -127,6 +132,36 @@ BOOKS = [
         "description": "Second deterministic test audiobook for E2E library and progress checks.",
         "fileIno": "file-book-2-main",
         "filename": "zephyr_nights.wav",
+        "chapters": [
+            {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
+            {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
+        ],
+    },
+    {
+        # Gapped timeline fixture: 40 s between chapter 1 and 2, last mark at the audio end.
+        # The oldest addedAt keeps it behind book-1 wherever the list is ordered by recency.
+        "id": "book-3",
+        "ino": "1003",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1699999900000,
+        "ctimeMs": 1699999900000,
+        "title": "Middle Night Gaps",
+        "subtitle": "Gapped Chapters Edition",
+        "authorId": "author-3",
+        "authorName": "Ada Marsh",
+        "narrator": "Local Narrator",
+        "genre": "Fiction",
+        "seriesId": "series-1",
+        "seriesName": "Midnight Tales",
+        "seriesSeq": "3",
+        "description": "Deterministic three-chapter audiobook whose marks leave a 40 s gap.",
+        "fileIno": "file-book-3-main",
+        "filename": "middle_night_gaps.wav",
+        "chapters": [
+            {"id": "0", "start": 0.0, "end": 90.0, "title": "1 - Drifting Off"},
+            {"id": "1", "start": 130.0, "end": 220.0, "title": "2 - Quiet Gap"},
+            {"id": "2", "start": 220.0, "end": float(AUDIO_DURATION_SEC), "title": "3 - Deep Drift"},
+        ],
     },
 ]
 BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
@@ -219,7 +254,7 @@ def book_to_library_item(b: dict) -> dict:
     return {
         "id": b["id"],
         "media": {
-            "numChapters": 2,
+            "numChapters": len(b["chapters"]),
             "metadata": {
                 "title": b["title"],
                 "subtitle": b["subtitle"],
@@ -264,10 +299,7 @@ def book_to_detail(b: dict) -> dict:
                     "mimeType": "audio/wav",
                 }
             ],
-            "chapters": [
-                {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
-                {"id": "1", "start": 150.0, "end": float(AUDIO_DURATION_SEC), "title": "2 - Deep Sleep"},
-            ],
+            "chapters": b["chapters"],
         },
     }
 
@@ -726,10 +758,20 @@ def run_selftest() -> None:
         st, raw, _ = req("GET", "/api/libraries")
         assert st == 200 and json.loads(raw)["libraries"][0]["id"] == LIBRARY_ID
         st, raw, _ = req("GET", f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0")
-        assert st == 200 and len(json.loads(raw)["results"]) == 2
+        library_items = json.loads(raw)["results"]
+        assert st == 200 and len(library_items) == 3
+        num_chapters = {item["id"]: item["media"]["numChapters"] for item in library_items}
+        assert num_chapters == {"book-1": 2, "book-2": 2, "book-3": 3}
         st, raw, _ = req("GET", "/api/items/book-1")
         detail = json.loads(raw)
         assert st == 200 and len(detail["media"]["chapters"]) == 2 and detail["media"]["chapters"][1]["end"] == 300.0
+        st, raw, _ = req("GET", "/api/items/book-2")
+        book2_detail = json.loads(raw)
+        assert st == 200 and book2_detail["media"]["chapters"] == detail["media"]["chapters"]
+        st, raw, _ = req("GET", "/api/items/book-3")
+        gap_detail = json.loads(raw)
+        gap_chapters = gap_detail["media"]["chapters"]
+        assert st == 200 and [(c["start"], c["end"]) for c in gap_chapters] == [(0.0, 90.0), (130.0, 220.0), (220.0, 300.0)]
         st, raw, _ = req("POST", "/api/items/book-1/play", {"deviceInfo": {}})
         sid = json.loads(raw)["id"]
         assert st == 200 and sid
@@ -755,7 +797,7 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw)["currentTime"] == 0.0
         st, raw, _ = req("GET", "/api/me")
         assert st == 200 and json.loads(raw)["bookmarks"] == []
-        print("mock_abs_server selftest PASS (19/19 checks verified)")
+        print("mock_abs_server selftest PASS (22/22 checks verified)")
     finally:
         server.shutdown()
         server.server_close()

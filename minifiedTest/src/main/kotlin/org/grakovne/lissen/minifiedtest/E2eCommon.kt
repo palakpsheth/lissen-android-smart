@@ -455,6 +455,10 @@ fun UiAutomatorTestScope.playingMediaTitle(): String {
     ?: ""
 }
 
+/** The "Chapter N of M" number shown in the player header, or -1 when it cannot be parsed. */
+fun UiAutomatorTestScope.chapterNumber(): Int =
+  Regex("Chapter (\\d+) of").find(textOf(By.res("playerChapterNumber"), 10_000))?.groupValues?.get(1)?.toInt() ?: -1
+
 fun UiAutomatorTestScope.assertAppAlive(
   context: String = "",
 ) {

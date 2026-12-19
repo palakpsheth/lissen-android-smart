@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.regex.Pattern
 
 @RunWith(AndroidJUnit4::class)
 class PlaybackFlowE2ETest {
@@ -65,6 +66,34 @@ class PlaybackFlowE2ETest {
     }
   }
 
+  @Test
+  fun playback_gapBook_showsTheChapterThatIsPlayingWhenPaused() = loggedInApp {
+    openBook(By.res("bookItem_book-3"))
+    waitForElement(By.res("chapterList"), PLAYBACK_TIMEOUT_MS)
+    // Pause first: the assertion then reads a frozen label instead of racing the progress poller.
+    if (elementExists(By.desc("Pause"), SHORT_MS)) {
+      clickElement(By.desc("Pause"))
+      waitForElement(By.desc("Play"))
+    }
+    val before = chapterNumber()
+    clickElement(By.text(CHAPTER_ROW_3))
+    assertEquals("tapping the third chapter should make it current", 3, awaitChapterNumber(before))
+    assertEquals("Chapter 3 of 3", textOf(By.res("playerChapterNumber"), 10_000))
+    val title = awaitMediaTitlePrefix("3 - ")
+    assertTrue("the player should name the chapter it is actually in, got '$title'", title.startsWith("3 - "))
+  }
+
+  /** The notification title follows a chapter change asynchronously; wait for it before asserting. */
+  private fun UiAutomatorTestScope.awaitMediaTitlePrefix(prefix: String, timeoutMs: Long = 15_000): String {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var title = playingMediaTitle()
+    while (System.currentTimeMillis() < deadline && !title.startsWith(prefix)) {
+      Thread.sleep(300)
+      title = playingMediaTitle()
+    }
+    return title
+  }
+
   private fun UiAutomatorTestScope.openFirstBookAndReady() {
     openFirstBook()
     waitForElement(By.res("chapterList"), PLAYBACK_TIMEOUT_MS)
@@ -106,5 +135,6 @@ class PlaybackFlowE2ETest {
 
   companion object {
     const val PLAYBACK_TIMEOUT_MS = 120_000L
+    val CHAPTER_ROW_3: Pattern = Pattern.compile("^3\\s-\\s.*")
   }
 }
