@@ -734,6 +734,45 @@ class SmartSleepTelemetryStoreTest {
   }
 
   @Test
+  fun `snapshotTelemetryFiles copies the selection and never leaves the store`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    val startMs = 1_700_000_000_000L
+    val sid = store.openSession("s-snapshot", startMs, "book-snap", true, TimerActivationSource.MANUAL)
+    store.appendFrames1Hz(sid, listOf(sampleFrame(0L)))
+    store.closeSession(sid, startMs + 600_000L, SmartSleepSurface.NIGHTSTAND, 250)
+    val sessionDir = File(File(tempDir, "sessions"), "${startMs}_$sid")
+    File(sessionDir, "manifest.json.tmp").writeText("{}")
+    File(tempDir, "outside.txt").writeText("secret")
+
+    val seen = mutableListOf<List<Pair<String, Long>>>()
+    val target = File(tempDir, "snapshot")
+    val copied =
+      store.snapshotTelemetryFiles(target) { files ->
+        seen += files
+        files.map { it.first } + listOf("../../outside.txt", "sessions/${startMs}_$sid/../../../outside.txt")
+      }
+
+    assertEquals(1, seen.size)
+    assertTrue(seen.single().none { it.first.contains("local_salt") || it.first.endsWith(".tmp") })
+    assertEquals(seen.single().map { it.first }, copied.map { it.first })
+    assertTrue(copied.isNotEmpty())
+    copied.forEach { (_, file) ->
+      assertTrue(file.isFile)
+      assertTrue(file.canonicalPath.startsWith(target.canonicalPath + File.separator))
+    }
+  }
+
+  @Test
+  fun `telemetryFile refuses paths outside the sessions directory`() {
+    val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
+    File(tempDir, "outside.txt").writeText("secret")
+
+    assertNull(store.telemetryFile("../outside.txt"))
+    assertNull(store.telemetryFile("sessions/../outside.txt"))
+    assertNull(store.telemetryFile("outside.txt"))
+  }
+
+  @Test
   fun `updateSessionActivation persists mid-session arming and preserves first-arming elapsed ms`() {
     val store = SmartSleepTelemetryStore(tempDir) { TEN_GB }
     val startMs = 1_700_000_000_000L

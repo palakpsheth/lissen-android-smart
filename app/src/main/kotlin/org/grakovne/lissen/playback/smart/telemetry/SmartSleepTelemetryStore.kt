@@ -432,32 +432,59 @@ class SmartSleepTelemetryStore
         )
       }
 
-    fun listTelemetryFiles(): List<Pair<String, Long>> =
-      synchronized(lock) {
-        val sessionFolders =
-          sessionsDir
-            .listFiles()
-            ?.filter { it.isDirectory }
-            ?.sortedBy { it.name }
-            ?: emptyList()
+    fun listTelemetryFiles(): List<Pair<String, Long>> = synchronized(lock) { listTelemetryFilesLocked() }
 
-        sessionFolders.flatMap { sessionDir ->
-          sessionDir
-            .listFiles()
-            ?.filter { file ->
-              file.isFile && file.name != LOCAL_SALT_FILE_NAME && !file.name.endsWith(".tmp")
-            }?.sortedBy { it.name }
-            ?.map { file -> "$SESSIONS_DIR_NAME/${sessionDir.name}/${file.name}" to file.length() }
-            ?: emptyList()
-        }
+    private fun listTelemetryFilesLocked(): List<Pair<String, Long>> {
+      val sessionFolders =
+        sessionsDir
+          .listFiles()
+          ?.filter { it.isDirectory }
+          ?.sortedBy { it.name }
+          ?: emptyList()
+
+      return sessionFolders.flatMap { sessionDir ->
+        sessionDir
+          .listFiles()
+          ?.filter { file ->
+            file.isFile && file.name != LOCAL_SALT_FILE_NAME && !file.name.endsWith(".tmp")
+          }?.sortedBy { it.name }
+          ?.map { file -> "$SESSIONS_DIR_NAME/${sessionDir.name}/${file.name}" to file.length() }
+          ?: emptyList()
       }
+    }
 
     /** Resolves a path returned by [listTelemetryFiles], refusing anything outside the sessions dir. */
-    fun telemetryFile(relativePath: String): File? =
+    fun telemetryFile(relativePath: String): File? = synchronized(lock) { telemetryFileLocked(relativePath) }
+
+    private fun telemetryFileLocked(relativePath: String): File? {
+      val sessionsRoot = runCatching { sessionsDir.canonicalFile }.getOrNull() ?: return null
+      val file = runCatching { File(rootDir, relativePath).canonicalFile }.getOrNull() ?: return null
+      return file.takeIf { it.isFile && it.path.startsWith(sessionsRoot.path + File.separator) }
+    }
+
+    /**
+     * Selects from a fresh listing and copies the selected files into [targetDir] while the store
+     * lock is held, so a bundle never zips a file the recorder is still appending to or pruning.
+     * A file that disappears or cannot be copied is skipped.
+     */
+    fun snapshotTelemetryFiles(
+      targetDir: File,
+      selector: (List<Pair<String, Long>>) -> List<String>,
+    ): List<Pair<String, File>> =
       synchronized(lock) {
-        val sessionsRoot = runCatching { sessionsDir.canonicalFile }.getOrNull() ?: return null
-        val file = runCatching { File(rootDir, relativePath).canonicalFile }.getOrNull() ?: return null
-        file.takeIf { it.isFile && it.path.startsWith(sessionsRoot.path + File.separator) }
+        val available = listTelemetryFilesLocked()
+        val known = available.mapTo(HashSet()) { it.first }
+        selector(available).mapNotNull { path ->
+          if (path !in known) return@mapNotNull null
+          val source = telemetryFileLocked(path) ?: return@mapNotNull null
+          val target = File(targetDir, path).canonicalFile
+          if (!target.path.startsWith(targetDir.canonicalFile.path + File.separator)) return@mapNotNull null
+          runCatching {
+            target.parentFile?.mkdirs()
+            source.copyTo(target, overwrite = true)
+            path to target
+          }.getOrNull()
+        }
       }
 
     fun exportDatasetZip(

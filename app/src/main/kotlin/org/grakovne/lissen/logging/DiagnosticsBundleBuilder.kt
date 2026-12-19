@@ -12,7 +12,7 @@ import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 import javax.inject.Named
 
-const val MAX_TELEMETRY_BYTES_IN_BUNDLE = 48L * 1024 * 1024
+private const val MAX_TELEMETRY_BYTES_IN_BUNDLE = 48L * 1024 * 1024
 
 data class DiagnosticsBundle(
   val file: File,
@@ -29,11 +29,11 @@ class DiagnosticsBundleBuilder
   ) {
     fun build(): DiagnosticsBundle? {
       cacheDir.mkdirs()
-      val snapshot = File(cacheDir, LOG_SNAPSHOT_NAME)
-      val redactedLog = File(cacheDir, REDACTED_LOG_NAME)
+      val snapshot = File.createTempFile("lissen_log_snapshot_", ".txt", cacheDir)
+      val redactedLog = File.createTempFile("lissen_log_redacted_", ".txt", cacheDir)
+      val telemetrySnapshotDir = File(cacheDir, TELEMETRY_SNAPSHOT_DIR_NAME)
       val bundleFile = File(cacheDir, diagnosticsBundleFileName(LocalDateTime.now()))
-      snapshot.delete()
-      redactedLog.delete()
+      telemetrySnapshotDir.deleteRecursively()
       try {
         val hasLog = logProvider.provideLoggingTree().snapshotTo(snapshot) && snapshot.length() > 0L
         val logBytes = if (hasLog) snapshot.length() else 0L
@@ -41,9 +41,11 @@ class DiagnosticsBundleBuilder
 
         val telemetryFiles = telemetryStore.listTelemetryFiles()
         val telemetryCap = minOf(MAX_TELEMETRY_BYTES_IN_BUNDLE, halfSpace - logBytes)
-        val selectedPaths = selectTelemetryFiles(telemetryFiles, telemetryCap)
+        // selection and copying happen under the store lock: the zip only reads immutable copies
         val selected =
-          selectedPaths.mapNotNull { path -> telemetryStore.telemetryFile(path)?.let { path to it } }
+          telemetryStore.snapshotTelemetryFiles(telemetrySnapshotDir) { files ->
+            selectTelemetryFiles(files, telemetryCap)
+          }
 
         if (!hasLog && selected.isEmpty()) return null
         if (hasLog && logBytes > halfSpace) return null
@@ -74,6 +76,7 @@ class DiagnosticsBundleBuilder
       } finally {
         snapshot.delete()
         redactedLog.delete()
+        telemetrySnapshotDir.deleteRecursively()
       }
     }
   }
@@ -134,7 +137,6 @@ private val SECRET_ASSIGNMENT_PATTERN =
 
 private val URL_PATTERN = Regex("([A-Za-z][A-Za-z0-9+.-]*://)([^/?\\s#]+)(\\S*)")
 
-private const val LOG_SNAPSHOT_NAME = "lissen_log_snapshot.txt"
-private const val REDACTED_LOG_NAME = "lissen_log_redacted.txt"
+private const val TELEMETRY_SNAPSHOT_DIR_NAME = "telemetry_snapshot"
 private const val LOG_ENTRY_NAME = "logs/lissen_log.txt"
 private const val TELEMETRY_ENTRY_PREFIX = "telemetry/"
