@@ -96,6 +96,24 @@ class LogExportSchedulerTest {
     }
 
   @Test
+  fun `an unexpected export exception is contained and the attempt still backs off`() =
+    runTest {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.isActiveSyncEnabled() } returns true
+      every { preferences.getLastExportAt() } returns 0L
+      every { connectivity.isActiveNetworkMetered() } returns false
+      coEvery { manager.export() } throws IllegalStateException("provider exploded")
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity)
+      scheduler.scope = this
+
+      scheduler.onAppBackgrounded()
+      advanceUntilIdle()
+
+      coVerify(exactly = 1) { manager.export() }
+      verify(exactly = 1) { preferences.saveLastExportAt(NOW) }
+    }
+
+  @Test
   fun `a background event that is not due does not export`() =
     runTest {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")

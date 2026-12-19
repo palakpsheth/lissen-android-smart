@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import androidx.annotation.VisibleForTesting
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -81,11 +83,17 @@ class LogExportScheduler
       if (!due) return
       job =
         scope.launch {
-          try {
-            manager.export()
-          } finally {
-            // every attempt backs off 6 h, a broken destination must not become a hot retry loop
-            preferences.saveLastExportAt(now)
+          runCatching {
+            try {
+              manager.export()
+            } finally {
+              // every attempt backs off 6 h, a broken destination must not become a hot retry loop
+              preferences.saveLastExportAt(now)
+            }
+          }.onFailure { ex ->
+            if (ex is CancellationException) throw ex
+            // an unexpected provider or preferences exception must never crash the app
+            Timber.w(ex, "Active sync export failed")
           }
         }
     }

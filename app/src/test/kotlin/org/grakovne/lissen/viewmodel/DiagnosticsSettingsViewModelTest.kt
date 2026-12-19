@@ -151,6 +151,23 @@ class DiagnosticsSettingsViewModelTest {
           Dispatchers.resetMain()
         }
       }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `uploadNow publishes a failure instead of crashing when the export throws`() =
+      runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+          coEvery { exportManager.export() } throws IllegalStateException("provider exploded")
+
+          viewModel.uploadNow()
+          advanceUntilIdle()
+
+          assertTrue(viewModel.uploadState.value is ExportResult.Failure)
+        } finally {
+          Dispatchers.resetMain()
+        }
+      }
   }
 
   @Nested

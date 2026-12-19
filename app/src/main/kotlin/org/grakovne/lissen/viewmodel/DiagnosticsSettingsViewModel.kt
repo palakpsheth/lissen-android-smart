@@ -3,6 +3,7 @@ package org.grakovne.lissen.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,7 +84,14 @@ class DiagnosticsSettingsViewModel
     fun uploadNow() {
       Timber.d("User action: uploadNow")
       viewModelScope.launch {
-        _uploadState.value = exportManager.export()
+        _uploadState.value =
+          runCatching { exportManager.export() }
+            .getOrElse { ex ->
+              if (ex is CancellationException) throw ex
+              // an unexpected provider or preferences exception must never crash the app
+              Timber.w(ex, "Upload failed")
+              ExportResult.Failure(ex.message ?: "Unable to export the logs")
+            }
       }
     }
 
