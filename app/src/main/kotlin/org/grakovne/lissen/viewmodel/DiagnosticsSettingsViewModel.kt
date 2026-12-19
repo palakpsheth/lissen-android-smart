@@ -1,11 +1,15 @@
 package org.grakovne.lissen.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.grakovne.lissen.logging.ExportResult
 import org.grakovne.lissen.logging.LissenLogProvider
+import org.grakovne.lissen.logging.LogExportManager
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
@@ -20,6 +24,7 @@ class DiagnosticsSettingsViewModel
     private val diagnostics: DiagnosticsPreferences,
     private val logProvider: LissenLogProvider,
     private val configProvider: LissenConfigProvider,
+    private val exportManager: LogExportManager,
   ) : ViewModel() {
     private val _crashReporting = MutableStateFlow(diagnostics.getAcraEnabled())
     val crashReporting: StateFlow<Boolean> = _crashReporting.asStateFlow()
@@ -36,6 +41,9 @@ class DiagnosticsSettingsViewModel
 
     private val _activeSyncEnabled = MutableStateFlow(diagnostics.isActiveSyncEnabled())
     val activeSyncEnabled: StateFlow<Boolean> = _activeSyncEnabled.asStateFlow()
+
+    private val _uploadState = MutableStateFlow<ExportResult?>(null)
+    val uploadState: StateFlow<ExportResult?> = _uploadState.asStateFlow()
 
     fun preferCrashReporting(value: Boolean) {
       Timber.d("User action: preferCrashReporting $value")
@@ -70,6 +78,17 @@ class DiagnosticsSettingsViewModel
       Timber.d("User action: setActiveSyncEnabled $value")
       _activeSyncEnabled.value = value
       diagnostics.saveActiveSyncEnabled(value)
+    }
+
+    fun uploadNow() {
+      Timber.d("User action: uploadNow")
+      viewModelScope.launch {
+        _uploadState.value = exportManager.export()
+      }
+    }
+
+    fun clearUploadState() {
+      _uploadState.value = null
     }
 
     fun provideLogArchive(): File? = logProvider.archiveLogFile()

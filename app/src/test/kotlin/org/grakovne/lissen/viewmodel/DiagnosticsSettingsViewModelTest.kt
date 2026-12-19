@@ -1,9 +1,19 @@
 package org.grakovne.lissen.viewmodel
 
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.grakovne.lissen.logging.ExportResult
 import org.grakovne.lissen.logging.LissenLogProvider
+import org.grakovne.lissen.logging.LogExportManager
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
@@ -20,6 +30,7 @@ class DiagnosticsSettingsViewModelTest {
   private val diagnostics = mockk<DiagnosticsPreferences>(relaxed = true)
   private val logProvider = mockk<LissenLogProvider>(relaxed = true)
   private val configProvider = mockk<LissenConfigProvider>(relaxed = true)
+  private val exportManager = mockk<LogExportManager>(relaxed = true)
   private lateinit var viewModel: DiagnosticsSettingsViewModel
 
   @BeforeEach
@@ -29,7 +40,7 @@ class DiagnosticsSettingsViewModelTest {
     every { diagnostics.getExportFolder() } returns null
     every { diagnostics.isActiveSyncEnabled() } returns false
 
-    viewModel = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider)
+    viewModel = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider, exportManager)
   }
 
   @Nested
@@ -101,7 +112,7 @@ class DiagnosticsSettingsViewModelTest {
     fun `init emits the stored folder name`() {
       every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/y", name = "Stored logs")
 
-      val restored = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider)
+      val restored = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider, exportManager)
 
       assertEquals("Stored logs", restored.exportFolderName.value)
       assertEquals("content://tree/y", restored.exportFolderUri.value)
@@ -117,6 +128,29 @@ class DiagnosticsSettingsViewModelTest {
       assertTrue(viewModel.activeSyncEnabled.value)
       verify { diagnostics.saveActiveSyncEnabled(true) }
     }
+  }
+
+  @Nested
+  inner class UploadNow {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `uploadNow publishes the export result and clearUploadState drops it`() =
+      runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+          coEvery { exportManager.export() } returns ExportResult.Success("bundle.zip")
+
+          viewModel.uploadNow()
+          advanceUntilIdle()
+
+          assertEquals(ExportResult.Success("bundle.zip"), viewModel.uploadState.value)
+
+          viewModel.clearUploadState()
+          assertNull(viewModel.uploadState.value)
+        } finally {
+          Dispatchers.resetMain()
+        }
+      }
   }
 
   @Nested

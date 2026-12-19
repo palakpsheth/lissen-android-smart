@@ -29,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -43,6 +44,7 @@ import org.grakovne.lissen.BuildConfig
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.restartApplication
 import org.grakovne.lissen.common.shareFile
+import org.grakovne.lissen.logging.ExportResult
 import org.grakovne.lissen.ui.navigation.AppNavigationService
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsInfoBanner
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsToggleItem
@@ -65,10 +67,23 @@ fun AdvancedSettingsComposable(
   val exportFolderName by viewModel.exportFolderName.collectAsState()
   val exportFolderUri by viewModel.exportFolderUri.collectAsState()
   val activeSyncEnabled by viewModel.activeSyncEnabled.collectAsState()
+  val uploadState by viewModel.uploadState.collectAsState()
 
   val context = LocalContext.current
   val resolver = context.contentResolver
   val exportFolderNoPermission = stringResource(R.string.export_folder_no_permission)
+
+  LaunchedEffect(uploadState) {
+    val state = uploadState ?: return@LaunchedEffect
+    val message =
+      when (state) {
+        is ExportResult.Success -> context.getString(R.string.export_now_success)
+        ExportResult.NoDestination -> context.getString(R.string.export_no_folder)
+        else -> context.getString(R.string.export_failed)
+      }
+    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    viewModel.clearUploadState()
+  }
 
   val exportFolderLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -165,6 +180,12 @@ fun AdvancedSettingsComposable(
               },
             )
           }
+
+          AdvancedSettingsSimpleItemComposable(
+            title = stringResource(R.string.export_now_title),
+            description = exportFolderName ?: stringResource(R.string.export_folder_none),
+            onclick = { viewModel.uploadNow() },
+          )
 
           SettingsToggleItem(
             title = stringResource(R.string.active_sync_title),

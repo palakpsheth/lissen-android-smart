@@ -2,6 +2,9 @@ package org.grakovne.lissen
 
 import android.app.Application
 import android.content.Context
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import dagger.hilt.android.HiltAndroidApp
 import org.acra.ACRA
 import org.acra.ReportField
@@ -13,6 +16,7 @@ import org.acra.security.TLS
 import org.acra.sender.HttpSender
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.logging.LissenLogProvider
+import org.grakovne.lissen.logging.LogExportScheduler
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import timber.log.Timber
 import javax.inject.Inject
@@ -28,6 +32,9 @@ class LissenApplication : Application() {
   @Inject
   lateinit var preferences: DiagnosticsPreferences
 
+  @Inject
+  lateinit var logExportScheduler: LogExportScheduler
+
   override fun attachBaseContext(base: Context) {
     super.attachBaseContext(base)
 
@@ -42,6 +49,7 @@ class LissenApplication : Application() {
 
     initLogging()
     initRunningComponents()
+    initActiveSync()
   }
 
   private fun initRunningComponents() {
@@ -52,6 +60,19 @@ class LissenApplication : Application() {
         Timber.e("Unable to register Running component due to: ${ex.message}")
       }
     }
+  }
+
+  private fun initActiveSync() {
+    ProcessLifecycleOwner
+      .get()
+      .lifecycle
+      .addObserver(
+        object : DefaultLifecycleObserver {
+          override fun onStop(owner: LifecycleOwner) {
+            logExportScheduler.onAppBackgrounded()
+          }
+        },
+      )
   }
 
   private fun initLogging() {
