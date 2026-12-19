@@ -48,12 +48,14 @@ object PlaybackGeometry {
     filePosition: Double,
   ): Double {
     val chapters = book.chapters
-    val accumulated = chapters.take(mediaItemIndex.coerceIn(0, chapters.size)).sumOf { it.duration }
+    val safePosition = filePosition.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+    val index = mediaItemIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+    val chapter = chapters.getOrNull(index) ?: return safePosition
 
-    return accumulated + filePosition
+    return (chapter.start + safePosition).coerceIn(chapter.start, chapter.end.coerceAtLeast(chapter.start))
   }
 
-  fun totalDuration(book: DetailedItem): Double = book.chapters.sumOf { it.duration }
+  fun totalDuration(book: DetailedItem): Double = book.chapters.maxOfOrNull { it.end } ?: 0.0
 
   fun absolutePosition(
     book: DetailedItem,

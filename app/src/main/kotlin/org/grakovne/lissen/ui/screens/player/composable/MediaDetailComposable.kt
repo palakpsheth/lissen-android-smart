@@ -43,6 +43,7 @@ import androidx.core.text.HtmlCompat
 import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.playback.PlaybackGeometry
 import org.grakovne.lissen.ui.components.LissenModalBottomSheet
 import org.grakovne.lissen.ui.extensions.formatTime
 import org.grakovne.lissen.ui.navigation.AppNavigationService
@@ -59,7 +60,7 @@ fun MediaDetailComposable(
   navController: AppNavigationService,
 ) {
   val totalPosition by playingViewModel.totalPosition.collectAsState()
-  val totalDuration = playingBook?.chapters?.sumOf { it.duration }
+  val totalDuration = playingBook?.let { PlaybackGeometry.totalDuration(it) }
 
   LissenModalBottomSheet(
     onDismissRequest = onDismissRequest,
@@ -170,7 +171,7 @@ fun MediaDetailComposable(
             InfoRow(
               icon = Icons.Filled.HourglassEmpty,
               label = stringResource(R.string.playing_item_details_time_remaining),
-              textValue = (it - totalPosition).toInt().formatTime(),
+              textValue = (it - totalPosition).coerceAtLeast(0.0).toInt().formatTime(),
             )
           }
         }
@@ -199,6 +200,8 @@ fun MediaDetailComposable(
       }
 
       if (null != totalDuration && libraryType == LibraryType.LIBRARY) {
+        val progress = if (totalDuration > 0) (totalPosition / totalDuration).toFloat().coerceIn(0f, 1f) else 0f
+
         Box(
           modifier =
             Modifier
@@ -217,7 +220,7 @@ fun MediaDetailComposable(
             modifier =
               Modifier
                 .fillMaxHeight()
-                .fillMaxWidth((totalPosition / totalDuration).toFloat())
+                .fillMaxWidth(progress)
                 .background(colorScheme.primary)
                 .alpha(0.3f),
           )

@@ -1,8 +1,11 @@
 package org.grakovne.lissen.playback
 
+import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.playback.PlaybackFixtures.chapter
 import org.grakovne.lissen.playback.PlaybackFixtures.podcast
 import org.grakovne.lissen.playback.autoskip.AutoSkipConfiguration
+import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Nested
@@ -10,6 +13,48 @@ import org.junit.jupiter.api.Test
 
 class PlaybackGeometryTest {
   private val book = podcast()
+
+  private fun mark(
+    start: Double,
+    end: Double,
+  ) = PlayingChapter(
+    available = true,
+    podcastEpisodeState = null,
+    duration = end - start,
+    start = start,
+    end = end,
+    title = "Chapter $start",
+    id = "chapter-$start",
+  )
+
+  private fun bookOf(vararg chapters: PlayingChapter) =
+    DetailedItem(
+      id = "book",
+      title = "Book",
+      subtitle = null,
+      author = null,
+      narrator = null,
+      publisher = null,
+      series = emptyList(),
+      year = null,
+      abstract = null,
+      files = emptyList(),
+      chapters = chapters.toList(),
+      progress = null,
+      libraryId = "lib",
+      localProvided = false,
+      createdAt = 0L,
+      updatedAt = 0L,
+    )
+
+  /** Marks [0,30], [40,80], [90,130]: the chapters leave gaps between them. */
+  private val gapBook = bookOf(mark(0.0, 30.0), mark(40.0, 80.0), mark(90.0, 130.0))
+
+  /** The audio runs past the last mark, so the last chapter's end is extended over the tail. */
+  private val trailingGapBook = bookOf(mark(0.0, 30.0), mark(30.0, 90.0))
+
+  /** A corrupt mark list: the chapter ends before it starts, so its duration is negative. */
+  private val brokenBook = bookOf(mark(20.0, 10.0))
 
   private fun withUnavailable(vararg ids: String) =
     podcast(
@@ -78,13 +123,68 @@ class PlaybackGeometryTest {
     fun `the total position adds the files before the playing one`() {
       assertEquals(75.0, PlaybackGeometry.totalPosition(book, mediaItemIndex = 2, filePosition = 5.0))
       assertEquals(5.0, PlaybackGeometry.totalPosition(book, mediaItemIndex = -1, filePosition = 5.0))
-      assertEquals(125.0, PlaybackGeometry.totalPosition(book, mediaItemIndex = 10, filePosition = 5.0))
+      assertEquals(75.0, PlaybackGeometry.totalPosition(book, mediaItemIndex = 10, filePosition = 5.0))
     }
 
     @Test
     fun `an absolute position is the current chapter start plus the offset`() {
       assertEquals(40.0, PlaybackGeometry.absolutePosition(book, totalPosition = 35.0, chapterPosition = 10.0))
       assertNull(PlaybackGeometry.absolutePosition(podcast(chapters = emptyList()), totalPosition = 0.0, chapterPosition = 10.0))
+    }
+  }
+
+  @Nested
+  inner class ChapterTimeline {
+    @Test
+    fun `the total position is the chapter start plus the offset`() {
+      assertEquals(45.0, PlaybackGeometry.totalPosition(gapBook, mediaItemIndex = 1, filePosition = 5.0))
+    }
+
+    @Test
+    fun `a position past the last chapter clamps to the last chapter`() {
+      assertEquals(95.0, PlaybackGeometry.totalPosition(gapBook, mediaItemIndex = 10, filePosition = 5.0))
+    }
+
+    @Test
+    fun `chapter progress round-trips through the total position for every chapter`() {
+      gapBook.chapters.forEachIndexed { index, chapter ->
+        listOf(0.0, chapter.duration / 2, chapter.duration - 0.5).forEach { offset ->
+          val progress = PlaybackGeometry.chapterProgress(gapBook, PlaybackGeometry.totalPosition(gapBook, index, offset))
+          assertEquals(index, progress.index)
+          assertEquals(offset, progress.position, 0.001)
+        }
+      }
+    }
+
+    @Test
+    fun `a position in the gap after a chapter reports the next chapter at zero`() {
+      assertEquals(ChapterProgress(index = 1, position = 0.0, duration = 40.0), PlaybackGeometry.chapterProgress(gapBook, 35.0))
+    }
+
+    @Test
+    fun `total duration is the last chapter end`() {
+      assertEquals(130.0, PlaybackGeometry.totalDuration(gapBook))
+    }
+
+    @Test
+    fun `a trailing gap keeps the position inside the extended last chapter`() {
+      assertEquals(45.0, PlaybackGeometry.chapterProgress(trailingGapBook, 75.0).position)
+    }
+
+    @Test
+    fun `a chapter with end before start does not crash`() {
+      assertDoesNotThrow { PlaybackGeometry.chapterProgress(brokenBook, 5.0) }
+    }
+
+    @Test
+    fun `a NaN position is ignored`() {
+      // NaN becomes a zero offset, so the position is the chapter start.
+      assertEquals(40.0, PlaybackGeometry.totalPosition(gapBook, mediaItemIndex = 1, filePosition = Double.NaN))
+    }
+
+    @Test
+    fun `an empty chapter list returns the raw file position`() {
+      assertEquals(12.5, PlaybackGeometry.totalPosition(bookOf(), mediaItemIndex = 0, filePosition = 12.5))
     }
   }
 

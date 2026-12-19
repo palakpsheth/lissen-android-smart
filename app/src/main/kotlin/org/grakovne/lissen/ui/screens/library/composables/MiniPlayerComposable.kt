@@ -63,6 +63,7 @@ import org.grakovne.lissen.common.snapProgress
 import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.playback.PlaybackGeometry
 import org.grakovne.lissen.ui.components.AsyncShimmeringImage
 import org.grakovne.lissen.ui.components.BookCoverKey
 import org.grakovne.lissen.ui.navigation.AppNavigationService
@@ -252,7 +253,7 @@ private fun PlaybackProgressButton(
   val isPlaying by playerViewModel.isPlaying.collectAsState()
   val totalPosition by playerViewModel.totalPosition.collectAsState()
 
-  val totalDuration = remember(book.id) { book.chapters.sumOf { it.duration } }
+  val totalDuration = remember(book.id) { PlaybackGeometry.totalDuration(book) }
 
   val progress =
     calculateProgress(

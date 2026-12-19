@@ -23,6 +23,7 @@ fun calculateChapterIndexAndPosition(
 ): ChapterPosition {
   val chapters = book.chapters
   if (chapters.isEmpty()) return ChapterPosition(-1, 0.0)
+  if (!overallPosition.isFinite()) return ChapterPosition(0, 0.0)
 
   val target = overallPosition + 0.1
 
@@ -43,6 +44,9 @@ fun calculateChapterIndexAndPosition(
   return if (result == chapters.size - 1 && overallPosition >= chapters[result].end - 0.1) {
     ChapterPosition(chapters.size - 1, 0.0)
   } else {
-    ChapterPosition(result, overallPosition - chapters[result].start)
+    ChapterPosition(
+      result,
+      (overallPosition - chapters[result].start).coerceIn(0.0, chapters[result].duration.coerceAtLeast(0.0)),
+    )
   }
 }
