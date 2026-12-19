@@ -189,6 +189,51 @@ class PlaybackGeometryTest {
   }
 
   @Nested
+  inner class Resume {
+    @Test
+    fun `a progress value in a gap resumes at the next chapter start`() {
+      assertEquals(
+        ResumePosition(
+          chapterIndex = 1,
+          chapterOffset = 0.0,
+        ),
+        PlaybackGeometry.resumePosition(gapBook, progress = 35.0, restartWindow = {
+          false
+        }),
+      )
+    }
+
+    @Test
+    fun `a null progress resumes at the beginning`() {
+      assertEquals(ResumePosition(0, 0.0), PlaybackGeometry.resumePosition(gapBook, progress = null, restartWindow = { false }))
+    }
+
+    @Test
+    fun `a progress inside the restart window resumes at the beginning`() {
+      assertEquals(ResumePosition(0, 0.0), PlaybackGeometry.resumePosition(gapBook, progress = 129.0, restartWindow = { it > 128.0 }))
+    }
+
+    @Test
+    fun `a NaN progress resumes at the beginning`() {
+      assertEquals(ResumePosition(0, 0.0), PlaybackGeometry.resumePosition(gapBook, progress = Double.NaN, restartWindow = { false }))
+    }
+
+    @Test
+    fun `progress past the last mark stays in the extended last chapter`() {
+      // trailingGapBook: marks [0,30], [30,90] - the last mark already covers the audio tail.
+      assertEquals(
+        ResumePosition(
+          chapterIndex = 1,
+          chapterOffset = 45.0,
+        ),
+        PlaybackGeometry.resumePosition(trailingGapBook, progress = 75.0, restartWindow = {
+          false
+        }),
+      )
+    }
+  }
+
+  @Nested
   inner class ChapterNavigation {
     @Test
     fun `next is the chapter after the current one`() {

@@ -18,6 +18,11 @@ data class SeekTarget(
   val chapterPositionMs: Long,
 )
 
+data class ResumePosition(
+  val chapterIndex: Int,
+  val chapterOffset: Double,
+)
+
 enum class ScrollingDirection {
   FORWARD,
   BACKWARD,
@@ -40,6 +45,20 @@ object PlaybackGeometry {
       position = position,
       duration = book.chapters.getOrNull(index)?.duration ?: 0.0,
     )
+  }
+
+  fun resumePosition(
+    book: DetailedItem,
+    progress: Double?,
+    restartWindow: (Double) -> Boolean,
+  ): ResumePosition {
+    val position = progress?.takeIf { it.isFinite() } ?: return ResumePosition(0, 0.0)
+    if (restartWindow(position)) return ResumePosition(0, 0.0)
+
+    val (index, offset) = calculateChapterIndexAndPosition(book, position)
+    val chapter = book.chapters.getOrNull(index) ?: return ResumePosition(0, 0.0)
+
+    return ResumePosition(index.coerceAtLeast(0), offset.coerceIn(0.0, chapter.duration.coerceAtLeast(0.0)))
   }
 
   fun totalPosition(
