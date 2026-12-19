@@ -30,7 +30,14 @@ class DiagnosticsBundleBuilder
     fun build(): DiagnosticsBundle? {
       cacheDir.mkdirs()
       val snapshot = File.createTempFile("lissen_log_snapshot_", ".txt", cacheDir)
-      val redactedLog = File.createTempFile("lissen_log_redacted_", ".txt", cacheDir)
+      val redactedLog =
+        try {
+          File.createTempFile("lissen_log_redacted_", ".txt", cacheDir)
+        } catch (ex: Exception) {
+          // the snapshot holds the unredacted log: never leave it behind
+          snapshot.delete()
+          throw ex
+        }
       val telemetrySnapshotDir = File(cacheDir, TELEMETRY_SNAPSHOT_DIR_NAME)
       val bundleFile = File(cacheDir, diagnosticsBundleFileName(LocalDateTime.now()))
       telemetrySnapshotDir.deleteRecursively()

@@ -5,14 +5,13 @@ import android.net.ConnectivityManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import timber.log.Timber
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 const val ACTIVE_SYNC_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000L
@@ -58,7 +57,7 @@ class LogExportScheduler
     private val preferences: DiagnosticsPreferences,
     private val nowMsProvider: () -> Long,
     private val connectivity: NetworkMetering,
-    private val scope: CoroutineScope,
+    @param:Named("logExportScope") private val scope: CoroutineScope,
   ) : RunningComponent {
     private var job: Job? = null
 

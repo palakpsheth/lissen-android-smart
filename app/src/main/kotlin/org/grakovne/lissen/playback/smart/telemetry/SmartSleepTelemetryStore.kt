@@ -465,7 +465,10 @@ class SmartSleepTelemetryStore
     /**
      * Selects from a fresh listing and copies the selected files into [targetDir] while the store
      * lock is held, so a bundle never zips a file the recorder is still appending to or pruning.
-     * A file that disappears or cannot be copied is skipped.
+     * [selector] runs under that lock and must be pure and fast - it must never wait on another
+     * thread that could need the store. A file that disappears or cannot be copied is skipped.
+     * The copy holds the lock for at most the bundle cap (48 MB), trading a possible dropped
+     * telemetry frame on a slow device for a consistent bundle.
      */
     fun snapshotTelemetryFiles(
       targetDir: File,
@@ -483,6 +486,8 @@ class SmartSleepTelemetryStore
             target.parentFile?.mkdirs()
             source.copyTo(target, overwrite = true)
             path to target
+          }.onFailure {
+            target.delete()
           }.getOrNull()
         }
       }

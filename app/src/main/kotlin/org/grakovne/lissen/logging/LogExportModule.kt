@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.grakovne.lissen.common.RunningComponent
+import javax.inject.Named
 import javax.inject.Singleton
 
 @Module
@@ -40,5 +41,6 @@ object LogExportProvidersModule {
 
   @Provides
   @Singleton
+  @Named("logExportScope")
   fun provideLogExportScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 }

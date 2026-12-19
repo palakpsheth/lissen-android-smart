@@ -44,9 +44,9 @@ jobs:
             min_pngs: "8"
           - shard: r8-core
             ui_shard: e2e-core
-            # 26 tests: R8 login, library & playback E2E. Produces no
+            # 27 tests: R8 login, library & playback E2E. Produces no
             # screenshots; the test-count assertion is the gate.
-            min_tests: "26"
+            min_tests: "27"
             min_pngs: "0"
     runs-on: ubuntu-latest
     timeout-minutes: 120

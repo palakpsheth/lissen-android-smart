@@ -165,9 +165,9 @@ class SafExportFileSink
         resolver
           .query(document, arrayOf(DocumentsContract.Document.COLUMN_FLAGS), null, null, null)
           ?.use { cursor ->
-            cursor.moveToFirst() &&
-              cursor.getInt(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS)) and
-              DocumentsContract.Document.FLAG_SUPPORTS_RENAME != 0
+            if (!cursor.moveToFirst()) return@use false
+            val flags = cursor.getInt(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS))
+            (flags and DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0
           } ?: false
       }.getOrDefault(false)
 
