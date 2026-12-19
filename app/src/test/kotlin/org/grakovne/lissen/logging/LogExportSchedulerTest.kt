@@ -94,6 +94,23 @@ class LogExportSchedulerTest {
     }
 
   @Test
+  fun `a busy export does not start the 6 h backoff`() =
+    runTest {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.isActiveSyncEnabled() } returns true
+      every { preferences.getLastExportAt() } returns 0L
+      every { connectivity.isActiveNetworkMetered() } returns false
+      coEvery { manager.export() } returns ExportResult.Busy
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
+
+      scheduler.onAppBackgrounded()
+      advanceUntilIdle()
+
+      coVerify(exactly = 1) { manager.export() }
+      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+    }
+
+  @Test
   fun `an unexpected export exception is contained and the attempt still backs off`() =
     runTest {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
