@@ -212,7 +212,19 @@ class PlaybackGeometryTest {
     }
 
     @Test
-    fun `a trailing gap keeps the position inside the extended last chapter`() {
+    fun `total duration ignores a zero-length mark past the playable audio`() {
+      assertEquals(100.0, PlaybackGeometry.totalDuration(bookOf(mark(0.0, 100.0), mark(200.0, 200.0))))
+      assertEquals(0.0, PlaybackGeometry.totalDuration(bookOf()))
+    }
+
+    @Test
+    fun `chapter progress without chapters is empty instead of failing`() {
+      assertEquals(ChapterProgress(index = -1, position = 0.0, duration = 0.0), PlaybackGeometry.chapterProgress(bookOf(), 5.0))
+    }
+
+    @Test
+    fun `progress past the second-to-last mark stays in the last chapter`() {
+      // trailingGapBook: marks [0,30], [30,90] - progress 75 is inside the last chapter.
       assertEquals(45.0, PlaybackGeometry.chapterProgress(trailingGapBook, 75.0).position)
     }
 

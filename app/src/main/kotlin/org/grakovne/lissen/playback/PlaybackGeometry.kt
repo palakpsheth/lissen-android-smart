@@ -1,6 +1,7 @@
 package org.grakovne.lissen.playback
 
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.timelineEnd
 import org.grakovne.lissen.playback.autoskip.AutoSkipConfiguration
 import org.grakovne.lissen.playback.autoskip.chapterEndSeconds
 import org.grakovne.lissen.playback.service.calculateChapterIndex
@@ -81,7 +82,7 @@ object PlaybackGeometry {
     return (chapter.start + safePosition).coerceIn(chapter.start, chapter.end.coerceAtLeast(chapter.start))
   }
 
-  fun totalDuration(book: DetailedItem): Double = book.chapters.maxOfOrNull { it.end } ?: 0.0
+  fun totalDuration(book: DetailedItem): Double = book.chapters.timelineEnd()
 
   fun absolutePosition(
     book: DetailedItem,
