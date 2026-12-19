@@ -4,6 +4,7 @@ import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.CompressionLevel
 import net.lingala.zip4j.model.enums.CompressionMethod
+import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import timber.log.Timber
 import java.io.File
@@ -16,8 +17,6 @@ private const val MAX_TELEMETRY_BYTES_IN_BUNDLE = 48L * 1024 * 1024
 
 data class DiagnosticsBundle(
   val file: File,
-  val includedTelemetryFiles: Int,
-  val truncated: Boolean,
 )
 
 class DiagnosticsBundleBuilder
@@ -25,6 +24,7 @@ class DiagnosticsBundleBuilder
   constructor(
     private val logProvider: LissenLogProvider,
     private val telemetryStore: SmartSleepTelemetryStore,
+    private val preferences: DiagnosticsPreferences,
     @param:Named("diagnosticsCacheDir") private val cacheDir: File,
   ) {
     fun build(): DiagnosticsBundle? {
@@ -42,11 +42,14 @@ class DiagnosticsBundleBuilder
       val bundleFile = File(cacheDir, diagnosticsBundleFileName(LocalDateTime.now()))
       telemetrySnapshotDir.deleteRecursively()
       try {
-        val hasLog = logProvider.provideLoggingTree().snapshotTo(snapshot) && snapshot.length() > 0L
+        // a user who turned activity logging off must not have the old log uploaded anyway
+        val hasLog =
+          preferences.isActivityLoggingEnabled() &&
+            logProvider.provideLoggingTree().snapshotTo(snapshot) &&
+            snapshot.length() > 0L
         val logBytes = if (hasLog) snapshot.length() else 0L
         val halfSpace = cacheDir.usableSpace / 2
 
-        val telemetryFiles = telemetryStore.listTelemetryFiles()
         val telemetryCap = minOf(MAX_TELEMETRY_BYTES_IN_BUNDLE, halfSpace - logBytes)
         // selection and copying happen under the store lock: the zip only reads immutable copies
         val selected =
@@ -71,11 +74,7 @@ class DiagnosticsBundleBuilder
           }
         }
 
-        return DiagnosticsBundle(
-          file = bundleFile,
-          includedTelemetryFiles = selected.size,
-          truncated = selected.size < telemetryFiles.size,
-        )
+        return DiagnosticsBundle(file = bundleFile)
       } catch (ex: Exception) {
         Timber.w(ex, "Unable to build the diagnostics bundle")
         bundleFile.delete()

@@ -54,7 +54,7 @@ class LogExportManagerTest {
     runBlocking {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write("content://tree/x", bundle.name, bundle) } returns true
 
       assertEquals(ExportResult.Success(bundle.name), manager().export())
@@ -68,7 +68,7 @@ class LogExportManagerTest {
     runBlocking {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write(any(), any(), any()) } returns false
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -82,7 +82,7 @@ class LogExportManagerTest {
     runBlocking {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write(any(), any(), any()) } throws SecurityException("denied")
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -96,7 +96,7 @@ class LogExportManagerTest {
     runBlocking {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write(any(), any(), any()) } throws FileNotFoundException("gone")
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -109,7 +109,7 @@ class LogExportManagerTest {
   fun `an invalid destination returns Failure without clearing the folder`() =
     runBlocking {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "not a uri", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile(), 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile())
       every { sink.write(any(), any(), any()) } throws IllegalArgumentException("bad uri")
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -121,7 +121,7 @@ class LogExportManagerTest {
   fun `an io error returns Failure`() =
     runBlocking {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile(), 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile())
       every { sink.write(any(), any(), any()) } throws java.io.IOException("disk full")
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -148,7 +148,7 @@ class LogExportManagerTest {
           ExportFolder(uri = "content://tree/a", name = "Old"),
           ExportFolder(uri = "content://tree/b", name = "New"),
         )
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write(any(), any(), any()) } throws SecurityException("denied")
 
       assertTrue(manager().export() is ExportResult.Failure)
@@ -164,7 +164,7 @@ class LogExportManagerTest {
       val sinkStarted = CompletableDeferred<Unit>()
       val releaseSink = CompletableDeferred<Unit>()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle, 0, false)
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
       every { sink.write(any(), any(), any()) } answers {
         sinkStarted.complete(Unit)
         runBlocking { releaseSink.await() }

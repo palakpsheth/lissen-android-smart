@@ -8,6 +8,7 @@ import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.TelemetryFrame1Hz
+import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -24,6 +25,11 @@ import java.time.LocalDateTime
 class DiagnosticsBundleBuilderTest {
   @TempDir
   lateinit var tempDir: File
+
+  private val preferences =
+    mockk<DiagnosticsPreferences> {
+      every { isActivityLoggingEnabled() } returns true
+    }
 
   @Test
   fun `the file name is unique to the millisecond`() {
@@ -101,12 +107,10 @@ class DiagnosticsBundleBuilderTest {
       store.closeSession(sessionId, startedAt + 600_000L, SmartSleepSurface.MATTRESS, 250)
       assertTrue(File(telemetryDir, ".local_salt").isFile)
 
-      val bundle = DiagnosticsBundleBuilder(logProvider, store, cacheDir).build()
+      val bundle = DiagnosticsBundleBuilder(logProvider, store, preferences, cacheDir).build()
 
       assertNotNull(bundle)
       val built = bundle!!
-      assertFalse(built.truncated)
-      assertTrue(built.includedTelemetryFiles > 0)
       assertEquals(listOf(built.file), cacheDir.listFiles()!!.toList())
 
       ZipFile(built.file).use { zip ->
@@ -136,7 +140,39 @@ class DiagnosticsBundleBuilderTest {
     val store = SmartSleepTelemetryStore(File(tempDir, "telemetry")) { Long.MAX_VALUE }
 
     try {
-      assertNull(DiagnosticsBundleBuilder(logProvider, store, cacheDir).build())
+      assertNull(DiagnosticsBundleBuilder(logProvider, store, preferences, cacheDir).build())
+    } finally {
+      tree.close()
+    }
+  }
+
+  @Test
+  fun `activity logging off keeps the old log out of the bundle`() {
+    val cacheDir = File(tempDir, "cache")
+    val tree = FileLoggingTree(File(tempDir, "logs/lissen_log.txt"))
+    val logProvider = mockk<LissenLogProvider>()
+    every { logProvider.provideLoggingTree() } returns tree
+    val store = SmartSleepTelemetryStore(File(tempDir, "telemetry")) { Long.MAX_VALUE }
+    val loggingOff =
+      mockk<DiagnosticsPreferences> {
+        every { isActivityLoggingEnabled() } returns false
+      }
+
+    try {
+      tree.d("a line from before logging was turned off")
+      val startedAt = 1_700_000_000_000L
+      val sessionId = store.openSession("s-off", startedAt, "book-off", smartTimerActive = true)
+      store.appendFrames1Hz(sessionId, listOf(sampleFrame(0L)))
+      store.closeSession(sessionId, startedAt + 600_000L, SmartSleepSurface.MATTRESS, 250)
+
+      val bundle = DiagnosticsBundleBuilder(logProvider, store, loggingOff, cacheDir).build()
+
+      assertNotNull(bundle)
+      ZipFile(bundle!!.file).use { zip ->
+        val entryNames = zip.fileHeaders.map { it.fileName }
+        assertFalse(entryNames.contains("logs/lissen_log.txt"))
+        assertTrue(entryNames.any { it.startsWith("telemetry/sessions/") })
+      }
     } finally {
       tree.close()
     }
@@ -149,13 +185,12 @@ class DiagnosticsBundleBuilderTest {
     val logProvider = mockk<LissenLogProvider>()
     every { logProvider.provideLoggingTree() } returns tree
     val store = mockk<SmartSleepTelemetryStore>()
-    every { store.listTelemetryFiles() } returns listOf("sessions/1_a/frame.bin" to 10L)
     every { store.snapshotTelemetryFiles(any(), any()) } throws IOException("disk full")
 
     try {
       tree.d("a line")
 
-      assertThrows(IOException::class.java) { DiagnosticsBundleBuilder(logProvider, store, cacheDir).build() }
+      assertThrows(IOException::class.java) { DiagnosticsBundleBuilder(logProvider, store, preferences, cacheDir).build() }
       assertEquals(emptyList<File>(), cacheDir.listFiles()!!.toList())
     } finally {
       tree.close()
