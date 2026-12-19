@@ -117,6 +117,38 @@ class FileLoggingTreeTest {
   }
 
   @Test
+  fun `snapshotTo copies every line written before the call at a line boundary`() {
+    val logFile = File(tempDir, "snapshot.log")
+    val target = File(tempDir, "snapshot-out/copy.txt")
+    val tree = FileLoggingTree(logFile)
+
+    try {
+      repeat(200) { index -> tree.d("line-$index") }
+
+      assertTrue(tree.snapshotTo(target))
+
+      val content = target.readText()
+      assertTrue(content.endsWith("\n"))
+      val lines = content.lines().filter { it.isNotEmpty() }
+      assertEquals(200, lines.size)
+      lines.forEachIndexed { index, line ->
+        assertTrue(line.endsWith("line-$index"), "unexpected line: $line")
+      }
+    } finally {
+      tree.close()
+    }
+  }
+
+  @Test
+  fun `snapshotTo returns false once the tree is closed`() {
+    val tree = FileLoggingTree(File(tempDir, "closed.log"))
+    tree.d("before close")
+    tree.close()
+
+    assertFalse(tree.snapshotTo(File(tempDir, "after-close.txt")))
+  }
+
+  @Test
   fun `trimFile keeps last maxSizeBytes aligned to line start`() {
     val logFile = File(tempDir, "test.log")
     val maxSize = 20

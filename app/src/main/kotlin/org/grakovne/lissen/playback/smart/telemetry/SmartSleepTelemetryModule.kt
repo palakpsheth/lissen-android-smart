@@ -15,6 +15,7 @@ import javax.inject.Singleton
 @InstallIn(SingletonComponent::class)
 object SmartSleepTelemetryModule {
   private const val TELEMETRY_DIR_NAME = "smart_sleep_telemetry"
+  private const val DIAGNOSTICS_DIR_NAME = "diagnostics"
 
   @Provides
   @Singleton
@@ -22,6 +23,13 @@ object SmartSleepTelemetryModule {
   fun provideSmartSleepTelemetryDir(
     @ApplicationContext context: Context,
   ): File = File(context.noBackupFilesDir, TELEMETRY_DIR_NAME).apply { mkdirs() }
+
+  @Provides
+  @Singleton
+  @Named("diagnosticsCacheDir")
+  fun provideDiagnosticsCacheDir(
+    @ApplicationContext context: Context,
+  ): File = File(context.cacheDir, DIAGNOSTICS_DIR_NAME).apply { mkdirs() }
 
   @Provides
   @Singleton

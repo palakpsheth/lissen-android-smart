@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class FileLoggingTree(
   private val logFile: File,
@@ -53,6 +54,34 @@ class FileLoggingTree(
         }
       } catch (_: IOException) {
       }
+    }
+  }
+
+  /**
+   * Copies the log to [target] once every line written so far is flushed. The copy runs on the
+   * tree's own executor, so a concurrent write or trim cannot tear it. Must not be called from
+   * that executor thread.
+   */
+  fun snapshotTo(target: File): Boolean {
+    if (executor.isShutdown) return false
+    val job =
+      try {
+        executor.submit {
+          writer.flush()
+          target.parentFile?.mkdirs()
+          logFile.copyTo(target, overwrite = true)
+        }
+      } catch (_: RejectedExecutionException) {
+        return false
+      }
+    return try {
+      job.get()
+      true
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
+    } catch (_: Exception) {
+      false
     }
   }
 

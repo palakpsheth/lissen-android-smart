@@ -432,6 +432,34 @@ class SmartSleepTelemetryStore
         )
       }
 
+    fun listTelemetryFiles(): List<Pair<String, Long>> =
+      synchronized(lock) {
+        val sessionFolders =
+          sessionsDir
+            .listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+
+        sessionFolders.flatMap { sessionDir ->
+          sessionDir
+            .listFiles()
+            ?.filter { file ->
+              file.isFile && file.name != LOCAL_SALT_FILE_NAME && !file.name.endsWith(".tmp")
+            }?.sortedBy { it.name }
+            ?.map { file -> "$SESSIONS_DIR_NAME/${sessionDir.name}/${file.name}" to file.length() }
+            ?: emptyList()
+        }
+      }
+
+    /** Resolves a path returned by [listTelemetryFiles], refusing anything outside the sessions dir. */
+    fun telemetryFile(relativePath: String): File? =
+      synchronized(lock) {
+        val sessionsRoot = runCatching { sessionsDir.canonicalFile }.getOrNull() ?: return null
+        val file = runCatching { File(rootDir, relativePath).canonicalFile }.getOrNull() ?: return null
+        file.takeIf { it.isFile && it.path.startsWith(sessionsRoot.path + File.separator) }
+      }
+
     fun exportDatasetZip(
       targetZipFile: File,
       settings: SleepTimerSettings,
