@@ -25,4 +25,6 @@ jobs:
       - name: Validate the pull request body
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: python3 scripts/check_pr_template.py
+        run: |
+          python3 scripts/check_pr_template.py --selftest
+          python3 scripts/check_pr_template.py

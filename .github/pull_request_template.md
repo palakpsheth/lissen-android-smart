@@ -48,7 +48,7 @@
 ---
 
 ## Mandatory PR Regression Suite Checklist
-Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build & emulator boxes `N/A` with a 1-line justification):
+Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build & emulator boxes `N/A - <justification>` on the same line):
 - [ ] **Stage 1 — Kotlin Style & Lint (`kotlinter 5.7.1`):** `./gradlew lintKotlin` passes with zero warnings/violations.
 - [ ] **Stage 2 — Pure JUnit 5 JVM Unit & Simulated-Learning Suite:** `./gradlew :app:testDebugUnitTest` passes with zero failures (including multi-night closed-loop learning simulations, all-32-knob lock isolation, variable-speed seek, and raw gravity 20 Hz DSP; zero Robolectric dependencies).
 - [ ] **Stage 3 — Debug & Compose/Hilt Instrumented Test Build:** `./gradlew :app:assembleDebug :app:assembleDebugAndroidTest` compiles cleanly with zero Kotlin warnings.
@@ -62,6 +62,15 @@ Run locally via `bash scripts/pr_check.sh` (docs-only PRs may mark Android build
 - [ ] **Stage 7 — Live KVM Emulator UX/UI, Combinatorial, Live Learning, R8 E2E & Visual Screenshot Gate:** `bash scripts/ui_emulator_check.sh` passes 100% (`androidTest` old+new settings/combinatorial/playback/live learning + R8 `minifiedTest` settings/login/library/playback against deterministic offline mock ABS) and all captured `build/ui-audit/screenshots/*.png` (Light, Dark, OLED Black, Portrait, Landscape, real OS `1.3x` font scale, and R8 E2E flows) were visually inspected with zero clipping, overlap, or contrast defects.
 
 ---
+
+---
+
+## Review Receipts (multi-skill review)
+<!-- Paste each review's verdict and findings. A checked box without a pasted verdict is a process violation (AGENTS.md §2). -->
+- [ ] `/adversarial-review` 4-lens gate: verdict -
+- [ ] `/ponytail-review`: verdict -
+- [ ] `/caveman-review`: verdict -
+- [ ] Independent visual screenshot auditor (UI changes only): verdict -
 
 ## Security, Review & Merge Hygiene (`.agents/skills/lissen-smart-pr/SKILL.md`)
 - [ ] Zero `Co-Authored-By` trailers in commit messages and squash-merge description.

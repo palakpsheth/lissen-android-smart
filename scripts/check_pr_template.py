@@ -6,6 +6,8 @@ body and every checkbox it declares must be checked or carry a justified N/A. Th
 exceptions are the boxes that can only be true at merge time (review, Copilot threads,
 CI) and the sections whose boxes are alternatives rather than requirements (Type of
 Change, Reproduction), where one checked entry is enough.
+
+Run with --selftest to exercise the validator itself.
 """
 
 import os
@@ -21,10 +23,15 @@ MERGE_TIME_MARKERS = (
 )
 ALTERNATIVE_SECTIONS = ("## Type of Change", "## Reproduction")
 JUSTIFIED_NA = re.compile(r"N/A\s*[-:]\s*\S", re.IGNORECASE)
-CHECKBOX = re.compile(r"^- \[([ x])\] (.*)$")
+CHECKBOX = re.compile(r"^- \[([ xX])\] (.*)$")
+CHECKED = re.compile(r"^\s*- \[[xX]\]")
 MIN_SUMMARY_CHARS = 40
 # the label prefix that identifies a template checkbox in the body
 KEY_CHARS = 40
+VALIDATION_STATEMENT = (
+    "> **Validation Statement:** `validated on palakpsheth/lissen-android-smart, Zulu JDK 25, "
+    "cmd: bash scripts/pr_check.sh (7/7 PASS)`"
+)
 
 
 def headings(text: str) -> list[str]:
@@ -67,28 +74,37 @@ def validate(
     errors: list[str] = []
     if not body.strip():
         return ["the pull request body is empty"]
+    # a heading inside an HTML comment is not a section
+    body = without_comments(body)
 
     for heading in headings(template):
         if heading not in body:
             errors.append(f"missing section {heading!r}")
 
-    summary = without_comments(section(body, "## Summary of Changes") or "").strip()
+    summary = (section(body, "## Summary of Changes") or "").strip()
     if len(summary) < MIN_SUMMARY_CHARS:
         errors.append(
-            "Summary of Changes is empty: describe the change and its motivation"
+            f"Summary of Changes is missing or too short ({MIN_SUMMARY_CHARS}+ characters): "
+            "describe the change and its motivation",
         )
 
     receipt = section(body, "## Validation Receipt") or ""
-    if not JUSTIFIED_NA.search(receipt) and not re.search(
-        r"validated on palakpsheth/lissen-android-smart.*pr_check\.sh \(7/7 PASS\)",
-        receipt,
-        re.DOTALL,
-    ):
-        errors.append(
-            "Validation Receipt needs the validation statement "
-            "(`validated on palakpsheth/lissen-android-smart ... bash scripts/pr_check.sh (7/7 PASS)`) "
-            "or an explicit `N/A - <justification>`",
+    statement = re.search(
+        r"^> \*\*Validation Statement:\*\*(.*)$", receipt, re.MULTILINE
+    )
+    if statement is None:
+        errors.append("Validation Receipt needs a `> **Validation Statement:**` line")
+    else:
+        line = statement.group(1)
+        has_statement = (
+            "validated on palakpsheth/lissen-android-smart" in line
+            and "pr_check.sh (7/7 PASS)" in line
         )
+        if not has_statement and not JUSTIFIED_NA.search(line):
+            errors.append(
+                "Validation Statement needs `validated on palakpsheth/lissen-android-smart ... "
+                "bash scripts/pr_check.sh (7/7 PASS)` or `N/A - <justification>` on the same line",
+            )
 
     body_lines = body.splitlines()
     boxes: dict[str, list[str]] = {}
@@ -98,7 +114,7 @@ def validate(
     for section_name, labels in boxes.items():
         if any(section_name.startswith(name) for name in ALTERNATIVE_SECTIONS):
             if not any(
-                line.startswith("- [x]")
+                CHECKED.match(line)
                 for label in labels
                 for line in body_lines
                 if label[:KEY_CHARS] in line
@@ -112,11 +128,11 @@ def validate(
             if not candidates:
                 errors.append(f"{section_name}: missing checkbox {label[:70]!r}")
             elif not any(
-                line.startswith("- [x]") or JUSTIFIED_NA.search(line)
-                for line in candidates
+                CHECKED.match(line) or JUSTIFIED_NA.search(line) for line in candidates
             ):
                 errors.append(
-                    f"{section_name}: unchecked and no justified N/A {label[:70]!r}"
+                    f"{section_name}: unchecked and no justified N/A on the line "
+                    f"(write `N/A - <justification>`) {label[:70]!r}",
                 )
 
     screenshots = section(body, "## Screenshots")
@@ -133,8 +149,107 @@ def validate(
     return errors
 
 
-def main() -> int:
+def filled_template(template: str) -> str:
+    """A body that satisfies every rule, used as the selftest baseline."""
+    lines: list[str] = []
+    for line in template.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            lines.append(stripped)
+            if stripped.startswith("## Summary"):
+                lines.append(
+                    "A summary that is long enough for the minimum length check."
+                )
+            elif stripped.startswith("## Validation Receipt"):
+                lines.append(VALIDATION_STATEMENT)
+            elif stripped.startswith("## Screenshots"):
+                lines.append("N/A - selftest")
+            continue
+        match = CHECKBOX.match(stripped)
+        if match:
+            lines.append(f"- [x] {match.group(2)}")
+    return "\n".join(lines)
+
+
+def selftest(template: str) -> int:
+    base = filled_template(template)
+    lines = base.splitlines()
+    stage = next(line for line in lines if "**Stage 1" in line)
+    merge_box = next(line for line in lines if "Multi-skill review" in line)
+    reproduction = next(
+        line for line in lines if line.startswith("- [x] Failing reproduction")
+    )
+    cases = [
+        ("filled template passes", base, True),
+        (
+            "capital X is checked",
+            base.replace(stage, stage.replace("[x]", "[X]")),
+            True,
+        ),
+        ("indented box is checked", base.replace(stage, f"  {stage}"), True),
+        (
+            "unchecked stage without N/A fails",
+            base.replace(stage, stage.replace("[x]", "[ ]")),
+            False,
+        ),
+        (
+            "bare N/A stage fails",
+            base.replace(stage, f"{stage.replace('[x]', '[ ]')} N/A"),
+            False,
+        ),
+        (
+            "justified N/A stage passes",
+            base.replace(stage, f"{stage.replace('[x]', '[ ]')} N/A - docs-only"),
+            True,
+        ),
+        (
+            "unchecked merge-time box passes",
+            base.replace(merge_box, merge_box.replace("[x]", "[ ]")),
+            True,
+        ),
+        (
+            "one alternative option is enough",
+            base.replace(reproduction, reproduction.replace("[x]", "[ ]")),
+            True,
+        ),
+        (
+            "missing section fails",
+            base.replace("## Upstream Fit", "## Upstream Thing"),
+            False,
+        ),
+        (
+            "commented-out section fails",
+            base.replace("## Upstream Fit", "<!-- ## Upstream Fit -->"),
+            False,
+        ),
+        (
+            "bare N/A receipt fails",
+            base.replace(VALIDATION_STATEMENT, "> **Validation Statement:** N/A"),
+            False,
+        ),
+    ]
+    failed = 0
+    for name, body, should_pass in cases:
+        passed = not validate(body, template)
+        if passed == should_pass:
+            print(f"ok   {name}")
+        else:
+            failed += 1
+            print(
+                f"FAIL {name}: expected {'pass' if should_pass else 'failure'}, got {validate(body, template)}"
+            )
+    print(
+        "PR template selftest PASS"
+        if failed == 0
+        else f"PR template selftest FAILED ({failed})"
+    )
+    return 0 if failed == 0 else 1
+
+
+def main(argv: list[str]) -> int:
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    if "--selftest" in argv:
+        return selftest(template)
     errors = validate(os.environ.get("PR_BODY", ""), template)
     if not errors:
         print("PR template check passed")
@@ -144,11 +259,12 @@ def main() -> int:
         print(f"- {error}", file=sys.stderr)
     print(
         "\nFill every section of .github/pull_request_template.md; build/emulator boxes may be "
-        "marked `N/A - <justification>`. The skip-pr-template-check label only covers exceptional cases.",
+        "marked `N/A - <justification>` on the same line. The skip-pr-template-check label only "
+        "covers exceptional cases.",
         file=sys.stderr,
     )
     return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
