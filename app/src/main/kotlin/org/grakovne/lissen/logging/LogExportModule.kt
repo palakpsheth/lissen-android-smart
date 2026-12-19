@@ -1,6 +1,5 @@
 package org.grakovne.lissen.logging
 
-import android.content.Context
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
