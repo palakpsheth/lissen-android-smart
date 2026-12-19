@@ -80,12 +80,16 @@ class LogExportScheduler
         scope.launch {
           try {
             val result = manager.export()
-            // a manual upload already in flight is not an attempt: it must not start the backoff
-            if (result != ExportResult.Busy) preferences.saveLastExportAt(now)
+            // neither a manual upload already in flight nor a success (the manager stamps the
+            // real completion time) is an attempt: only the rest start the 6 h backoff, so a
+            // broken or empty destination cannot become a hot retry loop
+            if (result != ExportResult.Busy && result !is ExportResult.Success) {
+              preferences.saveLastExportAt(now)
+            }
           } catch (ex: CancellationException) {
             throw ex
           } catch (ex: Exception) {
-            // every failed attempt backs off 6 h, a broken destination must not become a hot retry loop
+            // every failed attempt backs off 6 h
             preferences.saveLastExportAt(now)
             // an unexpected provider or preferences exception must never crash the app
             Timber.w(ex, "Active sync export failed")
