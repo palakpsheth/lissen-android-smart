@@ -1,5 +1,6 @@
 package org.grakovne.lissen.playback.smart.telemetry
 
+import androidx.annotation.VisibleForTesting
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.model.ZipParameters
 import net.lingala.zip4j.model.enums.CompressionLevel
@@ -454,6 +455,7 @@ class SmartSleepTelemetryStore
     }
 
     /** Resolves a path returned by [listTelemetryFiles], refusing anything outside the sessions dir. */
+    @VisibleForTesting
     fun telemetryFile(relativePath: String): File? = synchronized(lock) { telemetryFileLocked(relativePath) }
 
     private fun telemetryFileLocked(relativePath: String): File? {
