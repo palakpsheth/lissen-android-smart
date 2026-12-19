@@ -103,15 +103,15 @@ class SafExportFileSink
           folder,
           DocumentsContract.getTreeDocumentId(folder),
         )
-      val document =
-        DocumentsContract.createDocument(resolver, tree, "application/zip", "$name.part")
-          ?: return false
+      // a .part name keeps a half-written upload invisible; providers that cannot rename get the
+      // final name up front and rely on the failure cleanup instead
+      val (document, canRename) = createExportDocument(resolver, tree, name) ?: return false
       try {
         val output =
           resolver.openOutputStream(document, "w")
             ?: throw IOException("Unable to open $document")
         output.use { out -> source.inputStream().use { it.copyTo(out) } }
-        if (DocumentsContract.renameDocument(resolver, document, name) == null) {
+        if (canRename && DocumentsContract.renameDocument(resolver, document, name) == null) {
           deleteQuietly(resolver, document)
           return false
         }
@@ -120,13 +120,41 @@ class SafExportFileSink
         throw ex
       }
       // active sync runs forever, so the destination must not grow without bound
-      pruneOldExports(resolver, tree)
+      pruneOldExports(resolver, tree, keepName = name)
       return true
     }
+
+    /** Creates the upload document; the name is either a renameable .part or the final name. */
+    private fun createExportDocument(
+      resolver: ContentResolver,
+      tree: Uri,
+      name: String,
+    ): Pair<Uri, Boolean>? {
+      val part = DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, "$name.part")
+      if (part != null && supportsRename(resolver, part)) return part to true
+      part?.let { deleteQuietly(resolver, it) }
+      val direct = DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, name) ?: return null
+      return direct to false
+    }
+
+    private fun supportsRename(
+      resolver: ContentResolver,
+      document: Uri,
+    ): Boolean =
+      runCatching {
+        resolver
+          .query(document, arrayOf(DocumentsContract.Document.COLUMN_FLAGS), null, null, null)
+          ?.use { cursor ->
+            cursor.moveToFirst() &&
+              cursor.getInt(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS)) and
+              DocumentsContract.Document.FLAG_SUPPORTS_RENAME != 0
+          } ?: false
+      }.getOrDefault(false)
 
     private fun pruneOldExports(
       resolver: ContentResolver,
       tree: Uri,
+      keepName: String,
     ) {
       val children =
         DocumentsContract.buildChildDocumentsUriUsingTree(
@@ -146,10 +174,12 @@ class SafExportFileSink
               null,
               null,
             )?.use { cursor ->
+              val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+              val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
               buildList<Pair<String, String>> {
                 while (cursor.moveToNext()) {
                   // display name first so the pure selection below stays name-based
-                  add(cursor.getString(1) to cursor.getString(0))
+                  add(cursor.getString(nameColumn) to cursor.getString(idColumn))
                 }
               }
             }
@@ -158,7 +188,7 @@ class SafExportFileSink
           null
         } ?: return
       val idsByName = documents.groupBy({ it.first }, { it.second }).mapValues { it.value.toMutableList() }
-      documentsToPrune(documents.map { it.first }).forEach { name ->
+      documentsToPrune(documents.map { it.first }, keepName = keepName).forEach { name ->
         val id = idsByName[name]?.removeFirstOrNull() ?: return@forEach
         deleteQuietly(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, id))
       }
@@ -178,16 +208,21 @@ class SafExportFileSink
 /**
  * Picks the bundle documents to delete, keeping the newest [keepNewest]. Names sort newest first
  * because the timestamp in [DIAGNOSTICS_BUNDLE_PREFIX] names is fixed width; anything that is not a
- * finished diagnostics bundle is never selected.
+ * finished diagnostics bundle is never selected. [keepName] is never selected: a clock change can
+ * make the just-uploaded bundle sort older than existing ones.
  */
 fun documentsToPrune(
   names: List<String>,
   keepNewest: Int = 2,
+  keepName: String? = null,
 ): List<String> =
   names
     .filter { it.startsWith(DIAGNOSTICS_BUNDLE_PREFIX) && it.endsWith(".zip") }
     .sortedDescending()
     .drop(keepNewest)
+    .filter { it != keepName }
 
 // mirrors diagnosticsBundleFileName() in DiagnosticsBundleBuilder without coupling the sink to it
 private const val DIAGNOSTICS_BUNDLE_PREFIX = "lissen_diagnostics_"
+
+private const val MIME_TYPE_ZIP = "application/zip"

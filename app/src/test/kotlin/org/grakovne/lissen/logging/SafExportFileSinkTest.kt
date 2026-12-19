@@ -63,4 +63,43 @@ class SafExportFileSinkTest {
       ),
     )
   }
+
+  @Test
+  fun `the bundle just uploaded is kept even when its timestamp sorts oldest`() {
+    val justUploaded = "lissen_diagnostics_20261218_061500_000.zip"
+
+    assertEquals(
+      listOf("lissen_diagnostics_20261218_121500_000.zip"),
+      documentsToPrune(
+        listOf(
+          justUploaded,
+          "lissen_diagnostics_20261219_121500_000.zip",
+          "lissen_diagnostics_20261219_061500_000.zip",
+          "lissen_diagnostics_20261218_121500_000.zip",
+        ),
+        keepName = justUploaded,
+      ),
+    )
+  }
+
+  @Test
+  fun `protecting an already newest bundle does not shrink the pruning`() {
+    val newest = "lissen_diagnostics_20261219_121500_000.zip"
+
+    assertEquals(
+      listOf(
+        "lissen_diagnostics_20261218_121500_000.zip",
+        "lissen_diagnostics_20261218_061500_000.zip",
+      ),
+      documentsToPrune(
+        listOf(
+          newest,
+          "lissen_diagnostics_20261219_061500_000.zip",
+          "lissen_diagnostics_20261218_121500_000.zip",
+          "lissen_diagnostics_20261218_061500_000.zip",
+        ),
+        keepName = newest,
+      ),
+    )
+  }
 }
