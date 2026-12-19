@@ -38,7 +38,7 @@ PLAY_SERVICE_ACCOUNT_JSON
 
 - App: `Lissen Smart`, package `com.triplicatebio.lissen`, free, English (US).
 - Service account `play-publisher@lissen-smart-play.iam.gserviceaccount.com` (Cloud project `lissen-smart-play`) is invited under **Users and permissions** with app-level Admin. Its JSON key lives at `~/.config/lissen/play-service-account.json` (mode 600) and in the `PLAY_SERVICE_ACCOUNT_JSON` GitHub secret.
-- **Current state (2026-12-14):** Play App Signing enrolled with a Google-managed app signing key; `1131201` uploaded through the console and live on `internal`; closed testing (`alpha`) release, listing and App content declared and in Play review; production access not yet requested.
+- **Current state (2026-12-19):** Play App Signing enrolled with a Google-managed app signing key; `1131201` live on `internal` and on closed testing (`alpha`, review approved); listing and App content declared; production access not yet requested.
 - App content declarations are console-only: privacy policy URL, app access (demo server `https://demo.lissenapp.org/`, `demo`/`demo`), no ads, content rating, target audience (13+/18+, never under-13), data safety (no collection: no analytics, no ACRA, telemetry stays on device), the location/activity-recognition permission declaration (Smart Sleep only, on-device) and the foreground-service declarations (`dataSync`: network processing/other with a demo video; `mediaPlayback`: media playback with a demo video).
 - Tracks: `internal` (up to 100 testers, no production-access requirement), `closed`, `production`.
 - New personal accounts need 12 testers opted in continuously for 14 days in closed testing before applying for production access.
