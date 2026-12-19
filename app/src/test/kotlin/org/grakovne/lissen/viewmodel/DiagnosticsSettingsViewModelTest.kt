@@ -131,6 +131,25 @@ class DiagnosticsSettingsViewModelTest {
     }
 
     @Test
+    fun `a resolved name for the current folder is saved`() {
+      viewModel.selectExportFolder("content://tree/a", "A")
+
+      viewModel.updateExportFolderName("content://tree/a", "Real name")
+
+      verify { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Real name")) }
+    }
+
+    @Test
+    fun `a stale resolved name is ignored`() {
+      viewModel.selectExportFolder("content://tree/a", "A")
+      viewModel.selectExportFolder("content://tree/b", "B")
+
+      viewModel.updateExportFolderName("content://tree/a", "Old A")
+
+      verify(exactly = 0) { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Old A")) }
+    }
+
+    @Test
     fun `a folder invalidated outside the viewmodel updates the flows`() {
       val stored = MutableStateFlow<ExportFolder?>(ExportFolder(uri = "content://tree/z", name = "Drive logs"))
       every { diagnostics.exportFolderFlow() } returns stored
