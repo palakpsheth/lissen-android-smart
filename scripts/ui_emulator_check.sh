@@ -367,7 +367,7 @@ run_instrumentation \
   "R8 Minified Login, Library & Playback E2E" \
   "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
   "$RESULTS_DIR/minified_core_e2e.txt" \
-  "${UI_MIN_TESTS:-26}" \
+  "${UI_MIN_TESTS:-27}" \
   -e class "$MINIFIED_CORE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \

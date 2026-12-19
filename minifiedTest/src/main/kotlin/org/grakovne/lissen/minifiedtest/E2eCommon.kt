@@ -459,6 +459,23 @@ fun UiAutomatorTestScope.playingMediaTitle(): String {
 fun UiAutomatorTestScope.chapterNumber(): Int =
   Regex("Chapter (\\d+) of").find(textOf(By.res("playerChapterNumber"), 10_000))?.groupValues?.get(1)?.toInt() ?: -1
 
+/**
+ * Waits until the header shows [expected] and returns the last reading, so the caller's
+ * assertion reports what was actually on screen instead of a deadline guess.
+ */
+fun UiAutomatorTestScope.awaitChapterNumber(
+  expected: Int,
+  timeoutMs: Long = 15_000,
+): Int {
+  val deadline = System.currentTimeMillis() + timeoutMs
+  var observed = chapterNumber()
+  while (observed != expected && System.currentTimeMillis() < deadline) {
+    Thread.sleep(300)
+    observed = chapterNumber()
+  }
+  return observed
+}
+
 fun UiAutomatorTestScope.assertAppAlive(
   context: String = "",
 ) {

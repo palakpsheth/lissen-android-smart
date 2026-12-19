@@ -57,12 +57,12 @@ class PlaybackFlowE2ETest {
     val current = currentChapter()
     if (current.number < current.total) {
       clickElement(By.desc("Next track"))
-      assertEquals(current.number + 1, awaitChapterNumber(current.number))
+      assertEquals(current.number + 1, awaitChapterNumber(current.number + 1))
       assertEquals(current.number, gotoPreviousChapter(current.number + 1))
     } else {
       assertEquals(current.number - 1, gotoPreviousChapter(current.number))
       clickElement(By.desc("Next track"))
-      assertEquals(current.number, awaitChapterNumber(current.number - 1))
+      assertEquals(current.number, awaitChapterNumber(current.number))
     }
   }
 
@@ -75,9 +75,8 @@ class PlaybackFlowE2ETest {
       clickElement(By.desc("Pause"))
       waitForElement(By.desc("Play"))
     }
-    val before = chapterNumber()
     clickElement(By.text(CHAPTER_ROW_3))
-    assertEquals("tapping the third chapter should make it current", 3, awaitChapterNumber(before))
+    assertEquals("tapping the third chapter should make it current", 3, awaitChapterNumber(3))
     assertEquals("Chapter 3 of 3", textOf(By.res("playerChapterNumber"), 10_000))
     val title = awaitMediaTitlePrefix("3 - ")
     assertTrue("the player should name the chapter it is actually in, got '$title'", title.startsWith("3 - "))
@@ -115,20 +114,21 @@ class PlaybackFlowE2ETest {
   // restart left the position at the chapter start, so the second press steps back.
   private fun UiAutomatorTestScope.gotoPreviousChapter(from: Int): Int {
     clickElement(By.desc("Previous track"))
-    val pressed = awaitChapterNumber(from)
+    val pressed = awaitChapterChange(from)
     if (pressed != from) return pressed
     clickElement(By.desc("Previous track"))
-    return awaitChapterNumber(from)
+    return awaitChapterChange(from)
   }
 
-  private fun UiAutomatorTestScope.awaitChapterNumber(from: Int): Int {
+  /** Waits until the header leaves [from] - the press either restarted the chapter or stepped back. */
+  private fun UiAutomatorTestScope.awaitChapterChange(from: Int): Int {
     val deadline = System.currentTimeMillis() + 15_000
-    while (System.currentTimeMillis() < deadline) {
-      val n = currentChapter().number
-      if (n != from) return n
+    var observed = currentChapter().number
+    while (observed == from && System.currentTimeMillis() < deadline) {
       Thread.sleep(300)
+      observed = currentChapter().number
     }
-    return currentChapter().number
+    return observed
   }
 
   private data class ChapterNumber(val number: Int, val total: Int)

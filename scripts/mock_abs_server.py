@@ -102,7 +102,7 @@ PATHOLOGICAL_CHAPTERS = [
 def chapters_for(b: dict) -> list:
     if b["id"] == "book-3":
         return list(PATHOLOGICAL_CHAPTERS)
-    if b["id"] == "book-4":
+    if b.get("chapters"):
         return list(b["chapters"])
     return [
         {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
@@ -195,7 +195,7 @@ BOOKS = [
         "seriesName": "Midnight Tales",
         "seriesSeq": "3",
         "description": "Deterministic three-chapter audiobook whose marks leave a 40 s gap.",
-        "fileIno": "file-book-3-main",
+        "fileIno": "file-book-4-main",
         "filename": "middle_night_gaps.wav",
         "chapters": [
             {"id": "0", "start": 0.0, "end": 90.0, "title": "1 - Drifting Off"},

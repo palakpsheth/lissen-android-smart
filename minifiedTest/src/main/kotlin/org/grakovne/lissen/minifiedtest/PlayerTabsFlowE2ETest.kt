@@ -5,7 +5,6 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiAutomatorTestScope
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,9 +16,10 @@ class PlayerTabsFlowE2ETest {
   fun player_chaptersTab_selectingChapterChangesCurrent() = loggedInApp {
     openFirstBook()
     val current = chapterNumber()
-    val target = tapChapterRowOtherThan(current)
-    assertNotNull("expected a chapter row other than the current one", target)
-    assertEquals(target, awaitChapterNumber(current))
+    val target =
+      tapChapterRowOtherThan(current)
+        ?: throw AssertionError("expected a chapter row other than the current one")
+    assertEquals(target, awaitChapterNumber(target))
   }
 
   @Test
@@ -75,20 +75,6 @@ class PlayerTabsFlowE2ETest {
       }
     }
   }
-
-  private fun UiAutomatorTestScope.chapterNumber(): Int = parseChapterNumber(textOf(By.res("playerChapterNumber"), 10_000))
-
-  private fun UiAutomatorTestScope.awaitChapterNumber(from: Int): Int {
-    val deadline = System.currentTimeMillis() + 15_000
-    while (System.currentTimeMillis() < deadline) {
-      val n = runCatching { textOf(By.res("playerChapterNumber"), 2_000) }.getOrNull()?.let { parseChapterNumber(it) }
-      if (n != null && n != -1 && n != from) return n
-      Thread.sleep(300)
-    }
-    return chapterNumber()
-  }
-
-  private fun parseChapterNumber(text: String): Int = Regex("Chapter (\\d+) of").find(text)?.groupValues?.get(1)?.toInt() ?: -1
 
   private fun UiAutomatorTestScope.speedCurrent(): String = textOf(By.text(Pattern.compile("^\\d\\.\\d\\dx$")), 10_000)
 
