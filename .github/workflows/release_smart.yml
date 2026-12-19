@@ -136,9 +136,9 @@ jobs:
                    NF { line = $0
                         if (length(line) >= remain) { printf "%s", substr(line, 1, remain); exit }
                         print line; remain -= length(line) + 1 }' \
-            > "$RUNNER_TEMP/play-notes/whatsNew-en-US"
+            > "$RUNNER_TEMP/play-notes/whatsnew-en-US"
           echo "--- Play release notes (en-US) ---"
-          cat "$RUNNER_TEMP/play-notes/whatsNew-en-US"
+          cat "$RUNNER_TEMP/play-notes/whatsnew-en-US"
 
       - name: Publish to Play (internal testing)
         if: startsWith(github.ref, 'refs/tags/')
