@@ -301,7 +301,9 @@ class LibraryGridComposableTest {
 
   @Test
   fun auditGridExpandedAndPinnedLandscape() {
-    auditGridExpandedAndPinned("15_grid_groupExpanded_pinned_landscape_font130", columns = 5, size = DpSize(360.dp, 240.dp))
+    // At 360dp width the app always uses 3 columns (wide layout needs 600dp); this audit keeps
+    // the short landscape-height viewport for the pinned header, not an impossible 5-column grid.
+    auditGridExpandedAndPinned("15_grid_groupExpanded_pinned_landscape_font130", columns = 3, size = DpSize(360.dp, 240.dp))
   }
 
   private fun auditGridExpandedAndPinned(
