@@ -3,11 +3,11 @@ package org.grakovne.lissen.ui.components.slider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme.typography
 import androidx.compose.material3.Text
@@ -17,10 +17,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.absoluteValue
+import kotlin.math.roundToInt
 
 @Composable
 fun SpeedSliderSegment(
@@ -30,7 +33,6 @@ fun SpeedSliderSegment(
   segmentPixelWidth: Float,
   centerPixel: Float,
   barColor: Color,
-  formatIndex: (Int) -> Any,
   labeledIndexes: List<Int> = emptyList(),
 ) {
   val offset = (index - currentValue) * segmentPixelWidth
@@ -52,47 +54,85 @@ fun SpeedSliderSegment(
           .background(barColor),
     )
 
-    val labelRequired =
-      when (labeledIndexes.isNotEmpty()) {
-        true -> labeledIndexes.contains(index)
-        false -> index == 0 || index % 5 == 0
-      }
+    if (labelRequired(index, labeledIndexes)) {
+      // Reserve the label row so the ruler keeps its height; the label itself is drawn by
+      // SpeedSliderLabels in an overlay, outside this translated and clipped column.
+      Spacer(Modifier.height(with(LocalDensity.current) { typography.bodyMedium.fontSize.toDp() }))
+    }
+  }
+}
 
-    if (labelRequired) {
-      val label = formatIndex(index)
-      val fontSize = typography.bodyMedium.fontSize
-      val itemHeightDp = with(LocalDensity.current) { fontSize.toDp() }
+/**
+ * Draws the tick labels across the whole slider instead of inside the per-tick columns, so a
+ * label near the edge can be clamped inside the slider instead of being clipped by its column.
+ */
+@Composable
+fun SpeedSliderLabels(
+  indexes: IntRange,
+  currentValue: Float,
+  segmentPixelWidth: Float,
+  centerPixel: Float,
+  formatIndex: (Int) -> Any,
+  labeledIndexes: List<Int> = emptyList(),
+) {
+  val fontSize = typography.bodyMedium.fontSize
+  val topPadding = with(LocalDensity.current) { (barLength + 2.dp).toPx() }
 
-      Box(
-        modifier =
-          Modifier
-            .height(itemHeightDp)
-            .wrapContentWidth(unbounded = true),
-        contentAlignment = Alignment.Center,
-      ) {
-        when (label) {
-          is String, is Int -> {
-            Text(
-              text = label.toString(),
-              fontSize = fontSize,
-              lineHeight = fontSize,
-              maxLines = 1,
-              softWrap = false,
-            )
-          }
+  indexes.forEach { index ->
+    if (!labelRequired(index, labeledIndexes)) return@forEach
 
-          is ImageVector -> {
-            Icon(
-              imageVector = label,
-              contentDescription = null,
-              modifier = Modifier.fillMaxHeight(),
-            )
-          }
+    val offset = (index - currentValue) * segmentPixelWidth
+    val label = formatIndex(index)
+
+    Box(
+      modifier =
+        Modifier
+          .layout { measurable, constraints ->
+            val placeable = measurable.measure(Constraints(maxWidth = Constraints.Infinity))
+            val center = centerPixel + offset
+            val half = placeable.width / 2f
+            val x =
+              if (placeable.width >= constraints.maxWidth) {
+                0f
+              } else {
+                (center.coerceIn(half, constraints.maxWidth - half) - half)
+              }
+            layout(placeable.width, placeable.height) {
+              placeable.place(x.roundToInt(), topPadding.roundToInt())
+            }
+          }.graphicsLayer(alpha = calculateAlpha(offset, centerPixel)),
+    ) {
+      when (label) {
+        is String, is Int -> {
+          Text(
+            text = label.toString(),
+            fontSize = fontSize,
+            lineHeight = fontSize,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+
+        is ImageVector -> {
+          Icon(
+            imageVector = label,
+            contentDescription = null,
+            modifier = Modifier.fillMaxHeight(),
+          )
         }
       }
     }
   }
 }
+
+private fun labelRequired(
+  index: Int,
+  labeledIndexes: List<Int>,
+): Boolean =
+  when (labeledIndexes.isNotEmpty()) {
+    true -> labeledIndexes.contains(index)
+    false -> index == 0 || index % 5 == 0
+  }
 
 private fun calculateAlpha(
   offset: Float,
