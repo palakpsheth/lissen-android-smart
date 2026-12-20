@@ -132,6 +132,7 @@ class DiagnosticsSettingsViewModelTest {
 
     @Test
     fun `a resolved name for the current folder is saved`() {
+      every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/a", name = "A")
       viewModel.selectExportFolder("content://tree/a", "A")
 
       viewModel.updateExportFolderName("content://tree/a", "Real name")
@@ -142,11 +143,22 @@ class DiagnosticsSettingsViewModelTest {
     @Test
     fun `a stale resolved name is ignored`() {
       viewModel.selectExportFolder("content://tree/a", "A")
+      every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/b", name = "B")
       viewModel.selectExportFolder("content://tree/b", "B")
 
       viewModel.updateExportFolderName("content://tree/a", "Old A")
 
       verify(exactly = 0) { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Old A")) }
+    }
+
+    @Test
+    fun `a name lookup that resumes after revocation does not re-save the folder`() {
+      viewModel.selectExportFolder("content://tree/a", "A")
+      every { diagnostics.getExportFolder() } returns null
+
+      viewModel.updateExportFolderName("content://tree/a", "Late name")
+
+      verify(exactly = 0) { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Late name")) }
     }
 
     @Test

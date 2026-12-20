@@ -126,6 +126,23 @@ class LogExportSchedulerTest {
     }
 
   @Test
+  fun `a failing backoff write is contained`() =
+    runTest {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.isActiveSyncEnabled() } returns true
+      every { preferences.getLastExportAt() } returns 0L
+      every { connectivity.isActiveNetworkMetered() } returns false
+      coEvery { manager.export() } returns ExportResult.Failure("boom")
+      every { preferences.saveLastExportAt(any()) } throws IllegalStateException("preferences broken")
+      val scheduler = LogExportScheduler(manager, preferences, { NOW }, connectivity, this)
+
+      scheduler.onAppBackgrounded()
+      advanceUntilIdle()
+
+      coVerify(exactly = 1) { manager.export() }
+    }
+
+  @Test
   fun `an unexpected export exception is contained and the attempt still backs off`() =
     runTest {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")

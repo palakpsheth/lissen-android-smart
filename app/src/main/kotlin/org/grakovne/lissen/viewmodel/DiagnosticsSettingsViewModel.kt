@@ -92,7 +92,8 @@ class DiagnosticsSettingsViewModel
       uri: String,
       name: String,
     ) {
-      if (_exportFolderUri.value != uri) return
+      // the persisted folder, not the cached flow: the export manager may have revoked it on IO
+      if (diagnostics.getExportFolder()?.uri != uri) return
       diagnostics.saveExportFolder(ExportFolder(uri = uri, name = name))
     }
 

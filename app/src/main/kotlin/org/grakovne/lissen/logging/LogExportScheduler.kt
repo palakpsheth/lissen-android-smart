@@ -84,16 +84,21 @@ class LogExportScheduler
             // real completion time) is an attempt: only the rest start the 6 h backoff, so a
             // broken or empty destination cannot become a hot retry loop
             if (result != ExportResult.Busy && result !is ExportResult.Success) {
-              preferences.saveLastExportAt(now)
+              recordAttempt(now)
             }
           } catch (ex: CancellationException) {
             throw ex
           } catch (ex: Exception) {
             // every failed attempt backs off 6 h
-            preferences.saveLastExportAt(now)
+            recordAttempt(now)
             // an unexpected provider or preferences exception must never crash the app
             Timber.w(ex, "Active sync export failed")
           }
         }
+    }
+
+    private fun recordAttempt(now: Long) {
+      runCatching { preferences.saveLastExportAt(now) }
+        .onFailure { Timber.w(it, "Unable to record the active sync attempt") }
     }
   }
