@@ -83,8 +83,11 @@ class CommonSliderEdgeLabelTest {
     }
 
     val root = composeRule.onNodeWithTag("sliderRoot").getUnclippedBoundsInRoot()
-    listOf("100", "250", "500", "750").forEach { text ->
-      composeRule.onAllNodesWithText(text).fetchSemanticsNodes().indices.forEach { i ->
+    // internalValue = 10 renders indexes 4..16 only: step 4 formats as 100 and step 10 as 250.
+    listOf("100", "250").forEach { text ->
+      val nodes = composeRule.onAllNodesWithText(text).fetchSemanticsNodes()
+      assertTrue("label '$text' was not rendered", nodes.isNotEmpty())
+      nodes.indices.forEach { i ->
         val bounds = composeRule.onAllNodesWithText(text)[i].getUnclippedBoundsInRoot()
         assertTrue(
           "label '$text' $bounds must stay inside the slider $root",

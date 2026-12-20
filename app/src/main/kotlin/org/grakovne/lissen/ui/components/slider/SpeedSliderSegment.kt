@@ -76,7 +76,9 @@ fun SpeedSliderLabels(
   labeledIndexes: List<Int> = emptyList(),
 ) {
   val fontSize = typography.bodyMedium.fontSize
-  val topPadding = with(LocalDensity.current) { (barLength + 2.dp).toPx() }
+  val density = LocalDensity.current
+  val labelHeightPx = with(density) { fontSize.toDp().roundToPx() }
+  val topPadding = with(density) { (barLength + 2.dp).toPx() }
 
   indexes.forEach { index ->
     if (!labelRequired(index, labeledIndexes)) return@forEach
@@ -88,7 +90,14 @@ fun SpeedSliderLabels(
       modifier =
         Modifier
           .layout { measurable, constraints ->
-            val placeable = measurable.measure(Constraints(maxWidth = Constraints.Infinity))
+            val placeable =
+              measurable.measure(
+                Constraints(
+                  maxWidth = Constraints.Infinity,
+                  minHeight = labelHeightPx,
+                  maxHeight = labelHeightPx,
+                ),
+              )
             val center = centerPixel + offset
             val half = placeable.width / 2f
             val x =

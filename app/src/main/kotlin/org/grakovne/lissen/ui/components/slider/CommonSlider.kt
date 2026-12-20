@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -83,7 +84,7 @@ fun CommonSlider(
         )
       }
 
-      Box(Modifier.matchParentSize()) {
+      Box(Modifier.matchParentSize(), contentAlignment = AbsoluteAlignment.TopLeft) {
         SpeedSliderLabels(
           indexes = minIndex..maxIndex,
           currentValue = current,
