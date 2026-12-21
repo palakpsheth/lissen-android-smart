@@ -33,6 +33,7 @@ import org.grakovne.lissen.playback.PlaybackEventBus
 import org.grakovne.lissen.playback.PlaybackGeometry
 import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.isInRestartWindow
+import org.grakovne.lissen.playback.smart.ActiveMediaControllers
 import org.grakovne.lissen.playback.smart.AmbientTailController
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import timber.log.Timber
@@ -63,6 +64,9 @@ class PlaybackService : MediaLibraryService() {
 
   @Inject
   lateinit var smartSleepTimerService: SmartSleepTimerService
+
+  @Inject
+  lateinit var activeMediaControllers: ActiveMediaControllers
 
   private var session: MediaLibrarySession? = null
 
@@ -153,6 +157,9 @@ class PlaybackService : MediaLibraryService() {
     smartSleepTimerService.cancelPendingExpiry()
     smartSleepTimerService.stopSmartTimer()
     ambientTailController.cancelWithoutRestore()
+    playbackTimer.stopTimer()
+    sleepTimerFadeService.cancelFadeAndRestore()
+    activeMediaControllers.clear()
     playbackSynchronizationService.cancelSynchronization()
     playerServiceScope.cancel()
 

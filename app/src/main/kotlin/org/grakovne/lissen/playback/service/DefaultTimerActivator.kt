@@ -3,6 +3,7 @@ package org.grakovne.lissen.playback.service
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.smart.TravelContextProvider
+import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -40,6 +41,7 @@ class DefaultTimerActivator
           localGroundHpa = learned.localGroundPressureHpa,
         )
       ) {
+        Timber.d("Default timer arming skipped: driving suppression active (bookId=$bookId)")
         return false
       }
 

@@ -26,6 +26,10 @@ class ActiveMediaControllers
 
     fun isAndroidAutoConnected(): Boolean = connectedPackages.keys.any(::isAutomotivePackage)
 
+    fun clear() {
+      connectedPackages.clear()
+    }
+
     private companion object {
       private fun isAutomotivePackage(packageName: String): Boolean =
         packageName == "com.google.android.projection.gearhead" ||
