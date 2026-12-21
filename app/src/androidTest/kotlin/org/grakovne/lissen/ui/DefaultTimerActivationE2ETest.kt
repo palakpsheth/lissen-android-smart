@@ -3,26 +3,39 @@ package org.grakovne.lissen.ui
 import android.Manifest
 import android.graphics.Bitmap
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
+import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
+import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
+import org.grakovne.lissen.playback.service.PlaybackTimer
+import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,6 +52,7 @@ import java.time.ZonedDateTime
 import javax.inject.Inject
 
 @OptIn(ExperimentalTestApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
 class DefaultTimerActivationE2ETest {
@@ -67,6 +81,21 @@ class DefaultTimerActivationE2ETest {
   @Inject
   lateinit var defaultTimerActivator: DefaultTimerActivator
 
+  @Inject
+  lateinit var smartSleepTimerService: SmartSleepTimerService
+
+  @Inject
+  lateinit var sleepTimerFadeService: SleepTimerFadeService
+
+  @Inject
+  lateinit var ambientTailController: AmbientTailController
+
+  @Inject
+  lateinit var playbackTimer: PlaybackTimer
+
+  @Inject
+  lateinit var exoPlayer: ExoPlayer
+
   @get:Rule(order = 2)
   val setupRule =
     object : ExternalResource() {
@@ -74,17 +103,28 @@ class DefaultTimerActivationE2ETest {
         hiltRule.inject()
         preferencesReset.clearAll()
         E2ESession.restore()
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+        runOnMain {
+          smartSleepTimerService.onCreate()
+          sleepTimerFadeService.onCreate()
           mediaRepository.clearPlayingBook()
         }
       }
 
       override fun after() {
+        runOnMain {
+          smartSleepTimerService.destroy()
+          playbackTimer.stopTimer()
+          sleepTimerFadeService.cancelFadeAndRestore()
+          ambientTailController.cancelWithoutRestore()
+        }
+        playbackPreferences.savePerBookTimerOption(BOOK_1_ID, null)
+        playbackPreferences.savePerBookTimerOption(BOOK_2_ID, null)
         mediaRepository.playingBook.value
           ?.id
           ?.let { playbackPreferences.savePerBookTimerOption(it, null) }
         playbackPreferences.saveDefaultTimerOption(null)
         playbackPreferences.saveSleepTimerSettings(SleepTimerSettings.Default)
+        playbackPreferences.saveSmartSleepLearnedState(SmartSleepLearnedState.Empty)
         playbackTeardown.run()
       }
     }
@@ -111,14 +151,9 @@ class DefaultTimerActivationE2ETest {
       ),
     )
 
-    composeRule.onAllNodes(bookItemMatcher)[0].performClick()
-    composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value != null }
     // pin the app-default path: a restored per-book entry would bypass it
-    val bookId = mediaRepository.playingBook.value?.id
-    if (bookId != null) playbackPreferences.savePerBookTimerOption(bookId, null)
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaybackReady.value }
-    composeRule.waitForIdle()
+    playbackPreferences.savePerBookTimerOption(BOOK_1_ID, null)
+    openBook(BOOK_1_ID, play = false)
     if (!mediaRepository.isPlaying.value) {
       composeRule.waitUntilAtLeastOneExists(hasContentDescription("Play"), TIMEOUT_MS)
       composeRule.onNodeWithContentDescription("Play").performClick()
@@ -140,7 +175,7 @@ class DefaultTimerActivationE2ETest {
     composeRule.loginToLibrary()
     composeRule.waitUntilBookItemsExist()
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
-    val bookId = openFirstBookAndPlay()
+    openBook(BOOK_1_ID, play = true)
 
     runOnMain { mediaRepository.updateTimer(DurationTimerOption(15)) }
     pauseIfPlaying()
@@ -160,7 +195,7 @@ class DefaultTimerActivationE2ETest {
     composeRule.loginToLibrary()
     composeRule.waitUntilBookItemsExist()
     playbackPreferences.saveDefaultTimerOption(null)
-    openFirstBookAndPlay()
+    openBook(BOOK_1_ID, play = true)
     assertNull(mediaRepository.timerOption.value)
 
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
@@ -173,9 +208,9 @@ class DefaultTimerActivationE2ETest {
     composeRule.loginToLibrary()
     composeRule.waitUntilBookItemsExist()
     playbackPreferences.saveDefaultTimerOption(DurationTimerOption(60))
-    val bookId = openFirstBookAndPlay()
+    openBook(BOOK_1_ID, play = true)
     // a remembered per-book timer is the case the latch used to disarm
-    runOnMain { playbackPreferences.savePerBookTimerOption(bookId, DurationTimerOption(60)) }
+    runOnMain { playbackPreferences.savePerBookTimerOption(BOOK_1_ID, DurationTimerOption(60)) }
     pauseIfPlaying()
     runOnMain { mediaRepository.clearPreparedItem() }
     playIfPaused()
@@ -195,7 +230,7 @@ class DefaultTimerActivationE2ETest {
     composeRule.loginToLibrary()
     composeRule.waitUntilBookItemsExist()
     playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
-    openFirstBookAndPlay()
+    openBook(BOOK_1_ID, play = true)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
 
     runOnMain { mediaRepository.updateTimer(null) }
@@ -209,20 +244,210 @@ class DefaultTimerActivationE2ETest {
     assertNull(mediaRepository.timerOption.value)
 
     pauseIfPlaying()
-    runOnMain { mediaRepository.clearPreparedItem() }
-    playIfPaused()
+    navigateBackToLibrary()
+    openBook(BOOK_1_ID, play = false)
 
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+    composeRule.waitUntil(TIMEOUT_MS) {
+      var nowEligible = false
+      runOnMain { nowEligible = defaultTimerActivator.isEligible() }
+      nowEligible && mediaRepository.timerOption.value == SmartTimerOption
+    }
+    assertFalse("book should remain paused on reopen", mediaRepository.isPlaying.value)
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertNavBarShowsSmartSleepPreview()
   }
 
-  private fun openFirstBookAndPlay(): String {
-    composeRule.onAllNodes(bookItemMatcher)[0].performClick()
+  @Test
+  fun pausedSmartSleepPreview_unseenBookInheritsAppDefault() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    playbackPreferences.savePerBookTimerOption(BOOK_1_ID, DurationTimerOption(30))
+    playbackPreferences.savePerBookTimerOption(BOOK_2_ID, null)
+
+    openBook(BOOK_2_ID, play = false)
+
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+    assertFalse("unseen book must stay paused until user taps Play", mediaRepository.isPlaying.value)
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertNavBarShowsSmartSleepPreview()
+  }
+
+  @Test
+  fun smartSleepExpiry_ambientTailOff_rearmsWhilePausedAndStaysArmedOnPlay() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    playbackPreferences.saveSleepTimerSettings(
+      SleepTimerSettings.Default.copy(
+        ambientSoundMode = AmbientSoundMode.OFF,
+        canaryFadeSeconds = LearnableInt(15, learnEnabled = false),
+      ),
+    )
+
+    openBook(BOOK_1_ID, play = true)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+
+    triggerSmartCanaryExpiry(fadeSeconds = 1)
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      !mediaRepository.isPlaying.value &&
+        !smartSleepTimerService.isExpiryPending.value &&
+        playbackPreferences.getSmartSleepLearnedState().lastUnrescuedExpiry?.bookId == BOOK_1_ID
+    }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+    assertFalse("playback must be paused after Smart Sleep expiry", mediaRepository.isPlaying.value)
+    assertFalse("ambient tail must remain off", ambientTailController.isAmbientTailPlaying.value)
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertNavBarShowsSmartSleepPreview()
+
+    playIfPaused()
+    composeRule.waitUntil(TIMEOUT_MS) {
+      mediaRepository.isPlaying.value &&
+        mediaRepository.timerOption.value == SmartTimerOption &&
+        smartSleepTimerService.isActive
+    }
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertNavBarShowsSmartSleepPreview()
+  }
+
+  @Test
+  fun smartSleepExpiry_ambientTailOn_shakeWakeRearmsAcrossPausePlayAndReopen() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    playbackPreferences.saveSleepTimerSettings(
+      SleepTimerSettings.Default.copy(
+        ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+        ambientSoundMinutes = 1,
+        canaryFadeSeconds = LearnableInt(15, learnEnabled = false),
+      ),
+    )
+
+    openBook(BOOK_1_ID, play = true)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+
+    triggerSmartCanaryExpiry(fadeSeconds = 1)
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      ambientTailController.isAmbientTailPlaying.value && !smartSleepTimerService.isExpiryPending.value
+    }
+    composeRule.waitUntil(TIMEOUT_MS) {
+      var ambientPlaying = false
+      runOnMain { ambientPlaying = exoPlayer.isPlaying }
+      ambientPlaying
+    }
+    assertFalse("book playback must appear paused while ambient tail plays", mediaRepository.isPlaying.value)
+    assertNull("timer option must be cleared while ambient tail plays", mediaRepository.timerOption.value)
+
+    // Shake-wake path: stop ambient tail, restore paused book, and resume playback on main thread.
+    runOnMain {
+      ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+      exoPlayer.play()
+    }
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      !ambientTailController.isAmbientTailPlaying.value &&
+        mediaRepository.isPlaying.value &&
+        mediaRepository.timerOption.value == SmartTimerOption
+    }
+    assertNavBarShowsSmartSleepPreview()
+    captureScreenshot("smart_sleep_rearmed_after_shake_wake")
+
+    pauseIfPlaying()
+    playIfPaused()
+    composeRule.waitUntil(TIMEOUT_MS) {
+      mediaRepository.isPlaying.value && mediaRepository.timerOption.value == SmartTimerOption
+    }
+    assertNavBarShowsSmartSleepPreview()
+
+    pauseIfPlaying()
+    navigateBackToLibrary()
+    openBook(BOOK_1_ID, play = false)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+    assertFalse("book should remain paused on reopen after shake-wake", mediaRepository.isPlaying.value)
+    assertNavBarShowsSmartSleepPreview()
+  }
+
+  @Test
+  fun explicitCancel_backAndReopenSameBook_resetsEligibilityAndPreviewsSmartSleep() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    openBook(BOOK_1_ID, play = true)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+
+    runOnMain { mediaRepository.updateTimer(null) }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == null }
+    var eligibleAfterCancel = true
+    runOnMain { eligibleAfterCancel = defaultTimerActivator.isEligible() }
+    assertFalse("explicit cancel must mark default timer activator ineligible", eligibleAfterCancel)
+
+    pauseIfPlaying()
+    navigateBackToLibrary()
+    openBook(BOOK_1_ID, play = false)
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      var eligibleAfterReopen = false
+      runOnMain { eligibleAfterReopen = defaultTimerActivator.isEligible() }
+      eligibleAfterReopen && mediaRepository.timerOption.value == SmartTimerOption
+    }
+    var eligibleAfterReopen = false
+    runOnMain { eligibleAfterReopen = defaultTimerActivator.isEligible() }
+    assertTrue("reopening the same book must reset timer eligibility", eligibleAfterReopen)
+    assertFalse("reopened book must stay paused until user taps Play", mediaRepository.isPlaying.value)
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertNavBarShowsSmartSleepPreview()
+  }
+
+  private fun openBook(
+    bookId: String,
+    play: Boolean,
+  ) {
+    val matcher = hasTestTag("bookItem_$bookId")
+    try {
+      composeRule.onNodeWithTag("libraryGrid").performScrollToNode(matcher)
+    } catch (_: AssertionError) {
+      // Book may already be visible without scrolling or list may still be populating.
+    }
+    composeRule.waitUntilAtLeastOneExists(matcher, TIMEOUT_MS)
+    composeRule.onNodeWithTag("bookItem_$bookId").performClick()
     composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value != null }
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.playingBook.value?.id == bookId }
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.isPlaybackReady.value }
     composeRule.waitForIdle()
-    playIfPaused()
-    return mediaRepository.playingBook.value!!.id
+    if (play) {
+      playIfPaused()
+    }
+  }
+
+  private fun navigateBackToLibrary() {
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("playerBackButton"), TIMEOUT_MS)
+    composeRule.onNodeWithTag("playerBackButton").performClick()
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("libraryScreen"), TIMEOUT_MS)
+    composeRule.waitUntilBookItemsExist()
+  }
+
+  private fun triggerSmartCanaryExpiry(fadeSeconds: Int = 1) {
+    composeRule.waitUntil(TIMEOUT_MS) {
+      smartSleepTimerService.isActive &&
+        smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.HANDHELD_ACTIVE
+    }
+    val enterCanaryFade =
+      SmartSleepTimerService::class.java
+        .getDeclaredMethod("enterCanaryFade", Int::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+    runOnMain {
+      enterCanaryFade.invoke(smartSleepTimerService, fadeSeconds)
+    }
+  }
+
+  private fun assertNavBarShowsSmartSleepPreview() {
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("playerNavBar"), TIMEOUT_MS)
+    val inNavBar = hasAnyAncestor(hasTestTag("playerNavBar"))
+    val smartTimerNode = inNavBar and (hasText("Smart") or hasText(":", substring = true))
+    composeRule.waitUntilAtLeastOneExists(smartTimerNode, TIMEOUT_MS)
+    composeRule.onNode(inNavBar and hasText("Timer")).assertDoesNotExist()
   }
 
   private fun playIfPaused() {
@@ -252,5 +477,10 @@ class DefaultTimerActivationE2ETest {
       assertTrue("Failed to compress $name.png", bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, stream))
     }
     assertTrue("Screenshot $name.png missing or tiny (${outFile.length()} bytes)", outFile.exists() && outFile.length() > 1024L)
+  }
+
+  private companion object {
+    const val BOOK_1_ID = "book-1"
+    const val BOOK_2_ID = "book-2"
   }
 }
