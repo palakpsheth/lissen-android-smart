@@ -171,6 +171,7 @@ class PlayerViewModel
       useLocalCache: Boolean,
       playInstantly: Boolean,
       chapterId: String? = null,
+      resetCancelledTimer: Boolean = true,
     ) {
       val currentBook = book.value
       val preparationRequired = requiresBookPreparation(bookId, useLocalCache)
@@ -186,6 +187,9 @@ class PlayerViewModel
             chapterId = chapterId,
           )
         } else {
+          if (resetCancelledTimer) {
+            mediaRepository.onBookOpened(bookId)
+          }
           chapterId
             ?.let { id ->
               mediaRepository.isPlaybackReady.first { it }

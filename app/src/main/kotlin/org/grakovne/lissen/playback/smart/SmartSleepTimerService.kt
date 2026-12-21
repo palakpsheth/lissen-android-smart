@@ -17,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -267,9 +268,15 @@ class SmartSleepTimerService
     }
 
     fun cancelPendingExpiry() {
+      val hadPending = expiryJob != null || _isExpiryPending.value
       expiryJob?.cancel()
       expiryJob = null
-      if (!isActive && _smartSleepPhase.value == SmartSleepPhase.CANARY_FADING && !ambientTailController.isAmbientTailPlaying.value) {
+      if (
+        hadPending &&
+        !isActive &&
+        _smartSleepPhase.value == SmartSleepPhase.CANARY_FADING &&
+        !ambientTailController.isAmbientTailPlaying.value
+      ) {
         updateProjectionState(
           projectedRemainingSeconds = null,
           phase = SmartSleepPhase.INACTIVE,
@@ -661,6 +668,10 @@ class SmartSleepTimerService
                 totalSeconds = targetBookSec,
                 chapterSeconds = targetOffsetMs / 1000.0,
               )
+              ensureActive()
+              if (expiryJob !== launchedExpiryJob || exoPlayer.playWhenReady || this@SmartSleepTimerService.isActive) {
+                return@launch
+              }
 
               val expiryRecord =
                 LastUnrescuedExpiry(

@@ -23,7 +23,10 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceTimeBy
@@ -32,6 +35,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.ImuSample20Hz
@@ -74,6 +78,7 @@ import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -1049,12 +1054,13 @@ class SmartSleepInteractionTest {
         assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.SCHEDULED), bus.commands.first())
 
         // Reset pending via TimerExpired and verify pause cancels the retry loop cleanly
+        // supersedes post-expiry driving = true: Smart Sleep now re-arms immediately on expiry when not driving
+        driving = true
         bus.emit(PlaybackEvent.TimerExpired)
         runCurrent()
         assertNull(repo.timerOption.value)
         assertTrue(activator.isEligible())
 
-        driving = true
         fakePlayer.isPlaying = true
         fakePlayer.listener.onIsPlayingChanged(true)
         runCurrent()
@@ -1845,6 +1851,565 @@ class SmartSleepInteractionTest {
           currentLearned.scheduleStartMinutes,
           "sessionStartMinuteOfDay must capture actual 23:30 playback start rather than 14:00 paused arm",
         )
+      }
+  }
+
+  @Nested
+  inner class FullCollaboratorRearm {
+    private inner class CollaboratorHarness(
+      defaultTimer: org.grakovne.lissen.domain.TimerOption? = SmartTimerOption,
+      isDriving: () -> Boolean = { false },
+    ) {
+      val bus = PlaybackEventBus()
+      val activeClients = linkedSetOf<String>()
+      val startHistory = mutableListOf<String>()
+      val collabCountdowns = mutableListOf<ManualCountdown>()
+
+      var bridgeListener: PlayerConnection.Listener? = null
+      val bridgePlayer: PlayerConnection =
+        object : PlayerConnection {
+          override var isConnected = true
+          override val isPlaying: Boolean get() = playerIsPlaying
+          override val currentMediaItemIndex: Int get() = playerIndex
+          override val currentPositionMs: Long get() = playerPosMs
+          override val currentMediaId: String? get() = playerMediaItems.getOrNull(playerIndex)?.mediaId
+
+          override fun connect(
+            listener: PlayerConnection.Listener,
+            onConnected: () -> Unit,
+          ) {
+            bridgeListener = listener
+            onConnected()
+          }
+
+          override fun whenConnected(action: () -> Unit) = action()
+
+          override fun play(speed: Float) {
+            exoPlayer.play()
+          }
+
+          override fun pause() {
+            exoPlayer.pause()
+          }
+
+          override fun seekTo(
+            mediaItemIndex: Int,
+            positionMs: Long,
+          ) {
+            exoPlayer.seekTo(mediaItemIndex, positionMs)
+          }
+
+          override fun setPlaybackSpeed(speed: Float) = Unit
+
+          override fun clear() {
+            exoPlayer.clearMediaItems()
+          }
+
+          override fun release() = Unit
+        }
+
+      val collabPrefs =
+        mockk<PlaybackPreferences>(relaxed = true) {
+          every { getPlaybackSpeed() } returns 1.5f
+          every { getSeekTime() } returns SeekTime.Default
+          every { getDefaultTimerOption() } returns defaultTimer
+          every { getPerBookTimerOption(any()) } returns null
+          every { getEffectiveTimerOption(any()) } returns defaultTimer
+          every { defaultTimerOptionFlow } returns MutableSharedFlow(replay = 1, extraBufferCapacity = 1)
+          every { getSleepTimerSettings() } answers { currentSettings }
+          every { getSmartSleepLearnedState() } answers { currentLearned }
+          every { saveSmartSleepLearnedState(any()) } answers { currentLearned = firstArg() }
+          every { updateSmartSleepLearnedState(any()) } answers {
+            val transform = firstArg<(SmartSleepLearnedState) -> SmartSleepLearnedState>()
+            currentLearned = transform(currentLearned).clamped()
+            currentLearned
+          }
+        }
+
+      val travelProvider =
+        mockk<TravelContextProvider>(relaxed = true) {
+          every { isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { isDriving() }
+        }
+
+      val realActivator = DefaultTimerActivator(collabPrefs, travelProvider)
+
+      val collabTimer =
+        PlaybackTimer(bus, exoPlayer).apply {
+          countdownFactory =
+            CountdownFactory { total, _, _, onFinished ->
+              ManualCountdown(total, onFinished).also { collabCountdowns += it }
+            }
+        }
+
+      val collabTail =
+        AmbientTailController(context, exoPlayer, realActivator, bus, collabPrefs).apply {
+          uriParser = { uriStr ->
+            mockk<Uri> {
+              every { this@mockk.toString() } returns uriStr
+            }
+          }
+        }
+
+      val collabFade =
+        SleepTimerFadeService(exoPlayer, bus, collabPrefs, collabTimer, collabTail).also {
+          it.onCreate()
+        }
+
+      val collabService =
+        SmartSleepTimerService(
+          context = context,
+          exoPlayer = exoPlayer,
+          preferences = collabPrefs,
+          autoSkipPreferences = autoSkipPreferences,
+          syncState = syncState,
+          playbackEventBus = bus,
+          playbackTimer = collabTimer,
+          sleepTimerFadeService = collabFade,
+          playbackSynchronizationService = syncService,
+          ambientTailController = collabTail,
+          signalCollector = signalCollector,
+          telemetryRecorder = telemetryRecorder,
+          onlineLearner = onlineLearner,
+          mediaProvider = mediaProvider,
+          clock = mutableClock,
+        ).apply {
+          mainDispatcher = testDispatcher
+          ioDispatcher = testDispatcher
+          elapsedRealtimeProvider = { currentElapsedMs }
+        }
+
+      lateinit var repo: MediaRepository
+
+      init {
+        service.destroy()
+        fadeService.cancelFadeAndRestore()
+
+        every { signalCollector.start(any()) } answers {
+          val client = firstArg<String>()
+          activeClients += client
+          startHistory += client
+        }
+        every { signalCollector.stop(any()) } answers {
+          activeClients -= firstArg<String>()
+        }
+
+        every { exoPlayer.play() } answers {
+          val changed = !playerIsPlaying
+          playerPlayWhenReady = true
+          playerIsPlaying = true
+          playerListeners.toList().forEach {
+            it.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            if (changed) it.onIsPlayingChanged(true)
+          }
+          if (changed) bridgeListener?.onIsPlayingChanged(true)
+        }
+        every { exoPlayer.pause() } answers {
+          val changed = playerIsPlaying
+          playerPlayWhenReady = false
+          playerIsPlaying = false
+          playerListeners.toList().forEach {
+            it.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            if (changed) it.onIsPlayingChanged(false)
+          }
+          if (changed) bridgeListener?.onIsPlayingChanged(false)
+        }
+        every { exoPlayer.stop() } answers {
+          val changed = playerIsPlaying
+          playerIsPlaying = false
+          if (changed) {
+            playerListeners.toList().forEach { it.onIsPlayingChanged(false) }
+            bridgeListener?.onIsPlayingChanged(false)
+          }
+        }
+        every { exoPlayer.playWhenReady = any() } answers {
+          val target = firstArg<Boolean>()
+          val nextPlaying = target && playerMediaItems.isNotEmpty()
+          val changed = playerIsPlaying != nextPlaying
+          playerPlayWhenReady = target
+          playerIsPlaying = nextPlaying
+          playerListeners.toList().forEach {
+            it.onPlayWhenReadyChanged(target, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            if (changed) it.onIsPlayingChanged(nextPlaying)
+          }
+          if (changed) bridgeListener?.onIsPlayingChanged(nextPlaying)
+        }
+        every { exoPlayer.setMediaItem(any()) } answers {
+          val item = firstArg<MediaItem>()
+          playerMediaItems = listOf(item)
+          playerIndex = 0
+          playerPosMs = 0L
+          playerListeners.toList().forEach {
+            it.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+          }
+          bridgeListener?.onMediaItemTransition()
+        }
+        every { exoPlayer.setMediaItems(any(), any(), any()) } answers {
+          val items = firstArg<List<MediaItem>>()
+          val idx = secondArg<Int>()
+          val pos = thirdArg<Long>()
+          playerMediaItems = items
+          playerIndex = idx
+          playerPosMs = pos
+          val item = items.getOrNull(idx)
+          playerListeners.toList().forEach {
+            it.onMediaItemTransition(item, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+          }
+          bridgeListener?.onMediaItemTransition()
+        }
+        every { exoPlayer.clearMediaItems() } answers {
+          playerMediaItems = emptyList()
+          playerIndex = 0
+          playerPosMs = 0L
+          playerListeners.toList().forEach {
+            it.onMediaItemTransition(null, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+          }
+          bridgeListener?.onMediaItemTransition()
+        }
+
+        collabService.onCreate()
+        repo =
+          MediaRepository(
+            preferences = collabPrefs,
+            autoSkipPreferences = autoSkipPreferences,
+            mediaChannel = mediaProvider,
+            eventBus = bus,
+            defaultTimerActivator = realActivator,
+            player = bridgePlayer,
+            mainThread = InlineMainThread(),
+            steps = PlaybackSteps(),
+            smartSleepTimerService = collabService,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+            ambientTailController = collabTail,
+          ).apply { ioDispatcher = testDispatcher }
+      }
+
+      fun routeCommandsIn(scope: kotlinx.coroutines.CoroutineScope) =
+        scope.launch(testDispatcher) {
+          bus.commands.collect { cmd ->
+            when (cmd) {
+              is PlaybackCommand.StartSmartTimer -> {
+                collabTimer.stopTimer()
+                collabService.startSmartTimer(cmd.source)
+              }
+
+              PlaybackCommand.StopSmartTimer -> {
+                collabService.stopSmartTimer()
+              }
+
+              is PlaybackCommand.StartCanaryFade -> {
+                if (collabService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING) {
+                  collabFade.startCanaryFade(cmd.fadeSeconds)
+                  collabTimer.startTimer(cmd.fadeSeconds.toDouble(), SmartTimerOption)
+                }
+              }
+
+              PlaybackCommand.AmbientTailStopRequested -> {
+                collabTail.stopAndRestorePausedBook(earlyStop = true)
+              }
+
+              is PlaybackCommand.SetTimer -> {
+                collabService.stopSmartTimer()
+                collabTimer.startTimer(cmd.delay, cmd.option)
+              }
+
+              PlaybackCommand.CancelTimer -> {
+                collabService.stopSmartTimer()
+                collabTimer.stopTimer()
+              }
+
+              is PlaybackCommand.PreparePlayback -> {}
+            }
+          }
+        }
+
+      fun close() {
+        repo.release()
+        collabService.destroy()
+        collabFade.cancelFadeAndRestore()
+      }
+    }
+
+    @Test
+    fun `paused Smart Sleep previews sensor-free, monitors on play, and rearms paused sensor-free after tail-off expiry`() =
+      runTest(scheduler) {
+        playerIsPlaying = false
+        playerPlayWhenReady = false
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.OFF,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        val book = podcast(id = "book-collab-tail-off", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val releaseFlush = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          releaseFlush.await()
+        }
+
+        val harness = CollaboratorHarness()
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+
+          // 1. Paused book registration immediately arms Smart Sleep with 0 sensor starts
+          harness.repo.registerPlayingBook(book)
+          runCurrent()
+          assertFalse(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.collabService.isActive)
+          assertEquals(SmartSleepPhase.CALIBRATING, harness.collabService.smartSleepPhase.value)
+          assertTrue(harness.startHistory.isEmpty())
+          assertTrue(harness.activeClients.isEmpty())
+
+          // 2. Play starts sensor monitoring
+          exoPlayer.play()
+          runCurrent()
+          assertTrue(harness.repo.isPlaying.value)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+
+          // 3. Advance into Canary Fade and trigger unrescued expiry (Tail OFF)
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          assertTrue(flushStarted.isCompleted)
+          assertTrue(harness.collabService.isExpiryPending.value)
+          assertNull(harness.repo.timerOption.value)
+
+          // 4. Flush completes -> isExpiryPending clears -> Smart Sleep re-arms paused with 0 active sensors
+          releaseFlush.complete(Unit)
+          runCurrent()
+          assertFalse(harness.collabService.isExpiryPending.value)
+          assertFalse(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.collabService.isActive)
+          assertEquals(SmartSleepPhase.CALIBRATING, harness.collabService.smartSleepPhase.value)
+          assertTrue(harness.activeClients.isEmpty())
+
+          // 5. Next Play resumes monitoring cleanly
+          exoPlayer.play()
+          runCurrent()
+          assertTrue(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
+      }
+
+    @Test
+    fun `tail-on shake-wake resumes book playing with Smart Sleep rearmed and survives subsequent pause and play`() =
+      runTest(scheduler) {
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        val book = podcast(id = "book-collab-tail-on", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val harness = CollaboratorHarness()
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+
+          harness.repo.registerPlayingBook(book)
+          runCurrent()
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          advanceTimeBy(3_000L)
+          runCurrent()
+          assertTrue(harness.collabTail.isAmbientTailPlaying.value)
+          assertFalse(harness.repo.isPlaying.value)
+          assertNull(harness.repo.timerOption.value)
+          assertEquals(setOf(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID), harness.activeClients)
+
+          // Shake-wake restores book, resumes playback, and re-arms Smart Sleep
+          repeat(4) { index ->
+            val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+            val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
+            signalListeners.toList().forEach {
+              it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+            }
+          }
+          runCurrent()
+
+          assertFalse(harness.collabTail.isAmbientTailPlaying.value)
+          assertTrue(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.collabService.isActive)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+
+          // Subsequent Pause + Play keeps Smart Sleep armed
+          exoPlayer.pause()
+          runCurrent()
+          assertFalse(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.activeClients.isEmpty())
+
+          exoPlayer.play()
+          runCurrent()
+          assertTrue(harness.repo.isPlaying.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
+      }
+
+    @Test
+    fun `B1 race resuming playback and rearming mid-flush prevents stale expiryJob finally from stopping new session hardware`() =
+      runTest(scheduler) {
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.OFF,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        val book = podcast(id = "book-collab-b1-race", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val releaseFlush = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          withContext(NonCancellable) {
+            releaseFlush.await()
+          }
+        }
+
+        val harness = CollaboratorHarness()
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+
+          harness.repo.registerPlayingBook(book)
+          runCurrent()
+
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          assertTrue(flushStarted.isCompleted)
+          assertTrue(harness.collabService.isExpiryPending.value)
+
+          // Listener resumes playback before in-flight NonCancellable flush unwinds -> new Smart Sleep session arms & monitors
+          exoPlayer.play()
+          runCurrent()
+          assertFalse(harness.collabService.isExpiryPending.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.collabService.isActive)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+          assertEquals(SmartSleepPhase.CALIBRATING, harness.bus.smartSleepProjection.value.phase)
+          assertNotNull(harness.bus.smartSleepProjection.value.projectedRemainingSeconds)
+
+          // Old expiryJob unwinds its finally block -> MUST NOT tear down new session's hardware or projection
+          releaseFlush.complete(Unit)
+          runCurrent()
+
+          assertTrue(harness.collabService.isActive)
+          assertEquals(setOf("smart_sleep_timer"), harness.activeClients)
+          assertNotEquals(SmartSleepPhase.INACTIVE, harness.bus.smartSleepProjection.value.phase)
+          assertNotNull(harness.bus.smartSleepProjection.value.projectedRemainingSeconds)
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
+      }
+
+    @Test
+    fun `B1 projection cleanup resuming playback mid-flush while inactive resets CANARY_FADING to INACTIVE and clears isExpiryPending`() =
+      runTest(scheduler) {
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.OFF,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        val book = podcast(id = "book-collab-b1-cleanup", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val releaseFlush = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          withContext(NonCancellable) {
+            releaseFlush.await()
+          }
+        }
+
+        // Default timer is null so resuming playback leaves SmartSleepTimerService inactive after manual session expires
+        val harness = CollaboratorHarness(defaultTimer = null)
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+
+          harness.repo.registerPlayingBook(book)
+          harness.repo.updateTimer(SmartTimerOption)
+          runCurrent()
+          assertTrue(harness.collabService.isActive)
+
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          assertTrue(flushStarted.isCompleted)
+          assertFalse(harness.collabService.isActive)
+          assertTrue(harness.collabService.isExpiryPending.value)
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          // Resume playback mid-flush while isActive == false -> cancelPendingExpiry resets projection to INACTIVE immediately
+          exoPlayer.play()
+          runCurrent()
+
+          assertFalse(harness.collabService.isActive)
+          assertFalse(harness.collabService.isExpiryPending.value)
+          assertEquals(SmartSleepPhase.INACTIVE, harness.collabService.smartSleepPhase.value)
+          assertEquals(SmartSleepPhase.INACTIVE, harness.bus.smartSleepProjection.value.phase)
+          assertNull(harness.bus.smartSleepProjection.value.projectedRemainingSeconds)
+
+          releaseFlush.complete(Unit)
+          runCurrent()
+          assertEquals(SmartSleepPhase.INACTIVE, harness.collabService.smartSleepPhase.value)
+          assertFalse(harness.collabService.isExpiryPending.value)
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
       }
   }
 

@@ -232,6 +232,7 @@ fun PlayerScreen(
       useLocalCache = useLocalCache,
       playInstantly = playInstantly && firstEntry,
       chapterId = chapterId.takeIf { firstEntry },
+      resetCancelledTimer = firstEntry,
     )
     firstEntry = false
   }

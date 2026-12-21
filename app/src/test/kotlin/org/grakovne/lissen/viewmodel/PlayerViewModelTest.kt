@@ -658,6 +658,40 @@ class PlayerViewModelTest {
         coVerify(exactly = 0) { mediaRepository.preparePlayback(any(), any()) }
         verify { mediaRepository.prepareAndPlay(requested) }
       }
+
+    @Test
+    fun `openBook notifies repository onBookOpened when book is already prepared and resetCancelledTimer is true`() =
+      runTest {
+        val requested = detailedItem(id = "book-1", localProvided = true)
+        playingBook.value = requested
+
+        viewModel.openBook(
+          bookId = "book-1",
+          libraryType = LibraryType.LIBRARY,
+          useLocalCache = true,
+          playInstantly = false,
+          resetCancelledTimer = true,
+        )
+
+        verify(exactly = 1) { mediaRepository.onBookOpened("book-1") }
+      }
+
+    @Test
+    fun `openBook skips onBookOpened when resetCancelledTimer is false`() =
+      runTest {
+        val requested = detailedItem(id = "book-1", localProvided = true)
+        playingBook.value = requested
+
+        viewModel.openBook(
+          bookId = "book-1",
+          libraryType = LibraryType.LIBRARY,
+          useLocalCache = true,
+          playInstantly = false,
+          resetCancelledTimer = false,
+        )
+
+        verify(exactly = 0) { mediaRepository.onBookOpened(any()) }
+      }
   }
 
   private fun detailedItem(

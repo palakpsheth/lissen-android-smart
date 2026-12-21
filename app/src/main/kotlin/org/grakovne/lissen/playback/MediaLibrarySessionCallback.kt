@@ -517,6 +517,8 @@ class MediaLibrarySessionCallback
 
     private suspend fun registerPlayback(book: DetailedItem) =
       withContext(Dispatchers.Main.immediate) {
+        smartSleepTimerService.cancelPendingExpiry()
+        ambientTailController.cancelWithoutRestore()
         playbackSynchronizationService.startPlaybackSynchronization(book)
         mediaRepository.registerPlayingBook(book)
       }

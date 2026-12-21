@@ -44,6 +44,8 @@ interface PlayerConnection {
   interface Listener {
     fun onIsPlayingChanged(isPlaying: Boolean)
 
+    fun onMediaItemTransition() {}
+
     /** [byPlayback] is true when playback moved into the next file or chapter by itself; nothing else moved it. */
     fun onPositionDiscontinuity(byPlayback: Boolean)
 

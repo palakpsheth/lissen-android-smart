@@ -2,6 +2,7 @@ package org.grakovne.lissen.playback
 
 import android.content.ComponentName
 import android.content.Context
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -111,6 +112,11 @@ class MediaSessionConnection
     private fun PlayerConnection.Listener.asPlayerListener(): Player.Listener =
       object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) = this@asPlayerListener.onIsPlayingChanged(isPlaying)
+
+        override fun onMediaItemTransition(
+          mediaItem: MediaItem?,
+          reason: Int,
+        ) = this@asPlayerListener.onMediaItemTransition()
 
         override fun onPositionDiscontinuity(
           oldPosition: Player.PositionInfo,
