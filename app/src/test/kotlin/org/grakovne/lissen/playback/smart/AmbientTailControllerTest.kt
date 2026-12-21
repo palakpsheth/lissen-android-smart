@@ -26,9 +26,11 @@ import io.mockk.verifyOrder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -311,23 +313,143 @@ class AmbientTailControllerTest {
     assertEquals(4, stopped)
   }
 
+  // supersedes "an early stop can skip rearming the default timer"
   @Test
-  fun `an early stop can skip rearming the default timer`() {
-    controller.startAmbientTail(
-      mode = AmbientSoundMode.BROWN_NOISE,
-      durationMinutes = 10,
-      volume = 0.15f,
-      restoreItems = bookItems,
-      restoreIndex = 0,
-      restorePositionMs = 0L,
-      originalVolume = 1f,
-    )
+  fun `an early stop always calls onTimerExpired and never onTimerManuallySet null`() =
+    runTest(scheduler) {
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 1f,
+      )
 
-    controller.stopAndRestorePausedBook(earlyStop = true, rearmDefaultTimer = false)
+      controller.stopAndRestorePausedBook(earlyStop = true)
+      scheduler.runCurrent()
 
-    verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
-    verify(exactly = 1) { defaultTimerActivator.onTimerManuallySet(null) }
-  }
+      verify(exactly = 1) { defaultTimerActivator.onTimerExpired() }
+      verify(exactly = 0) { defaultTimerActivator.onTimerManuallySet(any()) }
+    }
+
+  @Test
+  fun `stopAndRestorePausedBook and cancelWithoutRestore reset projection and eligibility before isAmbientTailPlaying turns false`() =
+    runTest(scheduler) {
+      var expiredCount = 0
+      every { defaultTimerActivator.onTimerExpired() } answers {
+        expiredCount++
+      }
+
+      val observedOnStop = mutableListOf<Pair<SmartSleepPhase, Int>>()
+      val collectorJob =
+        backgroundScope.launch(UnconfinedTestDispatcher(scheduler)) {
+          var wasActive = false
+          controller.isAmbientTailPlaying.collect { active ->
+            if (wasActive && !active) {
+              observedOnStop += eventBus.smartSleepProjection.value.phase to expiredCount
+            }
+            wasActive = active
+          }
+        }
+
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 1f,
+      )
+      scheduler.runCurrent()
+
+      controller.stopAndRestorePausedBook(earlyStop = true)
+      scheduler.runCurrent()
+      assertEquals(listOf(SmartSleepPhase.INACTIVE to 1), observedOnStop)
+
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.SOFT_RAIN,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 1f,
+      )
+      scheduler.runCurrent()
+
+      controller.cancelWithoutRestore()
+      scheduler.runCurrent()
+      assertEquals(
+        listOf(SmartSleepPhase.INACTIVE to 1, SmartSleepPhase.INACTIVE to 1),
+        observedOnStop,
+      )
+
+      collectorJob.cancel()
+    }
+
+  @Test
+  fun `external non-ambient media item transition cancels ambient tail without restoring old book queue`() =
+    runTest(scheduler) {
+      var stopped = 0
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = bookItems,
+        restoreIndex = 1,
+        restorePositionMs = 25_000L,
+        originalVolume = 0.7f,
+        onStopped = { stopped++ },
+      )
+      scheduler.runCurrent()
+
+      val ambientItem = MediaItem.Builder().setMediaId("${AMBIENT_MEDIA_ID_PREFIX}BROWN_NOISE").build()
+      listeners.toList().forEach {
+        it.onMediaItemTransition(ambientItem, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+      }
+      scheduler.runCurrent()
+      assertTrue(controller.isAmbientTailPlaying.value)
+      assertEquals(0, stopped)
+
+      val externalItem = MediaItem.Builder().setMediaId("chapter:book-2:0").build()
+      listeners.toList().forEach {
+        it.onMediaItemTransition(externalItem, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
+      }
+      scheduler.runCurrent()
+
+      assertFalse(controller.isAmbientTailPlaying.value)
+      assertEquals(SmartSleepPhase.INACTIVE, eventBus.smartSleepProjection.value.phase)
+      assertEquals(0.7f, playerVolume, 0.001f)
+      assertEquals(1.75f, playerSpeed, 0.001f)
+      assertEquals(1, stopped)
+      verify(exactly = 0) { exoPlayer.setMediaItems(any(), any(), any()) }
+    }
+
+  @Test
+  fun `stopAndRestorePausedBook clears media items when restore snapshot has empty items`() =
+    runTest(scheduler) {
+      controller.startAmbientTail(
+        mode = AmbientSoundMode.BROWN_NOISE,
+        durationMinutes = 10,
+        volume = 0.15f,
+        restoreItems = emptyList(),
+        restoreIndex = 0,
+        restorePositionMs = 0L,
+        originalVolume = 0.85f,
+      )
+      scheduler.runCurrent()
+
+      controller.stopAndRestorePausedBook(earlyStop = true)
+      scheduler.runCurrent()
+
+      assertFalse(controller.isAmbientTailPlaying.value)
+      assertEquals(0.85f, playerVolume, 0.001f)
+      verify(exactly = 1) { exoPlayer.clearMediaItems() }
+      verify(exactly = 0) { exoPlayer.setMediaItems(any(), any(), any()) }
+    }
 
   @Nested
   inner class PipelineIsolationGuards {
@@ -417,7 +539,10 @@ class AmbientTailControllerTest {
               override fun cancel(runnable: Runnable) = Unit
             },
           steps = PlaybackSteps(),
-          smartSleepTimerService = mockk(relaxed = true),
+          smartSleepTimerService =
+            mockk(relaxed = true) {
+              every { isExpiryPending } returns MutableStateFlow(false)
+            },
           smartSleepTelemetryRecorder = mockk(relaxed = true),
           ambientTailController = controller,
         )

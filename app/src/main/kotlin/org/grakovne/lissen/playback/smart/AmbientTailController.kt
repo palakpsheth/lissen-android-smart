@@ -80,6 +80,16 @@ class AmbientTailController
             stopAndRestorePausedBook(earlyStop = false)
           }
         }
+
+        override fun onMediaItemTransition(
+          mediaItem: MediaItem?,
+          reason: Int,
+        ) {
+          if (_isAmbientTailPlaying.value && !handlingStop && !mediaItem.isAmbientMedia()) {
+            Timber.d("External media item replaced ambient tail (reason=$reason); cancelling without restore")
+            cancelWithoutRestore()
+          }
+        }
       }
 
     fun startAmbientTail(
@@ -166,10 +176,7 @@ class AmbientTailController
       attachListener()
     }
 
-    fun stopAndRestorePausedBook(
-      earlyStop: Boolean = true,
-      rearmDefaultTimer: Boolean = true,
-    ) {
+    fun stopAndRestorePausedBook(earlyStop: Boolean = true) {
       if (!_isAmbientTailPlaying.value || handlingStop) return
       handlingStop = true
 
@@ -194,22 +201,23 @@ class AmbientTailController
             exoPlayer.setMediaItems(snapshot.items, safeIndex, snapshot.positionMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = false
+          } else {
+            exoPlayer.clearMediaItems()
           }
+        } else {
+          exoPlayer.clearMediaItems()
         }
       } finally {
-        _isAmbientTailPlaying.value = false
-        handlingStop = false
         playbackEventBus.updateSmartSleepProjection(
           SmartSleepProjectionState(
             projectedRemainingSeconds = null,
             phase = SmartSleepPhase.INACTIVE,
           ),
         )
-        if (rearmDefaultTimer) {
-          defaultTimerActivator.onTimerExpired()
-        } else {
-          defaultTimerActivator.onTimerManuallySet(null)
-        }
+        defaultTimerActivator.onTimerExpired()
+        _isAmbientTailPlaying.value = false
+        handlingStop = false
+        Timber.d("Ambient tail stopped: earlyStop=$earlyStop, restoredItems=${snapshot?.items?.size ?: 0}")
         if (earlyStop) {
           earlyCallback?.invoke()
         }
@@ -233,13 +241,13 @@ class AmbientTailController
           exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())
         }
       } finally {
-        _isAmbientTailPlaying.value = false
         playbackEventBus.updateSmartSleepProjection(
           SmartSleepProjectionState(
             projectedRemainingSeconds = null,
             phase = SmartSleepPhase.INACTIVE,
           ),
         )
+        _isAmbientTailPlaying.value = false
         stoppedCallback?.invoke()
       }
     }

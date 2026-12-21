@@ -1723,8 +1723,9 @@ class SmartSleepInteractionTest {
 
   @Nested
   inner class AmbientWake {
+    // supersedes "shake during the ambient tail stops the noise, restores the book, resumes once, and does not rearm the timer"
     @Test
-    fun `shake during the ambient tail stops the noise, restores the book, resumes once, and does not rearm the timer`() =
+    fun `shake during the ambient tail stops the noise, restores the book, resumes once, and marks timer expired for rearm`() =
       runTest(scheduler) {
         val book = podcast(id = "book-ambient-wake", progress = progress(40.0))
         syncState.update { it.start(book) }
@@ -1751,8 +1752,9 @@ class SmartSleepInteractionTest {
         advanceUntilIdle()
         assertTrue(ambientTailController.isAmbientTailPlaying.value)
 
-        val sample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
         repeat(4) { index ->
+          val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+          val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
           signalListeners.forEach {
             it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
           }
@@ -1763,7 +1765,8 @@ class SmartSleepInteractionTest {
         assertTrue(playerPlayWhenReady)
         verify(exactly = 1) { exoPlayer.play() }
         verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
-        verify(exactly = 0) { defaultTimerActivator.onTimerExpired() }
+        verify(exactly = 1) { defaultTimerActivator.onTimerExpired() }
+        verify(exactly = 0) { defaultTimerActivator.onTimerManuallySet(any()) }
       }
 
     @Test
@@ -1800,6 +1803,48 @@ class SmartSleepInteractionTest {
         runCurrent()
 
         verify(exactly = 0) { exoPlayer.play() }
+      }
+
+    @Test
+    fun `starting smart timer while paused defers sessionStartMinuteOfDay until playback monitoring begins`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-paused-clock", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            scheduleStartMinutes = LearnableInt(22 * 60, learnEnabled = true),
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+
+        // Armed while paused in the afternoon (14:00 is outside nocturnal window)
+        clockInstant = ZonedDateTime.of(2026, 12, 13, 14, 0, 0, 0, utcZone).toInstant()
+        playerIsPlaying = false
+        playerPlayWhenReady = false
+        service.startSmartTimer(TimerActivationSource.SCHEDULED)
+        verify(exactly = 0) { signalCollector.start(any()) }
+
+        // Listener actually presses Play at 23:30 (nocturnal window)
+        clockInstant = ZonedDateTime.of(2026, 12, 13, 23, 30, 0, 0, utcZone).toInstant()
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        playerListeners.forEach { it.onIsPlayingChanged(true) }
+        runCurrent()
+
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(45)
+        playbackTimer.startTimer(45.0, SmartTimerOption)
+        countdowns.single().finish()
+        advanceUntilIdle()
+
+        assertNotNull(
+          currentLearned.scheduleStartMinutes,
+          "sessionStartMinuteOfDay must capture actual 23:30 playback start rather than 14:00 paused arm",
+        )
       }
   }
 
@@ -1839,7 +1884,7 @@ class SmartSleepInteractionTest {
         ),
       linearAccelRms1s = 0.01f,
       gyroRms1sRadS = 0.001f,
-      gravityZ = -9.8f,
+      gravityZ = -9.81f,
       batteryPercent = 85,
       batteryTempDeciC = 280,
       deviceLocked = true,

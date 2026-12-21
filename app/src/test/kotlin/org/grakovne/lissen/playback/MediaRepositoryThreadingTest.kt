@@ -109,6 +109,7 @@ class MediaRepositoryThreadingTest {
         val smartSleepTimerService =
           mockk<SmartSleepTimerService>(relaxed = true) {
             every { smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
+            every { isExpiryPending } returns MutableStateFlow(false)
           }
         val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
         val ambientTailController =
