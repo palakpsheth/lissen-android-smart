@@ -166,6 +166,15 @@ class SmartSleepTimerService
 
     private val playerListener =
       object : Player.Listener {
+        override fun onPlayWhenReadyChanged(
+          playWhenReady: Boolean,
+          reason: Int,
+        ) {
+          if (playWhenReady && !isAmbientPlaying()) {
+            cancelPendingExpiry()
+          }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
           if (isAmbientPlaying()) return
           if (isPlaying) {
@@ -736,13 +745,6 @@ class SmartSleepTimerService
                 onStopped = ::stopAmbientWakeMonitoring,
               )
               startAmbientWakeMonitoring()
-            } else {
-              updateProjectionState(
-                projectedRemainingSeconds = null,
-                phase = SmartSleepPhase.INACTIVE,
-                surface = SmartSleepSurface.UNKNOWN,
-                readiness = 0f,
-              )
             }
           } finally {
             if (expiryJob === launchedExpiryJob) {

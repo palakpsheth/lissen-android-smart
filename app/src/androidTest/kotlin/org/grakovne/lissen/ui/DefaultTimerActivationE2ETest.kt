@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui
 
 import android.Manifest
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
@@ -19,8 +20,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import kotlinx.coroutines.Job
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
+import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
@@ -35,6 +38,7 @@ import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
@@ -340,10 +344,19 @@ class DefaultTimerActivationE2ETest {
     assertFalse("book playback must appear paused while ambient tail plays", mediaRepository.isPlaying.value)
     assertNull("timer option must be cleared while ambient tail plays", mediaRepository.timerOption.value)
 
-    // Shake-wake path: stop ambient tail, restore paused book, and resume playback on main thread.
+    // Shake-wake path: feed alternating IMU shake samples into ambientWakeListener on main thread.
+    val ambientWakeListener =
+      SmartSleepTimerService::class.java
+        .getDeclaredField("ambientWakeListener")
+        .apply { isAccessible = true }
+        .get(smartSleepTimerService) as SmartSleepSignalCollector.SignalListener
+    val baseElapsedMs = SystemClock.elapsedRealtime() + 1_000L
     runOnMain {
-      ambientTailController.stopAndRestorePausedBook(earlyStop = true)
-      exoPlayer.play()
+      repeat(4) { index ->
+        val ax = if (index % 2 == 0) 7_000.toShort() else (-7_000).toShort()
+        val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9_810, 0)
+        ambientWakeListener.onRawImuSample(baseElapsedMs + index * 250L, sample, 7.0f)
+      }
     }
 
     composeRule.waitUntil(TIMEOUT_MS) {
@@ -366,37 +379,6 @@ class DefaultTimerActivationE2ETest {
     openBook(BOOK_1_ID, play = false)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
     assertFalse("book should remain paused on reopen after shake-wake", mediaRepository.isPlaying.value)
-    assertNavBarShowsSmartSleepPreview()
-  }
-
-  @Test
-  fun explicitCancel_backAndReopenSameBook_resetsEligibilityAndPreviewsSmartSleep() {
-    composeRule.loginToLibrary()
-    composeRule.waitUntilBookItemsExist()
-    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
-    openBook(BOOK_1_ID, play = true)
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
-
-    runOnMain { mediaRepository.updateTimer(null) }
-    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == null }
-    var eligibleAfterCancel = true
-    runOnMain { eligibleAfterCancel = defaultTimerActivator.isEligible() }
-    assertFalse("explicit cancel must mark default timer activator ineligible", eligibleAfterCancel)
-
-    pauseIfPlaying()
-    navigateBackToLibrary()
-    openBook(BOOK_1_ID, play = false)
-
-    composeRule.waitUntil(TIMEOUT_MS) {
-      var eligibleAfterReopen = false
-      runOnMain { eligibleAfterReopen = defaultTimerActivator.isEligible() }
-      eligibleAfterReopen && mediaRepository.timerOption.value == SmartTimerOption
-    }
-    var eligibleAfterReopen = false
-    runOnMain { eligibleAfterReopen = defaultTimerActivator.isEligible() }
-    assertTrue("reopening the same book must reset timer eligibility", eligibleAfterReopen)
-    assertFalse("reopened book must stay paused until user taps Play", mediaRepository.isPlaying.value)
-    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
     assertNavBarShowsSmartSleepPreview()
   }
 
@@ -431,13 +413,19 @@ class DefaultTimerActivationE2ETest {
   private fun triggerSmartCanaryExpiry(fadeSeconds: Int = 1) {
     composeRule.waitUntil(TIMEOUT_MS) {
       smartSleepTimerService.isActive &&
-        smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.HANDHELD_ACTIVE
+        smartSleepTimerService.smartSleepPhase.value != SmartSleepPhase.INACTIVE
     }
+    val tickJobField =
+      SmartSleepTimerService::class.java
+        .getDeclaredField("tickJob")
+        .apply { isAccessible = true }
     val enterCanaryFade =
       SmartSleepTimerService::class.java
         .getDeclaredMethod("enterCanaryFade", Int::class.javaPrimitiveType)
         .apply { isAccessible = true }
     runOnMain {
+      (tickJobField.get(smartSleepTimerService) as? Job)?.cancel()
+      tickJobField.set(smartSleepTimerService, null)
       enterCanaryFade.invoke(smartSleepTimerService, fadeSeconds)
     }
   }

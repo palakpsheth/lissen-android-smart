@@ -2,6 +2,7 @@ package org.grakovne.lissen.playback
 
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -963,10 +964,13 @@ class MediaRepositoryTest {
 
         repository.release()
         repository = buildRepository()
+        clearMocks(activator, travelContextProvider, answers = false)
         every { preferences.getEffectiveTimerOption("book-dur") } returns DurationTimerOption(15)
 
         playing(podcast(id = "book-dur", progress = progress(10.0)), playing = false)
         assertNull(repository.timerOption.value)
+        verify(exactly = 0) { activator.onPlaybackStarted("book-dur", any()) }
+        verify(exactly = 0) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
 
         player.isPlaying = true
         player.listener.onIsPlayingChanged(true)
@@ -976,10 +980,13 @@ class MediaRepositoryTest {
         repository.release()
         player.isPlaying = false
         repository = buildRepository()
+        clearMocks(activator, travelContextProvider, answers = false)
         every { preferences.getEffectiveTimerOption("book-ep") } returns CurrentEpisodeTimerOption
 
         playing(podcast(id = "book-ep", progress = progress(10.0)), playing = false)
         assertNull(repository.timerOption.value)
+        verify(exactly = 0) { activator.onPlaybackStarted("book-ep", any()) }
+        verify(exactly = 0) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
 
         player.isPlaying = true
         player.listener.onIsPlayingChanged(true)
@@ -1208,7 +1215,7 @@ class MediaRepositoryTest {
       }
 
     @Test
-    fun `prepareAndPlay during ambient tail stops tail first and clearPlayingBook cancels pending expiry and ambient tail`() =
+    fun `prepareAndPlay during ambient tail stops tail only when ready and clearPlayingBook cancels pending expiry and tail`() =
       runTest {
         every { ambientTailController.stopAndRestorePausedBook(any()) } answers {
           isAmbientTailPlaying.value = false
@@ -1217,15 +1224,146 @@ class MediaRepositoryTest {
         playing(book, playing = false)
         isAmbientTailPlaying.value = true
 
+        // Resuming already-ready book stops ambient tail first before playing
+        assertTrue(repository.isPlaybackReady.value)
         repository.prepareAndPlay(book)
 
         verify(exactly = 1) { ambientTailController.stopAndRestorePausedBook(true) }
         assertEquals(listOf("play"), player.calls)
 
+        // Switching to an unprepared new book during ambient tail must NOT restore old book queue
+        player.calls.clear()
+        isAmbientTailPlaying.value = true
+        val book2 = podcast(id = "book-2", progress = progress(5.0))
+        coEvery { mediaChannel.fetchBook("book-2", null) } returns OperationResult.Success(book2)
+        repository.clearPreparedItem()
+        assertTrue(repository.preparePlayback("book-2"))
+        assertEquals(PlaybackCommand.PreparePlayback(book2), eventBus.commands.first())
+        assertFalse(repository.isPlaybackReady.value)
+
+        repository.prepareAndPlay(book2)
+
+        verify(exactly = 1) { ambientTailController.stopAndRestorePausedBook(any()) }
+        assertTrue(player.calls.isEmpty())
+
         repository.clearPlayingBook()
 
         verify(exactly = 1) { smartSleepTimerService.cancelPendingExpiry() }
         verify(exactly = 1) { ambientTailController.cancelWithoutRestore() }
+      }
+
+    @Test
+    fun `ambient tail exit and onMediaItemTransition reconcile default timer only once when playing`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption("book-1") } returns SmartTimerOption
+        every { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) } returns true
+
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = false)
+        clearMocks(travelContextProvider, answers = false)
+
+        // Case 1: isAmbientTailPlaying transitions true -> false while playing (no IPC lag)
+        isAmbientTailPlaying.value = true
+        player.isPlaying = true
+        player.currentMediaId = "chapter:book-1:0"
+        isAmbientTailPlaying.value = false
+
+        verify(exactly = 1) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
+        clearMocks(travelContextProvider, answers = false)
+
+        // Case 2: Binder IPC lag — onMediaItemTransition exits ambient tail while playing
+        player.currentMediaId = "${AMBIENT_MEDIA_ID_PREFIX}BROWN_NOISE"
+        isAmbientTailPlaying.value = true
+        isAmbientTailPlaying.value = false
+        verify(exactly = 0) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
+
+        player.currentMediaId = "chapter:book-1:0"
+        player.listener.onMediaItemTransition()
+
+        verify(exactly = 1) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `updateTimer null during ambient tail with Binder IPC lag preserves suppression until transition and confines MainThread`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption("book-1") } returns SmartTimerOption
+        every { ambientTailController.stopAndRestorePausedBook(any()) } answers {
+          activator.onTimerExpired()
+          isAmbientTailPlaying.value = false
+        }
+
+        val queuedActions = ArrayDeque<() -> Unit>()
+        var queueing = false
+        val queueableMainThread =
+          object : MainThread {
+            override fun run(action: () -> Unit) {
+              if (queueing) queuedActions.addLast(action) else action()
+            }
+
+            override fun postDelayed(
+              runnable: Runnable,
+              delayMs: Long,
+            ) = Unit
+
+            override fun cancel(runnable: Runnable) = Unit
+          }
+
+        repository.release()
+        repository =
+          MediaRepository(
+            preferences,
+            autoSkipPreferences,
+            mediaChannel,
+            eventBus,
+            activator,
+            player,
+            queueableMainThread,
+            steps,
+            smartSleepTimerService,
+            mockk(relaxed = true),
+            ambientTailController,
+          ).apply { ioDispatcher = UnconfinedTestDispatcher() }
+
+        playing(podcast(id = "book-1", progress = progress(10.0)), playing = true)
+        eventBus.commands.first()
+
+        // Enter ambient tail with ambient mediaId on MediaController
+        player.currentMediaId = "${AMBIENT_MEDIA_ID_PREFIX}BROWN_NOISE"
+        isAmbientTailPlaying.value = true
+        eventBus.emit(PlaybackEvent.TimerExpired)
+        assertNull(repository.timerOption.value)
+        assertFalse(repository.isPlaying.value)
+
+        // Queue mainThread.run to simulate off-Main call + Binder IPC lag (currentMediaId stays ambient)
+        queueing = true
+        repository.updateTimer(null)
+        while (queuedActions.isNotEmpty()) {
+          queuedActions.removeFirst().invoke()
+        }
+        queueing = false
+
+        assertFalse(activator.isEligible(), "onTimerManuallySet(null) must run after stopAndRestorePausedBook's onTimerExpired()")
+        assertNull(repository.timerOption.value)
+
+        // MediaController coalesces Play + restored book timeline into onMediaItemTransition
+        player.isPlaying = true
+        player.currentMediaId = "chapter:book-1:0"
+        player.listener.onMediaItemTransition()
+
+        assertTrue(
+          repository.isPlaying.value,
+          "suppressedByAmbientTail must remain set across IPC lag so onMediaItemTransition syncs playing state",
+        )
+        assertNull(repository.timerOption.value)
+
+        // clearPlayingBook must confine player.clear() to mainThread.run
+        player.calls.clear()
+        queueing = true
+        repository.clearPlayingBook()
+        assertTrue(player.calls.isEmpty(), "player.clear() must wait for mainThread.run")
+        while (queuedActions.isNotEmpty()) {
+          queuedActions.removeFirst().invoke()
+        }
+        assertEquals(listOf("clear"), player.calls)
       }
   }
 }

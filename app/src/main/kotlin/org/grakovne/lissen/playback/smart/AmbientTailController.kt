@@ -236,6 +236,11 @@ class AmbientTailController
       fadeInJob = null
       try {
         detachListener()
+        if (exoPlayer.isAmbientMediaActive()) {
+          exoPlayer.playWhenReady = false
+          exoPlayer.stop()
+          exoPlayer.clearMediaItems()
+        }
         if (snapshot != null) {
           exoPlayer.volume = snapshot.originalVolume
           exoPlayer.setPlaybackSpeed(sharedPreferences.getPlaybackSpeed())

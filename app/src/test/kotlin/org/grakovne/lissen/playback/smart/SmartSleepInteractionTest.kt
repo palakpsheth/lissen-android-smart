@@ -21,6 +21,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -51,6 +52,7 @@ import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerActivationSource
+import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.MainThread
 import org.grakovne.lissen.playback.MediaRepository
@@ -1857,8 +1859,7 @@ class SmartSleepInteractionTest {
   @Nested
   inner class FullCollaboratorRearm {
     private inner class CollaboratorHarness(
-      defaultTimer: org.grakovne.lissen.domain.TimerOption? = SmartTimerOption,
-      isDriving: () -> Boolean = { false },
+      defaultTimer: TimerOption? = SmartTimerOption,
     ) {
       val bus = PlaybackEventBus()
       val activeClients = linkedSetOf<String>()
@@ -1928,7 +1929,7 @@ class SmartSleepInteractionTest {
 
       val travelProvider =
         mockk<TravelContextProvider>(relaxed = true) {
-          every { isDrivingSuppressed(any(), any(), any(), any(), any()) } answers { isDriving() }
+          every { isDrivingSuppressed(any(), any(), any(), any(), any()) } returns false
         }
 
       val realActivator = DefaultTimerActivator(collabPrefs, travelProvider)
@@ -2083,7 +2084,7 @@ class SmartSleepInteractionTest {
           ).apply { ioDispatcher = testDispatcher }
       }
 
-      fun routeCommandsIn(scope: kotlinx.coroutines.CoroutineScope) =
+      fun routeCommandsIn(scope: CoroutineScope) =
         scope.launch(testDispatcher) {
           bus.commands.collect { cmd ->
             when (cmd) {
@@ -2411,6 +2412,71 @@ class SmartSleepInteractionTest {
           harness.close()
         }
       }
+
+    @Test
+    fun `onPlayWhenReadyChanged true while buffering cancels pending expiry immediately before isPlaying turns true`() =
+      runTest(scheduler) {
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.OFF,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+          )
+        val book = podcast(id = "book-collab-buffering-play", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val flushStarted = CompletableDeferred<Unit>()
+        val releaseFlush = CompletableDeferred<Unit>()
+        coEvery { syncService.flushPausedProgressAndSuspendSync(any(), any(), any()) } coAnswers {
+          flushStarted.complete(Unit)
+          withContext(NonCancellable) {
+            releaseFlush.await()
+          }
+        }
+
+        val harness = CollaboratorHarness()
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+
+          harness.repo.registerPlayingBook(book)
+          runCurrent()
+
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          assertTrue(flushStarted.isCompleted)
+          assertTrue(harness.collabService.isExpiryPending.value)
+          assertNull(harness.repo.timerOption.value)
+
+          // Listener presses Play while ExoPlayer is in STATE_BUFFERING (playWhenReady = true, isPlaying = false)
+          playerPlayWhenReady = true
+          playerIsPlaying = false
+          playerListeners.toList().forEach {
+            it.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+          }
+          runCurrent()
+
+          assertFalse(harness.collabService.isExpiryPending.value)
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+          assertTrue(harness.collabService.isActive)
+
+          releaseFlush.complete(Unit)
+          runCurrent()
+          assertNull(currentLearned.lastUnrescuedExpiry)
+          assertTrue(harness.collabService.isActive)
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
+      }
   }
 
   private fun fakeSensorEvent(
@@ -2449,7 +2515,7 @@ class SmartSleepInteractionTest {
         ),
       linearAccelRms1s = 0.01f,
       gyroRms1sRadS = 0.001f,
-      gravityZ = -9.81f,
+      gravityZ = -9.8f,
       batteryPercent = 85,
       batteryTempDeciC = 280,
       deviceLocked = true,

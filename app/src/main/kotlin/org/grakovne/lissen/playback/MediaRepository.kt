@@ -172,8 +172,9 @@ class MediaRepository
         override fun onMediaItemTransition() {
           if (!suppressedByAmbientTail || isAmbientTailActive()) return
           suppressedByAmbientTail = false
-          syncPlayingState(player.isPlaying)
-          reconcileDefaultTimer()
+          val playing = player.isPlaying
+          syncPlayingState(playing)
+          if (!playing) reconcileDefaultTimer()
         }
 
         override fun onPositionDiscontinuity(byPlayback: Boolean) {
@@ -223,14 +224,12 @@ class MediaRepository
               _isPlaying.value = false
             } else if (wasAmbient) {
               if (suppressingAmbientReconcile) {
-                suppressedByAmbientTail = false
+                if (!isAmbientTailActive()) suppressedByAmbientTail = false
               } else if (!isAmbientTailActive()) {
                 val wasSuppressed = suppressedByAmbientTail
                 suppressedByAmbientTail = false
-                if (wasSuppressed) {
-                  syncPlayingState(player.isPlaying)
-                }
-                reconcileDefaultTimer()
+                val playing = if (wasSuppressed) player.isPlaying.also(::syncPlayingState) else false
+                if (!playing) reconcileDefaultTimer()
               }
             }
             wasAmbient = active
@@ -319,17 +318,19 @@ class MediaRepository
       timerOption: TimerOption?,
       position: Double? = null,
     ) {
-      if (isAmbientTailActive()) {
-        mainThread.run {
+      mainThread.run {
+        if (isAmbientTailActive()) {
           suppressingAmbientReconcile = true
           try {
             ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+            defaultTimerActivator.onTimerManuallySet(timerOption)
           } finally {
             suppressingAmbientReconcile = false
           }
+        } else {
+          defaultTimerActivator.onTimerManuallySet(timerOption)
         }
       }
-      defaultTimerActivator.onTimerManuallySet(timerOption)
       playingBook.value?.id?.let { preferences.savePerBookTimerOption(it, timerOption) }
       cancelDefaultTimerRetry()
 
@@ -433,17 +434,16 @@ class MediaRepository
       val bookId = _playingBook.value?.id
       Timber.d("Clearing playing book: $bookId")
 
-      mainThread.run {
-        smartSleepTimerService.cancelPendingExpiry()
-        ambientTailController.cancelWithoutRestore()
-      }
-      clearPreparedItem()
-      progressPoller.stop()
-      player.clear()
-
       _isPlaying.value = false
       _playingBook.value = null
       _finishedBook.value = null
+      clearPreparedItem()
+      progressPoller.stop()
+      mainThread.run {
+        smartSleepTimerService.cancelPendingExpiry()
+        ambientTailController.cancelWithoutRestore()
+        player.clear()
+      }
       preferences.clearPlayingItem(bookId)
     }
 
@@ -474,12 +474,14 @@ class MediaRepository
 
     fun prepareAndPlay(book: DetailedItem) {
       Timber.d("prepareAndPlay: bookId=${book.id}, alreadyReady=${isPlaybackReady.value}")
-      if (isAmbientTailActive()) {
-        mainThread.run { ambientTailController.stopAndRestorePausedBook(earlyStop = true) }
-      }
 
       when (isPlaybackReady.value) {
         true -> {
+          mainThread.run {
+            if (isAmbientTailActive()) {
+              ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+            }
+          }
           play()
         }
 
@@ -852,6 +854,10 @@ class MediaRepository
         }
       }
 
+      if (!_isPlaying.value && preferences.getEffectiveTimerOption(bookId) != SmartTimerOption) {
+        return false
+      }
+
       return defaultTimerActivator.onPlaybackStarted(bookId) { option ->
         if (option != SmartTimerOption && !_isPlaying.value) {
           false
@@ -908,8 +914,8 @@ class MediaRepository
     }
 
     private fun isAmbientTailActive(): Boolean =
-      player.currentMediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true ||
-        ambientTailController.isAmbientTailPlaying.value
+      ambientTailController.isAmbientTailPlaying.value ||
+        player.currentMediaId?.startsWith(AMBIENT_MEDIA_ID_PREFIX) == true
 
     fun refreshTimer() = adjustTimer(totalPosition.value)
 

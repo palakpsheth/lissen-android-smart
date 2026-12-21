@@ -113,7 +113,14 @@ class AmbientTailControllerTest {
     every { exoPlayer.setPlaybackSpeed(any()) } answers { playerSpeed = firstArg() }
     every { exoPlayer.playWhenReady } answers { playWhenReady }
     every { exoPlayer.playWhenReady = any() } answers { playWhenReady = firstArg() }
+    every { exoPlayer.currentMediaItem } answers { capturedMediaItem }
     every { exoPlayer.setMediaItem(any()) } answers { capturedMediaItem = firstArg() }
+    every { exoPlayer.setMediaItems(any(), any(), any()) } answers {
+      val items = firstArg<List<MediaItem>>()
+      val index = secondArg<Int>()
+      capturedMediaItem = items.getOrNull(index)
+    }
+    every { exoPlayer.clearMediaItems() } answers { capturedMediaItem = null }
 
     controller =
       AmbientTailController(context, exoPlayer, defaultTimerActivator, eventBus, preferences).apply {
@@ -218,7 +225,7 @@ class AmbientTailControllerTest {
   }
 
   @Test
-  fun `cancelWithoutRestore restores original volume without overwriting new book queue`() {
+  fun `cancelWithoutRestore stops and clears active ambient item before restoring original volume without overwriting new book queue`() {
     controller.startAmbientTail(
       mode = AmbientSoundMode.BROWN_NOISE,
       durationMinutes = 10,
@@ -232,9 +239,17 @@ class AmbientTailControllerTest {
     controller.cancelWithoutRestore()
 
     assertFalse(controller.isAmbientTailPlaying.value)
+    assertFalse(playWhenReady)
+    assertNull(capturedMediaItem)
     assertEquals(0.75f, playerVolume, 0.001f)
     assertEquals(1.75f, playerSpeed, 0.001f)
-    verify { exoPlayer.setPlaybackSpeed(1.75f) }
+    verifyOrder {
+      exoPlayer.playWhenReady = false
+      exoPlayer.stop()
+      exoPlayer.clearMediaItems()
+      exoPlayer.volume = 0.75f
+      exoPlayer.setPlaybackSpeed(1.75f)
+    }
     verify(exactly = 0) { exoPlayer.setMediaItems(any(), any(), any()) }
   }
 
@@ -415,6 +430,7 @@ class AmbientTailControllerTest {
       assertEquals(0, stopped)
 
       val externalItem = MediaItem.Builder().setMediaId("chapter:book-2:0").build()
+      capturedMediaItem = externalItem
       listeners.toList().forEach {
         it.onMediaItemTransition(externalItem, Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
       }
@@ -422,9 +438,12 @@ class AmbientTailControllerTest {
 
       assertFalse(controller.isAmbientTailPlaying.value)
       assertEquals(SmartSleepPhase.INACTIVE, eventBus.smartSleepProjection.value.phase)
+      assertEquals(externalItem, capturedMediaItem)
       assertEquals(0.7f, playerVolume, 0.001f)
       assertEquals(1.75f, playerSpeed, 0.001f)
       assertEquals(1, stopped)
+      verify(exactly = 0) { exoPlayer.stop() }
+      verify(exactly = 0) { exoPlayer.clearMediaItems() }
       verify(exactly = 0) { exoPlayer.setMediaItems(any(), any(), any()) }
     }
 
