@@ -271,6 +271,9 @@ class SettingsBackupManager
         // Single-label LAN hostnames resolved via local router search domain (e.g. "audiobookshelf", "nas")
         if (labels.size == 1) {
           val label = labels[0]
+          if (label.startsWith("0x") && label.length > 2 && label.drop(2).all { it in '0'..'9' || it in 'a'..'f' }) {
+            return false
+          }
           return label.length in 1..MAX_DNS_LABEL_LENGTH &&
             label.first() != '-' &&
             label.last() != '-' &&

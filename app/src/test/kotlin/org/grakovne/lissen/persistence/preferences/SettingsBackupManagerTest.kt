@@ -838,6 +838,11 @@ class SettingsBackupManagerTest {
           LocalUrl(route = "ftp://192.168.1.10:21"),
           LocalUrl(route = "file:///etc/passwd"),
           LocalUrl(route = "http://user:pass@192.168.1.10:13378"),
+          LocalUrl(route = "http://0x08080808:13378"),
+          LocalUrl(route = "https://0x5dffd822:8443"),
+          LocalUrl(route = "http://0X5DFFD822.:8443"),
+          LocalUrl(route = "http://134744072:13378"),
+          LocalUrl(route = "http://01002004010:13378"),
           // Legitimate LAN / private routes that MUST be accepted:
           LocalUrl(route = "http://192.168.1.50:13378"),
           LocalUrl(route = "http://10.0.0.5:13378"),
@@ -864,12 +869,51 @@ class SettingsBackupManagerTest {
       val saved = moshi.adapter<List<LocalUrl>>(urlsType).fromJson(urlsSlot.captured)!!
       assertEquals(20, saved.size)
       val routes = saved.map { it.route }
-      assertTrue(routes.none { "attacker" in it || "evil.com" in it || "8.8.8.8" in it || "172.15." in it || "172.32." in it })
+      assertTrue(
+        routes.none { route ->
+          val lower = route.lowercase()
+          "attacker" in lower ||
+            "evil.com" in lower ||
+            "8.8.8.8" in lower ||
+            "172.15." in lower ||
+            "172.32." in lower ||
+            "0x08080808" in lower ||
+            "0x5dffd822" in lower ||
+            "134744072" in lower ||
+            "01002004010" in lower
+        },
+      )
       assertTrue(routes.any { it.startsWith("http://192.168.1.50:13378") })
       assertTrue(routes.any { it.startsWith("https://abs.home.arpa:8443") })
       assertTrue(routes.any { it.startsWith("https://abs.internal.lan:8443") })
       assertTrue(routes.any { it.startsWith("http://[fd12:3456::1]:13378") })
       assertTrue(routes.any { it.startsWith("http://audiobookshelf:13378") })
+    }
+
+    @Test
+    fun `rejects single-integer hex octal and decimal IPv4 localUrls on import`() {
+      val disallowedRoutes =
+        listOf(
+          "http://0x08080808:13378",
+          "https://0x5dffd822:8443",
+          "http://0X5DFFD822.:8443",
+          "http://134744072:13378",
+          "http://01002004010:13378",
+        )
+      disallowedRoutes.forEach { route ->
+        assertFalse(
+          SettingsBackupManager.isSafeImportedLocalUrl(route),
+          "Expected $route to be rejected",
+        )
+      }
+
+      val urlsSlot = slot<String>()
+      preferences.importSettings(SettingsBackup(localUrls = disallowedRoutes.map { LocalUrl(route = it) }))
+      verify { editor.putString("local_urls", capture(urlsSlot)) }
+
+      val urlsType = Types.newParameterizedType(List::class.java, LocalUrl::class.java)
+      val saved = moshi.adapter<List<LocalUrl>>(urlsType).fromJson(urlsSlot.captured)!!
+      assertTrue(saved.isEmpty())
     }
   }
 }

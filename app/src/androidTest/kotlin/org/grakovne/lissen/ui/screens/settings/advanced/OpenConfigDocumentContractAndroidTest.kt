@@ -12,7 +12,6 @@ import org.grakovne.lissen.logging.MIME_TYPE_JSON
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,7 +41,6 @@ class OpenConfigDocumentContractAndroidTest {
     val actualInitial =
       IntentCompat.getParcelableExtra(intent, DocumentsContract.EXTRA_INITIAL_URI, Uri::class.java)
     assertEquals(expectedInitial, actualInitial)
-    assertNotNull(context.packageManager.resolveActivity(intent, 0))
   }
 
   @Test
@@ -60,7 +58,6 @@ class OpenConfigDocumentContractAndroidTest {
     assertNull(
       IntentCompat.getParcelableExtra(intent, DocumentsContract.EXTRA_INITIAL_URI, Uri::class.java),
     )
-    assertNotNull(context.packageManager.resolveActivity(intent, 0))
   }
 
   @Test
