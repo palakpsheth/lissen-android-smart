@@ -82,10 +82,6 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
           context.getString(R.string.export_no_folder)
         }
 
-        ExportResult.Empty -> {
-          context.getString(R.string.export_config_failed_toast)
-        }
-
         is ExportResult.Failure -> {
           Timber.w("Configuration export failed: %s", state.message)
           context.getString(R.string.export_config_failed_toast)
@@ -98,6 +94,7 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
   val openConfigContract = remember { OpenConfigDocumentContract() }
   val importLauncher =
     rememberLauncherForActivityResult(openConfigContract) { uri ->
+      viewModel.onDocumentPickerClosed()
       uri ?: return@rememberLauncherForActivityResult
       scope.launch {
         val imported =
@@ -144,8 +141,13 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
         isUploading = isUploading,
         importSucceeded = importSucceeded,
         onImport = {
-          val initialUri = exportFolderUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
-          importLauncher.launch(initialUri)
+          val initialUri = exportFolderUri?.let(Uri::parse)
+          viewModel.onDocumentPickerOpened()
+          runCatching { importLauncher.launch(initialUri) }
+            .onFailure {
+              viewModel.onDocumentPickerClosed()
+              Timber.w(it, "Unable to open configuration document picker")
+            }
         },
         onExportToFolder = { viewModel.exportConfigToFolder() },
         onShare = { onShare() },

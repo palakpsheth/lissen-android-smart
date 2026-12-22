@@ -29,8 +29,6 @@ sealed interface ExportResult {
 
   data object NoDestination : ExportResult
 
-  data object Empty : ExportResult
-
   data object Busy : ExportResult
 
   data class Failure(
@@ -50,6 +48,19 @@ interface ExportFileSink {
 }
 
 /**
+ * Signals a per-child document permission error that occurred *after* tree-level folder access
+ * already succeeded (e.g. a pre-existing file owned by another account in a shared Drive folder).
+ * Extends [SecurityException] for callers inspecting `SecurityException`, while allowing
+ * [LogExportManager] to keep the valid folder tree grant intact.
+ */
+internal class ChildDocumentSecurityException(
+  cause: SecurityException,
+) : SecurityException(cause.message, cause)
+
+private fun SecurityException.asChildSecurityException(): ChildDocumentSecurityException =
+  this as? ChildDocumentSecurityException ?: ChildDocumentSecurityException(this)
+
+/**
  * Uploads the diagnostics bundle and standalone settings backup to the folder the user picked.
  * Single-flight across the app: manual uploads, standalone config exports, and the active-sync
  * scheduler share one instance.
@@ -67,6 +78,15 @@ class LogExportManager
     private val mutex = Mutex()
     private val _isExporting = MutableStateFlow(false)
     val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
+
+    @Volatile
+    private var documentPickerOpen = false
+
+    fun setDocumentPickerOpen(open: Boolean) {
+      documentPickerOpen = open
+    }
+
+    fun isDocumentPickerOpen(): Boolean = documentPickerOpen
 
     suspend fun export(): ExportResult =
       withExportLock { folder ->
@@ -127,11 +147,11 @@ class LogExportManager
         }
 
         val completedAt = nowMsProvider()
-        if (preferences.getExportFolder()?.uri == folder.uri) {
-          preferences.saveLastExportAt(completedAt)
-          preferences.saveLastSuccessfulExportAt(completedAt)
-        }
+        preferences.recordSuccessfulExportIfUriMatches(folder.uri, completedAt)
         ExportResult.Success(bundle?.file?.name ?: LissenConfigProvider.FILE_CONFIG_NAME)
+      } catch (ex: ChildDocumentSecurityException) {
+        Timber.w("Child document access denied while tree grant remains valid: ${ex.message}")
+        ExportResult.Failure(ex.message ?: "Unable to replace existing file in the export folder")
       } catch (ex: SecurityException) {
         handleRevokedPermission(folder, ex)
       } catch (ex: Exception) {
@@ -160,6 +180,9 @@ class LogExportManager
         } else {
           ExportResult.Failure("The export folder refused ${LissenConfigProvider.FILE_CONFIG_NAME}")
         }
+      } catch (ex: ChildDocumentSecurityException) {
+        Timber.w("Child configuration document access denied while tree grant remains valid: ${ex.message}")
+        ExportResult.Failure(ex.message ?: "Unable to replace existing configuration in the export folder")
       } catch (ex: SecurityException) {
         handleRevokedPermission(folder, ex)
       } catch (ex: Exception) {
@@ -175,9 +198,7 @@ class LogExportManager
     ): ExportResult {
       Timber.w("Export folder permission revoked: ${ex.message}")
       // the user may already have picked another folder while this upload was running
-      if (preferences.getExportFolder()?.uri == folder.uri) {
-        preferences.saveExportFolder(null)
-      }
+      preferences.clearExportFolderIfUriMatches(folder.uri)
       return ExportResult.Failure(ex.message ?: "Access to the export folder was revoked")
     }
 
@@ -259,21 +280,34 @@ class SafExportFileSink
       source: File,
       mimeType: String,
     ): Boolean {
-      // a .part name keeps a half-written upload invisible; providers that cannot rename get the
-      // final name up front and rely on the failure cleanup instead
+      // a .part.<ext> name keeps a half-written upload invisible while preserving the real MIME
+      // type on metadata-backed providers; providers that cannot rename get the final name up front
       val (document, canRename) = createExportDocument(resolver, tree, name, mimeType) ?: return false
+      var candidateToClean = document
       try {
         writeSourceBytes(resolver, document, source)
         if (canRename) {
           val renamed = DocumentsContract.renameDocument(resolver, document, name)
+          if (renamed != null) {
+            candidateToClean = renamed
+          }
           val finalName = if (renamed != null) queryDisplayName(resolver, renamed) else null
           if (renamed == null || finalName != name) {
-            deleteQuietly(resolver, renamed ?: document)
+            deleteQuietly(resolver, candidateToClean)
+            return false
+          }
+        } else {
+          val finalName = queryDisplayName(resolver, document)
+          if (finalName != null && finalName != name) {
+            deleteQuietly(resolver, document)
             return false
           }
         }
+      } catch (ex: SecurityException) {
+        deleteQuietly(resolver, candidateToClean)
+        throw ex.asChildSecurityException()
       } catch (ex: Exception) {
-        deleteQuietly(resolver, document)
+        deleteQuietly(resolver, candidateToClean)
         throw ex
       }
       return true
@@ -287,119 +321,215 @@ class SafExportFileSink
       mimeType: String,
     ): Boolean {
       val children = listChildDocuments(resolver, tree)
+      val partName = partDisplayName(name)
+      children
+        .filter { isStalePartForTarget(it.displayName, name, partName) }
+        .forEach { stalePart ->
+          deleteQuietly(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, stalePart.id))
+        }
+
       val existingIds = children.filter { it.displayName == name }.map { it.id }
       val staleBakIds = children.filter { it.displayName == "$name.bak" }.map { it.id }
 
-      val part = DocumentsContract.createDocument(resolver, tree, MIME_TYPE_OCTET_STREAM, "$name.part")
+      val part = DocumentsContract.createDocument(resolver, tree, mimeType, partName)
       val canRename = part != null && supportsRename(resolver, part)
       if (canRename && part != null) {
-        try {
-          writeSourceBytes(resolver, part, source)
-        } catch (ex: Exception) {
-          deleteQuietly(resolver, part)
-          throw ex
-        }
-
-        val primaryOldId = existingIds.firstOrNull()
-        val extraOldIds = existingIds.drop(1)
-        var stagedBakUri: Uri? = null
-        if (primaryOldId != null) {
-          try {
-            staleBakIds.forEach { bakId ->
-              deleteOrRethrowSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
-            }
-            val primaryOldUri = DocumentsContract.buildDocumentUriUsingTree(tree, primaryOldId)
-            stagedBakUri =
-              try {
-                DocumentsContract.renameDocument(resolver, primaryOldUri, "$name.bak")
-              } catch (ex: SecurityException) {
-                throw ex
-              } catch (_: Exception) {
-                null
-              }
-            extraOldIds.forEach { extraId ->
-              deleteOrRethrowSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, extraId))
-            }
-          } catch (ex: SecurityException) {
-            if (stagedBakUri != null) {
-              rollbackBak(resolver, stagedBakUri, name)
-            }
-            deleteQuietly(resolver, part)
-            throw ex
-          }
-        }
-
-        var candidateToCleanOnFailure: Uri = part
-        val renamed =
-          try {
-            DocumentsContract.renameDocument(resolver, part, name)
-          } catch (ex: Exception) {
-            val intact = stagedBakUri?.let { rollbackBak(resolver, it, name) } ?: true
-            if (intact) {
-              deleteQuietly(resolver, candidateToCleanOnFailure)
-            }
-            throw ex
-          }
-        if (renamed != null) {
-          candidateToCleanOnFailure = renamed
-        }
-
-        val finalDisplayName =
-          if (renamed != null) {
-            try {
-              queryDisplayName(resolver, renamed)
-            } catch (ex: Exception) {
-              val intact = stagedBakUri?.let { rollbackBak(resolver, it, name) } ?: true
-              if (intact) {
-                deleteQuietly(resolver, candidateToCleanOnFailure)
-              }
-              throw ex
-            }
-          } else {
-            null
-          }
-
-        if (renamed == null || finalDisplayName != name) {
-          val intact = stagedBakUri?.let { rollbackBak(resolver, it, name) } ?: true
-          if (intact) {
-            deleteQuietly(resolver, candidateToCleanOnFailure)
-          }
-          return false
-        }
-
-        val renamedDocId = runCatching { DocumentsContract.getDocumentId(renamed) }.getOrNull()
-        if (stagedBakUri != null) {
-          deleteOrRethrowSecurity(resolver, stagedBakUri)
-        } else if (primaryOldId != null && primaryOldId != renamedDocId) {
-          deleteOrRethrowSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, primaryOldId))
-        } else if (primaryOldId == null) {
-          staleBakIds
-            .filter { it != renamedDocId }
-            .forEach { bakId ->
-              deleteOrRethrowSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
-            }
-        }
-        return true
+        return promoteRenameableReplacement(
+          resolver = resolver,
+          tree = tree,
+          name = name,
+          source = source,
+          part = part,
+          existingIds = existingIds,
+          staleBakIds = staleBakIds,
+        )
       }
 
       part?.let { deleteQuietly(resolver, it) }
       val direct = DocumentsContract.createDocument(resolver, tree, mimeType, name) ?: return false
+      val directDocId = runCatching { DocumentsContract.getDocumentId(direct) }.getOrNull()
       try {
         writeSourceBytes(resolver, direct, source)
+        val directDisplayName = queryDisplayName(resolver, direct)
+        if (directDisplayName != name) {
+          if (directDocId == null || directDocId !in existingIds) {
+            deleteQuietly(resolver, direct)
+          }
+          return false
+        }
+      } catch (ex: SecurityException) {
+        if (directDocId == null || directDocId !in existingIds) {
+          deleteQuietly(resolver, direct)
+        }
+        throw ex.asChildSecurityException()
       } catch (ex: Exception) {
-        val directDocId = runCatching { DocumentsContract.getDocumentId(direct) }.getOrNull()
         if (directDocId == null || directDocId !in existingIds) {
           deleteQuietly(resolver, direct)
         }
         throw ex
       }
-      val directDocId = runCatching { DocumentsContract.getDocumentId(direct) }.getOrNull()
+
       existingIds
         .filter { it != directDocId }
         .forEach { oldId ->
-          deleteOrRethrowSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, oldId))
+          deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, oldId))
+        }
+      staleBakIds
+        .filter { it != directDocId }
+        .forEach { bakId ->
+          deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
         }
       return true
+    }
+
+    private fun promoteRenameableReplacement(
+      resolver: ContentResolver,
+      tree: Uri,
+      name: String,
+      source: File,
+      part: Uri,
+      existingIds: List<String>,
+      staleBakIds: List<String>,
+    ): Boolean {
+      try {
+        writeSourceBytes(resolver, part, source)
+      } catch (ex: SecurityException) {
+        deleteQuietly(resolver, part)
+        throw ex.asChildSecurityException()
+      } catch (ex: Exception) {
+        deleteQuietly(resolver, part)
+        throw ex
+      }
+
+      val primaryOldId = existingIds.firstOrNull()
+      val extraOldIds = existingIds.drop(1)
+      val primaryOldUri = primaryOldId?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it) }
+      var stagedBakUri: Uri? = null
+      var primaryOldDeletedForRetry = false
+
+      fun rollbackAndClean(candidate: Uri) {
+        val intact =
+          when {
+            stagedBakUri != null -> rollbackBak(resolver, stagedBakUri!!, name)
+            primaryOldDeletedForRetry -> false
+            else -> true
+          }
+        if (intact) {
+          deleteQuietly(resolver, candidate)
+        }
+      }
+
+      if (primaryOldUri != null) {
+        try {
+          staleBakIds.forEach { bakId ->
+            deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
+          }
+          stagedBakUri =
+            try {
+              DocumentsContract.renameDocument(resolver, primaryOldUri, "$name.bak")
+            } catch (ex: SecurityException) {
+              throw ex.asChildSecurityException()
+            } catch (_: Exception) {
+              null
+            }
+        } catch (ex: SecurityException) {
+          rollbackAndClean(part)
+          throw ex.asChildSecurityException()
+        }
+      }
+
+      var candidateToClean = part
+      var promoted =
+        tryRenameAndVerify(
+          resolver = resolver,
+          sourceUri = candidateToClean,
+          targetName = name,
+          allowFailureCatch = primaryOldUri != null && stagedBakUri == null,
+          onRollback = ::rollbackAndClean,
+          onCandidateUpdated = { candidateToClean = it },
+        )
+
+      if (promoted == null && primaryOldUri != null && stagedBakUri == null) {
+        // Staging primaryOldUri -> .bak was unsupported; part bytes are already flushed, so remove
+        // primaryOldUri to clear the name collision and retry promoting candidateToClean once.
+        deleteOrRethrowChildSecurity(resolver, primaryOldUri)
+        primaryOldDeletedForRetry = true
+        promoted =
+          tryRenameAndVerify(
+            resolver = resolver,
+            sourceUri = candidateToClean,
+            targetName = name,
+            allowFailureCatch = false,
+            onRollback = ::rollbackAndClean,
+            onCandidateUpdated = { candidateToClean = it },
+          )
+      }
+
+      if (promoted == null) {
+        rollbackAndClean(candidateToClean)
+        return false
+      }
+
+      val promotedDocId = runCatching { DocumentsContract.getDocumentId(promoted) }.getOrNull()
+      if (stagedBakUri != null) {
+        deleteOrRethrowChildSecurity(resolver, stagedBakUri)
+      } else if (!primaryOldDeletedForRetry && primaryOldId != null && primaryOldId != promotedDocId) {
+        deleteOrRethrowChildSecurity(resolver, primaryOldUri!!)
+      } else if (primaryOldId == null) {
+        staleBakIds
+          .filter { it != promotedDocId }
+          .forEach { bakId ->
+            deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
+          }
+      }
+      extraOldIds
+        .filter { it != promotedDocId }
+        .forEach { extraId ->
+          deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, extraId))
+        }
+      return true
+    }
+
+    private fun tryRenameAndVerify(
+      resolver: ContentResolver,
+      sourceUri: Uri,
+      targetName: String,
+      allowFailureCatch: Boolean,
+      onRollback: (Uri) -> Unit,
+      onCandidateUpdated: (Uri) -> Unit,
+    ): Uri? {
+      var currentCandidate = sourceUri
+      val renamed =
+        try {
+          DocumentsContract.renameDocument(resolver, sourceUri, targetName)
+        } catch (ex: SecurityException) {
+          onRollback(currentCandidate)
+          throw ex.asChildSecurityException()
+        } catch (ex: Exception) {
+          if (allowFailureCatch) return null
+          onRollback(currentCandidate)
+          throw ex
+        }
+      if (renamed != null) {
+        currentCandidate = renamed
+        onCandidateUpdated(renamed)
+      } else {
+        return null
+      }
+
+      val finalDisplayName =
+        try {
+          queryDisplayName(resolver, renamed)
+        } catch (ex: SecurityException) {
+          onRollback(currentCandidate)
+          throw ex.asChildSecurityException()
+        } catch (ex: Exception) {
+          if (allowFailureCatch) return null
+          onRollback(currentCandidate)
+          throw ex
+        }
+
+      return renamed.takeIf { finalDisplayName == targetName }
     }
 
     private fun writeSourceBytes(
@@ -408,7 +538,7 @@ class SafExportFileSink
       source: File,
     ) {
       val output =
-        resolver.openOutputStream(document, "w")
+        openTruncatingOutputStream(resolver, document)
           ?: throw IOException("Unable to open $document")
       output.use { out ->
         source.inputStream().use { it.copyTo(out) }
@@ -416,14 +546,25 @@ class SafExportFileSink
       }
     }
 
-    /** Creates the upload document; the name is either a renameable .part or the final name. */
+    private fun openTruncatingOutputStream(
+      resolver: ContentResolver,
+      document: Uri,
+    ) = try {
+      resolver.openOutputStream(document, "wt")
+    } catch (_: IllegalArgumentException) {
+      resolver.openOutputStream(document, "w")
+    } catch (_: UnsupportedOperationException) {
+      resolver.openOutputStream(document, "w")
+    }
+
+    /** Creates the upload document; the name is either a renameable `<stem>.part.<ext>` or the final name. */
     private fun createExportDocument(
       resolver: ContentResolver,
       tree: Uri,
       name: String,
       mimeType: String,
     ): Pair<Uri, Boolean>? {
-      val part = DocumentsContract.createDocument(resolver, tree, MIME_TYPE_OCTET_STREAM, "$name.part")
+      val part = DocumentsContract.createDocument(resolver, tree, mimeType, partDisplayName(name))
       if (part != null && supportsRename(resolver, part)) return part to true
       part?.let { deleteQuietly(resolver, it) }
       val direct = DocumentsContract.createDocument(resolver, tree, mimeType, name) ?: return null
@@ -537,14 +678,14 @@ class SafExportFileSink
       }
     }
 
-    private fun deleteOrRethrowSecurity(
+    private fun deleteOrRethrowChildSecurity(
       resolver: ContentResolver,
       document: Uri,
     ) {
       try {
         DocumentsContract.deleteDocument(resolver, document)
       } catch (ex: SecurityException) {
-        throw ex
+        throw ex.asChildSecurityException()
       } catch (_: Exception) {
       }
     }
@@ -559,6 +700,30 @@ class SafExportFileSink
       }
     }
   }
+
+internal fun partDisplayName(name: String): String {
+  val dot = name.lastIndexOf('.')
+  return if (dot > 0 && dot < name.lastIndex) {
+    "${name.substring(0, dot)}.part${name.substring(dot)}"
+  } else {
+    "$name.part"
+  }
+}
+
+private fun isStalePartForTarget(
+  displayName: String,
+  targetName: String,
+  typedPartName: String,
+): Boolean {
+  if (displayName == typedPartName || displayName == "$targetName.part") return true
+  val dot = targetName.lastIndexOf('.')
+  if (dot > 0 && dot < targetName.lastIndex) {
+    val stem = Regex.escape(targetName.substring(0, dot))
+    val ext = Regex.escape(targetName.substring(dot))
+    if (Regex("^$stem\\.part \\(\\d+\\)$ext$").matches(displayName)) return true
+  }
+  return Regex("^${Regex.escape(targetName)}\\.part \\(\\d+\\)$").matches(displayName)
+}
 
 /**
  * Picks the bundle documents to delete, keeping the newest [keepNewest]. Names sort newest first
@@ -582,4 +747,3 @@ private val DIAGNOSTICS_BUNDLE_NAME = Regex("^lissen_diagnostics_\\d{8}_\\d{6}_\
 
 internal const val MIME_TYPE_ZIP = "application/zip"
 internal const val MIME_TYPE_JSON = "application/json"
-private const val MIME_TYPE_OCTET_STREAM = "application/octet-stream"

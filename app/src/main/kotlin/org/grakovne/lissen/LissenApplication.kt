@@ -68,6 +68,10 @@ class LissenApplication : Application() {
       .lifecycle
       .addObserver(
         object : DefaultLifecycleObserver {
+          override fun onStart(owner: LifecycleOwner) {
+            logExportScheduler.onAppForegrounded()
+          }
+
           override fun onStop(owner: LifecycleOwner) {
             logExportScheduler.onAppBackgrounded()
           }

@@ -58,48 +58,79 @@ class SafExportFileSinkWriteTest {
   }
 
   @Test
-  fun `a provider without rename support probes part as octet-stream and writes under the final name and mimeType`() {
+  fun `a provider without rename support probes typed part and writes under the final name and mimeType`() {
     val part = mockk<Uri>()
     val direct = mockk<Uri>()
     val written = ByteArrayOutputStream()
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part
     every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, NAME) } returns direct
     stubRenameFlag(part, supported = false)
-    every { resolver.openOutputStream(direct, "w") } returns written
+    stubDisplayName(direct, NAME)
+    every { resolver.openOutputStream(direct, "wt") } returns written
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
 
     assertTrue(sink.write(FOLDER, NAME, source))
 
     assertArrayEquals(source.readBytes(), written.toByteArray())
     verify { DocumentsContract.deleteDocument(resolver, part) }
-    verify { resolver.openOutputStream(direct, "w") }
+    verify { resolver.openOutputStream(direct, "wt") }
     verify(exactly = 0) { DocumentsContract.renameDocument(any(), any(), any()) }
   }
 
   @Test
-  fun `a provider with rename support writes the part document, renames it, and verifies display name`() {
+  fun `a provider with rename support creates typed stem-part-ext, truncates with wt, renames, and verifies display name`() {
     val part = mockk<Uri>()
     val renamed = mockk<Uri>()
     val written = ByteArrayOutputStream()
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns written
+    every { resolver.openOutputStream(part, "wt") } returns written
     every { DocumentsContract.renameDocument(resolver, part, NAME) } returns renamed
     stubDisplayName(renamed, NAME)
 
     assertTrue(sink.write(FOLDER, NAME, source))
 
     assertArrayEquals(source.readBytes(), written.toByteArray())
+    verify { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) }
     verify { DocumentsContract.renameDocument(resolver, part, NAME) }
     verify(exactly = 0) { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, NAME) }
   }
 
   @Test
+  fun `writeSourceBytes falls back to mode w when provider rejects wt with IllegalArgumentException or UnsupportedOperationException`() {
+    val part1 = mockk<Uri>()
+    val renamed1 = mockk<Uri>()
+    val written1 = ByteArrayOutputStream()
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part1
+    stubRenameFlag(part1, supported = true)
+    every { resolver.openOutputStream(part1, "wt") } throws IllegalArgumentException("wt unsupported")
+    every { resolver.openOutputStream(part1, "w") } returns written1
+    every { DocumentsContract.renameDocument(resolver, part1, NAME) } returns renamed1
+    stubDisplayName(renamed1, NAME)
+
+    assertTrue(sink.write(FOLDER, NAME, source))
+    assertArrayEquals(source.readBytes(), written1.toByteArray())
+
+    val part2 = mockk<Uri>()
+    val renamed2 = mockk<Uri>()
+    val written2 = ByteArrayOutputStream()
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part2
+    stubRenameFlag(part2, supported = true)
+    every { resolver.openOutputStream(part2, "wt") } throws UnsupportedOperationException("wt unsupported")
+    every { resolver.openOutputStream(part2, "w") } returns written2
+    every { DocumentsContract.renameDocument(resolver, part2, NAME) } returns renamed2
+    stubDisplayName(renamed2, NAME)
+
+    assertTrue(sink.write(FOLDER, NAME, source))
+    assertArrayEquals(source.readBytes(), written2.toByteArray())
+  }
+
+  @Test
   fun `a copy failure deletes the part document and rethrows`() {
     val part = mockk<Uri>()
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } throws IOException("disk full")
+    every { resolver.openOutputStream(part, "wt") } throws IOException("disk full")
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
 
     val failure = assertThrows(IOException::class.java) { sink.write(FOLDER, NAME, source) }
@@ -109,8 +140,31 @@ class SafExportFileSinkWriteTest {
   }
 
   @Test
-  fun `replaceExisting with rename support stages old doc to bak, renames part, and deletes bak and duplicate`() {
+  fun `writeNewDocument deletes renamed document when queryDisplayName throws SecurityException after rename`() {
+    val part = mockk<Uri>()
+    val renamed = mockk<Uri>()
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_ZIP, PART_NAME) } returns part
+    stubRenameFlag(part, supported = true)
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
+    every { DocumentsContract.renameDocument(resolver, part, NAME) } returns renamed
+    every {
+      resolver.query(renamed, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)
+    } throws SecurityException("lost document access")
+
+    assertThrows(ChildDocumentSecurityException::class.java) {
+      sink.write(FOLDER, NAME, source)
+    }
+
+    verify { DocumentsContract.deleteDocument(resolver, renamed) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, part) }
+  }
+
+  @Test
+  fun `replaceExisting sweeps stale part files, stages old doc to bak, promotes part before deleting duplicate, and cleans bak`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.25}""") }
+    val staleTypedPartUri = docUri("stale-part-typed")
+    val staleLegacyPartUri = docUri("stale-part-legacy")
+    val staleBakUri = docUri("stale-bak")
     val oldPrimaryUri = docUri("old-1")
     val oldDuplicateUri = docUri("old-2")
     val bakUri = docUri("old-1-bak")
@@ -119,18 +173,24 @@ class SafExportFileSinkWriteTest {
     val written = ByteArrayOutputStream()
 
     stubChildren(
+      ChildRow(id = "stale-part-typed", name = CONFIG_PART_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "stale-part-legacy", name = "$CONFIG_NAME.part", mimeType = OCTET_STREAM_MIME),
+      ChildRow(id = "stale-bak", name = "$CONFIG_NAME.bak", mimeType = MIME_TYPE_JSON),
       ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
       ChildRow(id = "old-2", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
       ChildRow(id = "keep-zip", name = NAME, mimeType = MIME_TYPE_ZIP),
     )
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns written
+    every { resolver.openOutputStream(part, "wt") } returns written
+    every { DocumentsContract.deleteDocument(resolver, staleTypedPartUri) } returns true
+    every { DocumentsContract.deleteDocument(resolver, staleLegacyPartUri) } returns true
+    every { DocumentsContract.deleteDocument(resolver, staleBakUri) } returns true
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } returns bakUri
-    every { DocumentsContract.deleteDocument(resolver, oldDuplicateUri) } returns true
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns renamed
     stubDisplayName(renamed, CONFIG_NAME)
     every { DocumentsContract.deleteDocument(resolver, bakUri) } returns true
+    every { DocumentsContract.deleteDocument(resolver, oldDuplicateUri) } returns true
 
     assertTrue(
       sink.write(
@@ -144,14 +204,69 @@ class SafExportFileSinkWriteTest {
     )
 
     assertArrayEquals(configSource.readBytes(), written.toByteArray())
+    verify { DocumentsContract.deleteDocument(resolver, staleTypedPartUri) }
+    verify { DocumentsContract.deleteDocument(resolver, staleLegacyPartUri) }
     verifyOrder {
-      resolver.openOutputStream(part, "w")
+      resolver.openOutputStream(part, "wt")
+      DocumentsContract.deleteDocument(resolver, staleBakUri)
       DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak")
-      DocumentsContract.deleteDocument(resolver, oldDuplicateUri)
       DocumentsContract.renameDocument(resolver, part, CONFIG_NAME)
       DocumentsContract.deleteDocument(resolver, bakUri)
+      DocumentsContract.deleteDocument(resolver, oldDuplicateUri)
     }
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, docUri("keep-zip")) }
+  }
+
+  @Test
+  fun `replaceExisting falls back to deleting primaryOldUri and retrying rename when bak staging fails and initial rename collides`() {
+    val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.6}""") }
+    val oldPrimaryUri = docUri("old-1")
+    val oldDuplicateUri = docUri("old-2")
+    val part = docUri("part-1")
+    val renamed = docUri("new-1")
+
+    stubChildren(
+      ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "old-2", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+    )
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
+    stubRenameFlag(part, supported = true)
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
+    // Old document lacks rename support (e.g. externally synced file)
+    every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } throws
+      UnsupportedOperationException("old doc not renameable")
+    // First rename of part collides because old-1 still occupies CONFIG_NAME; retry after delete succeeds
+    var renameAttempts = 0
+    every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } answers {
+      renameAttempts++
+      if (renameAttempts == 1) {
+        throw IllegalStateException("Target already exists")
+      }
+      renamed
+    }
+    stubDisplayName(renamed, CONFIG_NAME)
+    every { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) } returns true
+    every { DocumentsContract.deleteDocument(resolver, oldDuplicateUri) } returns true
+
+    assertTrue(
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    assertEquals(2, renameAttempts)
+    verifyOrder {
+      DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak")
+      DocumentsContract.renameDocument(resolver, part, CONFIG_NAME)
+      DocumentsContract.deleteDocument(resolver, oldPrimaryUri)
+      DocumentsContract.renameDocument(resolver, part, CONFIG_NAME)
+      DocumentsContract.deleteDocument(resolver, oldDuplicateUri)
+    }
   }
 
   @Test
@@ -163,9 +278,9 @@ class SafExportFileSinkWriteTest {
     val part = docUri("part-1")
 
     stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } returns bakUri
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns null
     every { DocumentsContract.renameDocument(resolver, bakUri, CONFIG_NAME) } returns restoredUri
@@ -200,9 +315,9 @@ class SafExportFileSinkWriteTest {
     val part = docUri("part-1")
 
     stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } returns bakUri
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns null
     every { DocumentsContract.renameDocument(resolver, bakUri, CONFIG_NAME) } returns null
@@ -232,9 +347,9 @@ class SafExportFileSinkWriteTest {
     val mangled = docUri("mangled-1")
 
     stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } returns bakUri
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns mangled
     stubDisplayName(mangled, "lissen-settings (1).json")
@@ -265,9 +380,9 @@ class SafExportFileSinkWriteTest {
     val part = docUri("part-1")
 
     stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } throws IOException("no space")
+    every { resolver.openOutputStream(part, "wt") } throws IOException("no space")
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
 
     assertThrows(IOException::class.java) {
@@ -287,9 +402,10 @@ class SafExportFileSinkWriteTest {
   }
 
   @Test
-  fun `replaceExisting without rename support writes new document completely before deleting old documents`() {
+  fun `replaceExisting without rename support verifies display name before deleting old and stale bak documents`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.75}""") }
     val oldPrimaryUri = docUri("old-1")
+    val staleBakUri = docUri("stale-bak")
     val part = docUri("part-1")
     val direct = docUri("direct-2")
     val events = mutableListOf<String>()
@@ -301,14 +417,22 @@ class SafExportFileSinkWriteTest {
         }
       }
 
-    stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    stubChildren(
+      ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "stale-bak", name = "$CONFIG_NAME.bak", mimeType = MIME_TYPE_JSON),
+    )
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = false)
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
     every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns direct
-    every { resolver.openOutputStream(direct, "w") } returns recordingStream
+    stubDisplayName(direct, CONFIG_NAME)
+    every { resolver.openOutputStream(direct, "wt") } returns recordingStream
     every { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) } answers {
       events += "deleted:old-1"
+      true
+    }
+    every { DocumentsContract.deleteDocument(resolver, staleBakUri) } answers {
+      events += "deleted:stale-bak"
       true
     }
 
@@ -324,25 +448,93 @@ class SafExportFileSinkWriteTest {
     )
 
     assertEquals(
-      listOf("""closed:{"playbackSpeed":1.75}""", "deleted:old-1"),
+      listOf("""closed:{"playbackSpeed":1.75}""", "deleted:old-1", "deleted:stale-bak"),
       events,
     )
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, direct) }
   }
 
   @Test
-  fun `replaceExisting without rename support leaves old document intact when direct write fails`() {
+  fun `replaceExisting without rename support rejects deduplicated display name without deleting existing backup`() {
+    val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.75}""") }
+    val oldPrimaryUri = docUri("old-1")
+    val part = docUri("part-1")
+    val directMangled = docUri("direct-mangled")
+
+    stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
+    stubRenameFlag(part, supported = false)
+    every { DocumentsContract.deleteDocument(resolver, part) } returns true
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns directMangled
+    every { resolver.openOutputStream(directMangled, "wt") } returns ByteArrayOutputStream()
+    stubDisplayName(directMangled, "lissen-settings (1).json")
+    every { DocumentsContract.deleteDocument(resolver, directMangled) } returns true
+
+    assertFalse(
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    verify { DocumentsContract.deleteDocument(resolver, directMangled) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
+  }
+
+  @Test
+  fun `replaceExisting without rename support truncates in-place when provider returns existing document ID`() {
+    val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.5}""") }
+    val existingInPlace = docUri("old-1")
+    val oldDuplicate = docUri("old-2")
+    val part = docUri("part-1")
+    val written = ByteArrayOutputStream()
+
+    stubChildren(
+      ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "old-2", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+    )
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
+    stubRenameFlag(part, supported = false)
+    every { DocumentsContract.deleteDocument(resolver, part) } returns true
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns existingInPlace
+    every { resolver.openOutputStream(existingInPlace, "wt") } returns written
+    stubDisplayName(existingInPlace, CONFIG_NAME)
+    every { DocumentsContract.deleteDocument(resolver, oldDuplicate) } returns true
+
+    assertTrue(
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    assertArrayEquals(configSource.readBytes(), written.toByteArray())
+    verify { resolver.openOutputStream(existingInPlace, "wt") }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, existingInPlace) }
+    verify { DocumentsContract.deleteDocument(resolver, oldDuplicate) }
+  }
+
+  @Test
+  fun `replaceExisting without rename support leaves old document intact when direct write fails including in-place doc`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.75}""") }
     val oldPrimaryUri = docUri("old-1")
     val part = docUri("part-1")
     val direct = docUri("direct-2")
 
     stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = false)
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
     every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns direct
-    every { resolver.openOutputStream(direct, "w") } throws IOException("write failed")
+    every { resolver.openOutputStream(direct, "wt") } throws IOException("write failed")
     every { DocumentsContract.deleteDocument(resolver, direct) } returns true
 
     assertThrows(IOException::class.java) {
@@ -358,13 +550,28 @@ class SafExportFileSinkWriteTest {
 
     verify { DocumentsContract.deleteDocument(resolver, direct) }
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
+
+    // If direct returned old-1 itself and failed to open, old-1 must NOT be deleted!
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns oldPrimaryUri
+    every { resolver.openOutputStream(oldPrimaryUri, "wt") } throws IOException("in-place open failed")
+    assertThrows(IOException::class.java) {
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      )
+    }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
   }
 
   @Test
   fun `listChildDocuments skips directory rows and null cursor cells`() {
     val configSource = File(tempDir, "config.json").apply { writeText("{}") }
     val dirSameNameUri = docUri("dir-config")
-    val nullIdUri = docUri("null-id")
+    val nullNameUri = docUri("null-name")
     val part = docUri("part-1")
     val renamed = docUri("new-1")
 
@@ -373,9 +580,9 @@ class SafExportFileSinkWriteTest {
       ChildRow(id = "null-name", name = null, mimeType = MIME_TYPE_JSON),
       ChildRow(id = "dir-config", name = CONFIG_NAME, mimeType = DocumentsContract.Document.MIME_TYPE_DIR),
     )
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns renamed
     stubDisplayName(renamed, CONFIG_NAME)
 
@@ -390,29 +597,36 @@ class SafExportFileSinkWriteTest {
       ),
     )
 
+    verify(exactly = 0) { DocumentsContract.buildDocumentUriUsingTree(tree, null) }
+    verify(exactly = 0) { DocumentsContract.renameDocument(resolver, nullNameUri, any()) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, nullNameUri) }
     verify(exactly = 0) { DocumentsContract.renameDocument(resolver, dirSameNameUri, any()) }
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, dirSameNameUri) }
-    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, nullIdUri) }
   }
 
   @Test
-  fun `SecurityException during bak cleanup propagates instead of being swallowed`() {
+  fun `child cleanup SecurityException wraps as ChildDocumentSecurityException while tree failure stays raw`() {
     val configSource = File(tempDir, "config.json").apply { writeText("{}") }
     val oldPrimaryUri = docUri("old-1")
+    val oldExtraUri = docUri("old-2")
     val bakUri = docUri("old-1-bak")
     val part = docUri("part-1")
     val renamed = docUri("new-1")
 
-    stubChildren(ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON))
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    stubChildren(
+      ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "old-2", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+    )
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } returns bakUri
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns renamed
     stubDisplayName(renamed, CONFIG_NAME)
-    every { DocumentsContract.deleteDocument(resolver, bakUri) } throws SecurityException("permission revoked")
+    every { DocumentsContract.deleteDocument(resolver, bakUri) } returns true
+    every { DocumentsContract.deleteDocument(resolver, oldExtraUri) } throws SecurityException("foreign duplicate")
 
-    assertThrows(SecurityException::class.java) {
+    assertThrows(ChildDocumentSecurityException::class.java) {
       sink.write(
         folderUri = FOLDER,
         name = CONFIG_NAME,
@@ -422,6 +636,21 @@ class SafExportFileSinkWriteTest {
         pruneDiagnostics = false,
       )
     }
+
+    // Tree-level failure on listChildDocuments propagates raw SecurityException (not ChildDocumentSecurityException)
+    every { resolver.query(children, any(), null, null, null) } throws SecurityException("tree grant revoked")
+    val treeEx =
+      assertThrows(SecurityException::class.java) {
+        sink.write(
+          folderUri = FOLDER,
+          name = CONFIG_NAME,
+          source = configSource,
+          mimeType = MIME_TYPE_JSON,
+          replaceExisting = true,
+          pruneDiagnostics = false,
+        )
+      }
+    assertFalse(treeEx is ChildDocumentSecurityException)
   }
 
   @Test
@@ -430,9 +659,9 @@ class SafExportFileSinkWriteTest {
     val part = docUri("part-1")
     val renamed = docUri("new-1")
 
-    every { DocumentsContract.createDocument(resolver, tree, OCTET_STREAM_MIME, "$CONFIG_NAME.part") } returns part
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
-    every { resolver.openOutputStream(part, "w") } returns ByteArrayOutputStream()
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
     every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns renamed
     stubDisplayName(renamed, CONFIG_NAME)
 
@@ -470,6 +699,7 @@ class SafExportFileSinkWriteTest {
     every { resolver.query(children, any(), null, null, null) } answers {
       val cursor = mockk<Cursor>()
       var index = -1
+      every { cursor.getColumnIndex(any()) } returns -1
       every { cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID) } returns 0
       every { cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME) } returns 1
       every { cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE) } returns 2
@@ -518,7 +748,9 @@ class SafExportFileSinkWriteTest {
   private companion object {
     const val FOLDER = "content://tree/x"
     const val NAME = "lissen_diagnostics_20261219_061500_000.zip"
+    const val PART_NAME = "lissen_diagnostics_20261219_061500_000.part.zip"
     const val CONFIG_NAME = "lissen-settings.json"
+    const val CONFIG_PART_NAME = "lissen-settings.part.json"
     const val OCTET_STREAM_MIME = "application/octet-stream"
   }
 }

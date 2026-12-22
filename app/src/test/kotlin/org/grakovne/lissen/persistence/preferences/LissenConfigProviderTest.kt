@@ -86,13 +86,30 @@ class LissenConfigProviderTest {
       val leftovers = File(noBackupDir, "export_tmp").listFiles()?.toList().orEmpty()
       assertEquals(emptyList<File>(), leftovers)
     }
+
+    @Test
+    fun `clearTempFiles sweeps lissen_config temp files while preserving unrelated files`(
+      @TempDir noBackupDir: File,
+    ) {
+      val exportTmpDir = File(noBackupDir, "export_tmp").apply { mkdirs() }
+      val temp1 = File(exportTmpDir, "lissen_config_1.json").apply { writeText("{}") }
+      val temp2 = File(exportTmpDir, "lissen_config_2.json").apply { writeText("{}") }
+      val unrelated = File(exportTmpDir, "other.txt").apply { writeText("keep") }
+      every { context.noBackupFilesDir } returns noBackupDir
+
+      provider.clearTempFiles()
+
+      assertFalse(temp1.exists())
+      assertFalse(temp2.exists())
+      assertTrue(unrelated.exists())
+    }
   }
 
   @Nested
   inner class Import {
     @Test
-    fun `importConfig parses valid json and imports it`() {
-      val result = provider.importConfig("""{"schemaVersion":1,"colorScheme":"DARK"}""")
+    fun `importConfig parses valid json with optional UTF-8 BOM and imports it`() {
+      val result = provider.importConfig("\uFEFF{\"schemaVersion\":1,\"colorScheme\":\"DARK\"}")
 
       assertTrue(result)
       verify { backupManager.importSettings(match { it.colorScheme == "DARK" }) }

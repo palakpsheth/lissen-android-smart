@@ -4,9 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.logging.ExportResult
 import org.grakovne.lissen.logging.LissenLogProvider
@@ -17,6 +21,7 @@ import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
 import timber.log.Timber
 import java.io.File
 import javax.inject.Inject
+import javax.inject.Named
 
 @HiltViewModel
 class DiagnosticsSettingsViewModel
@@ -26,7 +31,21 @@ class DiagnosticsSettingsViewModel
     private val logProvider: LissenLogProvider,
     private val configProvider: LissenConfigProvider,
     private val exportManager: LogExportManager,
+    @param:Named("logExportScope") private val cleanupScope: CoroutineScope,
   ) : ViewModel() {
+    internal constructor(
+      diagnostics: DiagnosticsPreferences,
+      logProvider: LissenLogProvider,
+      configProvider: LissenConfigProvider,
+      exportManager: LogExportManager,
+    ) : this(
+      diagnostics = diagnostics,
+      logProvider = logProvider,
+      configProvider = configProvider,
+      exportManager = exportManager,
+      cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    )
+
     private val _crashReporting = MutableStateFlow(diagnostics.getAcraEnabled())
     val crashReporting: StateFlow<Boolean> = _crashReporting.asStateFlow()
 
@@ -100,6 +119,7 @@ class DiagnosticsSettingsViewModel
     fun clearExportFolder() {
       Timber.d("User action: clearExportFolder")
       diagnostics.saveExportFolder(null)
+      configProvider.clearTempFiles()
       _exportFolderName.value = null
       _exportFolderUri.value = null
       _lastSuccessfulExportAt.value = 0L
@@ -110,9 +130,23 @@ class DiagnosticsSettingsViewModel
       uri: String,
       name: String,
     ) {
-      // the persisted folder, not the cached flow: the export manager may have revoked it on IO
-      if (diagnostics.getExportFolder()?.uri != uri) return
-      diagnostics.saveExportFolder(ExportFolder(uri = uri, name = name))
+      // atomic persisted-URI check: the export manager may have revoked it concurrently on IO
+      diagnostics.updateExportFolderNameIfUriMatches(uri, name)
+    }
+
+    fun onDocumentPickerOpened() {
+      exportManager.setDocumentPickerOpen(true)
+    }
+
+    fun onDocumentPickerClosed() {
+      exportManager.setDocumentPickerOpen(false)
+    }
+
+    fun releaseGrantWhenIdle(releaseAction: () -> Unit) {
+      cleanupScope.launch {
+        exportManager.isExporting.first { !it }
+        releaseAction()
+      }
     }
 
     fun setActiveSyncEnabled(value: Boolean) {

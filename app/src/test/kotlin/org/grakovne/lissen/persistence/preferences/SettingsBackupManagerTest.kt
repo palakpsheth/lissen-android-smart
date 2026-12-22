@@ -728,5 +728,148 @@ class SettingsBackupManagerTest {
       verify(exactly = 0) { editor.putInt(any(), any()) }
       verify(exactly = 0) { editor.putFloat(any(), any()) }
     }
+
+    @Test
+    fun `rejects non-finite playbackSpeed and clamps out-of-range finite values to app bounds`() {
+      preferences.importSettings(SettingsBackup(playbackSpeed = Float.NaN))
+      preferences.importSettings(SettingsBackup(playbackSpeed = Float.POSITIVE_INFINITY))
+      preferences.importSettings(SettingsBackup(playbackSpeed = Float.NEGATIVE_INFINITY))
+      verify(exactly = 0) { editor.putFloat("preferred_playback_speed", any()) }
+
+      preferences.importSettings(SettingsBackup(playbackSpeed = 0.0f))
+      verify { editor.putFloat("preferred_playback_speed", 0.5f) }
+
+      preferences.importSettings(SettingsBackup(playbackSpeed = -2.0f))
+      verify(exactly = 2) { editor.putFloat("preferred_playback_speed", 0.5f) }
+
+      preferences.importSettings(SettingsBackup(playbackSpeed = 99.0f))
+      verify { editor.putFloat("preferred_playback_speed", 3.0f) }
+    }
+
+    @Test
+    fun `clamps volumeBoost, seekTime, equalizer, downloadChaptersCount, and sleep timer minutes`() {
+      preferences.importSettings(
+        SettingsBackup(
+          volumeBoost = -5,
+          seekTime = SeekTime(rewind = 0, forward = 99_999),
+          equalizer = EqualizerSettings(gains = List(64) { if (it % 2 == 0) 99 else -99 }),
+          downloadChaptersCount = Int.MAX_VALUE,
+          defaultSleepTimerType = "duration",
+          defaultSleepTimerMinutes = -10,
+        ),
+      )
+
+      verify { editor.putInt("volume_boost", 0) }
+      verify {
+        editor.putString(
+          "preferred_seek_time",
+          match { it.contains("\"rewind\":1") && it.contains("\"forward\":600") },
+        )
+      }
+      val equalizerSlot = slot<String>()
+      verify { editor.putString("equalizer", capture(equalizerSlot)) }
+      val savedEq = moshi.adapter(EqualizerSettings::class.java).fromJson(equalizerSlot.captured)!!
+      assertEquals(32, savedEq.gains.size)
+      assertTrue(savedEq.gains.all { it in -30..30 })
+      verify { editor.putInt("download_chapters_count", 1_000) }
+      verify(exactly = 0) { editor.putString("default_sleep_timer", any()) }
+
+      preferences.importSettings(
+        SettingsBackup(
+          volumeBoost = 100,
+          downloadChaptersCount = 0,
+          defaultSleepTimerType = "duration",
+          defaultSleepTimerMinutes = 5_000,
+        ),
+      )
+      verify { editor.putInt("volume_boost", 25) }
+      verify { editor.putInt("download_chapters_count", 1) }
+      verify { editor.putString("default_sleep_timer", """{"type":"duration","minutes":1440}""") }
+    }
+
+    @Test
+    fun `sanitizes userAgent by stripping CTL and non-ASCII, capping length, and ignoring blank values`() {
+      preferences.importSettings(SettingsBackup(userAgent = "\r\n\u0000  "))
+      verify(exactly = 0) { editor.putString("user_agent", any()) }
+
+      val overlong = "Lissen🎧/1.0\r\nX-Injected:1 " + "a".repeat(600)
+      val uaSlot = slot<String>()
+      preferences.importSettings(SettingsBackup(userAgent = overlong))
+      verify { editor.putString("user_agent", capture(uaSlot)) }
+      assertEquals(512, uaSlot.captured.length)
+      assertTrue(uaSlot.captured.startsWith("Lissen/1.0X-Injected:1 "))
+      assertTrue(uaSlot.captured.all { it == '\t' || it in '\u0020'..'\u007E' })
+    }
+
+    @Test
+    fun `cleans deduplicates and caps customHeaders to 50 valid entries`() {
+      val untrustedHeaders =
+        listOf(
+          ServerRequestHeader(name = "X-Valid\r\n", value = "token-1"),
+          ServerRequestHeader(name = "X-Valid", value = "duplicate-ignored"),
+          ServerRequestHeader(name = "   ", value = "dropped"),
+          ServerRequestHeader(name = "X-EmptyVal", value = "\r\n "),
+        ) + (1..60).map { ServerRequestHeader(name = "X-Extra-$it", value = "v$it") }
+
+      val headersSlot = slot<String>()
+      preferences.importSettings(SettingsBackup(customHeaders = untrustedHeaders))
+      verify { editor.putString("custom_headers", capture(headersSlot)) }
+
+      val headersType = Types.newParameterizedType(List::class.java, ServerRequestHeader::class.java)
+      val saved = moshi.adapter<List<ServerRequestHeader>>(headersType).fromJson(headersSlot.captured)!!
+      assertEquals(50, saved.size)
+      assertEquals("X-Valid", saved.first().name)
+      assertEquals("token-1", saved.first().value)
+    }
+
+    @Test
+    fun `filters localUrls to valid private or LAN http-https routes without userinfo and caps at 20`() {
+      val mixedUrls =
+        listOf(
+          // Malicious / public Internet routes that MUST be rejected:
+          LocalUrl(route = "https://attacker.example"),
+          LocalUrl(route = "https://evil.com:8443/abs"),
+          LocalUrl(route = "http://8.8.8.8:13378"),
+          LocalUrl(route = "http://172.15.255.1:13378"),
+          LocalUrl(route = "http://172.32.0.1:13378"),
+          LocalUrl(route = "http://192.168.1.1.attacker.com"),
+          LocalUrl(route = "http://[::ffff:8.8.8.8]:13378"),
+          LocalUrl(route = "http://[2001:4860:4860::8888]:13378"),
+          LocalUrl(route = "ftp://192.168.1.10:21"),
+          LocalUrl(route = "file:///etc/passwd"),
+          LocalUrl(route = "http://user:pass@192.168.1.10:13378"),
+          // Legitimate LAN / private routes that MUST be accepted:
+          LocalUrl(route = "http://192.168.1.50:13378"),
+          LocalUrl(route = "http://10.0.0.5:13378"),
+          LocalUrl(route = "http://172.16.0.1:13378"),
+          LocalUrl(route = "http://172.31.255.254:13378"),
+          LocalUrl(route = "http://127.0.0.1:13378"),
+          LocalUrl(route = "http://169.254.10.20:13378"),
+          LocalUrl(route = "http://100.100.10.20:13378"),
+          LocalUrl(route = "http://[::1]:13378"),
+          LocalUrl(route = "http://[fd12:3456::1]:13378"),
+          LocalUrl(route = "http://[fe80::1]:13378"),
+          LocalUrl(route = "https://abs.home.arpa:8443"),
+          LocalUrl(route = "https://abs.internal.lan:8443"),
+          LocalUrl(route = "http://abs.local:13378"),
+          LocalUrl(route = "http://abs.internal:13378"),
+          LocalUrl(route = "http://audiobookshelf:13378"),
+        ) + (1..25).map { LocalUrl(route = "http://192.168.2.$it:13378") }
+
+      val urlsSlot = slot<String>()
+      preferences.importSettings(SettingsBackup(localUrls = mixedUrls))
+      verify { editor.putString("local_urls", capture(urlsSlot)) }
+
+      val urlsType = Types.newParameterizedType(List::class.java, LocalUrl::class.java)
+      val saved = moshi.adapter<List<LocalUrl>>(urlsType).fromJson(urlsSlot.captured)!!
+      assertEquals(20, saved.size)
+      val routes = saved.map { it.route }
+      assertTrue(routes.none { "attacker" in it || "evil.com" in it || "8.8.8.8" in it || "172.15." in it || "172.32." in it })
+      assertTrue(routes.any { it.startsWith("http://192.168.1.50:13378") })
+      assertTrue(routes.any { it.startsWith("https://abs.home.arpa:8443") })
+      assertTrue(routes.any { it.startsWith("https://abs.internal.lan:8443") })
+      assertTrue(routes.any { it.startsWith("http://[fd12:3456::1]:13378") })
+      assertTrue(routes.any { it.startsWith("http://audiobookshelf:13378") })
+    }
   }
 }

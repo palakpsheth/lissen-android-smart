@@ -9,6 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
+import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Named
@@ -41,9 +43,13 @@ fun shouldSyncActive(
   activeSyncEnabled: Boolean,
   isMetered: Boolean,
   isRunning: Boolean,
+  hasCredentials: Boolean = true,
+  isDocumentPickerOpen: Boolean = false,
 ): Boolean =
   activeSyncEnabled &&
     hasDestination &&
+    hasCredentials &&
+    !isDocumentPickerOpen &&
     !isMetered &&
     !isRunning &&
     // a clock rollback makes the interval unmeasurable, so retry instead of waiting forever
@@ -55,26 +61,39 @@ class LogExportScheduler
   constructor(
     private val manager: LogExportManager,
     private val preferences: DiagnosticsPreferences,
+    private val sessionPreferences: SessionPreferences,
+    private val configProvider: LissenConfigProvider,
     private val nowMsProvider: () -> Long,
     private val connectivity: NetworkMetering,
     @param:Named("logExportScope") private val scope: CoroutineScope,
   ) : RunningComponent {
     private var job: Job? = null
 
-    override fun onCreate() = Unit
+    override fun onCreate() {
+      runCatching { configProvider.clearTempFiles() }
+        .onFailure { Timber.w(it, "Unable to sweep stale config export temp files on startup") }
+    }
+
+    fun onAppForegrounded() {
+      manager.setDocumentPickerOpen(false)
+    }
 
     fun onAppBackgrounded() {
       val running = job?.isActive == true
       val now = nowMsProvider()
+      val folder = preferences.getExportFolder()
       val due =
         shouldSyncActive(
           nowMs = now,
           lastExportAt = preferences.getLastExportAt(),
-          hasDestination = preferences.getExportFolder() != null,
+          hasDestination = folder != null,
           activeSyncEnabled = preferences.isActiveSyncEnabled(),
           isMetered = connectivity.isActiveNetworkMetered(),
           isRunning = running,
+          hasCredentials = sessionPreferences.hasCredentials(),
+          isDocumentPickerOpen = manager.isDocumentPickerOpen(),
         )
+      val targetUri = folder?.uri ?: return
       if (!due) return
       job =
         scope.launch {
@@ -84,21 +103,24 @@ class LogExportScheduler
             // real completion time) is an attempt: only the rest start the 6 h backoff, so a
             // broken or empty destination cannot become a hot retry loop
             if (result != ExportResult.Busy && result !is ExportResult.Success) {
-              recordAttempt(now)
+              recordAttempt(targetUri, now)
             }
           } catch (ex: CancellationException) {
             throw ex
           } catch (ex: Exception) {
             // every failed attempt backs off 6 h
-            recordAttempt(now)
+            recordAttempt(targetUri, now)
             // an unexpected provider or preferences exception must never crash the app
             Timber.w(ex, "Active sync export failed")
           }
         }
     }
 
-    private fun recordAttempt(now: Long) {
-      runCatching { preferences.saveLastExportAt(now) }
+    private fun recordAttempt(
+      targetUri: String,
+      now: Long,
+    ) {
+      runCatching { preferences.recordAttemptIfUriMatches(targetUri, now) }
         .onFailure { Timber.w(it, "Unable to record the active sync attempt") }
     }
   }

@@ -120,7 +120,7 @@ class DiagnosticsSettingsViewModelTest {
     }
 
     @Test
-    fun `clearExportFolder saves null and emits null`() {
+    fun `clearExportFolder saves null, sweeps temp files, and emits null`() {
       viewModel.selectExportFolder("content://tree/x", "Lissen logs")
 
       viewModel.clearExportFolder()
@@ -128,6 +128,7 @@ class DiagnosticsSettingsViewModelTest {
       assertNull(viewModel.exportFolderName.value)
       assertNull(viewModel.exportFolderUri.value)
       verify { diagnostics.saveExportFolder(null) }
+      verify { configProvider.clearTempFiles() }
     }
 
     @Test
@@ -141,35 +142,38 @@ class DiagnosticsSettingsViewModelTest {
     }
 
     @Test
-    fun `a resolved name for the current folder is saved`() {
-      every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/a", name = "A")
+    fun `a resolved name for the current folder is saved atomically`() {
       viewModel.selectExportFolder("content://tree/a", "A")
 
       viewModel.updateExportFolderName("content://tree/a", "Real name")
 
-      verify { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Real name")) }
+      verify { diagnostics.updateExportFolderNameIfUriMatches("content://tree/a", "Real name") }
     }
 
     @Test
-    fun `a stale resolved name is ignored`() {
-      viewModel.selectExportFolder("content://tree/a", "A")
-      every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/b", name = "B")
-      viewModel.selectExportFolder("content://tree/b", "B")
+    fun `releaseGrantWhenIdle defers grant release until in-flight export finishes`() =
+      runTest {
+        val cleanupScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + StandardTestDispatcher(testScheduler))
+        isExportingFlow.value = true
+        var released = false
 
-      viewModel.updateExportFolderName("content://tree/a", "Old A")
+        val hiltLikeVm =
+          DiagnosticsSettingsViewModel(
+            diagnostics = diagnostics,
+            logProvider = logProvider,
+            configProvider = configProvider,
+            exportManager = exportManager,
+            cleanupScope = cleanupScope,
+          )
 
-      verify(exactly = 0) { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Old A")) }
-    }
+        hiltLikeVm.releaseGrantWhenIdle { released = true }
+        advanceUntilIdle()
+        assertFalse(released)
 
-    @Test
-    fun `a name lookup that resumes after revocation does not re-save the folder`() {
-      viewModel.selectExportFolder("content://tree/a", "A")
-      every { diagnostics.getExportFolder() } returns null
-
-      viewModel.updateExportFolderName("content://tree/a", "Late name")
-
-      verify(exactly = 0) { diagnostics.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Late name")) }
-    }
+        isExportingFlow.value = false
+        advanceUntilIdle()
+        assertTrue(released)
+      }
 
     @Test
     fun `a folder invalidated outside the viewmodel updates the flows`() {

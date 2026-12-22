@@ -1,6 +1,7 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
 import android.app.Activity
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -36,6 +37,7 @@ internal class OpenConfigDocumentContract : ActivityResultContract<Uri?, Uri?>()
 
   private fun buildInitialDocumentUri(treeUri: Uri?): Uri? {
     val uri = treeUri ?: return null
+    if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
     return runCatching {
       val treeId = DocumentsContract.getTreeDocumentId(uri).takeIf { it.isNotBlank() } ?: return null
       DocumentsContract.buildDocumentUriUsingTree(uri, treeId)
@@ -58,7 +60,8 @@ internal fun readBoundedUtf8Text(
     output.write(chunk, 0, read)
     totalRead += read
   }
-  return output.toByteArray().toString(Charsets.UTF_8)
+  return output.toByteArray().toString(Charsets.UTF_8).removePrefix(UTF8_BOM)
 }
 
 internal const val MAX_CONFIG_IMPORT_BYTES = 1_048_576
+private const val UTF8_BOM = "\uFEFF"

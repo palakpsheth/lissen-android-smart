@@ -158,4 +158,46 @@ class DiagnosticsPreferencesTest {
     assertEquals(0L, preferences.getLastExportAt())
     assertEquals(0L, preferences.getLastSuccessfulExportAt())
   }
+
+  @Test
+  fun `atomic compare-and-update helpers mutate state only when current folder URI matches`() {
+    preferences.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "raw:A"))
+
+    // Mismatched URI is rejected atomically for all four helpers
+    assertEquals(false, preferences.recordSuccessfulExportIfUriMatches("content://tree/other", 1_000L))
+    assertEquals(0L, preferences.getLastExportAt())
+    assertEquals(0L, preferences.getLastSuccessfulExportAt())
+
+    assertEquals(false, preferences.recordAttemptIfUriMatches("content://tree/other", 2_000L))
+    assertEquals(0L, preferences.getLastExportAt())
+
+    assertEquals(false, preferences.updateExportFolderNameIfUriMatches("content://tree/other", "Wrong"))
+    assertEquals(ExportFolder(uri = "content://tree/a", name = "raw:A"), preferences.getExportFolder())
+
+    assertEquals(false, preferences.clearExportFolderIfUriMatches("content://tree/other"))
+    assertEquals(ExportFolder(uri = "content://tree/a", name = "raw:A"), preferences.getExportFolder())
+
+    // Matching URI succeeds atomically
+    assertEquals(true, preferences.recordSuccessfulExportIfUriMatches("content://tree/a", 3_000L))
+    assertEquals(3_000L, preferences.getLastExportAt())
+    assertEquals(3_000L, preferences.getLastSuccessfulExportAt())
+
+    assertEquals(true, preferences.recordAttemptIfUriMatches("content://tree/a", 4_000L))
+    assertEquals(4_000L, preferences.getLastExportAt())
+    assertEquals(3_000L, preferences.getLastSuccessfulExportAt())
+
+    assertEquals(true, preferences.updateExportFolderNameIfUriMatches("content://tree/a", "Resolved A"))
+    assertEquals(ExportFolder(uri = "content://tree/a", name = "Resolved A"), preferences.getExportFolder())
+    assertEquals(4_000L, preferences.getLastExportAt())
+    assertEquals(3_000L, preferences.getLastSuccessfulExportAt())
+
+    assertEquals(true, preferences.clearExportFolderIfUriMatches("content://tree/a"))
+    assertNull(preferences.getExportFolder())
+    assertEquals(0L, preferences.getLastExportAt())
+    assertEquals(0L, preferences.getLastSuccessfulExportAt())
+
+    // Once cleared, late name resolution cannot resurrect the revoked folder
+    assertEquals(false, preferences.updateExportFolderNameIfUriMatches("content://tree/a", "Zombie A"))
+    assertNull(preferences.getExportFolder())
+  }
 }

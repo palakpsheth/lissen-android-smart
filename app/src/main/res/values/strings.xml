@@ -325,8 +325,7 @@
     <string name="export_now_success">Diagnostics and configuration uploaded</string>
     <string name="export_no_folder">Select an export folder first</string>
     <string name="export_busy">An upload is already running</string>
-    <string name="export_empty">No diagnostics to upload</string>
-    <string name="export_failed">Unable to upload diagnostics</string>
+    <string name="export_failed">Unable to upload diagnostics and configuration</string>
     <string name="active_sync_title">Active sync</string>
     <string name="active_sync_description">Sync diagnostics and configuration at most every 6 hours on Wi-Fi</string>
     <string name="settings_screen_user_agent_title">Change User Agent</string>

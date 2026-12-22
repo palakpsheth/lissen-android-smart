@@ -43,6 +43,7 @@ fun DiagnosticsExportSettingsSection(viewModel: DiagnosticsSettingsViewModel) {
 
   val context = LocalContext.current
   val resolver = context.contentResolver
+  val appResolver = context.applicationContext.contentResolver
   val scope = rememberCoroutineScope()
   val exportFolderNoPermission = stringResource(R.string.export_folder_no_permission)
 
@@ -62,10 +63,6 @@ fun DiagnosticsExportSettingsSection(viewModel: DiagnosticsSettingsViewModel) {
           context.getString(R.string.export_busy)
         }
 
-        ExportResult.Empty -> {
-          context.getString(R.string.export_empty)
-        }
-
         is ExportResult.Failure -> {
           Timber.w("Diagnostics upload failed: %s", state.message)
           context.getString(R.string.export_failed)
@@ -77,6 +74,7 @@ fun DiagnosticsExportSettingsSection(viewModel: DiagnosticsSettingsViewModel) {
 
   val exportFolderLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      viewModel.onDocumentPickerClosed()
       uri ?: return@rememberLauncherForActivityResult
 
       // the sink creates and renames documents, so a read-only grant is not a usable destination
@@ -94,7 +92,10 @@ fun DiagnosticsExportSettingsSection(viewModel: DiagnosticsSettingsViewModel) {
         // save the destination before releasing the old grant: leaving the screen cancels the
         // name lookup below, and the folder must still be usable
         viewModel.selectExportFolder(uriString, uri.lastPathSegment.orEmpty())
-        previous?.let { releasePersistedGrant(resolver, Uri.parse(it)) }
+        previous?.let { oldUriString ->
+          val oldUri = Uri.parse(oldUriString)
+          viewModel.releaseGrantWhenIdle { releasePersistedGrant(appResolver, oldUri) }
+        }
         // a remote provider answers the display-name query over a slow binder call
         scope.launch {
           val name = resolveTreeDisplayName(resolver, uri)
@@ -111,14 +112,21 @@ fun DiagnosticsExportSettingsSection(viewModel: DiagnosticsSettingsViewModel) {
     lastSuccessfulExportAt = lastSuccessfulExportAt,
     activeSyncEnabled = activeSyncEnabled,
     isUploading = isUploading,
-    onPickFolder = { exportFolderLauncher.launch(null) },
+    onPickFolder = {
+      viewModel.onDocumentPickerOpened()
+      runCatching { exportFolderLauncher.launch(null) }
+        .onFailure {
+          viewModel.onDocumentPickerClosed()
+          Timber.w(it, "Unable to open folder picker")
+        }
+    },
     onClearFolder = {
-      exportFolderUri?.let { uriString ->
-        runCatching { Uri.parse(uriString) }
-          .getOrNull()
-          ?.let { releasePersistedGrant(resolver, it) }
-      }
+      val previous = exportFolderUri
       viewModel.clearExportFolder()
+      previous?.let { oldUriString ->
+        val oldUri = Uri.parse(oldUriString)
+        viewModel.releaseGrantWhenIdle { releasePersistedGrant(appResolver, oldUri) }
+      }
     },
     onUploadNow = { viewModel.uploadNow() },
     onActiveSyncChanged = { viewModel.setActiveSyncEnabled(it) },

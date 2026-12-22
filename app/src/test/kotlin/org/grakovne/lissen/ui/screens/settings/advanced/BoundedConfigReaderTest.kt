@@ -10,12 +10,11 @@ import java.io.InputStream
 
 class BoundedConfigReaderTest {
   @Test
-  fun `reads valid UTF-8 JSON within the limit`() {
+  fun `reads valid UTF-8 JSON within the limit and strips optional UTF-8 BOM`() {
     val json = """{"schemaVersion":1,"colorScheme":"BLACK"}"""
 
-    val result = readBoundedUtf8Text(ByteArrayInputStream(json.toByteArray(Charsets.UTF_8)))
-
-    assertEquals(json, result)
+    assertEquals(json, readBoundedUtf8Text(ByteArrayInputStream(json.toByteArray(Charsets.UTF_8))))
+    assertEquals(json, readBoundedUtf8Text(ByteArrayInputStream(("\uFEFF" + json).toByteArray(Charsets.UTF_8))))
   }
 
   @Test

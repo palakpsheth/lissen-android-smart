@@ -78,8 +78,7 @@ class LogExportManagerTest {
 
       assertEquals(ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME), manager().export())
 
-      verify { preferences.saveLastExportAt(NOW_MS) }
-      verify { preferences.saveLastSuccessfulExportAt(NOW_MS) }
+      verify { preferences.recordSuccessfulExportIfUriMatches("content://tree/x", NOW_MS) }
       assertFalse(cfg.exists())
     }
 
@@ -114,8 +113,7 @@ class LogExportManagerTest {
 
       assertEquals(ExportResult.Success(bundle.name), manager().export())
 
-      verify { preferences.saveLastExportAt(NOW_MS) }
-      verify { preferences.saveLastSuccessfulExportAt(NOW_MS) }
+      verify { preferences.recordSuccessfulExportIfUriMatches("content://tree/x", NOW_MS) }
       assertFalse(bundle.exists())
       assertFalse(cfg.exists())
     }
@@ -138,8 +136,7 @@ class LogExportManagerTest {
       val result = manager().export()
 
       assertTrue(result is ExportResult.Failure)
-      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
-      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
       assertFalse(bundle.exists())
       assertFalse(cfg.exists())
     }
@@ -155,27 +152,49 @@ class LogExportManagerTest {
       assertEquals(ExportResult.Failure("no space in no_backup"), result)
       verify(exactly = 0) { bundleBuilder.build() }
       verify(exactly = 0) { sink.write(any(), any(), any(), any(), any(), any()) }
-      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
     }
 
   @Test
   fun `switching export folder mid-upload skips stamping timestamps for the superseded folder`() =
     runBlocking {
+      val fakePrefs =
+        org.grakovne.lissen.persistence.preferences
+          .FakeSharedPreferences()
+      val ctx =
+        mockk<android.content.Context> {
+          every { getSharedPreferences(any(), any()) } returns fakePrefs
+        }
+      val realPrefs =
+        DiagnosticsPreferences(
+          org.grakovne.lissen.persistence.preferences
+            .SecurePreferenceStore(ctx),
+        )
+      realPrefs.saveExportFolder(ExportFolder(uri = "content://tree/old", name = "Old"))
+
       val bundle = bundleFile()
       val cfg = configFile()
       every { configProvider.exportConfigToTempFile() } returns cfg
-      every { preferences.getExportFolder() } returnsMany
-        listOf(
-          ExportFolder(uri = "content://tree/old", name = "Old"),
-          ExportFolder(uri = "content://tree/new", name = "New"),
-        )
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any(), any(), any(), any()) } returns true
+      every { sink.write(any(), any(), any(), any(), any(), any()) } answers {
+        realPrefs.saveExportFolder(ExportFolder(uri = "content://tree/new", name = "New"))
+        true
+      }
 
-      assertEquals(ExportResult.Success(bundle.name), manager().export())
+      val realManager =
+        LogExportManager(
+          bundleBuilder = bundleBuilder,
+          configProvider = configProvider,
+          preferences = realPrefs,
+          sink = sink,
+          nowMsProvider = { NOW_MS },
+        )
 
-      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
-      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      assertEquals(ExportResult.Success(bundle.name), realManager.export())
+
+      assertEquals(ExportFolder(uri = "content://tree/new", name = "New"), realPrefs.getExportFolder())
+      assertEquals(0L, realPrefs.getLastExportAt())
+      assertEquals(0L, realPrefs.getLastSuccessfulExportAt())
     }
 
   @Test
@@ -193,8 +212,7 @@ class LogExportManagerTest {
       verify(exactly = 0) {
         sink.write("content://tree/x", LissenConfigProvider.FILE_CONFIG_NAME, any(), any(), any(), any())
       }
-      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
-      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
       assertFalse(bundle.exists())
       assertFalse(cfg.exists())
     }
@@ -209,7 +227,25 @@ class LogExportManagerTest {
 
       assertTrue(manager().export() is ExportResult.Failure)
 
-      verify { preferences.saveExportFolder(null) }
+      verify { preferences.clearExportFolderIfUriMatches("content://tree/x") }
+      assertFalse(bundle.exists())
+    }
+
+  @Test
+  fun `a per-child SecurityException after tree access succeeded keeps the export folder intact`() =
+    runBlocking {
+      val bundle = bundleFile()
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
+      every {
+        sink.write(any(), any(), any(), any(), any(), any())
+      } throws ChildDocumentSecurityException(SecurityException("owned by another user"))
+
+      val result = manager().export()
+
+      assertTrue(result is ExportResult.Failure)
+      verify(exactly = 0) { preferences.clearExportFolderIfUriMatches(any()) }
+      verify(exactly = 0) { preferences.saveExportFolder(any()) }
       assertFalse(bundle.exists())
     }
 
@@ -332,33 +368,47 @@ class LogExportManagerTest {
       assertEquals(ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME), manager().exportConfig())
 
       verify(exactly = 0) { bundleBuilder.build() }
-      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
-      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
       assertFalse(cfg.exists())
     }
 
   @Test
-  fun `exportConfig handles revoked permission with URI guard and uses config-specific IO fallback messages`() =
+  fun `exportConfig guards revoked permission URI, keeps folder on child SecurityException, and maps IO error`() =
     runBlocking {
       every { preferences.getExportFolder() } returnsMany
         listOf(
           ExportFolder(uri = "content://tree/a", name = "Old"),
           ExportFolder(uri = "content://tree/b", name = "New"),
-          ExportFolder(uri = "content://tree/b", name = "New"),
+          ExportFolder(uri = "content://tree/c", name = "Shared"),
         )
       every { sink.write(any(), any(), any(), any(), any(), any()) } throwsMany
         listOf(
           SecurityException("revoked"),
           IOException(),
+          ChildDocumentSecurityException(SecurityException("foreign file")),
         )
 
       val revokedResult = manager().exportConfig()
       assertTrue(revokedResult is ExportResult.Failure)
-      verify(exactly = 0) { preferences.saveExportFolder(null) }
+      verify { preferences.clearExportFolderIfUriMatches("content://tree/a") }
 
       val ioResult = manager().exportConfig()
       assertEquals(ExportResult.Failure("Unable to write the configuration backup"), ioResult)
+
+      val childDenied = manager().exportConfig()
+      assertEquals(ExportResult.Failure("foreign file"), childDenied)
+      verify(exactly = 0) { preferences.clearExportFolderIfUriMatches("content://tree/c") }
     }
+
+  @Test
+  fun `documentPickerOpen flag toggles cleanly`() {
+    val exportManager = manager()
+    assertFalse(exportManager.isDocumentPickerOpen())
+    exportManager.setDocumentPickerOpen(true)
+    assertTrue(exportManager.isDocumentPickerOpen())
+    exportManager.setDocumentPickerOpen(false)
+    assertFalse(exportManager.isDocumentPickerOpen())
+  }
 
   private companion object {
     const val NOW_MS = 1_765_500_000_000L
