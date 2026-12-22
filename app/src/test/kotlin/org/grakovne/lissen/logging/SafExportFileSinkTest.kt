@@ -104,4 +104,21 @@ class SafExportFileSinkTest {
       ),
     )
   }
+
+  @Test
+  fun `lissen-settings json and its staging files are never selected by documentsToPrune`() {
+    assertEquals(
+      listOf("lissen_diagnostics_20261218_061500_000.zip"),
+      documentsToPrune(
+        listOf(
+          "lissen-settings.json",
+          "lissen-settings.json.bak",
+          "lissen-settings.json.part",
+          "lissen_diagnostics_20261219_121500_000.zip",
+          "lissen_diagnostics_20261219_061500_000.zip",
+          "lissen_diagnostics_20261218_061500_000.zip",
+        ),
+      ),
+    )
+  }
 }

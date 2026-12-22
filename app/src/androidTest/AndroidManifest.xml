@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <provider
+            android:name="org.grakovne.lissen.logging.TestExportDocumentsProvider"
+            android:authorities="com.triplicatebio.lissen.debug.test.exportdocuments"
+            android:exported="true"
+            android:grantUriPermissions="true" />
+    </application>
+
+</manifest>
