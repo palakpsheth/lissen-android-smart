@@ -84,12 +84,12 @@ class SettingsGapsE2ETest {
     clickElement(By.text("Appearance"))
     waitForElement(By.text("Color scheme"))
     clickElement(By.text("Color scheme"))
+    waitForElement(By.text("Black"))
     clickElement(By.text("Black"))
-    pressBack()
-    waitForElement(By.text("Advanced"))
+    backToSettings()
 
     clickElement(By.text("Advanced"))
-    waitForElement(By.text("Backup & Restore"))
+    scrollUntilVisible(By.text("Backup & Restore"))
     clickElement(By.text("Backup & Restore"))
     waitForElement(By.text("Export configuration"))
     assertTrue(elementExists(By.text("Import configuration")))
@@ -505,6 +505,17 @@ class SettingsGapsE2ETest {
     }
   }
 
+  private fun UiAutomatorTestScope.backToSettings() {
+    for (i in 0 until 4) {
+      if (elementExists(By.res("settingsScreen"), 1_500) && elementExists(By.text("Advanced"), 1_500)) {
+        return
+      }
+      device.pressBack()
+      Thread.sleep(700)
+    }
+    waitForElement(By.text("Advanced"))
+  }
+
   private fun UiAutomatorTestScope.backToLibrary() {
     for (i in 0 until 5) {
       if (elementExists(By.res("libraryScreen"), 1_500)) return
@@ -622,7 +633,7 @@ class SettingsGapsE2ETest {
       waitForAppToBeVisible(TARGET_PACKAGE)
       openSettings()
       clickElement(By.text("Advanced"))
-      waitForElement(By.text("Backup & Restore"))
+      scrollUntilVisible(By.text("Backup & Restore"))
       clickElement(By.text("Backup & Restore"))
       waitForElement(By.text("Import configuration"))
     }
