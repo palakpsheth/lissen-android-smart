@@ -20,18 +20,23 @@ fun AdvancedSettingsSimpleItemComposable(
   title: String,
   description: String,
   enabled: Boolean = true,
+  descriptionMaxLines: Int = 1,
+  trailingContent: (@Composable () -> Unit)? = null,
   onclick: () -> Unit,
 ) {
   Row(
     modifier =
       Modifier
         .fillMaxWidth()
-        .let { if (enabled) it.clickable { onclick() } else it }
+        .clickable(enabled = enabled, onClick = onclick)
         .padding(start = 24.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Column(
-      modifier = Modifier.weight(1f),
+      modifier =
+        Modifier
+          .weight(1f)
+          .padding(end = if (trailingContent != null) 8.dp else 0.dp),
     ) {
       Text(
         text = title,
@@ -45,9 +50,10 @@ fun AdvancedSettingsSimpleItemComposable(
         text = description,
         style = typography.bodyMedium,
         color = if (enabled) colorScheme.onSurfaceVariant else colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-        maxLines = 1,
+        maxLines = descriptionMaxLines,
         overflow = TextOverflow.Ellipsis,
       )
     }
+    trailingContent?.invoke()
   }
 }

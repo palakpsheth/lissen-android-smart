@@ -1,8 +1,8 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -13,41 +13,46 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme.colorScheme
-import androidx.compose.material3.MaterialTheme.typography
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.restartApplication
 import org.grakovne.lissen.common.shareFile
+import org.grakovne.lissen.logging.ExportResult
+import org.grakovne.lissen.logging.MIME_TYPE_JSON
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsInfoBanner
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsTopAppBar
 import org.grakovne.lissen.viewmodel.DiagnosticsSettingsViewModel
+import timber.log.Timber
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
   val viewModel: DiagnosticsSettingsViewModel = hiltViewModel()
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+
+  val exportFolderUri by viewModel.exportFolderUri.collectAsState()
+  val exportFolderName by viewModel.exportFolderName.collectAsState()
+  val isUploading by viewModel.isUploading.collectAsState()
+  val configExportState by viewModel.configExportState.collectAsState()
 
   var importSucceeded by remember { mutableStateOf(false) }
 
@@ -56,26 +61,67 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
   val exportChooserTitle = stringResource(R.string.export_config_title)
   val appName = stringResource(R.string.app_name)
 
-  val importLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-      val json =
-        uri?.let {
-          runCatching {
-            context.contentResolver.openInputStream(it)?.use { stream -> stream.bufferedReader().readText() }
-          }.getOrNull()
+  LaunchedEffect(configExportState) {
+    val state = configExportState ?: return@LaunchedEffect
+    val message =
+      when (state) {
+        is ExportResult.Success -> {
+          val folderLabel = exportFolderName?.takeIf { it.isNotBlank() }
+          if (folderLabel != null) {
+            context.getString(R.string.export_config_saved_to_folder, folderLabel)
+          } else {
+            context.getString(R.string.export_config_saved)
+          }
         }
 
-      importSucceeded = json != null && viewModel.importSettingsJson(json)
+        ExportResult.Busy -> {
+          context.getString(R.string.export_busy)
+        }
 
-      if (uri != null && !importSucceeded) {
-        Toast.makeText(context, importFailedToast, Toast.LENGTH_SHORT).show()
+        ExportResult.NoDestination -> {
+          context.getString(R.string.export_no_folder)
+        }
+
+        ExportResult.Empty -> {
+          context.getString(R.string.export_config_failed_toast)
+        }
+
+        is ExportResult.Failure -> {
+          Timber.w("Configuration export failed: %s", state.message)
+          context.getString(R.string.export_config_failed_toast)
+        }
+      }
+    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    viewModel.clearConfigExportState()
+  }
+
+  val openConfigContract = remember { OpenConfigDocumentContract() }
+  val importLauncher =
+    rememberLauncherForActivityResult(openConfigContract) { uri ->
+      uri ?: return@rememberLauncherForActivityResult
+      scope.launch {
+        val imported =
+          withContext(Dispatchers.IO) {
+            val json =
+              runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                  readBoundedUtf8Text(stream)
+                }
+              }.onFailure { Timber.w(it, "Unable to read selected configuration file") }
+                .getOrNull()
+            json != null && viewModel.importSettingsJson(json)
+          }
+        importSucceeded = imported
+        if (!imported) {
+          Toast.makeText(context, importFailedToast, Toast.LENGTH_SHORT).show()
+        }
       }
     }
 
-  val onExport = {
+  val onShare = {
     viewModel
       .provideConfigArchive()
-      ?.let { context.shareFile(it, "application/json", exportChooserTitle, "$appName settings") }
+      ?.let { context.shareFile(it, MIME_TYPE_JSON, exportChooserTitle, "$appName settings") }
       ?: Toast.makeText(context, exportFailedToast, Toast.LENGTH_SHORT).show()
   }
 
@@ -93,9 +139,16 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
     content = { innerPadding ->
       ConfigBackupContent(
         modifier = Modifier.padding(innerPadding),
+        exportFolderUri = exportFolderUri,
+        exportFolderName = exportFolderName,
+        isUploading = isUploading,
         importSucceeded = importSucceeded,
-        onImport = { importLauncher.launch(arrayOf("application/json")) },
-        onExport = { onExport() },
+        onImport = {
+          val initialUri = exportFolderUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+          importLauncher.launch(initialUri)
+        },
+        onExportToFolder = { viewModel.exportConfigToFolder() },
+        onShare = { onShare() },
         onRestart = { context.restartApplication() },
       )
     },
@@ -103,13 +156,36 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun ConfigBackupContent(
+internal fun ConfigBackupContent(
+  exportFolderUri: String?,
+  exportFolderName: String?,
+  isUploading: Boolean,
   importSucceeded: Boolean,
   onImport: () -> Unit,
-  onExport: () -> Unit,
+  onExportToFolder: () -> Unit,
+  onShare: () -> Unit,
   onRestart: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val hasExportFolder = exportFolderUri != null
+  val nonBlankName = exportFolderName?.takeIf { it.isNotBlank() }
+
+  val importDescription =
+    if (hasExportFolder) {
+      nonBlankName?.let { stringResource(R.string.import_config_description_folder, it) }
+        ?: stringResource(R.string.import_config_description_folder_fallback)
+    } else {
+      stringResource(R.string.import_config_description)
+    }
+
+  val exportDescription =
+    if (hasExportFolder) {
+      nonBlankName?.let { stringResource(R.string.export_config_description_folder, it) }
+        ?: stringResource(R.string.export_config_description_folder_fallback)
+    } else {
+      stringResource(R.string.export_config_description)
+    }
+
   Column(
     modifier = modifier.fillMaxSize(),
     verticalArrangement = Arrangement.SpaceBetween,
@@ -125,15 +201,26 @@ private fun ConfigBackupContent(
     ) {
       AdvancedSettingsSimpleItemComposable(
         title = stringResource(R.string.import_config_title),
-        description = stringResource(R.string.import_config_description),
+        description = importDescription,
+        descriptionMaxLines = 2,
         onclick = onImport,
       )
 
       AdvancedSettingsSimpleItemComposable(
         title = stringResource(R.string.export_config_title),
-        description = stringResource(R.string.export_config_description),
-        onclick = onExport,
+        description = exportDescription,
+        enabled = !hasExportFolder || !isUploading,
+        descriptionMaxLines = 2,
+        onclick = if (hasExportFolder) onExportToFolder else onShare,
       )
+
+      if (hasExportFolder) {
+        AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.share_config_title),
+          description = stringResource(R.string.export_config_description),
+          onclick = onShare,
+        )
+      }
     }
 
     if (importSucceeded) {
