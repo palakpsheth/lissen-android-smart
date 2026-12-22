@@ -1,5 +1,7 @@
 package org.grakovne.lissen.ui
 
+import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
@@ -18,18 +20,25 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
+import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.EqualizerSettings
+import org.grakovne.lissen.logging.TestExportDocumentsProvider
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
+import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
+import org.grakovne.lissen.persistence.preferences.SettingsBackup
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
 import org.grakovne.lissen.ui.activity.AppActivity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
@@ -77,9 +86,29 @@ class SettingsE2ETest {
       override fun after() {
         diagnosticsPreferences.saveExportFolder(null)
         diagnosticsPreferences.saveActiveSyncEnabled(false)
+        resetTestExportProvider()
         playbackTeardown.run()
       }
     }
+
+  private val testProviderUri: Uri = Uri.parse("content://${TestExportDocumentsProvider.AUTHORITY}")
+
+  private fun resetTestExportProvider() {
+    InstrumentationRegistry
+      .getInstrumentation()
+      .targetContext
+      .contentResolver
+      .call(testProviderUri, TestExportDocumentsProvider.METHOD_RESET, null, null)
+  }
+
+  private fun readTestProviderFileText(name: String): String =
+    InstrumentationRegistry
+      .getInstrumentation()
+      .targetContext
+      .contentResolver
+      .call(testProviderUri, TestExportDocumentsProvider.METHOD_READ_FILE, name, null)
+      ?.getByteArray(TestExportDocumentsProvider.EXTRA_BYTES)!!
+      .toString(Charsets.UTF_8)
 
   @get:Rule(order = 3)
   val composeRule = createAndroidComposeRule<AppActivity>()
@@ -127,8 +156,9 @@ class SettingsE2ETest {
     )
   }
 
-  private fun navigateToGeneralAdvancedSettings() {
+  private fun navigateToGeneralAdvancedSettings(afterLogin: () -> Unit = {}) {
     login()
+    afterLogin()
     composeRule.onNodeWithContentDescription("Menu").performClick()
     composeRule.onNodeWithText("Application settings").performClick()
     composeRule.waitUntilAtLeastOneExists(
@@ -244,26 +274,24 @@ class SettingsE2ETest {
   }
 
   @Test
-  fun advancedSettings_configuredExportFolder_displaysOnceAndClearsViaTrailingIcon() {
-    login()
-    diagnosticsPreferences.saveExportFolder(
-      ExportFolder(
-        uri = "content://com.android.externalstorage.documents/tree/primary%3ALissenSync",
-        name = "Lissen Sync",
-      ),
-    )
+  fun advancedSettings_configuredExportFolder_displaysOnceUploadsToSafAndClearsViaTrailingIcon() {
+    resetTestExportProvider()
+    val realTreeUri =
+      DocumentsContract
+        .buildTreeDocumentUri(
+          TestExportDocumentsProvider.AUTHORITY,
+          TestExportDocumentsProvider.ROOT_DOC_ID,
+        ).toString()
 
-    composeRule.onNodeWithContentDescription("Menu").performClick()
-    composeRule.onNodeWithText("Application settings").performClick()
-    composeRule.waitUntilAtLeastOneExists(
-      matcher = hasTestTag("settingsScreen"),
-      timeoutMillis = TIMEOUT_MS,
-    )
-    composeRule.onNodeWithText("Advanced").performClick()
-    composeRule.waitUntilAtLeastOneExists(
-      matcher = hasText("Clear thumbnail cache"),
-      timeoutMillis = TIMEOUT_MS,
-    )
+    navigateToGeneralAdvancedSettings {
+      playbackPreferences.savePlaybackSpeed(1.65f)
+      diagnosticsPreferences.saveExportFolder(
+        ExportFolder(
+          uri = realTreeUri,
+          name = "Lissen Sync",
+        ),
+      )
+    }
 
     composeRule.onNodeWithText("Export folder").performScrollTo().assertIsDisplayed()
     composeRule.onAllNodesWithText("Lissen Sync").assertCountEquals(1)
@@ -272,6 +300,19 @@ class SettingsE2ETest {
       .onNodeWithText("Upload diagnostics and configuration now")
       .performScrollTo()
       .assertIsDisplayed()
+
+    composeRule.onNodeWithText("Upload now").performScrollTo().performClick()
+    composeRule.waitUntil(TIMEOUT_MS) { diagnosticsPreferences.getLastSuccessfulExportAt() > 0L }
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Last synced ", substring = true),
+      timeoutMillis = TIMEOUT_MS,
+    )
+    composeRule.onNode(hasText("Last synced ", substring = true)).performScrollTo().assertIsDisplayed()
+
+    val uploadedJson = readTestProviderFileText(LissenConfigProvider.FILE_CONFIG_NAME)
+    val parsedBackup = moshi.adapter(SettingsBackup::class.java).fromJson(uploadedJson)
+    assertNotNull(parsedBackup)
+    assertEquals(1.65f, parsedBackup!!.playbackSpeed)
 
     composeRule
       .onNodeWithContentDescription("Remove export folder")

@@ -9,10 +9,12 @@ import org.grakovne.lissen.common.AudioFocusLossPolicy
 import org.grakovne.lissen.common.ColorScheme
 import org.grakovne.lissen.domain.AudioOutputRoute
 import org.grakovne.lissen.domain.EqualizerSettings
+import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.NetworkTransport
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartTimerOption
@@ -33,6 +35,7 @@ import org.grakovne.lissen.persistence.preferences.SettingsBackupManager
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -88,6 +91,24 @@ class LogExportIntegrationTest {
           LocalUrl(route = "https://abs.internal.lan:8443"),
         )
 
+      val seededLearnedState =
+        SmartSleepLearnedState(
+          nightstandBaseMinutes = 27,
+          darkLuxBoost = 1.35f,
+          localGroundPressureHpa = 835.0f,
+          trainedSessionsCount = 6,
+          lastOptimizedAtEpochMs = 1_765_800_000_000L,
+          lastReplayLoss = 41.25f,
+          lastUnrescuedExpiry =
+            LastUnrescuedExpiry(
+              bookId = "book-int",
+              expiryEpochMs = 1_765_800_100_000L,
+              rewoundToBookSeconds = 300.0,
+              appliedExtraRewindMinutes = 2,
+              surface = SmartSleepSurface.MATTRESS,
+            ),
+        )
+
       appearance.saveColorScheme(ColorScheme.BLACK)
       appearance.saveMaterialYouColors(true)
       playback.savePlaybackSpeed(1.4f)
@@ -98,6 +119,7 @@ class LogExportIntegrationTest {
       playback.saveAudioFocusLossPolicy(AudioFocusLossPolicy.PAUSE)
       playback.saveDefaultTimerOption(SmartTimerOption)
       playback.saveSleepTimerSettings(SleepTimerSettings.Default.copy(fadeSeconds = 40))
+      playback.saveSmartSleepLearnedState(seededLearnedState)
       connection.saveSslBypass(true)
       connection.saveUserAgent("LissenIntegrationTest/1.0")
       connection.saveCustomHeaders(customHeaders)
@@ -178,21 +200,30 @@ class LogExportIntegrationTest {
         // Privacy invariant: diagnostics zip contains strictly logs/ + telemetry/ and ZERO config/headers/URLs
         ZipFile(exportedZipFile).use { zip ->
           val entries = zip.fileHeaders.map { it.fileName }
-          assertTrue(entries.isNotEmpty())
+          assertTrue(entries.contains("logs/lissen_log.txt"), "Expected logs/lissen_log.txt in $entries")
+          assertTrue(entries.any { it.startsWith("telemetry/") }, "Expected telemetry/ entry in $entries")
           assertTrue(entries.all { it.startsWith("logs/") || it.startsWith("telemetry/") })
           assertTrue(entries.none { it.contains("lissen-settings.json") || it.contains("local_salt") })
 
+          val forbiddenMarkers =
+            listOf(
+              "cf-super-secret-value-999",
+              "CF-Access-Client-Secret",
+              "CF-Access-Client-Id",
+              "cf-client-id-123",
+              "abs.internal.lan",
+              "abs-query-secret",
+              "raw-jwt-bearer-secret",
+              "customHeaders",
+              "localUrls",
+              "lissen-settings.json",
+            )
+
           entries.forEach { entryName ->
-            if (!entryName.endsWith(".bin")) {
-              val text =
-                zip.getInputStream(zip.getFileHeader(entryName)).use {
-                  it.readBytes().toString(Charsets.UTF_8)
-                }
-              assertFalse(text.contains("cf-super-secret-value-999"))
-              assertFalse(text.contains("CF-Access-Client-Secret"))
-              assertFalse(text.contains("abs-query-secret"))
-              assertFalse(text.contains("raw-jwt-bearer-secret"))
-              assertFalse(text.contains("lissen-settings.json"))
+            val rawBytes = zip.getInputStream(zip.getFileHeader(entryName)).use { it.readBytes() }
+            val decoded = rawBytes.toString(Charsets.ISO_8859_1)
+            forbiddenMarkers.forEach { marker ->
+              assertFalse(decoded.contains(marker), "Forbidden marker '$marker' leaked into ZIP entry '$entryName'")
             }
           }
         }
@@ -218,6 +249,8 @@ class LogExportIntegrationTest {
         assertEquals(AudioFocusLossPolicy.PAUSE, playback.getAudioFocusLossPolicy())
         assertEquals(SmartTimerOption, playback.getDefaultTimerOption())
         assertEquals(40, playback.getSleepTimerSettings().fadeSeconds)
+        assertEquals(seededLearnedState.copy(lastUnrescuedExpiry = null), playback.getSmartSleepLearnedState())
+        assertNull(playback.getSmartSleepLearnedState().lastUnrescuedExpiry)
         assertTrue(connection.getSslBypass())
         assertEquals("LissenIntegrationTest/1.0", connection.getUserAgent())
         assertEquals(customHeaders, connection.getCustomHeaders())
@@ -237,7 +270,14 @@ class LogExportIntegrationTest {
         val updatedJson = File(safDestinationDir, LissenConfigProvider.FILE_CONFIG_NAME).readText()
         assertTrue(updatedJson.length < exportedJson.length)
         assertFalse(updatedJson.contains("cf-super-secret-value-999"))
-        assertTrue(updatedJson.contains("\"playbackSpeed\":1.85"))
+
+        // Full Moshi re-import of updatedJson proves lossless second-write state
+        fakePrefs.edit().clear().commit()
+        assertTrue(configProvider.importConfig(updatedJson))
+        assertEquals(1.85f, playback.getPlaybackSpeed())
+        assertEquals(emptyList<ServerRequestHeader>(), connection.getCustomHeaders())
+        assertEquals(localUrls, connection.getLocalUrls())
+        assertEquals(seededLearnedState.copy(lastUnrescuedExpiry = null), playback.getSmartSleepLearnedState())
       } finally {
         tree.close()
       }

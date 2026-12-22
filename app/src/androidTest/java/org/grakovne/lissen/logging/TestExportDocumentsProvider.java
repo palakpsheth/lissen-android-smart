@@ -2,12 +2,15 @@ package org.grakovne.lissen.logging;
 
 import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.database.MatrixCursor;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
@@ -16,6 +19,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,27 +31,33 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Real {@link DocumentsProvider} used by {@code SafExportFileSinkAndroidTest} to verify SAF export
- * semantics on Android: AOSP {@link MimeTypeMap} extension appending, {@code createDocument}
- * collision deduplication, {@code renameDocument} collision failures, and real {@link
- * ParcelFileDescriptor#parseMode} handling.
+ * Real {@link DocumentsProvider} used by {@code SafExportFileSinkAndroidTest}, {@code
+ * SettingsE2ETest}, and {@code ConfigBackupE2ETest} to verify SAF export semantics on Android: AOSP
+ * {@link MimeTypeMap} extension appending, {@code createDocument} collision deduplication and
+ * in-place reuse, {@code renameDocument} collision failures, and real {@link
+ * ParcelFileDescriptor#parseMode} truncation handling.
  *
- * <p>Implemented in pure Java (zero {@code kotlin-stdlib} references) because Android instantiates
- * providers declared in {@code androidTest/AndroidManifest.xml} inside the standalone {@code
- * com.triplicatebio.lissen.debug.test} process, where AGP deduplicates {@code kotlin-stdlib} out of
- * {@code app-debug-androidTest.apk}.
+ * <p>Implemented in pure Java (zero {@code kotlin-stdlib} / AndroidX references) because Android
+ * instantiates providers declared in {@code androidTest/AndroidManifest.xml} inside the standalone
+ * {@code com.triplicatebio.lissen.debug.test} process, where AGP deduplicates {@code kotlin-stdlib}
+ * out of {@code app-debug-androidTest.apk}.
  */
 public final class TestExportDocumentsProvider extends DocumentsProvider {
   public static final String AUTHORITY = "com.triplicatebio.lissen.debug.test.exportdocuments";
   public static final String ROOT_DOC_ID = "root";
+  private static final String DEBUG_TARGET_PACKAGE = "com.triplicatebio.lissen.debug";
 
   public static final String METHOD_RESET = "test:reset";
   public static final String METHOD_CONFIGURE = "test:configure";
   public static final String METHOD_SEED_DIR = "test:seedDir";
+  public static final String METHOD_SEED_FILE = "test:seedFile";
   public static final String METHOD_LIST_FILES = "test:listFiles";
+  public static final String METHOD_LIST_DIRS = "test:listDirs";
   public static final String METHOD_READ_FILE = "test:readFile";
 
   public static final String EXTRA_SUPPORTS_RENAME = "supportsRename";
+  public static final String EXTRA_REUSE_EXISTING_ON_CREATE = "reuseExistingOnCreate";
+  public static final String EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE = "deduplicateOpaqueOnCreate";
   public static final String EXTRA_FAIL_NEXT_FINAL_RENAME = "failNextFinalRename";
   public static final String EXTRA_MANGLE_NEXT_FINAL_RENAME = "mangleNextFinalRename";
   public static final String EXTRA_NAMES = "names";
@@ -76,6 +86,8 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   private File opaqueBlobsDir;
 
   private boolean supportsRename = true;
+  private boolean reuseExistingOnCreate = false;
+  private boolean deduplicateOpaqueOnCreate = false;
   private boolean failNextFinalRename = false;
   private String mangleNextFinalRenameTo = null;
   private int nextOpaqueId = 1;
@@ -92,6 +104,10 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
       this.mimeType = mimeType;
       this.file = file;
     }
+
+    boolean isDirectory() {
+      return Document.MIME_TYPE_DIR.equals(mimeType);
+    }
   }
 
   private final Map<String, OpaqueDoc> opaqueDocs = new LinkedHashMap<>();
@@ -104,8 +120,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
     patched.readPermission = Manifest.permission.MANAGE_DOCUMENTS;
     patched.writePermission = Manifest.permission.MANAGE_DOCUMENTS;
     super.attachInfo(context, patched);
-    // Allow instrumented tests in the debug target UID to access this androidTest provider
-    // directly.
+    // Access is strictly gated by enforceCallerUid() to the test & debug target UIDs.
     setReadPermission(null);
     setWritePermission(null);
   }
@@ -124,8 +139,29 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
     return true;
   }
 
+  private void enforceCallerUid() {
+    int callingUid = Binder.getCallingUid();
+    if (callingUid == Process.myUid()) {
+      return;
+    }
+    Context context = getContext();
+    if (context != null) {
+      try {
+        int targetUid =
+            context.getPackageManager().getApplicationInfo(DEBUG_TARGET_PACKAGE, 0).uid;
+        if (callingUid == targetUid) {
+          return;
+        }
+      } catch (PackageManager.NameNotFoundException ignored) {
+        // Deny unknown callers below.
+      }
+    }
+    throw new SecurityException("Unauthorized caller UID: " + callingUid);
+  }
+
   @Override
   public Bundle call(String method, String arg, Bundle extras) {
+    enforceCallerUid();
     if (method == null || !method.startsWith("test:")) {
       return super.call(method, arg, extras);
     }
@@ -138,6 +174,8 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         opaqueDocs.clear();
         nextOpaqueId = 1;
         supportsRename = true;
+        reuseExistingOnCreate = false;
+        deduplicateOpaqueOnCreate = false;
         failNextFinalRename = false;
         mangleNextFinalRenameTo = null;
         return new Bundle();
@@ -146,6 +184,12 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         if (extras != null) {
           if (extras.containsKey(EXTRA_SUPPORTS_RENAME)) {
             supportsRename = extras.getBoolean(EXTRA_SUPPORTS_RENAME);
+          }
+          if (extras.containsKey(EXTRA_REUSE_EXISTING_ON_CREATE)) {
+            reuseExistingOnCreate = extras.getBoolean(EXTRA_REUSE_EXISTING_ON_CREATE);
+          }
+          if (extras.containsKey(EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE)) {
+            deduplicateOpaqueOnCreate = extras.getBoolean(EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE);
           }
           if (extras.containsKey(EXTRA_FAIL_NEXT_FINAL_RENAME)) {
             failNextFinalRename = extras.getBoolean(EXTRA_FAIL_NEXT_FINAL_RENAME);
@@ -157,11 +201,36 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         return new Bundle();
       }
       if (METHOD_SEED_DIR.equals(method)) {
-        if (arg == null) {
+        if (arg == null || arg.isEmpty()) {
           throw new IllegalArgumentException("Missing directory name");
         }
+        File validated = resolveFsFile(ROOT_DOC_ID + "/" + arg);
         if (supportsRename) {
-          new File(rootDir, arg).mkdirs();
+          if (!validated.mkdirs() && !validated.isDirectory()) {
+            throw new IllegalStateException("Failed to seed directory: " + arg);
+          }
+        } else {
+          String id = "opaque-dir-" + (nextOpaqueId++);
+          opaqueDocs.put(id, new OpaqueDoc(id, arg, Document.MIME_TYPE_DIR, null));
+        }
+        return new Bundle();
+      }
+      if (METHOD_SEED_FILE.equals(method)) {
+        if (arg == null || arg.isEmpty()) {
+          throw new IllegalArgumentException("Missing file name");
+        }
+        byte[] content = extras != null ? extras.getByteArray(EXTRA_BYTES) : null;
+        if (content == null) {
+          content = new byte[0];
+        }
+        File validated = resolveFsFile(ROOT_DOC_ID + "/" + arg);
+        if (supportsRename) {
+          writeFileBytes(validated, content);
+        } else {
+          String id = "opaque-" + (nextOpaqueId++);
+          File blob = new File(opaqueBlobsDir, id);
+          writeFileBytes(blob, content);
+          opaqueDocs.put(id, new OpaqueDoc(id, arg, inferMimeType(arg), blob));
         }
         return new Bundle();
       }
@@ -178,7 +247,32 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
           }
         } else {
           for (OpaqueDoc doc : opaqueDocs.values()) {
-            names.add(doc.displayName);
+            if (!doc.isDirectory()) {
+              names.add(doc.displayName);
+            }
+          }
+        }
+        Collections.sort(names);
+        Bundle result = new Bundle();
+        result.putStringArrayList(EXTRA_NAMES, names);
+        return result;
+      }
+      if (METHOD_LIST_DIRS.equals(method)) {
+        ArrayList<String> names = new ArrayList<>();
+        if (supportsRename) {
+          File[] files = rootDir.listFiles();
+          if (files != null) {
+            for (File file : files) {
+              if (file.isDirectory()) {
+                names.add(file.getName());
+              }
+            }
+          }
+        } else {
+          for (OpaqueDoc doc : opaqueDocs.values()) {
+            if (doc.isDirectory()) {
+              names.add(doc.displayName);
+            }
           }
         }
         Collections.sort(names);
@@ -187,20 +281,20 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         return result;
       }
       if (METHOD_READ_FILE.equals(method)) {
-        if (arg == null) {
+        if (arg == null || arg.isEmpty()) {
           throw new IllegalArgumentException("Missing file name");
         }
+        File validated = resolveFsFile(ROOT_DOC_ID + "/" + arg);
         byte[] bytes;
         if (supportsRename) {
-          File file = new File(rootDir, arg);
-          if (!file.isFile()) {
+          if (!validated.isFile()) {
             throw new IllegalStateException("File not found: " + arg);
           }
-          bytes = readFileBytes(file);
+          bytes = readFileBytes(validated);
         } else {
           List<OpaqueDoc> matches = new ArrayList<>();
           for (OpaqueDoc doc : opaqueDocs.values()) {
-            if (arg.equals(doc.displayName)) {
+            if (!doc.isDirectory() && arg.equals(doc.displayName)) {
               matches.add(doc);
             }
           }
@@ -220,6 +314,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
 
   @Override
   public boolean isChildDocument(String parentDocumentId, String documentId) {
+    enforceCallerUid();
     synchronized (lock) {
       if (ROOT_DOC_ID.equals(parentDocumentId)) {
         if (ROOT_DOC_ID.equals(documentId)) {
@@ -240,6 +335,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
 
   @Override
   public Cursor queryRoots(String[] projection) {
+    enforceCallerUid();
     MatrixCursor cursor =
         new MatrixCursor(projection != null ? projection : DEFAULT_ROOT_PROJECTION);
     MatrixCursor.RowBuilder row = cursor.newRow();
@@ -252,6 +348,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
 
   @Override
   public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
+    enforceCallerUid();
     synchronized (lock) {
       MatrixCursor cursor =
           new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
@@ -270,14 +367,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
           if (doc == null) {
             throw new FileNotFoundException(documentId);
           }
-          includeRow(
-              cursor,
-              doc.id,
-              doc.displayName,
-              doc.mimeType,
-              Document.FLAG_SUPPORTS_WRITE | Document.FLAG_SUPPORTS_DELETE,
-              doc.file.length(),
-              doc.file.lastModified());
+          includeOpaqueDoc(cursor, doc);
         }
       } else {
         File file = resolveFsFile(documentId);
@@ -293,6 +383,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   @Override
   public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
       throws FileNotFoundException {
+    enforceCallerUid();
     synchronized (lock) {
       MatrixCursor cursor =
           new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
@@ -301,14 +392,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
           throw new FileNotFoundException(parentDocumentId);
         }
         for (OpaqueDoc doc : opaqueDocs.values()) {
-          includeRow(
-              cursor,
-              doc.id,
-              doc.displayName,
-              doc.mimeType,
-              Document.FLAG_SUPPORTS_WRITE | Document.FLAG_SUPPORTS_DELETE,
-              doc.file.length(),
-              doc.file.lastModified());
+          includeOpaqueDoc(cursor, doc);
         }
       } else {
         File dir = resolveFsFile(parentDocumentId);
@@ -330,16 +414,32 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   @Override
   public String createDocument(String parentDocumentId, String mimeType, String displayName)
       throws FileNotFoundException {
+    enforceCallerUid();
     synchronized (lock) {
       String normalizedName = applyAospMimeTypeExtensionRule(mimeType, displayName);
+      boolean isDir = Document.MIME_TYPE_DIR.equals(mimeType);
       if (!supportsRename) {
         if (!ROOT_DOC_ID.equals(parentDocumentId)) {
           throw new FileNotFoundException(parentDocumentId);
         }
+        if (!isDir && reuseExistingOnCreate) {
+          for (OpaqueDoc existing : opaqueDocs.values()) {
+            if (!existing.isDirectory() && normalizedName.equals(existing.displayName)) {
+              return existing.id;
+            }
+          }
+        }
+        String effectiveName =
+            deduplicateOpaqueOnCreate
+                ? buildUniqueOpaqueName(normalizedName, isDir)
+                : normalizedName;
         String id = "opaque-" + (nextOpaqueId++);
-        File blob = new File(opaqueBlobsDir, id);
-        createNewFileOrThrow(blob);
-        opaqueDocs.put(id, new OpaqueDoc(id, normalizedName, mimeType, blob));
+        File blob = null;
+        if (!isDir) {
+          blob = new File(opaqueBlobsDir, id);
+          createNewFileOrThrow(blob);
+        }
+        opaqueDocs.put(id, new OpaqueDoc(id, effectiveName, mimeType, blob));
         return id;
       }
 
@@ -347,7 +447,12 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
       if (!parent.isDirectory()) {
         throw new FileNotFoundException(parentDocumentId);
       }
-      boolean isDir = Document.MIME_TYPE_DIR.equals(mimeType);
+      if (!isDir && reuseExistingOnCreate) {
+        File existing = new File(parent, normalizedName);
+        if (existing.isFile()) {
+          return toFsDocId(existing);
+        }
+      }
       File target = buildUniqueFsFile(parent, normalizedName, isDir);
       boolean created = isDir ? target.mkdir() : createNewFileChecked(target);
       if (!created) {
@@ -359,6 +464,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
 
   @Override
   public String renameDocument(String documentId, String displayName) throws FileNotFoundException {
+    enforceCallerUid();
     synchronized (lock) {
       if (!supportsRename) {
         throw new UnsupportedOperationException("Rename is disabled");
@@ -368,10 +474,10 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         throw new FileNotFoundException(documentId);
       }
 
+      boolean beforeIsPart = isStagingPartName(before.getName());
+      boolean afterIsPart = isStagingPartName(displayName);
       boolean isFinalTarget =
-          !displayName.endsWith(".bak")
-              && !displayName.endsWith(".part")
-              && before.getName().endsWith(".part");
+          !displayName.endsWith(".bak") && !afterIsPart && beforeIsPart;
       if (isFinalTarget && failNextFinalRename) {
         failNextFinalRename = false;
         throw new IllegalStateException("Injected rename failure for " + displayName);
@@ -399,13 +505,16 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
 
   @Override
   public void deleteDocument(String documentId) throws FileNotFoundException {
+    enforceCallerUid();
     synchronized (lock) {
       if (!supportsRename) {
         OpaqueDoc removed = opaqueDocs.remove(documentId);
         if (removed == null) {
           throw new FileNotFoundException(documentId);
         }
-        removed.file.delete();
+        if (removed.file != null) {
+          removed.file.delete();
+        }
         return;
       }
       File target = resolveFsFile(documentId);
@@ -421,11 +530,12 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   @Override
   public ParcelFileDescriptor openDocument(
       String documentId, String mode, CancellationSignal signal) throws FileNotFoundException {
+    enforceCallerUid();
     File file;
     synchronized (lock) {
       if (!supportsRename) {
         OpaqueDoc doc = opaqueDocs.get(documentId);
-        if (doc == null) {
+        if (doc == null || doc.file == null) {
           throw new FileNotFoundException(documentId);
         }
         file = doc.file;
@@ -440,13 +550,10 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
     return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode));
   }
 
-  /**
-   * Mirrors AOSP {@code FileSystemProvider} / {@link MimeTypeMap} extension enforcement: when
-   * {@code mimeType} is a concrete type (not {@code application/octet-stream} or directory) and
-   * {@code displayName}'s current extension does not resolve back to {@code mimeType}, appends the
-   * canonical extension for {@code mimeType} (e.g. {@code lissen-settings.json.part} with {@code
-   * application/json} -> {@code lissen-settings.json.part.json}).
-   */
+  private static boolean isStagingPartName(String name) {
+    return name.endsWith(".part") || name.contains(".part.");
+  }
+
   private static String applyAospMimeTypeExtensionRule(String mimeType, String displayName) {
     if (Document.MIME_TYPE_DIR.equals(mimeType) || "application/octet-stream".equals(mimeType)) {
       return displayName;
@@ -471,6 +578,31 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
     return (canonicalExt != null && !canonicalExt.isEmpty())
         ? displayName + "." + canonicalExt
         : displayName;
+  }
+
+  private String buildUniqueOpaqueName(String name, boolean isDirectory) {
+    if (!hasOpaqueDisplayName(name)) {
+      return name;
+    }
+    int dotIndex = isDirectory ? -1 : name.lastIndexOf('.');
+    String baseName = dotIndex > 0 ? name.substring(0, dotIndex) : name;
+    String extSuffix = dotIndex > 0 ? name.substring(dotIndex) : "";
+    int n = 1;
+    String candidate = baseName + " (" + n + ")" + extSuffix;
+    while (hasOpaqueDisplayName(candidate)) {
+      n += 1;
+      candidate = baseName + " (" + n + ")" + extSuffix;
+    }
+    return candidate;
+  }
+
+  private boolean hasOpaqueDisplayName(String displayName) {
+    for (OpaqueDoc doc : opaqueDocs.values()) {
+      if (displayName.equals(doc.displayName)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static File buildUniqueFsFile(File parent, String name, boolean isDirectory) {
@@ -523,26 +655,35 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
     return ROOT_DOC_ID + "/" + relative;
   }
 
+  private static void includeOpaqueDoc(MatrixCursor cursor, OpaqueDoc doc) {
+    int flags =
+        doc.isDirectory()
+            ? (Document.FLAG_DIR_SUPPORTS_CREATE | Document.FLAG_SUPPORTS_DELETE)
+            : (Document.FLAG_SUPPORTS_WRITE | Document.FLAG_SUPPORTS_DELETE);
+    long size = doc.file != null ? doc.file.length() : 0L;
+    long lastModified = doc.file != null ? doc.file.lastModified() : 0L;
+    includeRow(cursor, doc.id, doc.displayName, doc.mimeType, flags, size, lastModified);
+  }
+
+  private static String inferMimeType(String fileName) {
+    int dot = fileName.lastIndexOf('.');
+    String ext = dot >= 0 ? fileName.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+    String resolved = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+    if (resolved != null) {
+      return resolved;
+    }
+    if ("json".equals(ext)) {
+      return "application/json";
+    }
+    if ("zip".equals(ext)) {
+      return "application/zip";
+    }
+    return "application/octet-stream";
+  }
+
   private void includeFsFile(MatrixCursor cursor, String docId, File file) {
     boolean isDir = file.isDirectory();
-    String mimeType;
-    if (isDir) {
-      mimeType = Document.MIME_TYPE_DIR;
-    } else {
-      String name = file.getName();
-      int dot = name.lastIndexOf('.');
-      String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
-      String resolved = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-      if (resolved != null) {
-        mimeType = resolved;
-      } else if ("json".equals(ext)) {
-        mimeType = "application/json";
-      } else if ("zip".equals(ext)) {
-        mimeType = "application/zip";
-      } else {
-        mimeType = "application/octet-stream";
-      }
-    }
+    String mimeType = isDir ? Document.MIME_TYPE_DIR : inferMimeType(file.getName());
 
     int flags;
     if (isDir) {
@@ -617,6 +758,15 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
       return file.createNewFile();
     } catch (IOException ex) {
       throw new IllegalStateException("Failed to create " + file, ex);
+    }
+  }
+
+  private static void writeFileBytes(File file, byte[] bytes) {
+    try (FileOutputStream out = new FileOutputStream(file, false)) {
+      out.write(bytes);
+      out.flush();
+    } catch (IOException ex) {
+      throw new IllegalStateException("Failed to seed file " + file, ex);
     }
   }
 

@@ -173,4 +173,109 @@ class ExportSyncTimeFormatterTest {
       ),
     )
   }
+
+  @Test
+  fun `uses caller zoneId for New Year boundary and formats 12_00 noon accurately`() {
+    val laZone = ZoneId.of("America/Los_Angeles")
+    // 2027-01-01T02:00:00Z is still 2026-12-31T18:00:00-08:00 in Los Angeles
+    val nowUtc2027ButLa2026Ms =
+      ZonedDateTime
+        .of(2027, 1, 1, 2, 0, 0, 0, utc)
+        .toInstant()
+        .toEpochMilli()
+    // 2026-12-31T12:00:00-08:00 (noon in Los Angeles, 20:00 UTC)
+    val noonLaMs =
+      ZonedDateTime
+        .of(2026, 12, 31, 12, 0, 0, 0, laZone)
+        .toInstant()
+        .toEpochMilli()
+
+    assertEquals(
+      "Dec 31, 12:00 PM",
+      formatLastSyncedTimestamp(
+        epochMs = noonLaMs,
+        is24Hour = false,
+        nowEpochMs = nowUtc2027ButLa2026Ms,
+        zoneId = laZone,
+        locale = Locale.US,
+      ),
+    )
+    assertEquals(
+      "Dec 31, 12:00",
+      formatLastSyncedTimestamp(
+        epochMs = noonLaMs,
+        is24Hour = true,
+        nowEpochMs = nowUtc2027ButLa2026Ms,
+        zoneId = laZone,
+        locale = Locale.US,
+      ),
+    )
+    // In UTC, now is 2027 while synced is 2026, so the year 2026 is included
+    assertEquals(
+      "Dec 31, 2026, 8:00 PM",
+      formatLastSyncedTimestamp(
+        epochMs = noonLaMs,
+        is24Hour = false,
+        nowEpochMs = nowUtc2027ButLa2026Ms,
+        zoneId = utc,
+        locale = Locale.US,
+      ),
+    )
+  }
+
+  @Test
+  fun `honors localized patternOverride and patternResolver and falls back cleanly on unsupported ICU symbols`() {
+    val dec22Ms =
+      ZonedDateTime
+        .of(2026, 12, 22, 14, 35, 0, 0, utc)
+        .toInstant()
+        .toEpochMilli()
+    val pastYearMs =
+      ZonedDateTime
+        .of(2025, 12, 22, 14, 35, 0, 0, utc)
+        .toInstant()
+        .toEpochMilli()
+
+    assertEquals(
+      "22. Dez., 14:35",
+      formatLastSyncedTimestamp(
+        epochMs = dec22Ms,
+        is24Hour = true,
+        nowEpochMs = now2026Ms,
+        zoneId = utc,
+        locale = Locale.GERMANY,
+        patternOverride = "d. MMM, HH:mm",
+      ),
+    )
+
+    var requestedSkeleton: String? = null
+    assertEquals(
+      "2025年12月22日 14:35",
+      formatLastSyncedTimestamp(
+        epochMs = pastYearMs,
+        is24Hour = true,
+        nowEpochMs = now2026Ms,
+        zoneId = utc,
+        locale = Locale.JAPAN,
+        patternResolver = { _, skeleton ->
+          requestedSkeleton = skeleton
+          "yyyy年M月d日 HH:mm"
+        },
+      ),
+    )
+    assertEquals("yMMMdHm", requestedSkeleton)
+
+    // Unsupported DateTimeFormatter pattern letter 'I' falls back gracefully to default pattern
+    assertEquals(
+      "Dec 22, 2:35 PM",
+      formatLastSyncedTimestamp(
+        epochMs = dec22Ms,
+        is24Hour = false,
+        nowEpochMs = now2026Ms,
+        zoneId = utc,
+        locale = Locale.US,
+        patternResolver = { _, _ -> "MMM d, I h:mm" },
+      ),
+    )
+  }
 }

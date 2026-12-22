@@ -87,6 +87,28 @@ class BoundedConfigReaderTest {
   }
 
   @Test
+  fun `enforces default 1 MiB MAX_CONFIG_IMPORT_BYTES boundary and byte length over char length`() {
+    val exact1MiB = "a".repeat(MAX_CONFIG_IMPORT_BYTES)
+    assertEquals(
+      exact1MiB,
+      readBoundedUtf8Text(ByteArrayInputStream(exact1MiB.toByteArray(Charsets.UTF_8))),
+    )
+
+    val over1MiB = ByteArray(MAX_CONFIG_IMPORT_BYTES + 1) { 'a'.code.toByte() }
+    assertNull(readBoundedUtf8Text(ByteArrayInputStream(over1MiB)))
+
+    val multiByte = "日本語🎧é"
+    val multiByteUtf8 = multiByte.toByteArray(Charsets.UTF_8)
+    assertTrue(multiByte.length < multiByteUtf8.size)
+    assertNull(
+      readBoundedUtf8Text(
+        stream = ByteArrayInputStream(multiByteUtf8),
+        maxBytes = multiByteUtf8.size - 1,
+      ),
+    )
+  }
+
+  @Test
   fun `rejects negative maxBytes`() {
     assertThrows(IllegalArgumentException::class.java) {
       readBoundedUtf8Text(ByteArrayInputStream(ByteArray(0)), maxBytes = -1)

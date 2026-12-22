@@ -20,18 +20,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.restartApplication
 import org.grakovne.lissen.common.shareFile
@@ -47,14 +41,14 @@ import timber.log.Timber
 fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
   val viewModel: DiagnosticsSettingsViewModel = hiltViewModel()
   val context = LocalContext.current
-  val scope = rememberCoroutineScope()
+  val appResolver = context.applicationContext.contentResolver
 
   val exportFolderUri by viewModel.exportFolderUri.collectAsState()
   val exportFolderName by viewModel.exportFolderName.collectAsState()
   val isUploading by viewModel.isUploading.collectAsState()
   val configExportState by viewModel.configExportState.collectAsState()
-
-  var importSucceeded by remember { mutableStateOf(false) }
+  val importSucceeded by viewModel.importSucceeded.collectAsState()
+  val importFailed by viewModel.importFailed.collectAsState()
 
   val importFailedToast = stringResource(R.string.import_config_failed_toast)
   val exportFailedToast = stringResource(R.string.export_config_failed_toast)
@@ -91,28 +85,18 @@ fun ConfigBackupSettingsScreen(onBack: () -> Unit) {
     viewModel.clearConfigExportState()
   }
 
+  LaunchedEffect(importFailed) {
+    if (!importFailed) return@LaunchedEffect
+    Toast.makeText(context, importFailedToast, Toast.LENGTH_SHORT).show()
+    viewModel.clearImportFailed()
+  }
+
   val openConfigContract = remember { OpenConfigDocumentContract() }
   val importLauncher =
     rememberLauncherForActivityResult(openConfigContract) { uri ->
       viewModel.onDocumentPickerClosed()
       uri ?: return@rememberLauncherForActivityResult
-      scope.launch {
-        val imported =
-          withContext(Dispatchers.IO) {
-            val json =
-              runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                  readBoundedUtf8Text(stream)
-                }
-              }.onFailure { Timber.w(it, "Unable to read selected configuration file") }
-                .getOrNull()
-            json != null && viewModel.importSettingsJson(json)
-          }
-        importSucceeded = imported
-        if (!imported) {
-          Toast.makeText(context, importFailedToast, Toast.LENGTH_SHORT).show()
-        }
-      }
+      viewModel.importConfigStream { appResolver.openInputStream(uri) }
     }
 
   val onShare = {
@@ -204,7 +188,7 @@ internal fun ConfigBackupContent(
       AdvancedSettingsSimpleItemComposable(
         title = stringResource(R.string.import_config_title),
         description = importDescription,
-        descriptionMaxLines = 2,
+        descriptionMaxLines = 3,
         onclick = onImport,
       )
 
@@ -220,6 +204,7 @@ internal fun ConfigBackupContent(
         AdvancedSettingsSimpleItemComposable(
           title = stringResource(R.string.share_config_title),
           description = stringResource(R.string.export_config_description),
+          descriptionMaxLines = 2,
           onclick = onShare,
         )
       }

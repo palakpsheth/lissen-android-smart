@@ -1,7 +1,6 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
 import android.content.pm.ActivityInfo
-import android.text.format.DateFormat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -167,7 +166,7 @@ class AdvancedExportUiAndroidTest {
   fun diagnosticsSection_lastSyncedTimestamp_displaysFormattedLastSyncedCopy() {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
     val expectedFormatted =
-      requireNotNull(formatLastSyncedTimestamp(SAMPLE_SYNCED_EPOCH_MS, DateFormat.is24HourFormat(context)))
+      requireNotNull(formatLocalizedLastSyncedTimestamp(context, SAMPLE_SYNCED_EPOCH_MS))
 
     composeRule.withThemedAuditActivity(
       content = {

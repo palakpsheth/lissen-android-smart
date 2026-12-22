@@ -80,6 +80,14 @@ class SettingsGapsE2ETest {
   @Test
   fun settings_backupRestore_showsBothRows() = loggedInApp {
     openSettings()
+    // Seed a non-default preference first so R8 Moshi serialization + FileProvider export exercises real state
+    clickElement(By.text("Appearance"))
+    waitForElement(By.text("Color scheme"))
+    clickElement(By.text("Color scheme"))
+    clickElement(By.text("Black"))
+    pressBack()
+    waitForElement(By.text("Advanced"))
+
     clickElement(By.text("Advanced"))
     waitForElement(By.text("Backup & Restore"))
     clickElement(By.text("Backup & Restore"))
@@ -91,6 +99,23 @@ class SettingsGapsE2ETest {
       "Share configuration must stay hidden when no export folder is configured",
       !elementExists(By.text("Share configuration"), 2_000),
     )
+
+    // Verify Export configuration serializes via R8 Moshi and opens the Android share chooser cleanly
+    clickElement(By.text("Export configuration"))
+    assertTrue(
+      "Export configuration must open share chooser under R8 without crashing",
+      waitUntilLeftTargetPackageOrText("settings", 10_000L),
+    )
+    returnToBackupRestoreScreen()
+
+    // Verify Import configuration launches OpenConfigDocumentContract into DocumentsUI cleanly under R8
+    clickElement(By.text("Import configuration"))
+    assertTrue(
+      "Import configuration must open system document picker under R8 without crashing",
+      waitUntilLeftTargetPackageOrText(null, 10_000L),
+    )
+    device.pressBack()
+    assertAppAlive(" after exercising Export and Import configuration under R8")
   }
 
   @Test
@@ -565,6 +590,43 @@ class SettingsGapsE2ETest {
       .filter { "mCurrentFocus" in it }
       .joinToString(" ")
       .contains(TARGET_PACKAGE)
+
+  private fun UiAutomatorTestScope.waitUntilLeftTargetPackageOrText(
+    fallbackSubstring: String?,
+    timeoutMs: Long,
+  ): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+      val currentPkg = device.currentPackageName
+      if ((currentPkg != null && currentPkg != TARGET_PACKAGE) || !focusedOnTargetPackage()) {
+        return true
+      }
+      if (fallbackSubstring != null && device.findObject(By.textContains(fallbackSubstring)) != null) {
+        return true
+      }
+      Thread.sleep(250)
+    }
+    return false
+  }
+
+  private fun UiAutomatorTestScope.returnToBackupRestoreScreen() {
+    for (attempt in 0 until 4) {
+      if (device.currentPackageName == TARGET_PACKAGE && elementExists(By.text("Import configuration"), 1_500)) {
+        return
+      }
+      device.pressBack()
+      Thread.sleep(600)
+    }
+    if (!elementExists(By.text("Import configuration"), 2_000)) {
+      startApp(TARGET_PACKAGE)
+      waitForAppToBeVisible(TARGET_PACKAGE)
+      openSettings()
+      clickElement(By.text("Advanced"))
+      waitForElement(By.text("Backup & Restore"))
+      clickElement(By.text("Backup & Restore"))
+      waitForElement(By.text("Import configuration"))
+    }
+  }
 
   /**
     * Taps the seek preset caption [text]. The slider renders the same numbers as static tick

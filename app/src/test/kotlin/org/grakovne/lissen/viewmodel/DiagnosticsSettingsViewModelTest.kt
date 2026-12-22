@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayInputStream
 import java.io.File
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -342,6 +343,12 @@ class DiagnosticsSettingsViewModelTest {
           viewModel.clearConfigExportState()
           assertNull(viewModel.configExportState.value)
 
+          coEvery { exportManager.exportConfig() } returns ExportResult.Failure("refused")
+          viewModel.exportConfigToFolder()
+          advanceUntilIdle()
+          assertEquals(ExportResult.Failure("refused"), viewModel.configExportState.value)
+
+          viewModel.clearConfigExportState()
           coEvery { exportManager.exportConfig() } returns ExportResult.Busy
           viewModel.exportConfigToFolder()
           advanceUntilIdle()
@@ -349,6 +356,37 @@ class DiagnosticsSettingsViewModelTest {
         } finally {
           Dispatchers.resetMain()
         }
+      }
+
+    @Test
+    fun `importConfigStream latches importSucceeded across subsequent failures and surfaces importFailed`() =
+      runTest {
+        every { configProvider.importConfig("""{"schemaVersion":1}""") } returns true
+        every { configProvider.importConfig("bad") } returns false
+
+        assertFalse(viewModel.importSucceeded.value)
+        assertFalse(viewModel.importFailed.value)
+
+        // Initial failed import sets importFailed while importSucceeded stays false
+        val io = UnconfinedTestDispatcher(testScheduler)
+        viewModel.importConfigStream(io) { ByteArrayInputStream("bad".toByteArray(Charsets.UTF_8)) }
+        advanceUntilIdle()
+        assertFalse(viewModel.importSucceeded.value)
+        assertTrue(viewModel.importFailed.value)
+        viewModel.clearImportFailed()
+        assertFalse(viewModel.importFailed.value)
+
+        // Successful import latches importSucceeded = true
+        viewModel.importConfigStream(io) { ByteArrayInputStream("""{"schemaVersion":1}""".toByteArray(Charsets.UTF_8)) }
+        advanceUntilIdle()
+        assertTrue(viewModel.importSucceeded.value)
+        assertFalse(viewModel.importFailed.value)
+
+        // Subsequent failed import (null stream) triggers importFailed without wiping importSucceeded banner
+        viewModel.importConfigStream(io) { null }
+        advanceUntilIdle()
+        assertTrue(viewModel.importSucceeded.value)
+        assertTrue(viewModel.importFailed.value)
       }
 
     @Test

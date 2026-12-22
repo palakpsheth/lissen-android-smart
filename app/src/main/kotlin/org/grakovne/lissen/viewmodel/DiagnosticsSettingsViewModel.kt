@@ -4,22 +4,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.grakovne.lissen.logging.ExportResult
 import org.grakovne.lissen.logging.LissenLogProvider
 import org.grakovne.lissen.logging.LogExportManager
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
+import org.grakovne.lissen.ui.screens.settings.advanced.readBoundedUtf8Text
 import timber.log.Timber
 import java.io.File
+import java.io.InputStream
 import javax.inject.Inject
 import javax.inject.Named
 
@@ -74,6 +80,12 @@ class DiagnosticsSettingsViewModel
 
     private val _configExportState = MutableStateFlow<ExportResult?>(null)
     val configExportState: StateFlow<ExportResult?> = _configExportState.asStateFlow()
+
+    private val _importSucceeded = MutableStateFlow(false)
+    val importSucceeded: StateFlow<Boolean> = _importSucceeded.asStateFlow()
+
+    private val _importFailed = MutableStateFlow(false)
+    val importFailed: StateFlow<Boolean> = _importFailed.asStateFlow()
 
     init {
       // the export manager clears a revoked folder; the screen must follow that invalidation
@@ -157,16 +169,12 @@ class DiagnosticsSettingsViewModel
 
     fun uploadNow() {
       Timber.d("User action: uploadNow")
-      viewModelScope.launch {
-        _uploadState.value =
-          runCatching { exportManager.export() }
-            .getOrElse { ex ->
-              if (ex is CancellationException) throw ex
-              // an unexpected provider or preferences exception must never crash the app
-              Timber.w(ex, "Upload failed")
-              ExportResult.Failure(ex.message ?: "Unable to export the logs")
-            }
-      }
+      runExport(
+        target = _uploadState,
+        failureLog = "Upload failed",
+        fallbackMessage = "Unable to export the logs",
+        block = exportManager::export,
+      )
     }
 
     fun clearUploadState() {
@@ -175,19 +183,34 @@ class DiagnosticsSettingsViewModel
 
     fun exportConfigToFolder() {
       Timber.d("User action: exportConfigToFolder")
-      viewModelScope.launch {
-        _configExportState.value =
-          runCatching { exportManager.exportConfig() }
-            .getOrElse { ex ->
-              if (ex is CancellationException) throw ex
-              Timber.w(ex, "Config export failed")
-              ExportResult.Failure(ex.message ?: "Unable to export the configuration")
-            }
-      }
+      runExport(
+        target = _configExportState,
+        failureLog = "Config export failed",
+        fallbackMessage = "Unable to export the configuration",
+        block = exportManager::exportConfig,
+      )
     }
 
     fun clearConfigExportState() {
       _configExportState.value = null
+    }
+
+    private fun runExport(
+      target: MutableStateFlow<ExportResult?>,
+      failureLog: String,
+      fallbackMessage: String,
+      block: suspend () -> ExportResult,
+    ) {
+      viewModelScope.launch {
+        target.value =
+          runCatching { block() }
+            .getOrElse { ex ->
+              if (ex is CancellationException) throw ex
+              // an unexpected provider or preferences exception must never crash the app
+              Timber.w(ex, failureLog)
+              ExportResult.Failure(ex.message ?: fallbackMessage)
+            }
+      }
     }
 
     fun provideLogArchive(): File? = logProvider.archiveLogFile()
@@ -199,6 +222,42 @@ class DiagnosticsSettingsViewModel
 
     fun importSettingsJson(json: String): Boolean {
       Timber.d("User action: importSettingsJson")
-      return configProvider.importConfig(json)
+      return configProvider.importConfig(json).also { imported ->
+        if (imported) _importSucceeded.value = true
+      }
+    }
+
+    fun importConfigStream(
+      ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+      openStream: () -> InputStream?,
+    ) {
+      Timber.d("User action: importConfigStream")
+      viewModelScope.launch {
+        val imported =
+          withContext(ioDispatcher) {
+            runCatching {
+              withTimeout(CONFIG_IMPORT_TIMEOUT_MS) {
+                val json = openStream()?.use { stream -> readBoundedUtf8Text(stream) }
+                json != null && configProvider.importConfig(json)
+              }
+            }.onFailure { ex ->
+              if (ex is CancellationException && ex !is TimeoutCancellationException) throw ex
+              Timber.w(ex, "Unable to read or import selected configuration file")
+            }.getOrDefault(false)
+          }
+        if (imported) {
+          _importSucceeded.value = true
+        } else {
+          _importFailed.value = true
+        }
+      }
+    }
+
+    fun clearImportFailed() {
+      _importFailed.value = false
+    }
+
+    private companion object {
+      const val CONFIG_IMPORT_TIMEOUT_MS = 15_000L
     }
   }

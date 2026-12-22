@@ -1,6 +1,7 @@
 package org.grakovne.lissen.ui.screens.settings.advanced
 
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -156,7 +157,7 @@ internal fun DiagnosticsExportSettingsSectionContent(
 
   val formattedLastSynced =
     if (exportFolderUri != null && !isUploading) {
-      formatLastSyncedTimestamp(lastSuccessfulExportAt, DateFormat.is24HourFormat(context))
+      formatLocalizedLastSyncedTimestamp(context, lastSuccessfulExportAt)
     } else {
       null
     }
@@ -208,6 +209,16 @@ internal fun DiagnosticsExportSettingsSectionContent(
     initialState = activeSyncEnabled,
   ) { onActiveSyncChanged(it) }
 }
+
+internal fun formatLocalizedLastSyncedTimestamp(
+  context: Context,
+  epochMs: Long,
+): String? =
+  formatLastSyncedTimestamp(
+    epochMs = epochMs,
+    is24Hour = DateFormat.is24HourFormat(context),
+    patternResolver = DateFormat::getBestDateTimePattern,
+  )
 
 private fun releasePersistedGrant(
   resolver: ContentResolver,
