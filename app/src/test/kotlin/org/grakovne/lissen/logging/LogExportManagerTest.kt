@@ -401,14 +401,62 @@ class LogExportManagerTest {
     }
 
   @Test
-  fun `documentPickerOpen flag toggles cleanly`() {
+  fun `documentPickerOpen flag toggles cleanly and notifies listener only on open`() {
     val exportManager = manager()
+    var openNotifications = 0
+    exportManager.setOnDocumentPickerOpenedListener { openNotifications++ }
+
     assertFalse(exportManager.isDocumentPickerOpen())
     exportManager.setDocumentPickerOpen(true)
     assertTrue(exportManager.isDocumentPickerOpen())
+    assertEquals(1, openNotifications)
+
     exportManager.setDocumentPickerOpen(false)
     assertFalse(exportManager.isDocumentPickerOpen())
+    assertEquals(1, openNotifications)
   }
+
+  @Test
+  fun `validateBeforeSnapshot returning false aborts before snapshotting config or building bundle`() =
+    runBlocking {
+      val target = ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.getExportFolder() } returns target
+
+      val result = manager().export { folder -> folder.uri != target.uri }
+
+      assertEquals(ExportResult.NoDestination, result)
+      verify(exactly = 0) { configProvider.exportConfigToTempFile() }
+      verify(exactly = 0) { bundleBuilder.build() }
+      verify(exactly = 0) { sink.write(any(), any(), any(), any(), any(), any()) }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
+    }
+
+  @Test
+  fun `validateBeforeSnapshot turning false during bundle write skips overwriting config json`() =
+    runBlocking {
+      val bundle = bundleFile()
+      val cfg = configFile()
+      var stillValid = true
+      every { configProvider.exportConfigToTempFile() } returns cfg
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
+      every {
+        sink.write("content://tree/x", bundle.name, bundle, MIME_TYPE_ZIP, false, true)
+      } answers {
+        stillValid = false
+        true
+      }
+
+      val result = manager().export { stillValid }
+
+      assertEquals(ExportResult.NoDestination, result)
+      verify(exactly = 0) {
+        sink.write("content://tree/x", LissenConfigProvider.FILE_CONFIG_NAME, any(), any(), any(), any())
+      }
+      verify(exactly = 0) { preferences.recordSuccessfulExportIfUriMatches(any(), any()) }
+      assertFalse(bundle.exists())
+      assertFalse(cfg.exists())
+    }
 
   private companion object {
     const val NOW_MS = 1_765_500_000_000L

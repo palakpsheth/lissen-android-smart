@@ -58,6 +58,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   public static final String EXTRA_SUPPORTS_RENAME = "supportsRename";
   public static final String EXTRA_REUSE_EXISTING_ON_CREATE = "reuseExistingOnCreate";
   public static final String EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE = "deduplicateOpaqueOnCreate";
+  public static final String EXTRA_FAIL_NEXT_BAK_RENAME = "failNextBakRename";
   public static final String EXTRA_FAIL_NEXT_FINAL_RENAME = "failNextFinalRename";
   public static final String EXTRA_MANGLE_NEXT_FINAL_RENAME = "mangleNextFinalRename";
   public static final String EXTRA_NAMES = "names";
@@ -88,6 +89,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
   private boolean supportsRename = true;
   private boolean reuseExistingOnCreate = false;
   private boolean deduplicateOpaqueOnCreate = false;
+  private boolean failNextBakRename = false;
   private boolean failNextFinalRename = false;
   private String mangleNextFinalRenameTo = null;
   private int nextOpaqueId = 1;
@@ -176,6 +178,7 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
         supportsRename = true;
         reuseExistingOnCreate = false;
         deduplicateOpaqueOnCreate = false;
+        failNextBakRename = false;
         failNextFinalRename = false;
         mangleNextFinalRenameTo = null;
         return new Bundle();
@@ -190,6 +193,9 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
           }
           if (extras.containsKey(EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE)) {
             deduplicateOpaqueOnCreate = extras.getBoolean(EXTRA_DEDUPLICATE_OPAQUE_ON_CREATE);
+          }
+          if (extras.containsKey(EXTRA_FAIL_NEXT_BAK_RENAME)) {
+            failNextBakRename = extras.getBoolean(EXTRA_FAIL_NEXT_BAK_RENAME);
           }
           if (extras.containsKey(EXTRA_FAIL_NEXT_FINAL_RENAME)) {
             failNextFinalRename = extras.getBoolean(EXTRA_FAIL_NEXT_FINAL_RENAME);
@@ -472,6 +478,11 @@ public final class TestExportDocumentsProvider extends DocumentsProvider {
       File before = resolveFsFile(documentId);
       if (!before.exists()) {
         throw new FileNotFoundException(documentId);
+      }
+
+      if (displayName.endsWith(".bak") && failNextBakRename) {
+        failNextBakRename = false;
+        throw new UnsupportedOperationException("Injected .bak staging failure for " + displayName);
       }
 
       boolean beforeIsPart = isStagingPartName(before.getName());

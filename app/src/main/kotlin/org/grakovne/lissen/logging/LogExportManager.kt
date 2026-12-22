@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -82,15 +83,28 @@ class LogExportManager
     @Volatile
     private var documentPickerOpen = false
 
+    @Volatile
+    private var onDocumentPickerOpenedListener: (() -> Unit)? = null
+
+    internal fun setOnDocumentPickerOpenedListener(listener: (() -> Unit)?) {
+      onDocumentPickerOpenedListener = listener
+    }
+
     fun setDocumentPickerOpen(open: Boolean) {
       documentPickerOpen = open
+      if (open) {
+        onDocumentPickerOpenedListener?.invoke()
+      }
     }
 
     fun isDocumentPickerOpen(): Boolean = documentPickerOpen
 
-    suspend fun export(): ExportResult =
+    suspend fun export(validateBeforeSnapshot: (ExportFolder) -> Boolean = { true }): ExportResult =
       withExportLock { folder ->
-        uploadAll(folder)
+        if (!validateBeforeSnapshot(folder)) {
+          return@withExportLock ExportResult.NoDestination
+        }
+        uploadAll(folder, validateBeforeSnapshot)
       }
 
     suspend fun exportConfig(): ExportResult =
@@ -103,6 +117,7 @@ class LogExportManager
         if (!mutex.tryLock()) return@withContext ExportResult.Busy
         _isExporting.value = true
         try {
+          ensureActive()
           val folder = preferences.getExportFolder() ?: return@withContext ExportResult.NoDestination
           block(folder)
         } finally {
@@ -111,7 +126,10 @@ class LogExportManager
         }
       }
 
-    private fun uploadAll(folder: ExportFolder): ExportResult {
+    private fun uploadAll(
+      folder: ExportFolder,
+      validateBeforeSnapshot: (ExportFolder) -> Boolean,
+    ): ExportResult {
       var configFile: File? = null
       var bundle: DiagnosticsBundle? = null
       return try {
@@ -131,6 +149,10 @@ class LogExportManager
           if (!bundleWritten) {
             return ExportResult.Failure("The export folder refused ${bundle.file.name}")
           }
+        }
+
+        if (!validateBeforeSnapshot(folder)) {
+          return ExportResult.NoDestination
         }
 
         val configWritten =
@@ -345,27 +367,32 @@ class SafExportFileSink
         )
       }
 
-      part?.let { deleteQuietly(resolver, it) }
+      part?.let { partUri ->
+        val partDocId = runCatching { DocumentsContract.getDocumentId(partUri) }.getOrNull()
+        if (partDocId == null || (partDocId !in existingIds && partDocId !in staleBakIds)) {
+          deleteQuietly(resolver, partUri)
+        }
+      }
       val direct = DocumentsContract.createDocument(resolver, tree, mimeType, name) ?: return false
       val directDocId = runCatching { DocumentsContract.getDocumentId(direct) }.getOrNull()
+      if (
+        (existingIds.isNotEmpty() && (directDocId == null || directDocId in existingIds)) ||
+        (staleBakIds.isNotEmpty() && (directDocId == null || directDocId in staleBakIds))
+      ) {
+        return false
+      }
       try {
         writeSourceBytes(resolver, direct, source)
         val directDisplayName = queryDisplayName(resolver, direct)
         if (directDisplayName != name) {
-          if (directDocId == null || directDocId !in existingIds) {
-            deleteQuietly(resolver, direct)
-          }
+          deleteQuietly(resolver, direct)
           return false
         }
       } catch (ex: SecurityException) {
-        if (directDocId == null || directDocId !in existingIds) {
-          deleteQuietly(resolver, direct)
-        }
+        deleteQuietly(resolver, direct)
         throw ex.asChildSecurityException()
       } catch (ex: Exception) {
-        if (directDocId == null || directDocId !in existingIds) {
-          deleteQuietly(resolver, direct)
-        }
+        deleteQuietly(resolver, direct)
         throw ex
       }
 
@@ -405,15 +432,9 @@ class SafExportFileSink
       val extraOldIds = existingIds.drop(1)
       val primaryOldUri = primaryOldId?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it) }
       var stagedBakUri: Uri? = null
-      var primaryOldDeletedForRetry = false
 
       fun rollbackAndClean(candidate: Uri) {
-        val intact =
-          when {
-            stagedBakUri != null -> rollbackBak(resolver, stagedBakUri!!, name)
-            primaryOldDeletedForRetry -> false
-            else -> true
-          }
+        val intact = stagedBakUri?.let { rollbackBak(resolver, it, name) } ?: true
         if (intact) {
           deleteQuietly(resolver, candidate)
         }
@@ -439,7 +460,7 @@ class SafExportFileSink
       }
 
       var candidateToClean = part
-      var promoted =
+      val promoted =
         tryRenameAndVerify(
           resolver = resolver,
           sourceUri = candidateToClean,
@@ -449,22 +470,6 @@ class SafExportFileSink
           onCandidateUpdated = { candidateToClean = it },
         )
 
-      if (promoted == null && primaryOldUri != null && stagedBakUri == null) {
-        // Staging primaryOldUri -> .bak was unsupported; part bytes are already flushed, so remove
-        // primaryOldUri to clear the name collision and retry promoting candidateToClean once.
-        deleteOrRethrowChildSecurity(resolver, primaryOldUri)
-        primaryOldDeletedForRetry = true
-        promoted =
-          tryRenameAndVerify(
-            resolver = resolver,
-            sourceUri = candidateToClean,
-            targetName = name,
-            allowFailureCatch = false,
-            onRollback = ::rollbackAndClean,
-            onCandidateUpdated = { candidateToClean = it },
-          )
-      }
-
       if (promoted == null) {
         rollbackAndClean(candidateToClean)
         return false
@@ -473,8 +478,8 @@ class SafExportFileSink
       val promotedDocId = runCatching { DocumentsContract.getDocumentId(promoted) }.getOrNull()
       if (stagedBakUri != null) {
         deleteOrRethrowChildSecurity(resolver, stagedBakUri)
-      } else if (!primaryOldDeletedForRetry && primaryOldId != null && primaryOldId != promotedDocId) {
-        deleteOrRethrowChildSecurity(resolver, primaryOldUri!!)
+      } else if (primaryOldUri != null && promotedDocId != null && primaryOldId != promotedDocId) {
+        deleteOrRethrowChildSecurity(resolver, primaryOldUri)
       } else if (primaryOldId == null) {
         staleBakIds
           .filter { it != promotedDocId }
@@ -482,11 +487,13 @@ class SafExportFileSink
             deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, bakId))
           }
       }
-      extraOldIds
-        .filter { it != promotedDocId }
-        .forEach { extraId ->
-          deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, extraId))
-        }
+      if (promotedDocId != null || extraOldIds.isEmpty()) {
+        extraOldIds
+          .filter { it != promotedDocId }
+          .forEach { extraId ->
+            deleteOrRethrowChildSecurity(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, extraId))
+          }
+      }
       return true
     }
 

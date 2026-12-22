@@ -67,14 +67,25 @@ class LogExportScheduler
     private val connectivity: NetworkMetering,
     @param:Named("logExportScope") private val scope: CoroutineScope,
   ) : RunningComponent {
+    @Volatile
     private var job: Job? = null
+
+    init {
+      manager.setOnDocumentPickerOpenedListener(::cancelPendingSync)
+    }
 
     override fun onCreate() {
       runCatching { configProvider.clearTempFiles() }
         .onFailure { Timber.w(it, "Unable to sweep stale config export temp files on startup") }
     }
 
+    fun cancelPendingSync() {
+      job?.cancel()
+      job = null
+    }
+
     fun onAppForegrounded() {
+      cancelPendingSync()
       manager.setDocumentPickerOpen(false)
     }
 
@@ -98,11 +109,19 @@ class LogExportScheduler
       job =
         scope.launch {
           try {
-            val result = manager.export()
-            // neither a manual upload already in flight nor a success (the manager stamps the
-            // real completion time) is an attempt: only the rest start the 6 h backoff, so a
-            // broken or empty destination cannot become a hot retry loop
-            if (result != ExportResult.Busy && result !is ExportResult.Success) {
+            if (!isSyncStillValid(targetUri)) return@launch
+            var skippedBeforeSnapshot = false
+            val result =
+              manager.export { currentFolder ->
+                val valid = currentFolder.uri == targetUri && isSyncStillValid(targetUri)
+                if (!valid) skippedBeforeSnapshot = true
+                valid
+              }
+            // neither a manual upload already in flight, a sync aborted due to session/picker/folder
+            // invalidation, nor a success (the manager stamps the real completion time) is an attempt:
+            // only real failures start the 6 h backoff, so a broken or empty destination cannot become
+            // a hot retry loop
+            if (!skippedBeforeSnapshot && result != ExportResult.Busy && result !is ExportResult.Success) {
               recordAttempt(targetUri, now)
             }
           } catch (ex: CancellationException) {
@@ -115,6 +134,12 @@ class LogExportScheduler
           }
         }
     }
+
+    private fun isSyncStillValid(expectedFolderUri: String): Boolean =
+      preferences.isActiveSyncEnabled() &&
+        preferences.getExportFolder()?.uri == expectedFolderUri &&
+        sessionPreferences.hasCredentials() &&
+        !manager.isDocumentPickerOpen()
 
     private fun recordAttempt(
       targetUri: String,

@@ -9,7 +9,6 @@ import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SmartSleepLearnedState
-import org.grakovne.lissen.domain.connection.ServerRequestHeader.Companion.clean
 import org.grakovne.lissen.domain.makeDownloadOption
 import org.grakovne.lissen.domain.makeId
 import org.grakovne.lissen.playback.PlaybackGeometry
@@ -167,11 +166,10 @@ class SettingsBackupManager
         val sanitizedHeaders =
           headers
             .asSequence()
-            .map { it.clean() }
             .map {
               it.copy(
-                name = it.name.take(MAX_HEADER_NAME_LENGTH),
-                value = it.value.take(MAX_HEADER_VALUE_LENGTH),
+                name = sanitizeImportedHeaderName(it.name),
+                value = sanitizeImportedHeaderValue(it.value),
               )
             }.filter { it.name.isNotEmpty() && it.value.isNotEmpty() }
             .distinctBy { it.name }
@@ -210,6 +208,8 @@ class SettingsBackupManager
       private const val MAX_LOCAL_URLS = 20
       private const val MAX_DNS_LABEL_LENGTH = 63
 
+      private val INVALID_HEADER_NAME_CHARS = Regex("[^!#\$%&'*+\\-.^_`|~0-9A-Za-z]")
+
       private val PRIVATE_HOST_SUFFIXES =
         listOf(
           ".local",
@@ -218,6 +218,18 @@ class SettingsBackupManager
           ".home.arpa",
           ".localdomain",
         )
+
+      internal fun sanitizeImportedHeaderName(raw: String): String =
+        raw
+          .replace(INVALID_HEADER_NAME_CHARS, "")
+          .trim()
+          .take(MAX_HEADER_NAME_LENGTH)
+
+      internal fun sanitizeImportedHeaderValue(raw: String): String =
+        raw
+          .filter { it in '\u0020'..'\u007E' }
+          .trim()
+          .take(MAX_HEADER_VALUE_LENGTH)
 
       internal fun sanitizeImportedUserAgent(raw: String): String =
         raw

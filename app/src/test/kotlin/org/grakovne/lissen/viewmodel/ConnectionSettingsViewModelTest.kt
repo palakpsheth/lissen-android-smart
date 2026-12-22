@@ -26,6 +26,7 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
+import org.grakovne.lissen.logging.LogExportScheduler
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
@@ -49,6 +50,7 @@ class ConnectionSettingsViewModelTest {
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
   private val hostProvider = mockk<AudiobookshelfHostProvider>(relaxed = true)
   private val schemeResolver = mockk<SchemeResolver>()
+  private val logExportScheduler = mockk<LogExportScheduler>(relaxed = true)
   private lateinit var viewModel: ConnectionSettingsViewModel
 
   private fun buildViewModel() =
@@ -62,6 +64,7 @@ class ConnectionSettingsViewModelTest {
       conditionalCache,
       hostProvider,
       schemeResolver,
+      logExportScheduler,
     )
 
   @BeforeEach
@@ -349,6 +352,7 @@ class ConnectionSettingsViewModelTest {
       viewModel.logout()
 
       verifyOrder {
+        logExportScheduler.cancelPendingSync()
         mediaRepository.clearPlayingBook()
         preferencesReset.clearAll()
         offlineSessionSyncService.dropAllSessions()

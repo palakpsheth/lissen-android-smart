@@ -12,16 +12,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.grakovne.lissen.domain.connection.LocalUrl
+import org.grakovne.lissen.domain.connection.ServerRequestHeader
+import org.grakovne.lissen.persistence.preferences.AppearancePreferences
+import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.FakeSharedPreferences
+import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
+import org.grakovne.lissen.persistence.preferences.SettingsBackupManager
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LogExportSchedulerTest {
@@ -101,14 +112,14 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Success("bundle.zip")
+      coEvery { manager.export(any()) } returns ExportResult.Success("bundle.zip")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 1) { manager.export() }
+      coVerify(exactly = 1) { manager.export(any()) }
     }
 
   @Test
@@ -118,7 +129,7 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Success("bundle.zip")
+      coEvery { manager.export(any()) } returns ExportResult.Success("bundle.zip")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
@@ -135,7 +146,7 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Failure("boom")
+      coEvery { manager.export(any()) } returns ExportResult.Failure("boom")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
@@ -151,13 +162,13 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Busy
+      coEvery { manager.export(any()) } returns ExportResult.Busy
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 1) { manager.export() }
+      coVerify(exactly = 1) { manager.export(any()) }
       verify(exactly = 0) { preferences.recordAttemptIfUriMatches(any(), any()) }
     }
 
@@ -168,14 +179,14 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Failure("boom")
+      coEvery { manager.export(any()) } returns ExportResult.Failure("boom")
       every { preferences.recordAttemptIfUriMatches(any(), any()) } throws IllegalStateException("preferences broken")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 1) { manager.export() }
+      coVerify(exactly = 1) { manager.export(any()) }
     }
 
   @Test
@@ -185,13 +196,13 @@ class LogExportSchedulerTest {
       every { preferences.isActiveSyncEnabled() } returns true
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } throws IllegalStateException("provider exploded")
+      coEvery { manager.export(any()) } throws IllegalStateException("provider exploded")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 1) { manager.export() }
+      coVerify(exactly = 1) { manager.export(any()) }
       verify(exactly = 1) { preferences.recordAttemptIfUriMatches("content://tree/x", NOW) }
     }
 
@@ -207,7 +218,7 @@ class LogExportSchedulerTest {
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 0) { manager.export() }
+      coVerify(exactly = 0) { manager.export(any()) }
       verify(exactly = 0) { preferences.recordAttemptIfUriMatches(any(), any()) }
     }
 
@@ -224,7 +235,7 @@ class LogExportSchedulerTest {
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
 
-      coVerify(exactly = 0) { manager.export() }
+      coVerify(exactly = 0) { manager.export(any()) }
     }
 
   @Test
@@ -235,12 +246,12 @@ class LogExportSchedulerTest {
       every { preferences.getLastExportAt() } returns 0L
       every { connectivity.isActiveNetworkMetered() } returns false
       every { manager.isDocumentPickerOpen() } returns true
-      coEvery { manager.export() } returns ExportResult.Success("lissen-settings.json")
+      coEvery { manager.export(any()) } returns ExportResult.Success("lissen-settings.json")
       val scheduler = scheduler(this)
 
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
-      coVerify(exactly = 0) { manager.export() }
+      coVerify(exactly = 0) { manager.export(any()) }
 
       scheduler.onAppForegrounded()
       verify { manager.setDocumentPickerOpen(false) }
@@ -248,7 +259,7 @@ class LogExportSchedulerTest {
       every { manager.isDocumentPickerOpen() } returns false
       scheduler.onAppBackgrounded()
       advanceUntilIdle()
-      coVerify(exactly = 1) { manager.export() }
+      coVerify(exactly = 1) { manager.export(any()) }
     }
 
   @Test
@@ -279,7 +290,7 @@ class LogExportSchedulerTest {
         }
 
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } returns ExportResult.Failure("network error")
+      coEvery { manager.export(any()) } returns ExportResult.Failure("network error")
       val scheduler = scheduler(this, prefs = realPreferences)
 
       scheduler.onAppBackgrounded()
@@ -304,7 +315,7 @@ class LogExportSchedulerTest {
       realPreferences.saveActiveSyncEnabled(true)
 
       every { connectivity.isActiveNetworkMetered() } returns false
-      coEvery { manager.export() } answers {
+      coEvery { manager.export(any()) } answers {
         realPreferences.saveExportFolder(ExportFolder(uri = "content://tree/new", name = "New"))
         ExportResult.Failure("old folder failed")
       }
@@ -316,6 +327,158 @@ class LogExportSchedulerTest {
       assertEquals(ExportFolder(uri = "content://tree/new", name = "New"), realPreferences.getExportFolder())
       assertEquals(0L, realPreferences.getLastExportAt())
     }
+
+  @Test
+  fun `onAppForegrounded cancels a queued active sync before coroutine execution`() =
+    runTest {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.isActiveSyncEnabled() } returns true
+      every { preferences.getLastExportAt() } returns 0L
+      every { connectivity.isActiveNetworkMetered() } returns false
+      val scheduler = scheduler(this)
+
+      scheduler.onAppBackgrounded()
+      scheduler.onAppForegrounded()
+      advanceUntilIdle()
+
+      coVerify(exactly = 0) { manager.export(any()) }
+      verify(exactly = 0) { preferences.recordAttemptIfUriMatches(any(), any()) }
+    }
+
+  @Test
+  fun `logout or picker entry between onAppBackgrounded and coroutine execution skips active sync`() =
+    runTest {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { preferences.isActiveSyncEnabled() } returns true
+      every { preferences.getLastExportAt() } returns 0L
+      every { connectivity.isActiveNetworkMetered() } returns false
+      val scheduler = scheduler(this)
+
+      // Queued while authenticated, then user logs out before IO job runs
+      every { sessionPreferences.hasCredentials() } returns true
+      scheduler.onAppBackgrounded()
+      every { sessionPreferences.hasCredentials() } returns false
+      advanceUntilIdle()
+      coVerify(exactly = 0) { manager.export(any()) }
+
+      // Queued while picker closed, then picker opens before IO job runs
+      every { sessionPreferences.hasCredentials() } returns true
+      every { manager.isDocumentPickerOpen() } returns false
+      scheduler.onAppBackgrounded()
+      every { manager.isDocumentPickerOpen() } returns true
+      advanceUntilIdle()
+      coVerify(exactly = 0) { manager.export(any()) }
+    }
+
+  @Test
+  fun `queued active sync never overwrites stored lissen-settings json when logout or picker entry races snapshot`(
+    @TempDir tempDir: File,
+  ) = runTest {
+    val fakeSharedPreferences = FakeSharedPreferences()
+    val noBackupDir = File(tempDir, "no_backup").apply { mkdirs() }
+    val context =
+      mockk<Context> {
+        every { getSharedPreferences(any(), any()) } returns fakeSharedPreferences
+        every { noBackupFilesDir } returns noBackupDir
+      }
+    val store = SecurePreferenceStore(context)
+    var authenticated = true
+    val realSession =
+      mockk<SessionPreferences>(relaxed = true) {
+        every { hasCredentials() } answers { authenticated }
+        every { clear() } answers { authenticated = false }
+        every { clearCredentials() } answers { authenticated = false }
+      }
+    val realConnection = ConnectionPreferences(store)
+    val realLibrary = LibraryPreferences(store)
+    val realPlayback = PlaybackPreferences(store, realLibrary)
+    val realDiagnostics = DiagnosticsPreferences(store)
+    val preferencesReset = PreferencesReset(realSession, realConnection, realLibrary, realPlayback)
+    val backupManager =
+      SettingsBackupManager(
+        appearance = AppearancePreferences(store),
+        playback = realPlayback,
+        library = realLibrary,
+        download = DownloadPreferences(store),
+        connection = realConnection,
+        diagnostics = realDiagnostics,
+      )
+    val realConfigProvider = LissenConfigProvider(context, backupManager)
+
+    realConnection.saveCustomHeaders(listOf(ServerRequestHeader(name = "Authorization", value = "Bearer proxy-secret")))
+    realConnection.saveLocalUrls(listOf(LocalUrl(route = "http://192.168.1.25:13378")))
+    realDiagnostics.saveExportFolder(ExportFolder(uri = "content://tree/backup", name = "Backups"))
+    realDiagnostics.saveActiveSyncEnabled(true)
+
+    val savedFiles = mutableMapOf<String, String>()
+    val fakeSink =
+      object : ExportFileSink {
+        override fun write(
+          folderUri: String,
+          name: String,
+          source: File,
+          mimeType: String,
+          replaceExisting: Boolean,
+          pruneDiagnostics: Boolean,
+        ): Boolean {
+          savedFiles[name] = source.readText()
+          return true
+        }
+      }
+    val bundleBuilder =
+      mockk<DiagnosticsBundleBuilder> {
+        every { build() } returns null
+      }
+    val realManager =
+      LogExportManager(
+        bundleBuilder = bundleBuilder,
+        configProvider = realConfigProvider,
+        preferences = realDiagnostics,
+        sink = fakeSink,
+        nowMsProvider = { NOW },
+      )
+    val realScheduler =
+      LogExportScheduler(
+        manager = realManager,
+        preferences = realDiagnostics,
+        sessionPreferences = realSession,
+        configProvider = realConfigProvider,
+        nowMsProvider = { NOW },
+        connectivity = connectivity,
+        scope = this,
+      )
+    every { connectivity.isActiveNetworkMetered() } returns false
+
+    // Seed initial authenticated backup into fakeSink
+    assertEquals(ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME), realManager.exportConfig())
+    val initialBackupJson = savedFiles.getValue(LissenConfigProvider.FILE_CONFIG_NAME)
+    assertTrue(initialBackupJson.contains("Bearer proxy-secret"))
+    assertTrue(initialBackupJson.contains("http://192.168.1.25:13378"))
+
+    // 1. Queued active sync followed by picker open cancels pending job via listener
+    realScheduler.onAppBackgrounded()
+    realManager.setDocumentPickerOpen(true)
+    advanceUntilIdle()
+    realManager.setDocumentPickerOpen(false)
+    assertEquals(initialBackupJson, savedFiles.getValue(LissenConfigProvider.FILE_CONFIG_NAME))
+    assertEquals(0L, realDiagnostics.getLastExportAt())
+
+    // 2. Queued active sync followed by logout (clearing session + connection while exportFolder remains set)
+    realScheduler.onAppBackgrounded()
+    realScheduler.cancelPendingSync()
+    preferencesReset.clearAll()
+    advanceUntilIdle()
+    assertEquals(initialBackupJson, savedFiles.getValue(LissenConfigProvider.FILE_CONFIG_NAME))
+    assertEquals(0L, realDiagnostics.getLastExportAt())
+
+    // 3. Even if credentials expire asynchronously without cancelPendingSync(), snapshot revalidation aborts
+    authenticated = true
+    realScheduler.onAppBackgrounded()
+    preferencesReset.clearAll()
+    advanceUntilIdle()
+    assertEquals(initialBackupJson, savedFiles.getValue(LissenConfigProvider.FILE_CONFIG_NAME))
+    assertEquals(0L, realDiagnostics.getLastExportAt())
+  }
 
   private companion object {
     const val NOW = 100_000_000L

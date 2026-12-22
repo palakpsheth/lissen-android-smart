@@ -218,7 +218,45 @@ class SafExportFileSinkWriteTest {
   }
 
   @Test
-  fun `replaceExisting falls back to deleting primaryOldUri and retrying rename when bak staging fails and initial rename collides`() {
+  fun `replaceExisting fails safely keeping primaryOldUri intact and cleaning part when bak staging fails and direct rename collides`() {
+    val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.6}""") }
+    val oldPrimaryUri = docUri("old-1")
+    val oldDuplicateUri = docUri("old-2")
+    val part = docUri("part-1")
+
+    stubChildren(
+      ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+      ChildRow(id = "old-2", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
+    )
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
+    stubRenameFlag(part, supported = true)
+    every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
+    // Old document lacks rename support (e.g. externally synced file)
+    every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } throws
+      UnsupportedOperationException("old doc not renameable")
+    every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } throws
+      IllegalStateException("Target already exists")
+    every { DocumentsContract.deleteDocument(resolver, part) } returns true
+
+    assertFalse(
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    verify(exactly = 1) { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) }
+    verify { DocumentsContract.deleteDocument(resolver, part) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldDuplicateUri) }
+  }
+
+  @Test
+  fun `replaceExisting deletes primaryOldUri only after direct part rename succeeds when bak staging is unsupported`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.6}""") }
     val oldPrimaryUri = docUri("old-1")
     val oldDuplicateUri = docUri("old-2")
@@ -232,18 +270,9 @@ class SafExportFileSinkWriteTest {
     every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_PART_NAME) } returns part
     stubRenameFlag(part, supported = true)
     every { resolver.openOutputStream(part, "wt") } returns ByteArrayOutputStream()
-    // Old document lacks rename support (e.g. externally synced file)
     every { DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak") } throws
       UnsupportedOperationException("old doc not renameable")
-    // First rename of part collides because old-1 still occupies CONFIG_NAME; retry after delete succeeds
-    var renameAttempts = 0
-    every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } answers {
-      renameAttempts++
-      if (renameAttempts == 1) {
-        throw IllegalStateException("Target already exists")
-      }
-      renamed
-    }
+    every { DocumentsContract.renameDocument(resolver, part, CONFIG_NAME) } returns renamed
     stubDisplayName(renamed, CONFIG_NAME)
     every { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) } returns true
     every { DocumentsContract.deleteDocument(resolver, oldDuplicateUri) } returns true
@@ -259,12 +288,10 @@ class SafExportFileSinkWriteTest {
       ),
     )
 
-    assertEquals(2, renameAttempts)
     verifyOrder {
       DocumentsContract.renameDocument(resolver, oldPrimaryUri, "$CONFIG_NAME.bak")
       DocumentsContract.renameDocument(resolver, part, CONFIG_NAME)
       DocumentsContract.deleteDocument(resolver, oldPrimaryUri)
-      DocumentsContract.renameDocument(resolver, part, CONFIG_NAME)
       DocumentsContract.deleteDocument(resolver, oldDuplicateUri)
     }
   }
@@ -486,12 +513,11 @@ class SafExportFileSinkWriteTest {
   }
 
   @Test
-  fun `replaceExisting without rename support truncates in-place when provider returns existing document ID`() {
+  fun `replaceExisting without rename support refuses in-place overwrite when provider reuses existing or unidentifiable document ID`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.5}""") }
     val existingInPlace = docUri("old-1")
     val oldDuplicate = docUri("old-2")
     val part = docUri("part-1")
-    val written = ByteArrayOutputStream()
 
     stubChildren(
       ChildRow(id = "old-1", name = CONFIG_NAME, mimeType = MIME_TYPE_JSON),
@@ -501,11 +527,8 @@ class SafExportFileSinkWriteTest {
     stubRenameFlag(part, supported = false)
     every { DocumentsContract.deleteDocument(resolver, part) } returns true
     every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns existingInPlace
-    every { resolver.openOutputStream(existingInPlace, "wt") } returns written
-    stubDisplayName(existingInPlace, CONFIG_NAME)
-    every { DocumentsContract.deleteDocument(resolver, oldDuplicate) } returns true
 
-    assertTrue(
+    assertFalse(
       sink.write(
         folderUri = FOLDER,
         name = CONFIG_NAME,
@@ -516,14 +539,33 @@ class SafExportFileSinkWriteTest {
       ),
     )
 
-    assertArrayEquals(configSource.readBytes(), written.toByteArray())
-    verify { resolver.openOutputStream(existingInPlace, "wt") }
+    verify { DocumentsContract.deleteDocument(resolver, part) }
+    verify(exactly = 0) { resolver.openOutputStream(existingInPlace, any()) }
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, existingInPlace) }
-    verify { DocumentsContract.deleteDocument(resolver, oldDuplicate) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldDuplicate) }
+
+    val unidentifiableDirect = mockk<Uri>()
+    every { DocumentsContract.getDocumentId(unidentifiableDirect) } throws IllegalArgumentException("not a doc uri")
+    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns unidentifiableDirect
+
+    assertFalse(
+      sink.write(
+        folderUri = FOLDER,
+        name = CONFIG_NAME,
+        source = configSource,
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    verify(exactly = 0) { resolver.openOutputStream(unidentifiableDirect, any()) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, unidentifiableDirect) }
+    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, existingInPlace) }
   }
 
   @Test
-  fun `replaceExisting without rename support leaves old document intact when direct write fails including in-place doc`() {
+  fun `replaceExisting without rename support leaves old document intact when direct write fails`() {
     val configSource = File(tempDir, "config.json").apply { writeText("""{"playbackSpeed":1.75}""") }
     val oldPrimaryUri = docUri("old-1")
     val part = docUri("part-1")
@@ -549,21 +591,6 @@ class SafExportFileSinkWriteTest {
     }
 
     verify { DocumentsContract.deleteDocument(resolver, direct) }
-    verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
-
-    // If direct returned old-1 itself and failed to open, old-1 must NOT be deleted!
-    every { DocumentsContract.createDocument(resolver, tree, MIME_TYPE_JSON, CONFIG_NAME) } returns oldPrimaryUri
-    every { resolver.openOutputStream(oldPrimaryUri, "wt") } throws IOException("in-place open failed")
-    assertThrows(IOException::class.java) {
-      sink.write(
-        folderUri = FOLDER,
-        name = CONFIG_NAME,
-        source = configSource,
-        mimeType = MIME_TYPE_JSON,
-        replaceExisting = true,
-        pruneDiagnostics = false,
-      )
-    }
     verify(exactly = 0) { DocumentsContract.deleteDocument(resolver, oldPrimaryUri) }
   }
 

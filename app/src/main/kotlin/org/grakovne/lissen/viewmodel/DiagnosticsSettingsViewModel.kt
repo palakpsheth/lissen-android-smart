@@ -173,7 +173,7 @@ class DiagnosticsSettingsViewModel
         target = _uploadState,
         failureLog = "Upload failed",
         fallbackMessage = "Unable to export the logs",
-        block = exportManager::export,
+        block = { exportManager.export() },
       )
     }
 

@@ -823,6 +823,33 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `preserves spaces and punctuation in imported customHeader values while stripping CTL injection chars and sanitizing names`() {
+      val headersToImport =
+        listOf(
+          ServerRequestHeader(name = "Authorization", value = "Bearer abc.def-123"),
+          ServerRequestHeader(name = "Cookie", value = "session=a/b==; theme=dark"),
+          ServerRequestHeader(name = "X-Injected\r\n", value = "  val:1+2_3\r\nEvil: header\u0000\u007F  "),
+          ServerRequestHeader(name = "X Bad:Name", value = "Basic dXNlcjpwYXNz=="),
+        )
+
+      val headersSlot = slot<String>()
+      preferences.importSettings(SettingsBackup(customHeaders = headersToImport))
+      verify { editor.putString("custom_headers", capture(headersSlot)) }
+
+      val headersType = Types.newParameterizedType(List::class.java, ServerRequestHeader::class.java)
+      val saved = moshi.adapter<List<ServerRequestHeader>>(headersType).fromJson(headersSlot.captured)!!
+      assertEquals(
+        listOf(
+          "Authorization" to "Bearer abc.def-123",
+          "Cookie" to "session=a/b==; theme=dark",
+          "X-Injected" to "val:1+2_3Evil: header",
+          "XBadName" to "Basic dXNlcjpwYXNz==",
+        ),
+        saved.map { it.name to it.value },
+      )
+    }
+
+    @Test
     fun `filters localUrls to valid private or LAN http-https routes without userinfo and caps at 20`() {
       val mixedUrls =
         listOf(

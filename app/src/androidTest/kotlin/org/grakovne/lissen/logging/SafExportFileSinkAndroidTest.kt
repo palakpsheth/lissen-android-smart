@@ -97,7 +97,7 @@ class SafExportFileSinkAndroidTest {
   }
 
   @Test
-  fun replaceExisting_reuseExistingOnCreateWithoutRename_truncatesShorterJsonCleanlyForMoshi() {
+  fun replaceExisting_reuseExistingOnCreateWithoutRename_refusesInPlaceOverwriteAndPreservesOriginalJson() {
     configureProvider(
       Bundle().apply {
         putBoolean(TestExportDocumentsProvider.EXTRA_SUPPORTS_RENAME, false)
@@ -121,7 +121,7 @@ class SafExportFileSinkAndroidTest {
     )
     assertEquals(initialJson, readProviderFileText(CONFIG_FILE_NAME))
 
-    assertTrue(
+    assertFalse(
       sink.write(
         folderUri = treeUri,
         name = CONFIG_FILE_NAME,
@@ -134,10 +134,44 @@ class SafExportFileSinkAndroidTest {
 
     assertEquals(listOf(CONFIG_FILE_NAME), listProviderFiles())
     val storedText = readProviderFileText(CONFIG_FILE_NAME)
-    assertEquals(shorterJson, storedText)
+    assertEquals(initialJson, storedText)
     val parsed = backupAdapter.fromJson(storedText)
     assertNotNull(parsed)
-    assertEquals(1.75f, parsed!!.playbackSpeed)
+    assertEquals(1.15f, parsed!!.playbackSpeed)
+  }
+
+  @Test
+  fun replaceExisting_failsSafelyKeepingOriginalJsonAndCleaningPartWhenBakStagingFailsAndDirectRenameCollides() {
+    val originalJson = """{"schemaVersion":1,"colorScheme":"DARK","playbackSpeed":1.25}"""
+    assertTrue(
+      sink.write(
+        folderUri = treeUri,
+        name = CONFIG_FILE_NAME,
+        source = writeStaging("bak_orig.json", originalJson),
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    configureProvider(
+      Bundle().apply {
+        putBoolean(TestExportDocumentsProvider.EXTRA_FAIL_NEXT_BAK_RENAME, true)
+      },
+    )
+    assertFalse(
+      sink.write(
+        folderUri = treeUri,
+        name = CONFIG_FILE_NAME,
+        source = writeStaging("bak_collision.json", """{"schemaVersion":1,"playbackSpeed":2.0}"""),
+        mimeType = MIME_TYPE_JSON,
+        replaceExisting = true,
+        pruneDiagnostics = false,
+      ),
+    )
+
+    assertEquals(listOf(CONFIG_FILE_NAME), listProviderFiles())
+    assertEquals(originalJson, readProviderFileText(CONFIG_FILE_NAME))
   }
 
   @Test

@@ -27,6 +27,7 @@ import org.grakovne.lissen.domain.connection.LocalUrl.Companion.clean
 import org.grakovne.lissen.domain.connection.LocalUrl.Companion.isReachable
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.domain.connection.ServerRequestHeader.Companion.clean
+import org.grakovne.lissen.logging.LogExportScheduler
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
@@ -49,6 +50,7 @@ class ConnectionSettingsViewModel
     private val conditionalCache: ConditionalCache,
     private val hostProvider: AudiobookshelfHostProvider,
     private val schemeResolver: SchemeResolver,
+    private val logExportScheduler: LogExportScheduler,
   ) : ViewModel() {
     private val _host = MutableStateFlow<Host?>(session.getHost()?.let { Host.external(it) })
     val host: StateFlow<Host?> = _host.asStateFlow()
@@ -164,6 +166,7 @@ class ConnectionSettingsViewModel
     fun logout() {
       Timber.d("User action: logout")
 
+      logExportScheduler.cancelPendingSync()
       conditionalCache.invalidateAll()
       mediaRepository.clearPlayingBook()
       preferencesReset.clearAll()
