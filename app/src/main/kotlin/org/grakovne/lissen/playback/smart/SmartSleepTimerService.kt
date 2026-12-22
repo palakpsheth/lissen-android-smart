@@ -93,6 +93,22 @@ class SmartSleepTimerService
     @VisibleForTesting
     internal var elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime
 
+    @VisibleForTesting
+    internal fun triggerCanaryFadeForTest(fadeSeconds: Int) {
+      tickJob?.cancel()
+      tickJob = null
+      enterCanaryFade(fadeSeconds)
+    }
+
+    @VisibleForTesting
+    internal fun feedAmbientWakeImuSampleForTest(
+      elapsedMs: Long,
+      sample: ImuSample20Hz,
+      linearAccelMag: Float,
+    ) {
+      ambientWakeListener.onRawImuSample(elapsedMs, sample, linearAccelMag)
+    }
+
     private val _smartSleepPhase = MutableStateFlow(SmartSleepPhase.INACTIVE)
     val smartSleepPhase: StateFlow<SmartSleepPhase> = _smartSleepPhase.asStateFlow()
 

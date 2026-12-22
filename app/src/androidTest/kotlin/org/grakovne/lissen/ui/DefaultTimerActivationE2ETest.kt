@@ -20,7 +20,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
-import kotlinx.coroutines.Job
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.ImuSample20Hz
@@ -38,7 +37,6 @@ import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.smart.AmbientTailController
-import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
@@ -247,6 +245,7 @@ class DefaultTimerActivationE2ETest {
     assertFalse("an explicit cancel must not re-arm on resume", eligible)
     assertNull(mediaRepository.timerOption.value)
 
+    // supersedes clearPreparedItem() + playIfPaused(): real UI back-navigation + paused reopen now resets cancelled Smart Sleep
     pauseIfPlaying()
     navigateBackToLibrary()
     openBook(BOOK_1_ID, play = false)
@@ -345,17 +344,12 @@ class DefaultTimerActivationE2ETest {
     assertNull("timer option must be cleared while ambient tail plays", mediaRepository.timerOption.value)
 
     // Shake-wake path: feed alternating IMU shake samples into ambientWakeListener on main thread.
-    val ambientWakeListener =
-      SmartSleepTimerService::class.java
-        .getDeclaredField("ambientWakeListener")
-        .apply { isAccessible = true }
-        .get(smartSleepTimerService) as SmartSleepSignalCollector.SignalListener
     val baseElapsedMs = SystemClock.elapsedRealtime() + 1_000L
     runOnMain {
       repeat(4) { index ->
         val ax = if (index % 2 == 0) 7_000.toShort() else (-7_000).toShort()
         val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9_810, 0)
-        ambientWakeListener.onRawImuSample(baseElapsedMs + index * 250L, sample, 7.0f)
+        smartSleepTimerService.feedAmbientWakeImuSampleForTest(baseElapsedMs + index * 250L, sample, 7.0f)
       }
     }
 
@@ -415,18 +409,8 @@ class DefaultTimerActivationE2ETest {
       smartSleepTimerService.isActive &&
         smartSleepTimerService.smartSleepPhase.value != SmartSleepPhase.INACTIVE
     }
-    val tickJobField =
-      SmartSleepTimerService::class.java
-        .getDeclaredField("tickJob")
-        .apply { isAccessible = true }
-    val enterCanaryFade =
-      SmartSleepTimerService::class.java
-        .getDeclaredMethod("enterCanaryFade", Int::class.javaPrimitiveType)
-        .apply { isAccessible = true }
     runOnMain {
-      (tickJobField.get(smartSleepTimerService) as? Job)?.cancel()
-      tickJobField.set(smartSleepTimerService, null)
-      enterCanaryFade.invoke(smartSleepTimerService, fadeSeconds)
+      smartSleepTimerService.triggerCanaryFadeForTest(fadeSeconds)
     }
   }
 

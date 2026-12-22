@@ -228,7 +228,7 @@ class MediaRepository
               } else if (!isAmbientTailActive()) {
                 val wasSuppressed = suppressedByAmbientTail
                 suppressedByAmbientTail = false
-                val playing = if (wasSuppressed) player.isPlaying.also(::syncPlayingState) else false
+                val playing = if (wasSuppressed) player.isPlaying.also(::syncPlayingState) else _isPlaying.value
                 if (!playing) reconcileDefaultTimer()
               }
             }
@@ -305,13 +305,20 @@ class MediaRepository
     }
 
     private fun completePlaybackPreparation() {
-      if (player.isPlaying) progressPoller.start()
+      if (player.isPlaying && !isAmbientTailActive()) progressPoller.start()
 
       _isPlaybackReady.value = true
 
       val shouldPlay = playWhenReady
       playWhenReady = false
-      if (shouldPlay) play()
+      if (shouldPlay) {
+        mainThread.run {
+          if (isAmbientTailActive()) {
+            ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+          }
+          play()
+        }
+      }
     }
 
     fun updateTimer(
@@ -323,20 +330,18 @@ class MediaRepository
           suppressingAmbientReconcile = true
           try {
             ambientTailController.stopAndRestorePausedBook(earlyStop = true)
-            defaultTimerActivator.onTimerManuallySet(timerOption)
           } finally {
             suppressingAmbientReconcile = false
           }
-        } else {
-          defaultTimerActivator.onTimerManuallySet(timerOption)
         }
-      }
-      playingBook.value?.id?.let { preferences.savePerBookTimerOption(it, timerOption) }
-      cancelDefaultTimerRetry()
+        defaultTimerActivator.onTimerManuallySet(timerOption)
+        playingBook.value?.id?.let { preferences.savePerBookTimerOption(it, timerOption) }
+        cancelDefaultTimerRetry()
 
-      val applied = applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
-      deferredTimer = timerOption.takeIf { !applied }?.let { DeferredTimer(playingBook.value?.id, it) }
-      if (!applied) scheduleDefaultTimerRetry()
+        val applied = applyTimer(timerOption, position, activationSource = TimerActivationSource.MANUAL)
+        deferredTimer = timerOption.takeIf { !applied }?.let { DeferredTimer(playingBook.value?.id, it) }
+        if (!applied) scheduleDefaultTimerRetry()
+      }
     }
 
     private fun applyTimer(
@@ -452,10 +457,12 @@ class MediaRepository
     }
 
     fun onBookOpened(bookId: String) {
-      if (_playingBook.value?.id == bookId && !_isPlaying.value && !isAmbientTailActive()) {
-        Timber.d("Resetting timer eligibility on paused book reopen: bookId=$bookId")
-        defaultTimerActivator.onNewBookPrepared()
-        reconcileDefaultTimer()
+      mainThread.run {
+        if (_playingBook.value?.id == bookId && !_isPlaying.value && !isAmbientTailActive()) {
+          Timber.d("Resetting timer eligibility on paused book reopen: bookId=$bookId")
+          defaultTimerActivator.onNewBookPrepared()
+          reconcileDefaultTimer()
+        }
       }
     }
 
@@ -475,20 +482,19 @@ class MediaRepository
     fun prepareAndPlay(book: DetailedItem) {
       Timber.d("prepareAndPlay: bookId=${book.id}, alreadyReady=${isPlaybackReady.value}")
 
-      when (isPlaybackReady.value) {
-        true -> {
-          mainThread.run {
-            if (isAmbientTailActive()) {
-              ambientTailController.stopAndRestorePausedBook(earlyStop = true)
-            }
+      if (isPlaybackReady.value && _playingBook.value?.same(book) == true) {
+        mainThread.run {
+          if (isAmbientTailActive()) {
+            ambientTailController.stopAndRestorePausedBook(earlyStop = true)
           }
           play()
         }
-
-        false -> {
-          playWhenReady = true
-          startPreparingPlayback(book)
+      } else {
+        if (isPlaybackReady.value && _playingBook.value?.same(book) != true) {
+          clearPreparedItem()
         }
+        playWhenReady = true
+        startPreparingPlayback(book)
       }
     }
 
@@ -859,14 +865,17 @@ class MediaRepository
       }
 
       return defaultTimerActivator.onPlaybackStarted(bookId) { option ->
-        if (option != SmartTimerOption && !_isPlaying.value) {
-          false
-        } else {
-          Timber.d("Arming default sleep timer: option=${option::class.simpleName}, bookId=$bookId, isPlaying=${_isPlaying.value}")
-          applyTimer(option, activationSource = TimerActivationSource.SCHEDULED)
-        }
+        Timber.d("Arming default sleep timer: option=${timerOptionLogLabel(option)}, bookId=$bookId, isPlaying=${_isPlaying.value}")
+        applyTimer(option, activationSource = TimerActivationSource.SCHEDULED)
       }
     }
+
+    private fun timerOptionLogLabel(option: TimerOption): String =
+      when (option) {
+        is DurationTimerOption -> "DurationTimerOption"
+        CurrentEpisodeTimerOption -> "CurrentEpisodeTimerOption"
+        SmartTimerOption -> "SmartTimerOption"
+      }
 
     private fun reconcileDefaultTimer() {
       if (armDefaultTimerOnce()) return
