@@ -635,8 +635,27 @@ class MediaRepository
     }
 
     fun clearPreparedItem() {
+      resetPreparedState(sendCancelCommand = true)
+    }
+
+    fun onServiceDestroyed() {
+      mainThread.run {
+        progressPoller.stop()
+        suppressedByAmbientTail = false
+        _isPlaying.value = false
+        queueBuildingItemId = null
+        resetPreparedState(sendCancelCommand = false)
+      }
+    }
+
+    private fun resetPreparedState(sendCancelCommand: Boolean) {
       cancelDefaultTimerRetry()
-      clearActiveTimer()
+      if (sendCancelCommand) {
+        clearActiveTimer()
+      } else {
+        _timerOption.value = null
+        _timerRemaining.value = null
+      }
       // a choice made before any book existed still applies to the next one
       deferredTimer = deferredTimer?.takeIf { it.bookId == null }
 
@@ -686,10 +705,16 @@ class MediaRepository
         _isPlaybackReady.value = true
         playingBookmarks.refreshFromServerAsync()
         reconcileDefaultTimer()
-      } else if (!queueRebuildInFlight && !_isPlaying.value && !isAmbientTailActive()) {
-        Timber.d("Resetting timer eligibility on paused session registration: bookId=${book.id}")
-        defaultTimerActivator.onNewBookPrepared()
-        reconcileDefaultTimer()
+      } else if (!queueRebuildInFlight && !isAmbientTailActive() && (!_isPlaying.value || !_isPlaybackReady.value)) {
+        val wasReady = _isPlaybackReady.value
+        _isPlaybackReady.value = true
+        if (!_isPlaying.value) {
+          Timber.d("Resetting timer eligibility on paused session registration: bookId=${book.id}")
+          defaultTimerActivator.onNewBookPrepared()
+        }
+        if (!_isPlaying.value || !wasReady) {
+          reconcileDefaultTimer()
+        }
       }
     }
 
@@ -734,6 +759,11 @@ class MediaRepository
         }
 
         false -> {
+          cancelDefaultTimerRetry()
+          clearActiveTimer()
+          deferredTimer = deferredTimer?.takeIf { it.bookId == null }
+          defaultTimerActivator.onNewBookPrepared()
+
           _totalPosition.value = 0.0
           _isPlaying.value = false
 
@@ -827,6 +857,10 @@ class MediaRepository
      */
     private fun armDefaultTimerOnce(): Boolean {
       if (_timerOption.value != null) return false
+      if (!_isPlaying.value && !_isPlaybackReady.value) {
+        Timber.d("Skipping default timer arm: playback not ready")
+        return false
+      }
       if (isAmbientTailActive()) {
         Timber.d("Skipping default timer arm: ambient tail active")
         return false

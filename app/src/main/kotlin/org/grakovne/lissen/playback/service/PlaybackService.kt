@@ -27,6 +27,7 @@ import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartTimerOption
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.playback.MediaLibrarySessionProvider
+import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.PlaybackCommand
 import org.grakovne.lissen.playback.PlaybackEvent
 import org.grakovne.lissen.playback.PlaybackEventBus
@@ -67,6 +68,9 @@ class PlaybackService : MediaLibraryService() {
 
   @Inject
   lateinit var activeMediaControllers: ActiveMediaControllers
+
+  @Inject
+  lateinit var mediaRepository: MediaRepository
 
   private var session: MediaLibrarySession? = null
 
@@ -160,6 +164,7 @@ class PlaybackService : MediaLibraryService() {
     playbackTimer.stopTimer()
     sleepTimerFadeService.cancelFadeAndRestore()
     activeMediaControllers.clear()
+    mediaRepository.onServiceDestroyed()
     playbackSynchronizationService.cancelSynchronization()
     playerServiceScope.cancel()
 

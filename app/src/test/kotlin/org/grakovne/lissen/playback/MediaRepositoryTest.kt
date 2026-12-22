@@ -8,11 +8,13 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -1559,6 +1561,135 @@ class MediaRepositoryTest {
 
         verify(exactly = 1) { travelContextProvider.isDrivingSuppressed(any(), any(), any(), any(), any()) }
         repository.release()
+      }
+
+    @Test
+    fun `isExpiryPending clearing while openBook fetchBook is suspended does not leak book A Smart timer onto book B`() =
+      runTest {
+        val bookA = podcast(id = "book-A", progress = progress(10.0))
+        val bookB = podcast(id = "book-B", progress = progress(5.0))
+        every { preferences.getEffectiveTimerOption("book-A") } returns SmartTimerOption
+        every { preferences.getEffectiveTimerOption("book-B") } returns null
+
+        val fetchB = CompletableDeferred<OperationResult<DetailedItem>>()
+        coEvery { mediaChannel.fetchBook("book-B", any()) } coAnswers { fetchB.await() }
+
+        val commands = mutableListOf<PlaybackCommand>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) { eventBus.commands.collect { commands.add(it) } }
+
+        playing(bookA, playing = false)
+        assertEquals(SmartTimerOption, repository.timerOption.value)
+        commands.clear()
+
+        // Book A's expiry begins flushing; user switches to book B and fetchBook suspends.
+        isExpiryPending.value = true
+        repository.clearPreparedItem()
+        assertFalse(repository.isPlaybackReady.value)
+        assertNull(repository.timerOption.value)
+        commands.clear()
+
+        val prepareJob = launch { repository.preparePlayback("book-B") }
+        runCurrent()
+
+        // A's expiry flush finishes while B's fetchBook is still suspended.
+        isExpiryPending.value = false
+        runCurrent()
+
+        assertNull(repository.timerOption.value, "must not re-arm book A Smart timer while switching to book B")
+        assertTrue(commands.none { it is PlaybackCommand.StartSmartTimer })
+
+        // Complete B's fetch and prepare ready: B has null effective option and must stay unarmed.
+        fetchB.complete(OperationResult.Success(bookB))
+        prepareJob.join()
+        eventBus.emit(PlaybackEvent.PlaybackReady("book-B"))
+        runCurrent()
+
+        assertEquals("book-B", repository.playingBook.value?.id)
+        assertNull(repository.timerOption.value, "book B must not inherit book A Smart Sleep")
+        assertTrue(commands.none { it is PlaybackCommand.StartSmartTimer })
+
+        collectJob.cancel()
+      }
+
+    @Test
+    fun `onServiceDestroyed clears timer and readiness without queuing cancel commands and same-book registration re-arms`() =
+      runTest {
+        val book = podcast(id = "book-1", progress = progress(10.0))
+        every { preferences.getEffectiveTimerOption("book-1") } returns DurationTimerOption(15)
+
+        val commands = mutableListOf<PlaybackCommand>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) { eventBus.commands.collect { commands.add(it) } }
+
+        playing(book, playing = true)
+        assertEquals(15, (repository.timerOption.value as DurationTimerOption).duration)
+        commands.clear()
+
+        repository.onServiceDestroyed()
+        runCurrent()
+
+        assertNull(repository.timerOption.value)
+        assertNull(repository.timerRemaining.value)
+        assertFalse(repository.isPlaybackReady.value)
+        assertFalse(repository.isPlaying.value)
+        assertTrue(commands.isEmpty(), "service teardown must not queue stale cancel commands: $commands")
+
+        // Same-book resumption after service recreation restores readiness and arms a fresh countdown on play.
+        player.isPlaying = true
+        repository.registerPlayingBook(book)
+        player.listener.onIsPlayingChanged(true)
+        runCurrent()
+
+        assertTrue(repository.isPlaybackReady.value)
+        assertEquals(15, (repository.timerOption.value as DurationTimerOption).duration)
+        assertTrue(commands.any { it is PlaybackCommand.SetTimer })
+
+        collectJob.cancel()
+      }
+
+    @Test
+    fun `playing book A arming during suspended fetchBook B is cleared when book B starts preparing`() =
+      runTest {
+        val bookA = podcast(id = "book-A", progress = progress(10.0))
+        val bookB = podcast(id = "book-B", progress = progress(5.0))
+        every { preferences.getEffectiveTimerOption("book-A") } returns SmartTimerOption
+        every { preferences.getEffectiveTimerOption("book-B") } returns null
+
+        val fetchB = CompletableDeferred<OperationResult<DetailedItem>>()
+        coEvery { mediaChannel.fetchBook("book-B", any()) } coAnswers { fetchB.await() }
+
+        val commands = mutableListOf<PlaybackCommand>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) { eventBus.commands.collect { commands.add(it) } }
+
+        playing(bookA, playing = false)
+        assertEquals(SmartTimerOption, repository.timerOption.value)
+
+        repository.clearPreparedItem()
+        assertFalse(repository.isPlaybackReady.value)
+        assertNull(repository.timerOption.value)
+        commands.clear()
+
+        val prepareJob = launch { repository.preparePlayback("book-B") }
+        runCurrent()
+
+        // User resumes book A while book B's fetch is still suspended.
+        player.isPlaying = true
+        player.listener.onIsPlayingChanged(true)
+        runCurrent()
+        assertEquals(SmartTimerOption, repository.timerOption.value)
+        commands.clear()
+
+        // Once book B starts preparing, book A's Smart timer must be cleared (StopSmartTimer sent).
+        fetchB.complete(OperationResult.Success(bookB))
+        prepareJob.join()
+        assertEquals("book-B", repository.playingBook.value?.id)
+        assertNull(repository.timerOption.value)
+        assertTrue(commands.any { it == PlaybackCommand.StopSmartTimer }, "expected StopSmartTimer when switching to book B: $commands")
+
+        eventBus.emit(PlaybackEvent.PlaybackReady("book-B"))
+        runCurrent()
+        assertNull(repository.timerOption.value, "book B must not inherit book A Smart Sleep")
+
+        collectJob.cancel()
       }
   }
 }
