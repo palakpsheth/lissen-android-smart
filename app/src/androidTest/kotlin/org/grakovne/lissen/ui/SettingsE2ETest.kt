@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui
 
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -22,6 +23,8 @@ import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.domain.EqualizerSettings
+import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.playback.EqualizerBandProvider
@@ -57,6 +60,9 @@ class SettingsE2ETest {
   @Inject
   lateinit var equalizerBandProvider: EqualizerBandProvider
 
+  @Inject
+  lateinit var diagnosticsPreferences: DiagnosticsPreferences
+
   @get:Rule(order = 2)
   val setupRule =
     object : ExternalResource() {
@@ -64,9 +70,13 @@ class SettingsE2ETest {
         hiltRule.inject()
         preferencesReset.clearAll()
         E2ESession.restore()
+        diagnosticsPreferences.saveExportFolder(null)
+        diagnosticsPreferences.saveActiveSyncEnabled(false)
       }
 
       override fun after() {
+        diagnosticsPreferences.saveExportFolder(null)
+        diagnosticsPreferences.saveActiveSyncEnabled(false)
         playbackTeardown.run()
       }
     }
@@ -231,6 +241,51 @@ class SettingsE2ETest {
   fun advancedSettings_activeSyncToggleIsVisible() {
     navigateToGeneralAdvancedSettings()
     composeRule.onNodeWithText("Active sync").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun advancedSettings_configuredExportFolder_displaysOnceAndClearsViaTrailingIcon() {
+    login()
+    diagnosticsPreferences.saveExportFolder(
+      ExportFolder(
+        uri = "content://com.android.externalstorage.documents/tree/primary%3ALissenSync",
+        name = "Lissen Sync",
+      ),
+    )
+
+    composeRule.onNodeWithContentDescription("Menu").performClick()
+    composeRule.onNodeWithText("Application settings").performClick()
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasTestTag("settingsScreen"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+    composeRule.onNodeWithText("Advanced").performClick()
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Clear thumbnail cache"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+
+    composeRule.onNodeWithText("Export folder").performScrollTo().assertIsDisplayed()
+    composeRule.onAllNodesWithText("Lissen Sync").assertCountEquals(1)
+    composeRule.onNodeWithText("Remove").assertDoesNotExist()
+    composeRule
+      .onNodeWithText("Upload diagnostics and configuration now")
+      .performScrollTo()
+      .assertIsDisplayed()
+
+    composeRule
+      .onNodeWithContentDescription("Remove export folder")
+      .performScrollTo()
+      .performClick()
+
+    composeRule.waitUntil(TIMEOUT_MS) { diagnosticsPreferences.getExportFolder() == null }
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("No folder selected"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+    composeRule.onNodeWithText("No folder selected").assertIsDisplayed()
+    composeRule.onNodeWithText("Select an export folder first").performScrollTo().assertIsDisplayed()
+    composeRule.onNodeWithContentDescription("Remove export folder").assertDoesNotExist()
   }
 
   @Test

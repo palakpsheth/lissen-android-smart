@@ -85,6 +85,12 @@ class SettingsGapsE2ETest {
     clickElement(By.text("Backup & Restore"))
     waitForElement(By.text("Export configuration"))
     assertTrue(elementExists(By.text("Import configuration")))
+    assertTrue(elementExists(By.text("Restore app preferences from a file")))
+    assertTrue(elementExists(By.text("Share your app preferences as a file")))
+    assertTrue(
+      "Share configuration must stay hidden when no export folder is configured",
+      !elementExists(By.text("Share configuration"), 2_000),
+    )
   }
 
   @Test

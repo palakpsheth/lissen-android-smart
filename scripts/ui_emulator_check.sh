@@ -295,12 +295,12 @@ run_adb -s "$SERIAL" install -r -t "$DEBUG_TEST_APK" >/dev/null
 run_adb -s "$SERIAL" shell cmd package compile -m speed -f com.triplicatebio.lissen.debug >/dev/null || true
 
 reset_mock_abs
-COMPOSE_CLASSES="${COMPOSE_CLASSES:-org.grakovne.lissen.ui.screens.settings.advanced.SleepTimerSettingsScreenTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepUxVisualAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepCombinatorialAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepPreferencesAndBackupAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepLiveLearningAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepSignalControlsAndroidTest,org.grakovne.lissen.playback.smart.AmbientTailVolumeAndroidTest,org.grakovne.lissen.ui.components.LissenToggleTest,org.grakovne.lissen.ui.components.slider.CommonSliderEdgeLabelTest,org.grakovne.lissen.ui.screens.settings.composable.EqualizerSettingsComposableTest,org.grakovne.lissen.ui.SettingsE2ETest,org.grakovne.lissen.ui.SleepTimerSettingsE2ETest,org.grakovne.lissen.ui.RewindOnPauseSettingsE2ETest,org.grakovne.lissen.ui.CacheSettingsE2ETest,org.grakovne.lissen.ui.ConfigBackupE2ETest,org.grakovne.lissen.ui.LandscapeE2ETest,org.grakovne.lissen.ui.PlayerE2ETest#player_playsASelectedChapterAfterDownloadingOnlyTheCurrentOne,org.grakovne.lissen.ui.PlayerE2ETest#player_normalizesInconsistentServerChapters,org.grakovne.lissen.playback.MediaLibrarySessionCallbackTest,org.grakovne.lissen.playback.RewindOnPauseAcceptanceTest,org.grakovne.lissen.playback.RewindOnPauseAtTheEndAcceptanceTest,org.grakovne.lissen.content.cache.persistent.ContentCachingRollbackIntegrationTest,org.grakovne.lissen.ui.DefaultTimerActivationE2ETest,org.grakovne.lissen.ui.screens.library.LibraryGridScreenTest,org.grakovne.lissen.ui.screens.library.composables.LibraryGridComposableTest}"
+COMPOSE_CLASSES="${COMPOSE_CLASSES:-org.grakovne.lissen.ui.screens.settings.advanced.SleepTimerSettingsScreenTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepUxVisualAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepCombinatorialAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepPreferencesAndBackupAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepLiveLearningAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.SmartSleepSignalControlsAndroidTest,org.grakovne.lissen.logging.SafExportFileSinkAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.OpenConfigDocumentContractAndroidTest,org.grakovne.lissen.ui.screens.settings.advanced.AdvancedExportUiAndroidTest,org.grakovne.lissen.playback.smart.AmbientTailVolumeAndroidTest,org.grakovne.lissen.ui.components.LissenToggleTest,org.grakovne.lissen.ui.components.slider.CommonSliderEdgeLabelTest,org.grakovne.lissen.ui.screens.settings.composable.EqualizerSettingsComposableTest,org.grakovne.lissen.ui.SettingsE2ETest,org.grakovne.lissen.ui.SleepTimerSettingsE2ETest,org.grakovne.lissen.ui.RewindOnPauseSettingsE2ETest,org.grakovne.lissen.ui.CacheSettingsE2ETest,org.grakovne.lissen.ui.ConfigBackupE2ETest,org.grakovne.lissen.ui.LandscapeE2ETest,org.grakovne.lissen.ui.PlayerE2ETest#player_playsASelectedChapterAfterDownloadingOnlyTheCurrentOne,org.grakovne.lissen.ui.PlayerE2ETest#player_normalizesInconsistentServerChapters,org.grakovne.lissen.playback.MediaLibrarySessionCallbackTest,org.grakovne.lissen.playback.RewindOnPauseAcceptanceTest,org.grakovne.lissen.playback.RewindOnPauseAtTheEndAcceptanceTest,org.grakovne.lissen.content.cache.persistent.ContentCachingRollbackIntegrationTest,org.grakovne.lissen.ui.DefaultTimerActivationE2ETest,org.grakovne.lissen.ui.screens.library.LibraryGridScreenTest,org.grakovne.lissen.ui.screens.library.composables.LibraryGridComposableTest}"
 run_instrumentation \
   "Compose UI, Combinatorial, Live Learning, Visual Screenshot, Old Settings & Playback androidTest" \
   "com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner" \
   "$RESULTS_DIR/android_test.txt" \
-  "${UI_MIN_TESTS:-111}" \
+  "${UI_MIN_TESTS:-173}" \
   -e class "$COMPOSE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \
@@ -381,12 +381,12 @@ COMPOSE_PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '[0-9][0-9]_*.png
 PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '*.png' -size +1024c | wc -l)"
 echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots (${COMPOSE_PNG_COUNT} Compose + R8 E2E) in ${SCREENSHOTS_DIR} ==="
 if [ "$UI_SHARD" = all ]; then
-if [ "$COMPOSE_PNG_COUNT" -lt 24 ]; then
-  echo "FAIL: Expected at least 24 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
+if [ "$COMPOSE_PNG_COUNT" -lt 38 ]; then
+  echo "FAIL: Expected at least 38 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
   exit 1
 fi
-if [ "$PNG_COUNT" -lt 32 ]; then
-  echo "FAIL: Expected at least 32 valid PNG screenshots, found ${PNG_COUNT}" >&2
+if [ "$PNG_COUNT" -lt 46 ]; then
+  echo "FAIL: Expected at least 46 valid PNG screenshots, found ${PNG_COUNT}" >&2
   exit 1
 fi
 for required_png in \
@@ -404,8 +404,8 @@ for required_png in \
   fi
 done
 elif [ "$RUN_COMPOSE" = true ]; then
-  if [ "$COMPOSE_PNG_COUNT" -lt "${UI_MIN_COMPOSE_PNGS:-24}" ]; then
-    echo "FAIL: Expected at least ${UI_MIN_COMPOSE_PNGS:-24} valid Compose audit PNG screenshots, found ${COMPOSE_PNG_COUNT}" >&2
+  if [ "$COMPOSE_PNG_COUNT" -lt "${UI_MIN_COMPOSE_PNGS:-38}" ]; then
+    echo "FAIL: Expected at least ${UI_MIN_COMPOSE_PNGS:-38} valid Compose audit PNG screenshots, found ${COMPOSE_PNG_COUNT}" >&2
     exit 1
   fi
 else

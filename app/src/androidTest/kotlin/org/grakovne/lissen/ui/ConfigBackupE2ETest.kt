@@ -12,6 +12,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
+import org.grakovne.lissen.persistence.preferences.ExportFolder
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Rule
@@ -37,6 +39,9 @@ class ConfigBackupE2ETest {
   @Inject
   lateinit var playbackTeardown: PlaybackGraphTeardown
 
+  @Inject
+  lateinit var diagnosticsPreferences: DiagnosticsPreferences
+
   @get:Rule(order = 2)
   val setupRule =
     object : ExternalResource() {
@@ -44,9 +49,13 @@ class ConfigBackupE2ETest {
         hiltRule.inject()
         preferencesReset.clearAll()
         E2ESession.restore()
+        diagnosticsPreferences.saveExportFolder(null)
+        diagnosticsPreferences.saveActiveSyncEnabled(false)
       }
 
       override fun after() {
+        diagnosticsPreferences.saveExportFolder(null)
+        diagnosticsPreferences.saveActiveSyncEnabled(false)
         playbackTeardown.run()
       }
     }
@@ -105,6 +114,42 @@ class ConfigBackupE2ETest {
     composeRule.onNodeWithText("Restore app preferences from a file").assertIsDisplayed()
 
     composeRule.onNodeWithText("Export configuration").assertIsDisplayed()
+    composeRule.onNodeWithText("Share your app preferences as a file").assertIsDisplayed()
+    composeRule.onNodeWithText("Share configuration").assertDoesNotExist()
+  }
+
+  @Test
+  fun configBackup_whenExportFolderConfigured_showsFolderSaveAndShareOption() {
+    login()
+    diagnosticsPreferences.saveExportFolder(
+      ExportFolder(
+        uri = "content://com.android.externalstorage.documents/tree/primary%3ALissenSync",
+        name = "Lissen Sync",
+      ),
+    )
+
+    composeRule.onNodeWithContentDescription("Menu").performClick()
+    composeRule.onNodeWithText("Application settings").performClick()
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasTestTag("settingsScreen"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+    composeRule.onNodeWithText("Advanced").performClick()
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Clear thumbnail cache"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+    composeRule.onNodeWithText("Backup & Restore").performClick()
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Import configuration"),
+      timeoutMillis = TIMEOUT_MS,
+    )
+
+    composeRule.onNodeWithText("Import configuration").assertIsDisplayed()
+    composeRule.onNodeWithText("Restore from Lissen Sync or another file").assertIsDisplayed()
+    composeRule.onNodeWithText("Export configuration").assertIsDisplayed()
+    composeRule.onNodeWithText("Save to Lissen Sync").assertIsDisplayed()
+    composeRule.onNodeWithText("Share configuration").assertIsDisplayed()
     composeRule.onNodeWithText("Share your app preferences as a file").assertIsDisplayed()
   }
 

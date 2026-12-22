@@ -48,6 +48,14 @@ class SettingsFlowE2ETest {
     clickElement(By.text("Advanced"))
     waitForElement(By.text("Activity Logging"))
     assertTrue("Crash reporting must be hidden when ACRA is disabled", !elementExists(By.text("Crash reporting"), 2_000))
+    scrollUntilVisible(By.text("Export folder"))
+    assertTrue(elementExists(By.text("Export folder")))
+    assertTrue("Standalone Remove row must not exist", !elementExists(By.text("Remove"), 2_000))
+    scrollUntilVisible(By.text("Upload now"))
+    assertTrue(elementExists(By.text("Upload now")))
+    scrollUntilVisible(By.text("Sync diagnostics and configuration at most every 6 hours on Wi-Fi"))
+    assertTrue(elementExists(By.text("Sync diagnostics and configuration at most every 6 hours on Wi-Fi")))
+    scrollUntilVisible(By.text("Backup & Restore"))
     assertTrue(elementExists(By.text("Backup & Restore")))
   }
 
