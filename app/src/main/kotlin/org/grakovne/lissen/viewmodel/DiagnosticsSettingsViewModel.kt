@@ -42,11 +42,19 @@ class DiagnosticsSettingsViewModel
     private val _exportFolderUri = MutableStateFlow(initialExportFolder?.uri)
     val exportFolderUri: StateFlow<String?> = _exportFolderUri.asStateFlow()
 
+    private val _lastSuccessfulExportAt = MutableStateFlow(diagnostics.getLastSuccessfulExportAt())
+    val lastSuccessfulExportAt: StateFlow<Long> = _lastSuccessfulExportAt.asStateFlow()
+
     private val _activeSyncEnabled = MutableStateFlow(diagnostics.isActiveSyncEnabled())
     val activeSyncEnabled: StateFlow<Boolean> = _activeSyncEnabled.asStateFlow()
 
+    val isUploading: StateFlow<Boolean> = exportManager.isExporting
+
     private val _uploadState = MutableStateFlow<ExportResult?>(null)
     val uploadState: StateFlow<ExportResult?> = _uploadState.asStateFlow()
+
+    private val _configExportState = MutableStateFlow<ExportResult?>(null)
+    val configExportState: StateFlow<ExportResult?> = _configExportState.asStateFlow()
 
     init {
       // the export manager clears a revoked folder; the screen must follow that invalidation
@@ -54,6 +62,11 @@ class DiagnosticsSettingsViewModel
         diagnostics.exportFolderFlow().collect { folder ->
           _exportFolderName.value = folder?.name
           _exportFolderUri.value = folder?.uri
+        }
+      }
+      viewModelScope.launch {
+        diagnostics.lastSuccessfulExportAtFlow().collect { timestamp ->
+          _lastSuccessfulExportAt.value = timestamp
         }
       }
     }
@@ -75,9 +88,13 @@ class DiagnosticsSettingsViewModel
       displayName: String,
     ) {
       Timber.d("User action: selectExportFolder")
+      val uriChanged = _exportFolderUri.value != uri
       diagnostics.saveExportFolder(ExportFolder(uri = uri, name = displayName))
       _exportFolderName.value = displayName
       _exportFolderUri.value = uri
+      if (uriChanged) {
+        _lastSuccessfulExportAt.value = 0L
+      }
     }
 
     fun clearExportFolder() {
@@ -85,6 +102,7 @@ class DiagnosticsSettingsViewModel
       diagnostics.saveExportFolder(null)
       _exportFolderName.value = null
       _exportFolderUri.value = null
+      _lastSuccessfulExportAt.value = 0L
     }
 
     /** Applies a resolved display name only when the user has not picked another folder meanwhile. */
@@ -119,6 +137,23 @@ class DiagnosticsSettingsViewModel
 
     fun clearUploadState() {
       _uploadState.value = null
+    }
+
+    fun exportConfigToFolder() {
+      Timber.d("User action: exportConfigToFolder")
+      viewModelScope.launch {
+        _configExportState.value =
+          runCatching { exportManager.exportConfig() }
+            .getOrElse { ex ->
+              if (ex is CancellationException) throw ex
+              Timber.w(ex, "Config export failed")
+              ExportResult.Failure(ex.message ?: "Unable to export the configuration")
+            }
+      }
+    }
+
+    fun clearConfigExportState() {
+      _configExportState.value = null
     }
 
     fun provideLogArchive(): File? = logProvider.archiveLogFile()

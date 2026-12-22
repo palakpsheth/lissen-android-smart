@@ -1,9 +1,11 @@
 package org.grakovne.lissen.viewmodel
 
+import android.content.Context
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +21,9 @@ import org.grakovne.lissen.logging.LissenLogProvider
 import org.grakovne.lissen.logging.LogExportManager
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
+import org.grakovne.lissen.persistence.preferences.FakeSharedPreferences
 import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
+import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -35,7 +39,11 @@ class DiagnosticsSettingsViewModelTest {
   private val diagnostics = mockk<DiagnosticsPreferences>(relaxed = true)
   private val logProvider = mockk<LissenLogProvider>(relaxed = true)
   private val configProvider = mockk<LissenConfigProvider>(relaxed = true)
-  private val exportManager = mockk<LogExportManager>(relaxed = true)
+  private val isExportingFlow = MutableStateFlow(false)
+  private val exportManager =
+    mockk<LogExportManager>(relaxed = true) {
+      every { isExporting } returns isExportingFlow
+    }
   private lateinit var viewModel: DiagnosticsSettingsViewModel
 
   @BeforeEach
@@ -45,6 +53,8 @@ class DiagnosticsSettingsViewModelTest {
     every { diagnostics.isActivityLoggingEnabled() } returns true
     every { diagnostics.getExportFolder() } returns null
     every { diagnostics.exportFolderFlow() } returns emptyFlow()
+    every { diagnostics.getLastSuccessfulExportAt() } returns 0L
+    every { diagnostics.lastSuccessfulExportAtFlow() } returns emptyFlow()
     every { diagnostics.isActiveSyncEnabled() } returns false
 
     viewModel = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider, exportManager)
@@ -174,6 +184,54 @@ class DiagnosticsSettingsViewModelTest {
       assertNull(observed.exportFolderName.value)
       assertNull(observed.exportFolderUri.value)
     }
+
+    @Test
+    fun `lastSuccessfulExportAt eagerly resets on clear or URI switch and preserves on same-URI reselect`() {
+      every { diagnostics.getExportFolder() } returns ExportFolder(uri = "content://tree/a", name = "A")
+      every { diagnostics.getLastSuccessfulExportAt() } returns 1_765_000_000_000L
+
+      val observed = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider, exportManager)
+      assertEquals(1_765_000_000_000L, observed.lastSuccessfulExportAt.value)
+
+      // Re-selecting the same URI keeps the synced timestamp intact
+      observed.selectExportFolder("content://tree/a", "Folder A")
+      assertEquals(1_765_000_000_000L, observed.lastSuccessfulExportAt.value)
+
+      // Switching to a different URI eagerly resets to 0L even before flow emissions arrive
+      observed.selectExportFolder("content://tree/b", "Folder B")
+      assertEquals(0L, observed.lastSuccessfulExportAt.value)
+
+      val secondObserved = DiagnosticsSettingsViewModel(diagnostics, logProvider, configProvider, exportManager)
+      assertEquals(1_765_000_000_000L, secondObserved.lastSuccessfulExportAt.value)
+      secondObserved.clearExportFolder()
+      assertEquals(0L, secondObserved.lastSuccessfulExportAt.value)
+    }
+
+    @Test
+    fun `real FakeSharedPreferences updates both exportFolder and lastSuccessfulExportAt concurrently`() {
+      val fakePrefs = FakeSharedPreferences()
+      val context =
+        mockk<Context> {
+          every { getSharedPreferences(any(), any()) } returns fakePrefs
+        }
+      val realDiagnostics = DiagnosticsPreferences(SecurePreferenceStore(context))
+      realDiagnostics.saveExportFolder(ExportFolder(uri = "content://tree/one", name = "One"))
+      realDiagnostics.saveLastSuccessfulExportAt(111_000L)
+
+      val realVm = DiagnosticsSettingsViewModel(realDiagnostics, logProvider, configProvider, exportManager)
+      assertEquals("One", realVm.exportFolderName.value)
+      assertEquals("content://tree/one", realVm.exportFolderUri.value)
+      assertEquals(111_000L, realVm.lastSuccessfulExportAt.value)
+
+      realDiagnostics.saveLastSuccessfulExportAt(222_000L)
+      assertEquals(222_000L, realVm.lastSuccessfulExportAt.value)
+
+      // Background revocation clears both folder and timestamp
+      realDiagnostics.saveExportFolder(null)
+      assertNull(realVm.exportFolderName.value)
+      assertNull(realVm.exportFolderUri.value)
+      assertEquals(0L, realVm.lastSuccessfulExportAt.value)
+    }
   }
 
   @Nested
@@ -198,7 +256,15 @@ class DiagnosticsSettingsViewModelTest {
 
   @Nested
   inner class UploadNow {
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `isUploading delegates directly to exportManager isExporting`() {
+      assertFalse(viewModel.isUploading.value)
+      isExportingFlow.value = true
+      assertTrue(viewModel.isUploading.value)
+      isExportingFlow.value = false
+      assertFalse(viewModel.isUploading.value)
+    }
+
     @Test
     fun `uploadNow publishes the export result and clearUploadState drops it`() =
       runTest {
@@ -218,7 +284,6 @@ class DiagnosticsSettingsViewModelTest {
         }
       }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `uploadNow publishes a failure instead of crashing when the export throws`() =
       runTest {
@@ -259,5 +324,49 @@ class DiagnosticsSettingsViewModelTest {
 
       assertFalse(viewModel.importSettingsJson("not valid json"))
     }
+
+    @Test
+    fun `exportConfigToFolder publishes Success, Failure, and Busy results and clearConfigExportState clears it`() =
+      runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+          coEvery { exportManager.exportConfig() } returns ExportResult.Success("lissen-settings.json")
+          viewModel.exportConfigToFolder()
+          advanceUntilIdle()
+          assertEquals(ExportResult.Success("lissen-settings.json"), viewModel.configExportState.value)
+
+          viewModel.clearConfigExportState()
+          assertNull(viewModel.configExportState.value)
+
+          coEvery { exportManager.exportConfig() } returns ExportResult.Busy
+          viewModel.exportConfigToFolder()
+          advanceUntilIdle()
+          assertEquals(ExportResult.Busy, viewModel.configExportState.value)
+        } finally {
+          Dispatchers.resetMain()
+        }
+      }
+
+    @Test
+    fun `exportConfigToFolder catches unexpected exceptions into Failure and rethrows CancellationException`() =
+      runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+          coEvery { exportManager.exportConfig() } throws IllegalStateException("saf crashed")
+
+          viewModel.exportConfigToFolder()
+          advanceUntilIdle()
+
+          assertEquals(ExportResult.Failure("saf crashed"), viewModel.configExportState.value)
+
+          viewModel.clearConfigExportState()
+          coEvery { exportManager.exportConfig() } throws CancellationException("cancelled")
+          viewModel.exportConfigToFolder()
+          advanceUntilIdle()
+          assertNull(viewModel.configExportState.value)
+        } finally {
+          Dispatchers.resetMain()
+        }
+      }
   }
 }
