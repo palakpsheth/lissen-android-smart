@@ -1,15 +1,22 @@
 package org.grakovne.lissen.logging
 
+import android.content.Context
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
+import org.grakovne.lissen.persistence.preferences.FakeSharedPreferences
+import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -173,6 +180,38 @@ class LogExportSchedulerTest {
 
       coVerify(exactly = 0) { manager.export() }
       verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+    }
+
+  @Test
+  fun `a failed scheduled sync records 6h backoff without mutating lastSuccessfulExportAtFlow`() =
+    runTest {
+      val fakeSharedPreferences = FakeSharedPreferences()
+      val context =
+        mockk<Context> {
+          every { getSharedPreferences(any(), any()) } returns fakeSharedPreferences
+        }
+      val realPreferences = DiagnosticsPreferences(SecurePreferenceStore(context))
+      realPreferences.saveExportFolder(ExportFolder(uri = "content://tree/x", name = "Logs"))
+      realPreferences.saveActiveSyncEnabled(true)
+      realPreferences.saveLastSuccessfulExportAt(50_000_000L)
+
+      val successfulEmissions = mutableListOf<Long>()
+      val collector =
+        launch(UnconfinedTestDispatcher(testScheduler)) {
+          realPreferences.lastSuccessfulExportAtFlow().toList(successfulEmissions)
+        }
+
+      every { connectivity.isActiveNetworkMetered() } returns false
+      coEvery { manager.export() } returns ExportResult.Failure("network error")
+      val scheduler = LogExportScheduler(manager, realPreferences, { NOW }, connectivity, this)
+
+      scheduler.onAppBackgrounded()
+      advanceUntilIdle()
+
+      collector.cancel()
+      assertEquals(NOW, realPreferences.getLastExportAt())
+      assertEquals(50_000_000L, realPreferences.getLastSuccessfulExportAt())
+      assertEquals(listOf(50_000_000L), successfulEmissions)
     }
 
   private companion object {

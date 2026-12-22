@@ -58,4 +58,104 @@ class DiagnosticsPreferencesTest {
 
     assertEquals(123L, preferences.getLastExportAt())
   }
+
+  @Test
+  fun `the last successful export time defaults to zero, round-trips, and emits via flow`() =
+    runTest {
+      val emissions = mutableListOf<Long>()
+      val collection =
+        launch(UnconfinedTestDispatcher(testScheduler)) {
+          preferences.lastSuccessfulExportAtFlow().toList(emissions)
+        }
+
+      assertEquals(0L, preferences.getLastSuccessfulExportAt())
+      preferences.saveLastSuccessfulExportAt(1_700_000_123_000L)
+      assertEquals(1_700_000_123_000L, preferences.getLastSuccessfulExportAt())
+
+      collection.cancel()
+      assertEquals(listOf(0L, 1_700_000_123_000L), emissions)
+    }
+
+  @Test
+  fun `switching export folder URI or clearing folder resets both export timestamps before folder emission`() =
+    runTest {
+      preferences.saveExportFolder(ExportFolder(uri = "content://tree/a", name = "Folder A"))
+      preferences.saveLastExportAt(1_000L)
+      preferences.saveLastSuccessfulExportAt(2_000L)
+
+      val observedOnFolderChange = mutableListOf<Triple<String?, Long, Long>>()
+      val collection =
+        launch(UnconfinedTestDispatcher(testScheduler)) {
+          preferences.exportFolderFlow().collect { folder ->
+            observedOnFolderChange +=
+              Triple(
+                folder?.uri,
+                preferences.getLastExportAt(),
+                preferences.getLastSuccessfulExportAt(),
+              )
+          }
+        }
+
+      // Switching to a different URI resets both timestamps before writing KEY_EXPORT_FOLDER
+      preferences.saveExportFolder(ExportFolder(uri = "content://tree/b", name = "Folder B"))
+      assertEquals(0L, preferences.getLastExportAt())
+      assertEquals(0L, preferences.getLastSuccessfulExportAt())
+
+      // Re-seed timestamps and clear folder -> resets both timestamps again
+      preferences.saveLastExportAt(3_000L)
+      preferences.saveLastSuccessfulExportAt(4_000L)
+      preferences.saveExportFolder(null)
+      assertEquals(0L, preferences.getLastExportAt())
+      assertEquals(0L, preferences.getLastSuccessfulExportAt())
+
+      collection.cancel()
+      assertEquals(
+        listOf(
+          Triple("content://tree/a", 1_000L, 2_000L),
+          Triple("content://tree/b", 0L, 0L),
+          Triple(null, 0L, 0L),
+        ),
+        observedOnFolderChange,
+      )
+    }
+
+  @Test
+  fun `updating only display name for the same folder URI preserves both export timestamps`() {
+    preferences.saveExportFolder(ExportFolder(uri = "content://tree/same", name = "raw:Logs"))
+    preferences.saveLastExportAt(11_000L)
+    preferences.saveLastSuccessfulExportAt(12_000L)
+
+    preferences.saveExportFolder(ExportFolder(uri = "content://tree/same", name = "Logs"))
+
+    assertEquals(ExportFolder(uri = "content://tree/same", name = "Logs"), preferences.getExportFolder())
+    assertEquals(11_000L, preferences.getLastExportAt())
+    assertEquals(12_000L, preferences.getLastSuccessfulExportAt())
+  }
+
+  @Test
+  fun `saving or clearing folder over corrupt export_folder JSON still resets stale timestamps`() {
+    fakePreferences
+      .edit()
+      .putString("export_folder", "{corrupt")
+      .putString("last_export_at", "5000")
+      .putString("last_successful_export_at", "6000")
+      .apply()
+
+    preferences.saveExportFolder(null)
+
+    assertEquals(0L, preferences.getLastExportAt())
+    assertEquals(0L, preferences.getLastSuccessfulExportAt())
+
+    fakePreferences
+      .edit()
+      .putString("export_folder", "{corrupt")
+      .putString("last_export_at", "7000")
+      .putString("last_successful_export_at", "8000")
+      .apply()
+
+    preferences.saveExportFolder(ExportFolder(uri = "content://tree/fresh", name = "Fresh"))
+
+    assertEquals(0L, preferences.getLastExportAt())
+    assertEquals(0L, preferences.getLastSuccessfulExportAt())
+  }
 }

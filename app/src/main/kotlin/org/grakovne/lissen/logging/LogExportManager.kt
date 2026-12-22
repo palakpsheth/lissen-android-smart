@@ -7,10 +7,14 @@ import android.provider.DocumentsContract
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
+import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
 import timber.log.Timber
 import java.io.File
 import java.io.FileNotFoundException
@@ -46,65 +50,168 @@ interface ExportFileSink {
 }
 
 /**
- * Uploads the diagnostics bundle to the folder the user picked. Single-flight across the app: the
- * manual "upload now" and the active-sync scheduler share one instance.
+ * Uploads the diagnostics bundle and standalone settings backup to the folder the user picked.
+ * Single-flight across the app: manual uploads, standalone config exports, and the active-sync
+ * scheduler share one instance.
  */
 @Singleton
 class LogExportManager
   @Inject
   constructor(
     private val bundleBuilder: DiagnosticsBundleBuilder,
+    private val configProvider: LissenConfigProvider,
     private val preferences: DiagnosticsPreferences,
     private val sink: ExportFileSink,
+    private val nowMsProvider: () -> Long,
   ) {
     private val mutex = Mutex()
+    private val _isExporting = MutableStateFlow(false)
+    val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
 
     suspend fun export(): ExportResult =
+      withExportLock { folder ->
+        uploadAll(folder)
+      }
+
+    suspend fun exportConfig(): ExportResult =
+      withExportLock { folder ->
+        uploadConfigOnly(folder)
+      }
+
+    private suspend inline fun withExportLock(crossinline block: (ExportFolder) -> ExportResult): ExportResult =
       withContext(Dispatchers.IO) {
         if (!mutex.tryLock()) return@withContext ExportResult.Busy
+        _isExporting.value = true
         try {
           val folder = preferences.getExportFolder() ?: return@withContext ExportResult.NoDestination
-          upload(folder)
+          block(folder)
         } finally {
+          _isExporting.value = false
           mutex.unlock()
         }
       }
 
-    private fun upload(folder: ExportFolder): ExportResult {
-      val bundle =
-        try {
-          bundleBuilder.build() ?: return ExportResult.Empty
-        } catch (ex: Exception) {
-          return ex.toExportFailure()
+    private fun uploadAll(folder: ExportFolder): ExportResult {
+      var configFile: File? = null
+      var bundle: DiagnosticsBundle? = null
+      return try {
+        configFile = configProvider.exportConfigToTempFile()
+        bundle = bundleBuilder.build()
+
+        if (bundle != null) {
+          val bundleWritten =
+            sink.write(
+              folderUri = folder.uri,
+              name = bundle.file.name,
+              source = bundle.file,
+              mimeType = MIME_TYPE_ZIP,
+              replaceExisting = false,
+              pruneDiagnostics = true,
+            )
+          if (!bundleWritten) {
+            return ExportResult.Failure("The export folder refused ${bundle.file.name}")
+          }
         }
 
-      return try {
-        if (sink.write(folder.uri, bundle.file.name, bundle.file)) {
-          preferences.saveLastExportAt(System.currentTimeMillis())
-          ExportResult.Success(bundle.file.name)
-        } else {
-          ExportResult.Failure("The export folder refused ${bundle.file.name}")
+        val configWritten =
+          sink.write(
+            folderUri = folder.uri,
+            name = LissenConfigProvider.FILE_CONFIG_NAME,
+            source = configFile,
+            mimeType = MIME_TYPE_JSON,
+            replaceExisting = true,
+            pruneDiagnostics = false,
+          )
+        if (!configWritten) {
+          return ExportResult.Failure("The export folder refused ${LissenConfigProvider.FILE_CONFIG_NAME}")
         }
+
+        val completedAt = nowMsProvider()
+        if (preferences.getExportFolder()?.uri == folder.uri) {
+          preferences.saveLastExportAt(completedAt)
+          preferences.saveLastSuccessfulExportAt(completedAt)
+        }
+        ExportResult.Success(bundle?.file?.name ?: LissenConfigProvider.FILE_CONFIG_NAME)
       } catch (ex: SecurityException) {
-        Timber.w("Export folder permission revoked: ${ex.message}")
-        // the user may already have picked another folder while this upload was running
-        if (preferences.getExportFolder()?.uri == folder.uri) preferences.saveExportFolder(null)
-        ExportResult.Failure(ex.message ?: "Access to the export folder was revoked")
+        handleRevokedPermission(folder, ex)
       } catch (ex: Exception) {
-        ex.toExportFailure()
+        ex.toExportFailure(isConfigOnly = false)
       } finally {
-        bundle.file.delete()
+        configFile?.delete()
+        bundle?.file?.delete()
       }
     }
 
-    private fun Exception.toExportFailure(): ExportResult {
+    private fun uploadConfigOnly(folder: ExportFolder): ExportResult {
+      var configFile: File? = null
+      return try {
+        configFile = configProvider.exportConfigToTempFile()
+        val written =
+          sink.write(
+            folderUri = folder.uri,
+            name = LissenConfigProvider.FILE_CONFIG_NAME,
+            source = configFile,
+            mimeType = MIME_TYPE_JSON,
+            replaceExisting = true,
+            pruneDiagnostics = false,
+          )
+        if (written) {
+          ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME)
+        } else {
+          ExportResult.Failure("The export folder refused ${LissenConfigProvider.FILE_CONFIG_NAME}")
+        }
+      } catch (ex: SecurityException) {
+        handleRevokedPermission(folder, ex)
+      } catch (ex: Exception) {
+        ex.toExportFailure(isConfigOnly = true)
+      } finally {
+        configFile?.delete()
+      }
+    }
+
+    private fun handleRevokedPermission(
+      folder: ExportFolder,
+      ex: SecurityException,
+    ): ExportResult {
+      Timber.w("Export folder permission revoked: ${ex.message}")
+      // the user may already have picked another folder while this upload was running
+      if (preferences.getExportFolder()?.uri == folder.uri) {
+        preferences.saveExportFolder(null)
+      }
+      return ExportResult.Failure(ex.message ?: "Access to the export folder was revoked")
+    }
+
+    private fun Exception.toExportFailure(isConfigOnly: Boolean): ExportResult {
       if (this is CancellationException) throw this
       val detail = message
       return when (this) {
-        is FileNotFoundException -> ExportResult.Failure(detail ?: "The export folder no longer exists")
-        is IllegalArgumentException -> ExportResult.Failure(detail ?: "The export folder is invalid")
-        is IOException -> ExportResult.Failure(detail ?: "Unable to write the diagnostics bundle")
-        else -> ExportResult.Failure(detail ?: "Unable to export the diagnostics")
+        is FileNotFoundException -> {
+          ExportResult.Failure(detail ?: "The export folder no longer exists")
+        }
+
+        is IllegalArgumentException -> {
+          ExportResult.Failure(detail ?: "The export folder is invalid")
+        }
+
+        is IOException -> {
+          ExportResult.Failure(
+            detail ?: if (isConfigOnly) {
+              "Unable to write the configuration backup"
+            } else {
+              "Unable to write the diagnostics bundle"
+            },
+          )
+        }
+
+        else -> {
+          ExportResult.Failure(
+            detail ?: if (isConfigOnly) {
+              "Unable to export the configuration"
+            } else {
+              "Unable to export the diagnostics"
+            },
+          )
+        }
       }
     }
   }

@@ -18,6 +18,8 @@ import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepSurface
 import org.grakovne.lissen.domain.SmartTimerOption
+import org.grakovne.lissen.domain.connection.LocalUrl
+import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.persistence.preferences.AppearancePreferences
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
@@ -108,8 +110,20 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     downloadPreferences.saveAutoDownloadNetworkType(NetworkTypeAutoCache.WIFI_OR_CELLULAR)
     downloadPreferences.saveAutoDownloadDelayed(true)
     downloadPreferences.saveDownloadChaptersCount(4)
+    val customHeaders =
+      listOf(
+        ServerRequestHeader(name = "CF-Access-Client-Id", value = "client-id-42"),
+        ServerRequestHeader(name = "X-Custom-Auth", value = "secret-token-99"),
+      )
+    val localUrls =
+      listOf(
+        LocalUrl(route = "http://192.168.1.50:13378"),
+        LocalUrl(route = "https://abs.home.arpa:8443"),
+      )
     connectionPreferences.saveSslBypass(true)
     connectionPreferences.saveUserAgent("LissenSmartRoundTrip/1.0")
+    connectionPreferences.saveCustomHeaders(customHeaders)
+    connectionPreferences.saveLocalUrls(localUrls)
     diagnosticsPreferences.saveActivityLoggingEnabled(false)
 
     val customSmartSettings =
@@ -173,6 +187,8 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     assertEquals(false, appearancePreferences.getMaterialYouColors())
     assertEquals(NetworkTypeAutoCache.WIFI_ONLY, downloadPreferences.getAutoDownloadNetworkType())
     assertEquals(true, diagnosticsPreferences.isActivityLoggingEnabled())
+    assertEquals(emptyList<ServerRequestHeader>(), connectionPreferences.getCustomHeaders())
+    assertEquals(emptyList<LocalUrl>(), connectionPreferences.getLocalUrls())
     assertEquals(SleepTimerSettings.Default, playbackPreferences.getSleepTimerSettings())
     assertEquals(SmartSleepLearnedState.Empty, playbackPreferences.getSmartSleepLearnedState())
 
@@ -195,6 +211,8 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     assertEquals(4, downloadPreferences.getDownloadChaptersCount())
     assertEquals(true, connectionPreferences.getSslBypass())
     assertEquals("LissenSmartRoundTrip/1.0", connectionPreferences.getUserAgent())
+    assertEquals(customHeaders, connectionPreferences.getCustomHeaders())
+    assertEquals(localUrls, connectionPreferences.getLocalUrls())
     assertEquals(false, diagnosticsPreferences.isActivityLoggingEnabled())
 
     // Smart Sleep settings & learned state preserved; ephemeral lastUnrescuedExpiry stripped

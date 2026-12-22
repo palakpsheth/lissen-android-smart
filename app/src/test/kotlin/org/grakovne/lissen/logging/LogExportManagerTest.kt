@@ -9,13 +9,16 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.persistence.preferences.DiagnosticsPreferences
 import org.grakovne.lissen.persistence.preferences.ExportFolder
+import org.grakovne.lissen.persistence.preferences.LissenConfigProvider
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 
 class LogExportManagerTest {
   @TempDir
@@ -23,11 +26,26 @@ class LogExportManagerTest {
 
   private val preferences = mockk<DiagnosticsPreferences>(relaxed = true)
   private val bundleBuilder = mockk<DiagnosticsBundleBuilder>()
+  private val configProvider = mockk<LissenConfigProvider>()
   private val sink = mockk<ExportFileSink>()
 
   private fun bundleFile(): File = File(tempDir, "lissen_diagnostics_20261219_061500_000.zip").apply { writeText("zip") }
 
-  private fun manager() = LogExportManager(bundleBuilder, preferences, sink)
+  private fun configFile(): File = File(tempDir, "lissen_config_tmp.json").apply { writeText("""{"schemaVersion":1}""") }
+
+  @BeforeEach
+  fun setUp() {
+    every { configProvider.exportConfigToTempFile() } answers { configFile() }
+  }
+
+  private fun manager(nowMs: Long = NOW_MS) =
+    LogExportManager(
+      bundleBuilder = bundleBuilder,
+      configProvider = configProvider,
+      preferences = preferences,
+      sink = sink,
+      nowMsProvider = { nowMs },
+    )
 
   @Test
   fun `no destination returns NoDestination without building or writing`() =
@@ -35,46 +53,150 @@ class LogExportManagerTest {
       every { preferences.getExportFolder() } returns null
 
       assertEquals(ExportResult.NoDestination, manager().export())
+      verify(exactly = 0) { configProvider.exportConfigToTempFile() }
       verify(exactly = 0) { bundleBuilder.build() }
-      verify(exactly = 0) { sink.write(any(), any(), any()) }
+      verify(exactly = 0) { sink.write(any(), any(), any(), any(), any(), any()) }
     }
 
   @Test
-  fun `an empty bundle returns Empty`() =
+  fun `an empty diagnostics bundle still syncs lissen-settings json and records timestamps`() =
     runBlocking {
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns null
+      every {
+        sink.write(
+          folderUri = "content://tree/x",
+          name = LissenConfigProvider.FILE_CONFIG_NAME,
+          source = cfg,
+          mimeType = MIME_TYPE_JSON,
+          replaceExisting = true,
+          pruneDiagnostics = false,
+        )
+      } returns true
 
-      assertEquals(ExportResult.Empty, manager().export())
-      verify(exactly = 0) { sink.write(any(), any(), any()) }
+      assertEquals(ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME), manager().export())
+
+      verify { preferences.saveLastExportAt(NOW_MS) }
+      verify { preferences.saveLastSuccessfulExportAt(NOW_MS) }
+      assertFalse(cfg.exists())
     }
 
   @Test
-  fun `a written bundle returns Success, records the time and deletes the bundle`() =
+  fun `a written bundle and config return Success, record identical timestamps, and delete temp files`() =
     runBlocking {
       val bundle = bundleFile()
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write("content://tree/x", bundle.name, bundle) } returns true
+      every {
+        sink.write(
+          folderUri = "content://tree/x",
+          name = bundle.name,
+          source = bundle,
+          mimeType = MIME_TYPE_ZIP,
+          replaceExisting = false,
+          pruneDiagnostics = true,
+        )
+      } returns true
+      every {
+        sink.write(
+          folderUri = "content://tree/x",
+          name = LissenConfigProvider.FILE_CONFIG_NAME,
+          source = cfg,
+          mimeType = MIME_TYPE_JSON,
+          replaceExisting = true,
+          pruneDiagnostics = false,
+        )
+      } returns true
 
       assertEquals(ExportResult.Success(bundle.name), manager().export())
 
-      verify { preferences.saveLastExportAt(any()) }
+      verify { preferences.saveLastExportAt(NOW_MS) }
+      verify { preferences.saveLastSuccessfulExportAt(NOW_MS) }
       assertFalse(bundle.exists())
+      assertFalse(cfg.exists())
     }
 
   @Test
-  fun `a sink that refuses the write returns Failure and deletes the bundle`() =
+  fun `partial failure when bundle writes but config write fails does not stamp lastSuccessfulExportAt`() =
     runBlocking {
       val bundle = bundleFile()
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any()) } returns false
+      every {
+        sink.write("content://tree/x", bundle.name, bundle, MIME_TYPE_ZIP, false, true)
+      } returns true
+      every {
+        sink.write("content://tree/x", LissenConfigProvider.FILE_CONFIG_NAME, cfg, MIME_TYPE_JSON, true, false)
+      } returns false
+
+      val result = manager().export()
+
+      assertTrue(result is ExportResult.Failure)
+      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      assertFalse(bundle.exists())
+      assertFalse(cfg.exists())
+    }
+
+  @Test
+  fun `a config build failure aborts before mutating the remote folder`() =
+    runBlocking {
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { configProvider.exportConfigToTempFile() } throws IOException("no space in no_backup")
+
+      val result = manager().export()
+
+      assertEquals(ExportResult.Failure("no space in no_backup"), result)
+      verify(exactly = 0) { bundleBuilder.build() }
+      verify(exactly = 0) { sink.write(any(), any(), any(), any(), any(), any()) }
+      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+    }
+
+  @Test
+  fun `switching export folder mid-upload skips stamping timestamps for the superseded folder`() =
+    runBlocking {
+      val bundle = bundleFile()
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
+      every { preferences.getExportFolder() } returnsMany
+        listOf(
+          ExportFolder(uri = "content://tree/old", name = "Old"),
+          ExportFolder(uri = "content://tree/new", name = "New"),
+        )
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
+      every { sink.write(any(), any(), any(), any(), any(), any()) } returns true
+
+      assertEquals(ExportResult.Success(bundle.name), manager().export())
+
+      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+    }
+
+  @Test
+  fun `a sink that refuses the bundle write returns Failure without writing config and deletes both temp files`() =
+    runBlocking {
+      val bundle = bundleFile()
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
+      every { sink.write("content://tree/x", bundle.name, bundle, MIME_TYPE_ZIP, false, true) } returns false
 
       assertTrue(manager().export() is ExportResult.Failure)
 
+      verify(exactly = 0) {
+        sink.write("content://tree/x", LissenConfigProvider.FILE_CONFIG_NAME, any(), any(), any(), any())
+      }
       verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
       assertFalse(bundle.exists())
+      assertFalse(cfg.exists())
     }
 
   @Test
@@ -83,7 +205,7 @@ class LogExportManagerTest {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any()) } throws SecurityException("denied")
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throws SecurityException("denied")
 
       assertTrue(manager().export() is ExportResult.Failure)
 
@@ -97,7 +219,7 @@ class LogExportManagerTest {
       val bundle = bundleFile()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any()) } throws FileNotFoundException("gone")
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throws FileNotFoundException("gone")
 
       assertTrue(manager().export() is ExportResult.Failure)
 
@@ -110,7 +232,7 @@ class LogExportManagerTest {
     runBlocking {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "not a uri", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile())
-      every { sink.write(any(), any(), any()) } throws IllegalArgumentException("bad uri")
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throws IllegalArgumentException("bad uri")
 
       assertTrue(manager().export() is ExportResult.Failure)
 
@@ -122,21 +244,24 @@ class LogExportManagerTest {
     runBlocking {
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundleFile())
-      every { sink.write(any(), any(), any()) } throws java.io.IOException("disk full")
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throws IOException("disk full")
 
       assertTrue(manager().export() is ExportResult.Failure)
     }
 
   @Test
-  fun `a packaging failure returns Failure instead of Empty`() =
+  fun `a packaging failure cleans up config temp file and returns Failure`() =
     runBlocking {
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
-      every { bundleBuilder.build() } throws java.io.IOException("disk full")
+      every { bundleBuilder.build() } throws IOException("disk full")
 
       val result = manager().export()
 
       assertTrue(result is ExportResult.Failure)
       assertEquals("disk full", (result as ExportResult.Failure).message)
+      assertFalse(cfg.exists())
     }
 
   @Test
@@ -149,7 +274,7 @@ class LogExportManagerTest {
           ExportFolder(uri = "content://tree/b", name = "New"),
         )
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any()) } throws SecurityException("denied")
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throws SecurityException("denied")
 
       assertTrue(manager().export() is ExportResult.Failure)
 
@@ -158,27 +283,84 @@ class LogExportManagerTest {
     }
 
   @Test
-  fun `a second export while the first runs returns Busy`() =
+  fun `isExporting stays true while mutex is held, is unaffected by concurrent Busy, and resets on completion`() =
     runBlocking {
       val bundle = bundleFile()
       val sinkStarted = CompletableDeferred<Unit>()
       val releaseSink = CompletableDeferred<Unit>()
       every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
       every { bundleBuilder.build() } returns DiagnosticsBundle(bundle)
-      every { sink.write(any(), any(), any()) } answers {
+      every { sink.write(any(), any(), any(), any(), any(), any()) } answers {
         sinkStarted.complete(Unit)
         runBlocking { releaseSink.await() }
         true
       }
       val exportManager = manager()
+      assertFalse(exportManager.isExporting.value)
 
       val first = async(Dispatchers.Default) { exportManager.export() }
       sinkStarted.await()
+      assertTrue(exportManager.isExporting.value)
 
       assertEquals(ExportResult.Busy, exportManager.export())
+      assertEquals(ExportResult.Busy, exportManager.exportConfig())
+      assertTrue(exportManager.isExporting.value)
 
       releaseSink.complete(Unit)
       assertEquals(ExportResult.Success(bundle.name), first.await())
+      assertFalse(exportManager.isExporting.value)
       assertFalse(bundle.exists())
     }
+
+  @Test
+  fun `exportConfig writes config JSON without modifying export timestamps and cleans temp file`() =
+    runBlocking {
+      val cfg = configFile()
+      every { configProvider.exportConfigToTempFile() } returns cfg
+      every { preferences.getExportFolder() } returns ExportFolder(uri = "content://tree/x", name = "Logs")
+      every {
+        sink.write(
+          folderUri = "content://tree/x",
+          name = LissenConfigProvider.FILE_CONFIG_NAME,
+          source = cfg,
+          mimeType = MIME_TYPE_JSON,
+          replaceExisting = true,
+          pruneDiagnostics = false,
+        )
+      } returns true
+
+      assertEquals(ExportResult.Success(LissenConfigProvider.FILE_CONFIG_NAME), manager().exportConfig())
+
+      verify(exactly = 0) { bundleBuilder.build() }
+      verify(exactly = 0) { preferences.saveLastExportAt(any()) }
+      verify(exactly = 0) { preferences.saveLastSuccessfulExportAt(any()) }
+      assertFalse(cfg.exists())
+    }
+
+  @Test
+  fun `exportConfig handles revoked permission with URI guard and uses config-specific IO fallback messages`() =
+    runBlocking {
+      every { preferences.getExportFolder() } returnsMany
+        listOf(
+          ExportFolder(uri = "content://tree/a", name = "Old"),
+          ExportFolder(uri = "content://tree/b", name = "New"),
+          ExportFolder(uri = "content://tree/b", name = "New"),
+        )
+      every { sink.write(any(), any(), any(), any(), any(), any()) } throwsMany
+        listOf(
+          SecurityException("revoked"),
+          IOException(),
+        )
+
+      val revokedResult = manager().exportConfig()
+      assertTrue(revokedResult is ExportResult.Failure)
+      verify(exactly = 0) { preferences.saveExportFolder(null) }
+
+      val ioResult = manager().exportConfig()
+      assertEquals(ExportResult.Failure("Unable to write the configuration backup"), ioResult)
+    }
+
+  private companion object {
+    const val NOW_MS = 1_765_500_000_000L
+  }
 }
