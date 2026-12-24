@@ -1672,18 +1672,28 @@ libraryItemIds}` for series and normal items for standalone books.
 Because the user asked for real emulator connections to the real ABS server where needed:
 
 1. Boot an AVD with the hermetic toolchain (`source env/activate-env.sh`, `AVD lissen-smart-ui-34-5584`), headless KVM.
-2. Install the debug APK.
-3. Log in to `http://10.0.2.2:13378` with the test account credentials supplied at run time (never committed).
-4. Verify manually/through instrumentation against the real collection (read-only flows first):
+2. Install the debug APK. Note: the emulator's existing debug install has a saved session for the
+   local mock ABS server (`http://10.0.2.2:46791`, user `demo`); clear app data / reinstall before
+   logging into the real server.
+3. Log in to `http://10.0.2.2:13378` with the dedicated `tester` account (non-admin, Audiobooks
+   library access, download permission; created 2026-12-24). The password is supplied at run time
+   via instrumentation arguments (`-e e2eUsername tester -e e2ePassword <password>`) and is never
+   written to the repository, docs or logs. Do not use the primary user's account for mutations.
+4. Note that the fresh `tester` account starts with zero progress and zero bookmarks (verified
+   2026-12-24: `/api/me` mediaProgress 0, bookmarks 0; personalized shelves were `recently-added`,
+   `recent-series`, `discover`, `newest-authors`, with no `continue-listening` or
+   `continue-series` until progress exists). To verify the Continue listening rows on the real
+   server, first start playback on a series book (or use the new Mark as completed/new action) with
+   the `tester` account; this is safe because the account is isolated from the primary user.
+5. Verify manually/through instrumentation against the real collection (read-only flows first):
    - Library loads all series (By Series grouping), cover/list pages render.
    - Open a series book (e.g. from the real library) → Listening now shows the series link → Series screen lists all books in order (including decimals/leading zeros/ranges) with progress, using a real series with 20+ books.
    - Info sheet series link also opens the Series screen.
    - Continue listening shows Books in progress and Series in progress; in-progress series with real progress appears; a series with finished book and next unread appears.
-   - Long-press a book/series (on a non-destructive item or using the dedicated test account) → mark completed/new → confirm both app and ABS server progress changed (then revert if the account is a real user account; use test account for mutations).
+   - Long-press a book/series → mark completed/new → confirm both app and ABS server progress changed (tester account only).
    - Download a book/series → pause/resume/delete; verify notification speed/ETA/%.
    - Kill app, disable airplane/network, reopen: cached library/series metadata still renders (catalogue + HTTP cache), downloaded books playable.
    - Capture logcat + screenshots as evidence.
-5. Run the real-server verification on the `emulator` account if credentials are provided; never modify the primary user's listening progress.
 
 ### 12.6 Gates and commands
 
