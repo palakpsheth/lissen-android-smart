@@ -1,0 +1,11 @@
+# Snyk (https://snyk.io) policy file for the app Gradle project.
+# Must live next to app/build.gradle.kts: SCM imports and the CLI only apply it from there.
+version: v1.25.1
+ignore:
+  SNYK-JAVA-COMGOOGLEGUAVA-24504169:
+    - '*':
+        reason: >-
+          Snyk lists the fix only for 33.8.0-jre (affected range
+          [13.0, 33.8.0-jre)); 33.8.0-android is the same 33.8.0 release's
+          Android artifact (latest available) and contains the upstream fix.
+        expires: '2027-06-30T00:00:00.000Z'

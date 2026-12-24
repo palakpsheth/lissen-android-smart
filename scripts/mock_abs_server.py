@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import struct
 import sys
@@ -116,9 +117,9 @@ def chapters_for(b: dict) -> list:
 
 
 LIBRARY_ID = "lib-audiobooks-1"
-USER_ID = "user-demo-1"
-ACCESS_TOKEN = "mock-abs-access-token-1"
-REFRESH_TOKEN = "mock-abs-refresh-token-1"
+USER_ID = f"user-{secrets.token_hex(4)}"
+ACCESS_TOKEN = secrets.token_urlsafe(32)
+REFRESH_TOKEN = secrets.token_urlsafe(32)
 
 BOOKS = [
     {
@@ -1029,12 +1030,26 @@ def main() -> None:
     bound_port = server.server_address[1]
 
     if args.port_file:
-        tmp_port_file = f"{args.port_file}.tmp.{os.getpid()}"
-        with open(tmp_port_file, "w", encoding="utf-8") as fh:
-            fh.write(f"{bound_port}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_port_file, args.port_file)
+        port_name = os.path.basename(os.path.normpath(args.port_file))
+        if (
+            args.port_file.endswith(os.sep)
+            or port_name in ("", ".", "..")
+            or os.path.isdir(os.path.abspath(args.port_file))
+        ):
+            raise SystemExit("--port-file must name a file")
+        port_dir = os.path.dirname(os.path.abspath(args.port_file))
+        tmp_port_file = os.path.join(port_dir, f".{port_name}.tmp.{os.getpid()}")
+        final_port_file = os.path.join(port_dir, port_name)
+        try:
+            with open(tmp_port_file, "w", encoding="utf-8") as fh:
+                fh.write(f"{bound_port}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_port_file, final_port_file)
+        except BaseException:
+            if os.path.exists(tmp_port_file):
+                os.remove(tmp_port_file)
+            raise
     print(f"MOCK_ABS_PORT={bound_port}", flush=True)
 
     def _handle_sig(_signum, _frame):

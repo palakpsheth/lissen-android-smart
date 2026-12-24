@@ -23,7 +23,15 @@ class FinishedStringsLocaleParityTest {
   }
 
   private fun readStrings(path: String): Map<String, String> {
-    val document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File(path))
+    val factory =
+      DocumentBuilderFactory.newInstance().apply {
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        setFeature("http://xml.org/sax/features/external-general-entities", false)
+        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        isXIncludeAware = false
+        isExpandEntityReferences = false
+      }
+    val document = factory.newDocumentBuilder().parse(File(path))
     val nodes = document.getElementsByTagName("string")
 
     return (0 until nodes.length)
