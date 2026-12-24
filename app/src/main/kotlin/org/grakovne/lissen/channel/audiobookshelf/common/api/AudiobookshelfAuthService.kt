@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
@@ -23,6 +24,7 @@ import org.grakovne.lissen.channel.audiobookshelf.common.model.user.LoggedUserRe
 import org.grakovne.lissen.channel.audiobookshelf.common.oauth.AuthClient
 import org.grakovne.lissen.channel.audiobookshelf.common.oauth.AuthHost
 import org.grakovne.lissen.channel.audiobookshelf.common.oauth.AuthScheme
+import org.grakovne.lissen.channel.audiobookshelf.common.oauth.buildOAuthCallbackUrl
 import org.grakovne.lissen.channel.common.ApiClient
 import org.grakovne.lissen.channel.common.AuthData
 import org.grakovne.lissen.channel.common.AuthData.Companion.empty
@@ -257,14 +259,11 @@ class AudiobookshelfAuthService
       contextCache.clearCookies()
 
       val callbackUrl =
-        host
-          .toUri()
-          .buildUpon()
-          .appendEncodedPath("auth/openid/callback")
-          .appendQueryParameter("state", pkce.state)
-          .appendQueryParameter("code", code)
-          .appendQueryParameter("code_verifier", pkce.verifier)
-          .build()
+        buildOAuthCallbackUrl(host, code, pkce.state, pkce.verifier)
+          ?: run {
+            onFailure(if (host.toHttpUrlOrNull() == null) "invalid_host" else "invalid_code")
+            return
+          }
 
       val client =
         createOkHttpClient(requestHeaders = connection.getCustomHeaders(), session = session, connection = connection, context = context)
@@ -277,6 +276,10 @@ class AudiobookshelfAuthService
           .build()
 
       client
+        .newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
         .newCall(request)
         .enqueue(
           object : Callback {
@@ -292,6 +295,13 @@ class AudiobookshelfAuthService
               call: Call,
               response: Response,
             ) {
+              if (!response.isSuccessful) {
+                Timber.e("OAuth token exchange failed for $host (status=${response.code})")
+                response.close()
+                onFailure("http_${response.code}")
+                return
+              }
+
               val raw =
                 response
                   .body
