@@ -6,7 +6,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.AuthMethodResponseConverter
@@ -16,6 +18,7 @@ import org.grakovne.lissen.channel.common.AuthMethod
 import org.grakovne.lissen.channel.common.OAuthContextCache
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.channel.common.Pkce
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
@@ -135,6 +138,86 @@ class AudiobookshelfAuthServiceIntegrationTest {
       val result = service.fetchAuthMethods(server.url("").toString())
 
       assertEquals(OperationResult.Success(AuthData.empty), result)
+    }
+
+  @Test
+  fun `exchangeToken does not follow redirects`() =
+    runBlocking {
+      every { contextCache.readPkce() } returns Pkce(verifier = "vf", challenge = "ch", state = "st")
+      every { contextCache.readCookies() } returns ""
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(302)
+          .addHeader("Location", server.url("/redirected").toString())
+          .build(),
+      )
+      server.enqueue(json(loggedUser))
+
+      val failure = CompletableDeferred<String>()
+      service.exchangeToken(server.url("").toString(), "abc", onSuccess = { }, onFailure = { failure.complete(it) })
+
+      assertEquals("http_302", withTimeout(15_000) { failure.await() })
+      assertEquals(1, server.requestCount)
+    }
+
+  @Test
+  fun `exchangeToken maps a 500 to http_500 without parsing`() =
+    runBlocking {
+      every { contextCache.readPkce() } returns Pkce(verifier = "vf", challenge = "ch", state = "st")
+      every { contextCache.readCookies() } returns ""
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(500)
+          .body("<html>boom</html>")
+          .build(),
+      )
+
+      val failure = CompletableDeferred<String>()
+      service.exchangeToken(server.url("").toString(), "abc", onSuccess = { }, onFailure = { failure.complete(it) })
+
+      assertEquals("http_500", withTimeout(15_000) { failure.await() })
+      assertEquals(1, server.requestCount)
+    }
+
+  @Test
+  fun `exchangeToken succeeds on a 200 payload with the callback parameters`() =
+    runBlocking {
+      every { contextCache.readPkce() } returns Pkce(verifier = "vf", challenge = "ch", state = "st")
+      every { contextCache.readCookies() } returns ""
+      server.enqueue(json(loggedUser))
+
+      val success = CompletableDeferred<UserAccount>()
+      service.exchangeToken(server.url("").toString(), "abc", onSuccess = { success.complete(it) }, onFailure = { })
+
+      val expected = UserAccount(token = "tok", accessToken = "atok", refreshToken = "rtok", username = "demo", preferredLibraryId = "lib1")
+      assertEquals(expected, withTimeout(15_000) { success.await() })
+      val request = server.takeRequest()
+      assertEquals("/auth/openid/callback", request.url.encodedPath)
+      assertEquals("st", request.url.queryParameter("state"))
+      assertEquals("abc", request.url.queryParameter("code"))
+      assertEquals("vf", request.url.queryParameter("code_verifier"))
+    }
+
+  @Test
+  fun `exchangeToken rejects an invalid host without touching the network`() =
+    runBlocking {
+      val failure = CompletableDeferred<String>()
+      service.exchangeToken("not a host", "abc", onSuccess = { }, onFailure = { failure.complete(it) })
+
+      assertEquals("invalid_host", withTimeout(15_000) { failure.await() })
+      assertEquals(0, server.requestCount)
+    }
+
+  @Test
+  fun `exchangeToken rejects an invalid code without touching the network`() =
+    runBlocking {
+      val failure = CompletableDeferred<String>()
+      service.exchangeToken(server.url("").toString(), "not a code", onSuccess = { }, onFailure = { failure.complete(it) })
+
+      assertEquals("invalid_code", withTimeout(15_000) { failure.await() })
+      assertEquals(0, server.requestCount)
     }
 
   private fun json(body: String) =

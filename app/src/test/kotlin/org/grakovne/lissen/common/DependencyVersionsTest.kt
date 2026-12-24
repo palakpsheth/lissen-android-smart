@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class DependencyVersionsTest {
+  // org.ow2.asm:asm is KSP-only (moshi-kotlin-codegen); its 9.11.1 force is verified by the
+  // Snyk Open Source scan, not by a unit test.
   @Test
   fun `guava is at least 33_8_0 so known vulnerabilities are fixed`() {
     val version = jarVersion(Strings::class.java, "guava")

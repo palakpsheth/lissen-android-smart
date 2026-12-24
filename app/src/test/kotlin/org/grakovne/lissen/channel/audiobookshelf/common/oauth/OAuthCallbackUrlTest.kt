@@ -55,4 +55,29 @@ class OAuthCallbackUrlTest {
       assertNull(buildOAuthCallbackUrl("https://abs.example.com", it, "st", "vf"), "code '$it' must be rejected")
     }
   }
+
+  @Test
+  fun `boundary values and plain http hosts are accepted`() {
+    assertEquals(
+      "https://abs.example.com/auth/openid/callback?state=st&code=%21&code_verifier=vf",
+      buildOAuthCallbackUrl("https://abs.example.com", "!", "st", "vf").toString(),
+    )
+    assertEquals(
+      "http://abs.example.com/auth/openid/callback?state=st&code=%7E&code_verifier=vf",
+      buildOAuthCallbackUrl("http://abs.example.com", "~", "st", "vf").toString(),
+    )
+    val longCode = "x".repeat(512)
+    assertEquals(
+      "https://abs.example.com/auth/openid/callback?state=st&code=$longCode&code_verifier=vf",
+      buildOAuthCallbackUrl("https://abs.example.com", longCode, "st", "vf").toString(),
+    )
+  }
+
+  @Test
+  fun `state and verifier are percent-encoded`() {
+    assertEquals(
+      "https://abs.example.com/auth/openid/callback?state=s%26t&code=abc&code_verifier=v%3Df%2B",
+      buildOAuthCallbackUrl("https://abs.example.com", "abc", "s&t", "v=f+").toString(),
+    )
+  }
 }
