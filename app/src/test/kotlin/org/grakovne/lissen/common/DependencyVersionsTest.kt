@@ -38,8 +38,7 @@ class DependencyVersionsTest {
       ?.get(1)
   }
 
-  private fun numericVersion(version: String): List<Int> =
-    version.substringBefore('-').split('.').map(String::toInt)
+  private fun numericVersion(version: String): List<Int> = version.substringBefore('-').split('.').map(String::toInt)
 
   private fun isAtLeast(
     version: String,
