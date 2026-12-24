@@ -62,10 +62,13 @@ configurations.all {
   // older transitive versions. Re-check these pins when the Compose dependency graph is upgraded.
   resolutionStrategy.force("org.jetbrains.kotlin:kotlin-metadata-jvm:2.5.0")
   resolutionStrategy.force("org.jetbrains.kotlinx:kotlinx-serialization-core:1.13.0")
-  // Snyk remediations: Guava HIGH (SNYK-JAVA-COMGOOGLEGUAVA-20825054), asm MEDIUM x5, objenesis LOW.
-  resolutionStrategy.force("com.google.guava:guava:${libs.versions.guava.get()}")
-  resolutionStrategy.force("org.ow2.asm:asm:${libs.versions.asm.get()}")
-  resolutionStrategy.force("org.objenesis:objenesis:${libs.versions.objenesis.get()}")
+  if (name.endsWith("Classpath")) {
+    // Snyk remediations: Guava HIGH (SNYK-JAVA-COMGOOGLEGUAVA-20825054), asm MEDIUM x5, objenesis LOW.
+    // Scoped to *Classpath configurations (what Snyk scans) so ktlint/Hilt/lint tooling keep their JRE Guava.
+    resolutionStrategy.force("com.google.guava:guava:${libs.versions.guava.get()}")
+    resolutionStrategy.force("org.ow2.asm:asm:${libs.versions.asm.get()}")
+    resolutionStrategy.force("org.objenesis:objenesis:${libs.versions.objenesis.get()}")
+  }
 }
 
 ksp {

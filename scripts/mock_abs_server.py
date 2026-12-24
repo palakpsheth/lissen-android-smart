@@ -19,6 +19,7 @@ import secrets
 import signal
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1038,10 +1039,10 @@ def main() -> None:
         ):
             raise SystemExit("--port-file must name a file")
         port_dir = os.path.dirname(os.path.abspath(args.port_file))
-        tmp_port_file = os.path.join(port_dir, f".{port_name}.tmp.{os.getpid()}")
         final_port_file = os.path.join(port_dir, port_name)
+        fd, tmp_port_file = tempfile.mkstemp(prefix=f".{port_name}.tmp.", dir=port_dir)
         try:
-            with open(tmp_port_file, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(f"{bound_port}\n")
                 fh.flush()
                 os.fsync(fh.fileno())
