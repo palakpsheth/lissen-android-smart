@@ -285,8 +285,7 @@ class SmartSleepBinaryCodecTest {
       uncompressedPayload = ByteArray(60_000 * SmartSleepBinaryCodec.FRAME_1HZ_RECORD_SIZE),
       chunkCount = 10,
     )
-    val decodedFrames = SmartSleepBinaryCodec.readFrames1Hz(framesBomb)
-    assertEquals(240_000, decodedFrames.size)
+    assertEquals(240_000, SmartSleepBinaryCodec.readFrames1Hz(framesBomb).size)
 
     // 2. 20 Hz IMU zero-bomb: 18 chunks * 65_535 zero samples = 1_179_630 samples (~23.6 MB uncompressed)
     // Ceiling is 1_000_000 samples -> must stop after 15 chunks (983_025 samples) without OOM
@@ -299,8 +298,7 @@ class SmartSleepBinaryCodecTest {
       uncompressedPayload = ByteArray(65_535 * SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE),
       chunkCount = 18,
     )
-    val decodedImu = SmartSleepBinaryCodec.readImu20Hz(imuBomb)
-    assertEquals(15 * 65_535, decodedImu.size)
+    assertEquals(15 * 65_535, SmartSleepBinaryCodec.readImu20Hz(imuBomb).size)
 
     // 3. Bursts uncompressed byte zero-bomb: 30 chunks * (10 + 65_535 * 20) B = ~39.3 MB uncompressed in ~40 KB on disk
     // Ceiling is 32 MB (33_554_432 B) -> must stop after 25 chunks (32_767_750 B <= 32 MB) without OOM
@@ -314,9 +312,11 @@ class SmartSleepBinaryCodecTest {
       uncompressedPayload = ByteArray(burstPayloadSize),
       chunkCount = 30,
     )
-    val decodedByteBombBursts = SmartSleepBinaryCodec.readBurstWindows(burstsByteBomb)
-    assertEquals(25, decodedByteBombBursts.size)
-    assertTrue(decodedByteBombBursts.size.toLong() * burstPayloadSize <= 32L * 1024L * 1024L)
+    run {
+      val count = SmartSleepBinaryCodec.readBurstWindows(burstsByteBomb).size
+      assertEquals(25, count)
+      assertTrue(count.toLong() * burstPayloadSize <= 32L * 1024L * 1024L)
+    }
 
     // 4. Bursts record count bomb: 4_500 tiny 1-sample bursts (<< 32 MB)
     // Ceiling is 4_096 bursts -> must stop cleanly at 4_096
@@ -329,8 +329,7 @@ class SmartSleepBinaryCodecTest {
       uncompressedPayload = ByteArray(10 + SmartSleepBinaryCodec.IMU_20HZ_RECORD_SIZE),
       chunkCount = 4_500,
     )
-    val decodedCountBombBursts = SmartSleepBinaryCodec.readBurstWindows(burstsCountBomb)
-    assertEquals(4_096, decodedCountBombBursts.size)
+    assertEquals(4_096, SmartSleepBinaryCodec.readBurstWindows(burstsCountBomb).size)
   }
 
   private fun writeRepeatedZeroChunks(

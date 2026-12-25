@@ -179,6 +179,7 @@ android {
     unitTests.all {
       it.useJUnitPlatform()
       it.maxParallelForks = 4
+      it.maxHeapSize = "1024m"
     }
   }
 }
