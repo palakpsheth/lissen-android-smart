@@ -18,6 +18,7 @@ fun NarratorComposable(
   navController: AppNavigationService,
   onToggle: () -> Unit,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   LibraryGroupComposable(
     groupId = narrator.id,
@@ -30,6 +31,6 @@ fun NarratorComposable(
     onToggle = onToggle,
     viewSettings = viewSettings,
     cover = { GroupDrawableCover(R.drawable.narrator_fallback, it) },
-    itemRows = { GroupBooks(it, imageLoader, navController, viewSettings = viewSettings) },
+    itemRows = { GroupBooks(it, imageLoader, navController, viewSettings = viewSettings, onBookLongClick = onBookLongClick) },
   )
 }

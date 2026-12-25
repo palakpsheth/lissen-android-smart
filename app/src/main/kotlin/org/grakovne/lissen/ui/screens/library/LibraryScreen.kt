@@ -73,19 +73,28 @@ import org.grakovne.lissen.R
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.NetworkService
+import org.grakovne.lissen.common.parseSeriesLabels
 import org.grakovne.lissen.common.withHaptic
+import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookActionState
+import org.grakovne.lissen.domain.BookActionTarget
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.LibraryViewType
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesActionTarget
 import org.grakovne.lissen.domain.groupId
 import org.grakovne.lissen.ui.components.withScrollbar
 import org.grakovne.lissen.ui.extensions.withMinimumTime
 import org.grakovne.lissen.ui.navigation.AppNavigationService
+import org.grakovne.lissen.ui.screens.common.BookActionSheet
 import org.grakovne.lissen.ui.screens.common.RequestLocalNetworkPermission
 import org.grakovne.lissen.ui.screens.common.RequestNotificationPermissions
+import org.grakovne.lissen.ui.screens.common.SeriesActionSheet
 import org.grakovne.lissen.ui.screens.library.composables.AuthorComposable
 import org.grakovne.lissen.ui.screens.library.composables.BookComposable
+import org.grakovne.lissen.ui.screens.library.composables.ContinueListeningComposable
 import org.grakovne.lissen.ui.screens.library.composables.DefaultActionComposable
 import org.grakovne.lissen.ui.screens.library.composables.GenreComposable
 import org.grakovne.lissen.ui.screens.library.composables.GridExpansion
@@ -96,7 +105,6 @@ import org.grakovne.lissen.ui.screens.library.composables.MiniPlayerComposable
 import org.grakovne.lissen.ui.screens.library.composables.NarratorComposable
 import org.grakovne.lissen.ui.screens.library.composables.PlaylistComposable
 import org.grakovne.lissen.ui.screens.library.composables.QuickSettingsComposable
-import org.grakovne.lissen.ui.screens.library.composables.RecentBooksComposable
 import org.grakovne.lissen.ui.screens.library.composables.SeriesComposable
 import org.grakovne.lissen.ui.screens.library.composables.expandedGroup
 import org.grakovne.lissen.ui.screens.library.composables.fallback.LibraryFallbackComposable
@@ -109,6 +117,7 @@ import org.grakovne.lissen.ui.screens.library.composables.placeholder.RecentBook
 import org.grakovne.lissen.ui.screens.library.composables.rememberGroupRevealState
 import org.grakovne.lissen.ui.screens.library.composables.scrollBackToGroup
 import org.grakovne.lissen.viewmodel.CachingModelView
+import org.grakovne.lissen.viewmodel.ContentActionsViewModel
 import org.grakovne.lissen.viewmodel.LibrarySettingsViewModel
 import org.grakovne.lissen.viewmodel.LibraryViewModel
 import org.grakovne.lissen.viewmodel.PlayerViewModel
@@ -124,12 +133,14 @@ fun LibraryScreen(
   imageLoader: ImageLoader,
   networkService: NetworkService,
   linkedSearchToken: String? = null,
+  contentActionsViewModel: ContentActionsViewModel = hiltViewModel(),
 ) {
   val view: View = LocalView.current
   val coroutineScope = rememberCoroutineScope()
 
   val activity = LocalActivity.current
-  val recentBooks: List<RecentBook> by libraryViewModel.recentBooks.collectAsState()
+  val continueListening: ContinueListening by libraryViewModel.continueListening.collectAsState()
+  val isForceCache by contentActionsViewModel.isForceCache.collectAsState()
 
   var currentLibraryId by rememberSaveable { mutableStateOf("") }
   var localCacheUpdatedAt by rememberSaveable { mutableLongStateOf(0L) }
@@ -147,6 +158,8 @@ fun LibraryScreen(
 
   var preferredLibraryExpanded by remember { mutableStateOf(false) }
   var preferencesExpanded by remember { mutableStateOf(false) }
+  var bookActionTarget by remember { mutableStateOf<BookActionTarget?>(null) }
+  var seriesActionSelection by remember { mutableStateOf<SeriesActionSelection?>(null) }
 
   val library = libraryViewModel.getPager(searchRequested).collectAsLazyPagingItems()
   val libraryCount by libraryViewModel.totalCount.collectAsState()
@@ -222,13 +235,17 @@ fun LibraryScreen(
           false -> 0L
         }
 
-      withMinimumTime(minimumTime) {
-        refreshLibraryContent(
-          refreshPaging = library::refresh,
-          fetchLibraries = settingsViewModel::fetchLibraries,
-          fetchRecentListening = libraryViewModel::fetchRecentListening,
-        )
+      libraryViewModel.revalidating {
+        withMinimumTime(minimumTime) {
+          refreshLibraryContent(
+            refreshPaging = library::refresh,
+            fetchLibraries = settingsViewModel::fetchLibraries,
+            fetchRecentListening = libraryViewModel::fetchRecentListening,
+          )
+        }
       }
+
+      libraryViewModel.requestCatalogSync()
 
       pullRefreshing = false
     }
@@ -271,10 +288,42 @@ fun LibraryScreen(
   val context = LocalContext.current
 
   fun isRecentVisible(): Boolean {
-    val fetchAvailable = networkService.isNetworkAvailable() || cachingModelView.localCacheUsing()
-    val hasContent = recentBooks.isEmpty().not()
+    val hasContent = continueListening.books.isNotEmpty() || continueListening.series.isNotEmpty()
 
-    return searchRequested.not() && hasContent && fetchAvailable
+    return searchRequested.not() && hasContent
+  }
+
+  fun bookTarget(
+    book: Book,
+    parentSeries: LibraryEntry.SeriesEntry? = null,
+  ): BookActionTarget {
+    val parsedSeries = parseSeriesLabels(book.series).firstOrNull()
+    val library = preferredLibrary
+    return BookActionTarget(
+      bookId = book.id,
+      title = book.title,
+      author = book.author,
+      libraryId = library?.id,
+      libraryType = library?.type,
+      seriesId = parentSeries?.id,
+      seriesName = parentSeries?.title ?: parsedSeries?.name,
+      seriesSequence = parsedSeries?.sequence,
+    )
+  }
+
+  fun recentBookTarget(book: RecentBook): BookActionTarget {
+    val parsedSeries = parseSeriesLabels(book.seriesName).firstOrNull()
+    val library = preferredLibrary
+    return BookActionTarget(
+      bookId = book.id,
+      title = book.title,
+      author = book.author,
+      libraryId = library?.id,
+      libraryType = library?.type,
+      seriesId = null,
+      seriesName = parsedSeries?.name,
+      seriesSequence = parsedSeries?.sequence,
+    )
   }
 
   LaunchedEffect(Unit) {
@@ -493,11 +542,45 @@ fun LibraryScreen(
                 }
 
                 showRecent -> {
-                  RecentBooksComposable(
+                  ContinueListeningComposable(
                     navController = navController,
-                    recentBooks = recentBooks,
+                    continueListening = continueListening,
                     imageLoader = imageLoader,
                     libraryViewModel = libraryViewModel,
+                    onBookLongClick = { book -> bookActionTarget = recentBookTarget(book) },
+                    onSeriesLongClick = { entry ->
+                      coroutineScope.launch {
+                        val library = preferredLibrary
+                        val resolvedSeriesId =
+                          entry.seriesId?.takeIf { it.isNotBlank() }
+                            ?: contentActionsViewModel.resolveSeriesId(entry.seriesName, library?.id)
+                        if (resolvedSeriesId != null) {
+                          seriesActionSelection =
+                            SeriesActionSelection(
+                              target =
+                                SeriesActionTarget(
+                                  seriesId = resolvedSeriesId,
+                                  seriesName = entry.seriesName,
+                                  libraryId = library?.id,
+                                  libraryType = library?.type,
+                                ),
+                              bookCount = 0,
+                            )
+                        } else {
+                          bookActionTarget =
+                            BookActionTarget(
+                              bookId = entry.book.id,
+                              title = entry.book.title,
+                              author = entry.book.author,
+                              libraryId = library?.id,
+                              libraryType = library?.type,
+                              seriesId = null,
+                              seriesName = entry.seriesName,
+                              seriesSequence = entry.sequence,
+                            )
+                        }
+                      }
+                    },
                   )
 
                   Spacer(modifier = Modifier.height(RECENT_SECTION_SPACING))
@@ -599,6 +682,7 @@ fun LibraryScreen(
                       navController = navController,
                       grouping = libraryGrouping,
                       viewSettings = viewSettings,
+                      onLongClick = { bookActionTarget = bookTarget(entry.book) },
                     )
                   }
 
@@ -613,6 +697,22 @@ fun LibraryScreen(
                       onToggle = { toggleGroup(entry, index) },
                       viewSettings = viewSettings,
                       onPrefetch = { libraryViewModel.prefetchGroup(entry) },
+                      onLongClick = {
+                        val bookIds = groups.books[entry.id].orEmpty().map { it.id }
+                        seriesActionSelection =
+                          SeriesActionSelection(
+                            target =
+                              SeriesActionTarget(
+                                seriesId = entry.id,
+                                seriesName = entry.title,
+                                libraryId = preferredLibrary?.id,
+                                libraryType = preferredLibrary?.type,
+                                bookIds = bookIds,
+                              ),
+                            bookCount = maxOf(entry.bookCount, bookIds.size),
+                          )
+                      },
+                      onBookLongClick = { book -> bookActionTarget = bookTarget(book, parentSeries = entry) },
                     )
                   }
 
@@ -627,6 +727,7 @@ fun LibraryScreen(
                       onToggle = { toggleGroup(entry, index) },
                       viewSettings = viewSettings,
                       onPrefetch = { libraryViewModel.prefetchGroup(entry) },
+                      onBookLongClick = { book -> bookActionTarget = bookTarget(book) },
                     )
                   }
 
@@ -640,6 +741,7 @@ fun LibraryScreen(
                       navController = navController,
                       onToggle = { toggleGroup(entry, index) },
                       viewSettings = viewSettings,
+                      onBookLongClick = { book -> bookActionTarget = bookTarget(book) },
                     )
                   }
 
@@ -653,6 +755,7 @@ fun LibraryScreen(
                       navController = navController,
                       onToggle = { toggleGroup(entry, index) },
                       viewSettings = viewSettings,
+                      onBookLongClick = { book -> bookActionTarget = bookTarget(book) },
                     )
                   }
 
@@ -681,6 +784,9 @@ fun LibraryScreen(
                   imageLoader = imageLoader,
                   navController = navController,
                   onCollapse = { toggleGroup(it.group, it.index) },
+                  onBookLongClick = { book, parentSeries ->
+                    bookActionTarget = bookTarget(book, parentSeries = parentSeries)
+                  },
                 )
                 libraryEntries(it.rowEnd, library.itemCount)
               }
@@ -759,7 +865,77 @@ fun LibraryScreen(
       },
     )
   }
+
+  bookActionTarget?.let { target ->
+    val bookState by
+      remember(target.bookId, contentActionsViewModel) {
+        contentActionsViewModel.observeBookState(target.bookId)
+      }.collectAsState(initial = BookActionState())
+
+    BookActionSheet(
+      target = target,
+      state = bookState,
+      isForceCache = isForceCache,
+      onDismissRequest = { bookActionTarget = null },
+      onMarkCompleted = { contentActionsViewModel.markBookCompleted(target) },
+      onMarkNew = { contentActionsViewModel.markBookNew(target) },
+      onDownload = { contentActionsViewModel.downloadBook(target) },
+      onPauseDownload = { contentActionsViewModel.pauseDownload(target) },
+      onResumeDownload = { contentActionsViewModel.resumeDownload(target) },
+      onStopDownload = { contentActionsViewModel.stopDownload(target) },
+      onRemoveDownload = { contentActionsViewModel.removeDownload(target) },
+      onRetryDownload = { contentActionsViewModel.retryDownload(target) },
+      onOpenSeries = {
+        coroutineScope.launch {
+          val resolvedSeriesId =
+            target.seriesId?.takeIf { it.isNotBlank() }
+              ?: target.seriesName?.let { name ->
+                contentActionsViewModel.resolveSeriesId(name, target.libraryId)
+              }
+          if (!resolvedSeriesId.isNullOrBlank()) {
+            navController.showSeries(
+              seriesId = resolvedSeriesId,
+              seriesName = target.seriesName.orEmpty(),
+              libraryId = target.libraryId,
+              libraryType = target.libraryType,
+            )
+          }
+        }
+      },
+      onRetrySync = { contentActionsViewModel.retrySync() },
+    )
+  }
+
+  seriesActionSelection?.let { selection ->
+    val target = selection.target
+    SeriesActionSheet(
+      target = target,
+      isForceCache = isForceCache,
+      onDismissRequest = { seriesActionSelection = null },
+      onOpenSeries = {
+        navController.showSeries(
+          seriesId = target.seriesId,
+          seriesName = target.seriesName,
+          libraryId = target.libraryId,
+          libraryType = target.libraryType,
+        )
+      },
+      onDownloadSeries = { contentActionsViewModel.downloadSeries(target) },
+      onPauseDownloads = { contentActionsViewModel.pauseSeriesDownloads(target) },
+      onResumeDownloads = { contentActionsViewModel.resumeSeriesDownloads(target) },
+      onStopDownloads = { contentActionsViewModel.stopSeriesDownloads(target) },
+      onRemoveDownloads = { contentActionsViewModel.removeSeriesDownloads(target) },
+      onMarkCompleted = { contentActionsViewModel.markSeriesCompleted(target) },
+      onMarkNew = { contentActionsViewModel.markSeriesNew(target) },
+      bookCount = selection.bookCount,
+    )
+  }
 }
+
+private data class SeriesActionSelection(
+  val target: SeriesActionTarget,
+  val bookCount: Int,
+)
 
 internal suspend fun refreshLibraryContent(
   refreshPaging: () -> Unit,

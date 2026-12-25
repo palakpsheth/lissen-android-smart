@@ -35,6 +35,7 @@ import androidx.paging.compose.LazyPagingItems
 import coil3.ImageLoader
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
@@ -105,6 +106,7 @@ fun LazyGridScope.expandedGroup(
   imageLoader: ImageLoader,
   navController: AppNavigationService,
   onCollapse: () -> Unit,
+  onBookLongClick: ((Book, LibraryEntry.SeriesEntry?) -> Unit)? = null,
 ) {
   val id = expansion.groupId
 
@@ -134,7 +136,7 @@ fun LazyGridScope.expandedGroup(
     item(key = expansion.rowKey(row), span = { GridItemSpan(maxLineSpan) }) {
       val tag = if (row == 0) Modifier.testTag("groupBooks_$id") else Modifier
       Column(tag.reveal(reveal).animateContentSize()) {
-        ExpandedGroupRow(expansion, groups, columns, row, imageLoader, navController)
+        ExpandedGroupRow(expansion, groups, columns, row, imageLoader, navController, onBookLongClick)
       }
     }
   }
@@ -188,6 +190,7 @@ private fun ExpandedGroupRow(
   row: Int,
   imageLoader: ImageLoader,
   navController: AppNavigationService,
+  onBookLongClick: ((Book, LibraryEntry.SeriesEntry?) -> Unit)? = null,
 ) {
   val books = groups.books[expansion.groupId].orEmpty()
   val loading = expansion.groupId in groups.loading
@@ -200,21 +203,53 @@ private fun ExpandedGroupRow(
 
   when (val group = expansion.group) {
     is LibraryEntry.SeriesEntry -> {
-      LibraryGridRows(columns) { SeriesBooks(group, books.row(row, columns), imageLoader, navController, grid) }
+      LibraryGridRows(columns) {
+        SeriesBooks(
+          series = group,
+          books = books.row(row, columns),
+          imageLoader = imageLoader,
+          navController = navController,
+          viewSettings = grid,
+          onBookLongClick = onBookLongClick?.let { handler -> { book -> handler(book, group) } },
+        )
+      }
     }
 
     is LibraryEntry.AuthorEntry -> {
       LibraryGridRows(columns) {
-        GroupBooks(books.row(row, columns), imageLoader, navController, LibraryGrouping.AUTHOR, grid)
+        GroupBooks(
+          books = books.row(row, columns),
+          imageLoader = imageLoader,
+          navController = navController,
+          grouping = LibraryGrouping.AUTHOR,
+          viewSettings = grid,
+          onBookLongClick = onBookLongClick?.let { handler -> { book -> handler(book, null) } },
+        )
       }
     }
 
     is LibraryEntry.GenreEntry -> {
-      LibraryGridRows(columns) { GroupBooks(books.row(row, columns), imageLoader, navController, viewSettings = grid) }
+      LibraryGridRows(columns) {
+        GroupBooks(
+          books = books.row(row, columns),
+          imageLoader = imageLoader,
+          navController = navController,
+          viewSettings = grid,
+          onBookLongClick = onBookLongClick?.let { handler -> { book -> handler(book, null) } },
+        )
+      }
     }
 
     is LibraryEntry.NarratorEntry -> {
-      LibraryGridRows(columns) { GroupBooks(books.row(row, columns), imageLoader, navController, viewSettings = grid) }
+      LibraryGridRows(columns) {
+        GroupBooks(
+          books = books.row(row, columns),
+          imageLoader = imageLoader,
+          navController = navController,
+          viewSettings = grid,
+          onBookLongClick = onBookLongClick?.let { handler -> { book -> handler(book, null) } },
+        )
+      }
     }
 
     is LibraryEntry.PlaylistEntry -> {

@@ -30,6 +30,8 @@ fun SeriesComposable(
   onToggle: () -> Unit,
   onPrefetch: () -> Unit,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onLongClick: (() -> Unit)? = null,
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   LibraryGroupComposable(
     groupId = series.id,
@@ -43,8 +45,9 @@ fun SeriesComposable(
     onToggle = onToggle,
     onPrefetch = onPrefetch,
     viewSettings = viewSettings,
+    onLongClick = onLongClick,
     cover = { GroupCoverStack(groupId = series.id, coverItemIds = series.coverItemIds, imageLoader = imageLoader, modifier = it) },
-    itemRows = { SeriesBooks(series, it, imageLoader, navController, viewSettings) },
+    itemRows = { SeriesBooks(series, it, imageLoader, navController, viewSettings, onBookLongClick) },
   )
 }
 
@@ -55,6 +58,7 @@ fun SeriesBooks(
   imageLoader: ImageLoader,
   navController: AppNavigationService,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   val sequences = books.mapIndexed { index, book -> book.seriesSequence(series.title) ?: "${index + 1}" }
   val widthReserve = "0".repeat(sequences.maxOfOrNull { sequence -> sequence.length } ?: 1)
@@ -68,12 +72,13 @@ fun SeriesBooks(
       viewSettings = viewSettings,
       sequence = sequences[index],
       leading = { SeriesSequenceLabel(number = sequences[index], widthReserve = widthReserve) },
+      onLongClick = onBookLongClick?.let { handler -> { handler(book) } },
     )
   }
 }
 
 @Composable
-private fun SeriesSequenceLabel(
+internal fun SeriesSequenceLabel(
   number: String,
   widthReserve: String,
 ) {

@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
@@ -22,9 +23,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.grakovne.lissen.common.sortedBySeriesPosition
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
+import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.LibraryEntry
-import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.groupId
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
@@ -41,12 +44,22 @@ class LibraryViewModel
     private val mediaChannel: LissenMediaProvider,
     private val preferences: LibraryPreferences,
     private val session: SessionPreferences,
+    private val progressChangeNotifier: ProgressChangeNotifier,
+    private val catalogSyncService: CatalogSyncService,
   ) : ViewModel() {
-    private val _recentBooks = MutableStateFlow<List<RecentBook>>(emptyList())
-    val recentBooks: StateFlow<List<RecentBook>> = _recentBooks.asStateFlow()
+    private val _continueListening = MutableStateFlow(ContinueListening())
+    val continueListening: StateFlow<ContinueListening> = _continueListening.asStateFlow()
 
     private val _recentBookUpdating = MutableStateFlow(false)
     val recentBookUpdating: StateFlow<Boolean> = _recentBookUpdating.asStateFlow()
+
+    init {
+      viewModelScope.launch {
+        progressChangeNotifier.changes.collectLatest {
+          refreshContinueListening()
+        }
+      }
+    }
 
     private val _searchRequested = MutableStateFlow(false)
     val searchRequested: StateFlow<Boolean> = _searchRequested.asStateFlow()
@@ -215,21 +228,31 @@ class LibraryViewModel
 
     fun hasCredentials() = session.hasCredentials()
 
+    suspend fun <T> revalidating(block: suspend () -> T): T = mediaChannel.revalidating(block)
+
+    fun requestCatalogSync() {
+      catalogSyncService.requestSync(force = true)
+    }
+
     suspend fun fetchRecentListening() {
       _recentBookUpdating.value = true
 
       try {
-        val preferredLibrary = preferences.getPreferredLibrary()?.id ?: return
-
-        mediaChannel
-          .fetchRecentListenedBooks(preferredLibrary)
-          .fold(
-            onSuccess = { _recentBooks.value = it },
-            onFailure = { },
-          )
+        refreshContinueListening()
       } finally {
         _recentBookUpdating.value = false
       }
+    }
+
+    private suspend fun refreshContinueListening() {
+      val preferredLibrary = preferences.getPreferredLibrary()?.id ?: return
+
+      mediaChannel
+        .fetchContinueListening(preferredLibrary)
+        .fold(
+          onSuccess = { _continueListening.value = it },
+          onFailure = { },
+        )
     }
 
     companion object {

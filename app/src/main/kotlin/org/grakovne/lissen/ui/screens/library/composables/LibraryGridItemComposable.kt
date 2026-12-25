@@ -1,6 +1,6 @@
 package org.grakovne.lissen.ui.screens.library.composables
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +49,7 @@ fun LibraryGridItemComposable(
   testTag: String,
   onClick: () -> Unit,
   clickLabel: String = stringResource(R.string.a11y_open),
+  onLongClick: (() -> Unit)? = null,
   cover: @Composable (Modifier) -> Unit,
 ) {
   Column(
@@ -56,8 +57,12 @@ fun LibraryGridItemComposable(
       Modifier
         .fillMaxWidth()
         .semantics(mergeDescendants = true) {}
-        .clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
-        .testTag(testTag)
+        .combinedClickable(
+          onClickLabel = clickLabel,
+          role = Role.Button,
+          onClick = onClick,
+          onLongClick = onLongClick,
+        ).testTag(testTag)
         .padding(LibraryGridItemPadding),
   ) {
     cover(Modifier.fillMaxWidth())

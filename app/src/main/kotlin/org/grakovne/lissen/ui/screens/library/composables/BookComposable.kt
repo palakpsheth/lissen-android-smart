@@ -1,6 +1,6 @@
 package org.grakovne.lissen.ui.screens.library.composables
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +50,7 @@ fun BookComposable(
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
   sequence: String? = null,
   leading: (@Composable () -> Unit)? = null,
+  onLongClick: (() -> Unit)? = null,
 ) {
   LibraryItemRowComposable(
     coverItemId = book.id,
@@ -61,6 +62,7 @@ fun BookComposable(
     imageLoader = imageLoader,
     onClick = { navController.showPlayer(book.id, book.title, book.subtitle) },
     leading = leading,
+    onLongClick = onLongClick,
     metadata = { BookMetadataComposable(book, grouping) },
   )
 }
@@ -76,6 +78,7 @@ fun LibraryItemRowComposable(
   gridTitle: String = title,
   gridSubtitle: String? = null,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onLongClick: (() -> Unit)? = null,
   metadata: @Composable () -> Unit,
 ) {
   val context = LocalContext.current
@@ -105,7 +108,14 @@ fun LibraryItemRowComposable(
   }
 
   if (viewSettings.type == LibraryViewType.GRID) {
-    LibraryGridItemComposable(gridTitle, gridSubtitle, testTag, onClick, cover = cover)
+    LibraryGridItemComposable(
+      title = gridTitle,
+      subtitle = gridSubtitle,
+      testTag = testTag,
+      onClick = onClick,
+      onLongClick = onLongClick,
+      cover = cover,
+    )
     return
   }
 
@@ -114,8 +124,12 @@ fun LibraryItemRowComposable(
       Modifier
         .fillMaxWidth()
         .semantics(mergeDescendants = true) {}
-        .clickable(onClickLabel = openLabel, role = Role.Button, onClick = onClick)
-        .testTag(testTag)
+        .combinedClickable(
+          onClickLabel = openLabel,
+          role = Role.Button,
+          onClick = onClick,
+          onLongClick = onLongClick,
+        ).testTag(testTag)
         .padding(horizontal = 4.dp, vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {

@@ -3,15 +3,18 @@ package org.grakovne.lissen.ui.screens.library.composables
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import coil3.ImageLoader
 import io.mockk.mockk
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.ui.navigation.AppNavigationService
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -95,5 +98,49 @@ class SeriesComposableTest {
 
     composeRule.onNodeWithTag("bookItem_b1").assertExists()
     composeRule.onNodeWithTag("bookItem_b2").assertExists()
+  }
+
+  @Test
+  fun longPressOnSeriesHeaderCallsOnLongClick() {
+    var longClicks = 0
+    composeRule.setContent {
+      SeriesComposable(
+        series = series(),
+        expanded = false,
+        loading = false,
+        books = emptyList(),
+        imageLoader = imageLoader,
+        navController = navController,
+        onToggle = {},
+        onPrefetch = {},
+        onLongClick = { longClicks++ },
+      )
+    }
+
+    composeRule.onNodeWithTag("seriesItem_ser-1").performTouchInput { longClick() }
+
+    assertEquals(1, longClicks)
+  }
+
+  @Test
+  fun longPressOnExpandedSeriesBookCallsOnBookLongClick() {
+    var pressedBookId: String? = null
+    composeRule.setContent {
+      SeriesComposable(
+        series = series(),
+        expanded = true,
+        loading = false,
+        books = listOf(book("b1", "1")),
+        imageLoader = imageLoader,
+        navController = navController,
+        onToggle = {},
+        onPrefetch = {},
+        onBookLongClick = { pressedBookId = it.id },
+      )
+    }
+
+    composeRule.onNodeWithTag("bookItem_b1").performTouchInput { longClick() }
+
+    assertEquals("b1", pressedBookId)
   }
 }

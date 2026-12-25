@@ -18,6 +18,7 @@ fun GenreComposable(
   navController: AppNavigationService,
   onToggle: () -> Unit,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   LibraryGroupComposable(
     groupId = genre.id,
@@ -30,6 +31,6 @@ fun GenreComposable(
     onToggle = onToggle,
     viewSettings = viewSettings,
     cover = { GroupDrawableCover(R.drawable.genre_fallback, it) },
-    itemRows = { GroupBooks(it, imageLoader, navController, viewSettings = viewSettings) },
+    itemRows = { GroupBooks(it, imageLoader, navController, viewSettings = viewSettings, onBookLongClick = onBookLongClick) },
   )
 }

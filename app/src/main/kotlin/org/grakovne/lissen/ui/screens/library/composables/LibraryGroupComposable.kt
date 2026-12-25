@@ -4,7 +4,7 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.PluralsRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -70,6 +70,7 @@ fun <T> LibraryGroupComposable(
   @PluralsRes countPlurals: Int = R.plurals.series_books_count,
   onPrefetch: (() -> Unit)? = null,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onLongClick: (() -> Unit)? = null,
   cover: @Composable (Modifier) -> Unit,
   itemRows: @Composable (List<T>) -> Unit,
 ) {
@@ -90,6 +91,7 @@ fun <T> LibraryGroupComposable(
       testTag = testTag,
       onClick = onToggle,
       clickLabel = stringResource(if (expanded) R.string.library_grid_collapse else R.string.a11y_open),
+      onLongClick = onLongClick,
       cover = cover,
     )
     return
@@ -101,8 +103,11 @@ fun <T> LibraryGroupComposable(
         Modifier
           .fillMaxWidth()
           .semantics(mergeDescendants = true) {}
-          .clickable(role = Role.Button) { onToggle() }
-          .testTag(testTag)
+          .combinedClickable(
+            role = Role.Button,
+            onClick = onToggle,
+            onLongClick = onLongClick,
+          ).testTag(testTag)
           .padding(horizontal = 4.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -201,6 +206,7 @@ fun GroupBooks(
   navController: AppNavigationService,
   grouping: LibraryGrouping = LibraryGrouping.NONE,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   books.forEach { book ->
     BookComposable(
@@ -210,6 +216,7 @@ fun GroupBooks(
       grouping = grouping,
       viewSettings = viewSettings,
       leading = { GroupBookLeading() },
+      onLongClick = onBookLongClick?.let { handler -> { handler(book) } },
     )
   }
 }

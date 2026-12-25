@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -30,17 +31,25 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.grakovne.lissen.R
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
+import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookActionState
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
+import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgress
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.domain.page
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
@@ -51,6 +60,7 @@ import org.grakovne.lissen.ui.navigation.ROUTE_LIBRARY
 import org.grakovne.lissen.ui.navigation.ROUTE_PLAYER_PATTERN
 import org.grakovne.lissen.ui.screens.common.localNetworkPermission
 import org.grakovne.lissen.viewmodel.CachingModelView
+import org.grakovne.lissen.viewmodel.ContentActionsViewModel
 import org.grakovne.lissen.viewmodel.LibrarySettingsViewModel
 import org.grakovne.lissen.viewmodel.LibraryViewModel
 import org.grakovne.lissen.viewmodel.PlayerViewModel
@@ -86,6 +96,8 @@ class LibraryGridScreenTest {
   private fun showLibrary(
     type: LibraryViewType,
     grouping: LibraryGrouping,
+    continueListening: ContinueListening = ContinueListening(),
+    resolvedSeriesId: String? = null,
   ) {
     val library = Library("lib", "Books", LibraryType.LIBRARY)
     preferences.savePreferredLibrary(library)
@@ -99,7 +111,8 @@ class LibraryGridScreenTest {
     val volumes = (1..50).map { Book("v$it", null, "Series #$it", "Volume $it", "Author") }
     val media = mockk<LissenMediaProvider>()
     coEvery { media.fetchLibraries() } returns OperationResult.Success(listOf(library))
-    coEvery { media.fetchRecentListenedBooks("lib") } returns OperationResult.Success(emptyList())
+    coEvery { media.fetchContinueListening("lib") } returns OperationResult.Success(continueListening)
+    coEvery { media.revalidating<Any?>(any()) } coAnswers { firstArg<suspend () -> Any?>().invoke() }
     coEvery { media.fetchLibrary("lib", any(), any()) } coAnswers {
       OperationResult.Success(entries.page(secondArg(), thirdArg()))
     }
@@ -110,7 +123,9 @@ class LibraryGridScreenTest {
       OperationResult.Success(emptyList())
 
     val session = mockk<SessionPreferences> { every { hasCredentials() } returns true }
-    val viewModel = LibraryViewModel(media, preferences, session)
+    val progressChangeNotifier = ProgressChangeNotifier()
+    val catalogSyncService = mockk<CatalogSyncService>(relaxed = true)
+    val viewModel = LibraryViewModel(media, preferences, session, progressChangeNotifier, catalogSyncService)
     val settingsViewModel = LibrarySettingsViewModel(media, preferences)
     val player =
       mockk<PlayerViewModel>(relaxed = true) {
@@ -123,13 +138,28 @@ class LibraryGridScreenTest {
         every { localCacheUsing() } returns false
         coEvery { fetchLatestUpdate(any()) } returns null
       }
+    val actionsViewModel =
+      mockk<ContentActionsViewModel>(relaxed = true) {
+        every { isForceCache } returns MutableStateFlow(false)
+        every { observeBookState(any()) } returns flowOf(BookActionState())
+        coEvery { resolveSeriesId(any(), any()) } returns resolvedSeriesId
+      }
     val network = mockk<NetworkService> { every { isNetworkAvailable() } returns true }
     val loader = ImageLoader.Builder(context).build()
     composeRule.setContent {
       val controller = rememberNavController()
       NavHost(controller, startDestination = ROUTE_LIBRARY) {
         composable(ROUTE_LIBRARY) {
-          LibraryScreen(AppNavigationService(controller), viewModel, player, settingsViewModel, cache, loader, network)
+          LibraryScreen(
+            navController = AppNavigationService(controller),
+            libraryViewModel = viewModel,
+            playerViewModel = player,
+            settingsViewModel = settingsViewModel,
+            cachingModelView = cache,
+            imageLoader = loader,
+            networkService = network,
+            contentActionsViewModel = actionsViewModel,
+          )
         }
         composable(ROUTE_PLAYER_PATTERN) { Text("Playing " + it.arguments?.getString(ARG_BOOK_ID)) }
       }
@@ -219,5 +249,92 @@ class LibraryGridScreenTest {
     composeRule.onNodeWithText("Title 1").assertIsDisplayed()
     search()
     assertTrue(preferences.getLibraryViewSettings().type == LibraryViewType.GRID)
+  }
+
+  @Test
+  fun longPressOnBookOpensBookActionSheet() {
+    showLibrary(LibraryViewType.LIST, LibraryGrouping.NONE)
+    composeRule.onNodeWithTag("bookItem_b1").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), 5_000)
+    composeRule.onNodeWithTag("bookActionSheet").assertIsDisplayed()
+  }
+
+  @Test
+  fun longPressOnGridBookOpensBookActionSheet() {
+    showLibrary(LibraryViewType.GRID, LibraryGrouping.NONE)
+    composeRule.onNodeWithTag("bookItem_b1").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), 5_000)
+    composeRule.onNodeWithTag("bookActionSheet").assertIsDisplayed()
+  }
+
+  @Test
+  fun longPressOnSeriesEntryOpensSeriesActionSheet() {
+    showLibrary(LibraryViewType.LIST, LibraryGrouping.SERIES)
+    composeRule.onNodeWithTag("libraryGrid").performScrollToIndex(21)
+    waitFor("seriesItem_s")
+    composeRule.onNodeWithTag("seriesItem_s").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesActionSheet"), 5_000)
+    composeRule.onNodeWithTag("seriesActionSheet").assertIsDisplayed()
+  }
+
+  @Test
+  fun longPressOnRecentBookOpensBookActionSheet() {
+    val recent = RecentBook("rb1", "Recent One", null, "Author", 40, 1000L, "Saga #1")
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.NONE,
+      continueListening = ContinueListening(books = listOf(recent)),
+    )
+    waitFor("bookInProgress_rb1")
+    composeRule.onNodeWithTag("bookInProgress_rb1").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), 5_000)
+    composeRule.onNodeWithTag("bookActionSheet").assertIsDisplayed()
+    composeRule.onNodeWithTag("actionOpenSeries").assertIsDisplayed()
+  }
+
+  @Test
+  fun longPressOnUnresolvedSeriesInProgressFallsBackToBookActionSheet() {
+    val book = RecentBook("sb1", "Orphan Series Book", null, "Author", 20, 1000L, "Unknown Saga #1")
+    val entry =
+      SeriesInProgress(
+        seriesId = null,
+        seriesName = "Unknown Saga",
+        sequence = "1",
+        book = book,
+        kind = SeriesInProgressKind.CURRENT,
+      )
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.NONE,
+      continueListening = ContinueListening(series = listOf(entry)),
+      resolvedSeriesId = null,
+    )
+    waitFor("seriesInProgress_unknown_saga")
+    composeRule.onNodeWithTag("seriesInProgress_unknown_saga").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), 5_000)
+    composeRule.onNodeWithTag("bookActionSheet").assertIsDisplayed()
+  }
+
+  @Test
+  fun longPressOnResolvedSeriesInProgressOpensSeriesActionSheet() {
+    val book = RecentBook("sb2", "Known Series Book", null, "Author", 20, 1000L, "Known Saga #1")
+    val entry =
+      SeriesInProgress(
+        seriesId = null,
+        seriesName = "Known Saga",
+        sequence = "1",
+        book = book,
+        kind = SeriesInProgressKind.CURRENT,
+      )
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.NONE,
+      continueListening = ContinueListening(series = listOf(entry)),
+      resolvedSeriesId = "ser-resolved",
+    )
+    waitFor("seriesInProgress_known_saga")
+    composeRule.onNodeWithTag("seriesInProgress_known_saga").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesActionSheet"), 5_000)
+    composeRule.onNodeWithTag("seriesActionSheet").assertIsDisplayed()
   }
 }

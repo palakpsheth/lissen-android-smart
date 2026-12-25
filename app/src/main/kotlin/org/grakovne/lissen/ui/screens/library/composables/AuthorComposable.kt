@@ -31,6 +31,7 @@ fun AuthorComposable(
   onToggle: () -> Unit,
   onPrefetch: () -> Unit,
   viewSettings: LibraryViewSettings = LibraryViewSettings(),
+  onBookLongClick: ((Book) -> Unit)? = null,
 ) {
   val context = LocalContext.current
 
@@ -66,6 +67,6 @@ fun AuthorComposable(
         error = painterResource(R.drawable.author_fallback),
       )
     },
-    itemRows = { GroupBooks(it, imageLoader, navController, LibraryGrouping.AUTHOR, viewSettings) },
+    itemRows = { GroupBooks(it, imageLoader, navController, LibraryGrouping.AUTHOR, viewSettings, onBookLongClick) },
   )
 }

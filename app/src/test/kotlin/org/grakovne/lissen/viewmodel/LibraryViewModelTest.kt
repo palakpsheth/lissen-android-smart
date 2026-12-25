@@ -4,6 +4,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -19,12 +20,17 @@ import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
+import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlaylistItem
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgress
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -40,12 +46,21 @@ class LibraryViewModelTest {
   private val testDispatcher = UnconfinedTestDispatcher()
   private val preferences = mockk<LibraryPreferences>(relaxed = true)
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
+  private val progressChangeNotifier = ProgressChangeNotifier()
+  private val catalogSyncService = mockk<CatalogSyncService>(relaxed = true)
   private lateinit var viewModel: LibraryViewModel
 
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(testDispatcher)
-    viewModel = LibraryViewModel(mediaChannel, preferences, mockk(relaxed = true))
+    viewModel =
+      LibraryViewModel(
+        mediaChannel = mediaChannel,
+        preferences = preferences,
+        session = mockk(relaxed = true),
+        progressChangeNotifier = progressChangeNotifier,
+        catalogSyncService = catalogSyncService,
+      )
   }
 
   @AfterEach
@@ -126,6 +141,8 @@ class LibraryViewModelTest {
 
   @Nested
   inner class RecentListening {
+    private val library = Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
+
     @Test
     fun `fetchRecentListening does nothing when no preferred library`() =
       runTest {
@@ -137,51 +154,58 @@ class LibraryViewModelTest {
       }
 
     @Test
-    fun `fetchRecentListening updates recentBooks on success`() =
+    fun `fetchRecentListening updates continueListening on success`() =
       runTest {
-        val library = Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
         every { preferences.getPreferredLibrary() } returns library
 
-        val books =
-          listOf(
-            RecentBook(
-              id = "book-1",
-              title = "Book One",
-              subtitle = null,
-              author = "Author",
-              listenedPercentage = 50,
-              listenedLastUpdate = null,
-            ),
+        val book =
+          RecentBook(
+            id = "book-1",
+            title = "Book One",
+            subtitle = null,
+            author = "Author",
+            listenedPercentage = 50,
+            listenedLastUpdate = 1000L,
           )
-        coEvery { mediaChannel.fetchRecentListenedBooks("lib-1") } returns
-          OperationResult.Success(books)
+        val feed =
+          ContinueListening(
+            books = listOf(book),
+            series = listOf(SeriesInProgress("ser-1", "Dune", "1", book, SeriesInProgressKind.CURRENT)),
+          )
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(feed)
 
         viewModel.fetchRecentListening()
 
-        assertEquals(books, viewModel.recentBooks.value)
+        assertEquals(feed, viewModel.continueListening.value)
         assertFalse(viewModel.recentBookUpdating.value == true)
       }
 
     @Test
-    fun `fetchRecentListening stops updating on failure`() =
+    fun `fetchRecentListening keeps the previous state on failure`() =
       runTest {
-        val library = Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
         every { preferences.getPreferredLibrary() } returns library
-        coEvery { mediaChannel.fetchRecentListenedBooks("lib-1") } returns
+        val feed =
+          ContinueListening(
+            books = listOf(RecentBook("1", "Title", null, null, 50, 1000L)),
+          )
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(feed)
+        viewModel.fetchRecentListening()
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns
           OperationResult.Error(OperationError.NetworkError)
 
         viewModel.fetchRecentListening()
 
+        assertEquals(feed, viewModel.continueListening.value)
         assertFalse(viewModel.recentBookUpdating.value == true)
       }
 
     @Test
     fun `fetchRecentListening remains updating until the request completes`() =
       runTest {
-        val library = Library(id = "lib-2", title = "Books", type = LibraryType.LIBRARY)
-        every { preferences.getPreferredLibrary() } returns library
-        val response = CompletableDeferred<OperationResult<List<RecentBook>>>()
-        coEvery { mediaChannel.fetchRecentListenedBooks("lib-2") } coAnswers { response.await() }
+        val lib2 = Library(id = "lib-2", title = "Books", type = LibraryType.LIBRARY)
+        every { preferences.getPreferredLibrary() } returns lib2
+        val response = CompletableDeferred<OperationResult<ContinueListening>>()
+        coEvery { mediaChannel.fetchContinueListening("lib-2") } coAnswers { response.await() }
 
         val request = async { viewModel.fetchRecentListening() }
         runCurrent()
@@ -189,7 +213,7 @@ class LibraryViewModelTest {
         assertTrue(viewModel.recentBookUpdating.value)
         assertFalse(request.isCompleted)
 
-        response.complete(OperationResult.Success(emptyList()))
+        response.complete(OperationResult.Success(ContinueListening()))
         request.await()
 
         assertFalse(viewModel.recentBookUpdating.value)
@@ -198,9 +222,9 @@ class LibraryViewModelTest {
     @Test
     fun `fetchRecentListening stops updating when the request is cancelled`() =
       runTest {
-        val library = Library(id = "lib-2", title = "Books", type = LibraryType.LIBRARY)
-        every { preferences.getPreferredLibrary() } returns library
-        coEvery { mediaChannel.fetchRecentListenedBooks("lib-2") } coAnswers { awaitCancellation() }
+        val lib2 = Library(id = "lib-2", title = "Books", type = LibraryType.LIBRARY)
+        every { preferences.getPreferredLibrary() } returns lib2
+        coEvery { mediaChannel.fetchContinueListening("lib-2") } coAnswers { awaitCancellation() }
 
         val request = launch { viewModel.fetchRecentListening() }
         runCurrent()
@@ -211,6 +235,43 @@ class LibraryViewModelTest {
 
         assertFalse(viewModel.recentBookUpdating.value)
       }
+
+    @Test
+    fun `progress change notification refreshes continueListening silently`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val updated =
+          ContinueListening(
+            books = listOf(RecentBook("book-2", "Book Two", null, "Author", 25, 2000L)),
+          )
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(updated)
+
+        progressChangeNotifier.notify(setOf("book-1"))
+        runCurrent()
+
+        assertEquals(updated, viewModel.continueListening.value)
+        assertFalse(viewModel.recentBookUpdating.value)
+      }
+
+    @Test
+    fun `revalidating delegates to mediaChannel`() =
+      runTest {
+        coEvery { mediaChannel.revalidating<String>(any()) } coAnswers {
+          firstArg<suspend () -> String>().invoke()
+        }
+
+        val value = viewModel.revalidating { "refreshed" }
+
+        assertEquals("refreshed", value)
+        coVerify(exactly = 1) { mediaChannel.revalidating<String>(any()) }
+      }
+
+    @Test
+    fun `requestCatalogSync forces catalog sync`() {
+      viewModel.requestCatalogSync()
+
+      verify(exactly = 1) { catalogSyncService.requestSync(force = true) }
+    }
   }
 
   @Nested
