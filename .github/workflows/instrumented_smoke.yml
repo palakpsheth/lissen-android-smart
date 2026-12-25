@@ -33,14 +33,14 @@ jobs:
           # the exact observed count.
           - shard: compose-ui
             ui_shard: compose
-            # 307+ static tests (conservative floor 305 allowing 2 equalizer
-            # assumeTrue checks) and 48+ Compose visual audit PNGs
-            # ([0-9][0-9]_*.png): Compose UI/visual (incl. 18_..25_ series
-            # experience audit), SAF sink, document contract, combinatorial,
+            # 321 static tests (floor 319 allowing 2 equalizer assumeTrue
+            # checks) and 65 Compose visual audit PNGs ([0-9][0-9]_*.png:
+            # 40 baseline + 25 new 18_..25_ series experience audit PNGs):
+            # Compose UI/visual, SAF sink, document contract, combinatorial,
             # live learning, old settings, playback, Room v27 migrations,
             # CatalogRepository, Series/ContinueListening/DownloadControl E2E.
-            min_tests: "305"
-            min_compose_pngs: "48"
+            min_tests: "319"
+            min_compose_pngs: "65"
           - shard: r8-settings
             ui_shard: e2e-settings
             # 21 tests: R8 settings & smart-sleep E2E (incl. chapter default

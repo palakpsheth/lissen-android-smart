@@ -300,7 +300,7 @@ run_instrumentation \
   "Compose UI, Combinatorial, Live Learning, Visual Screenshot, Old Settings & Playback androidTest" \
   "com.triplicatebio.lissen.debug.test/org.grakovne.lissen.HiltTestRunner" \
   "$RESULTS_DIR/android_test.txt" \
-  "${UI_MIN_TESTS:-305}" \
+  "${UI_MIN_TESTS:-319}" \
   -e class "$COMPOSE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \
@@ -381,12 +381,12 @@ COMPOSE_PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '[0-9][0-9]_*.png
 PNG_COUNT="$(find "$SCREENSHOTS_DIR" -maxdepth 1 -name '*.png' -size +1024c | wc -l)"
 echo "=== $(ts) [ui_emulator] Captured ${PNG_COUNT} screenshots (${COMPOSE_PNG_COUNT} Compose + R8 E2E) in ${SCREENSHOTS_DIR} ==="
 if [ "$UI_SHARD" = all ]; then
-if [ "$COMPOSE_PNG_COUNT" -lt 48 ]; then
-  echo "FAIL: Expected at least 48 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
+if [ "$COMPOSE_PNG_COUNT" -lt 65 ]; then
+  echo "FAIL: Expected at least 65 valid Compose audit PNG screenshots ([0-9][0-9]_*.png), found ${COMPOSE_PNG_COUNT}" >&2
   exit 1
 fi
-if [ "$PNG_COUNT" -lt 58 ]; then
-  echo "FAIL: Expected at least 58 valid PNG screenshots, found ${PNG_COUNT}" >&2
+if [ "$PNG_COUNT" -lt 75 ]; then
+  echo "FAIL: Expected at least 75 valid PNG screenshots, found ${PNG_COUNT}" >&2
   exit 1
 fi
 for required_png in \
@@ -404,8 +404,8 @@ for required_png in \
   fi
 done
 elif [ "$RUN_COMPOSE" = true ]; then
-  if [ "$COMPOSE_PNG_COUNT" -lt "${UI_MIN_COMPOSE_PNGS:-48}" ]; then
-    echo "FAIL: Expected at least ${UI_MIN_COMPOSE_PNGS:-48} valid Compose audit PNG screenshots, found ${COMPOSE_PNG_COUNT}" >&2
+  if [ "$COMPOSE_PNG_COUNT" -lt "${UI_MIN_COMPOSE_PNGS:-65}" ]; then
+    echo "FAIL: Expected at least ${UI_MIN_COMPOSE_PNGS:-65} valid Compose audit PNG screenshots, found ${COMPOSE_PNG_COUNT}" >&2
     exit 1
   fi
 else
