@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.ServiceCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -40,11 +42,33 @@ class ContentCachingService : LifecycleService() {
     startId: Int,
   ): Int {
     super.onStartCommand(intent, flags, startId)
-    val action = intent?.action ?: return START_NOT_STICKY
-    val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
-    val seriesId = intent.getStringExtra(EXTRA_SERIES_ID)
+    val action = intent?.action
+    val itemId = intent?.getStringExtra(EXTRA_ITEM_ID)
+    val seriesId = intent?.getStringExtra(EXTRA_SERIES_ID)
 
-    if (!startForegroundWithProgress()) {
+    val startsIdle =
+      action == null ||
+        (
+          action == CACHE_ITEM_ACTION &&
+            !coordinator.isTransferring() &&
+            !coordinator.hasQueuedWork()
+        )
+
+    if (!startForegroundWithProgress(minimalOnly = startsIdle)) {
+      dataSyncTimeoutExhausted = true
+      coordinator.handleForegroundStartDenied()
+      return START_NOT_STICKY
+    }
+
+    if (startsIdle) {
+      isForegroundActive = false
+      if (coordinator.hasNotificationWork()) {
+        stopForeground(STOP_FOREGROUND_DETACH)
+        notificationService.updateCachingNotification(coordinator.notificationItems(), force = true)
+      } else {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        notificationService.cancel()
+      }
       stopSelf()
       return START_NOT_STICKY
     }
@@ -92,8 +116,14 @@ class ContentCachingService : LifecycleService() {
     return START_NOT_STICKY
   }
 
-  private fun startForegroundWithProgress(): Boolean {
-    val notification = notificationService.updateCachingNotification(coordinator.notificationItems(), force = true)
+  private fun startForegroundWithProgress(minimalOnly: Boolean = false): Boolean {
+    val items = coordinator.notificationItems()
+    val notification =
+      if (minimalOnly || items.isEmpty()) {
+        notificationService.buildMinimalForegroundNotification()
+      } else {
+        notificationService.updateCachingNotification(items, force = true)
+      }
 
     val started =
       attemptForegroundStart("Unable to promote caching service to foreground, keeping queue rows intact") {
@@ -136,6 +166,7 @@ class ContentCachingService : LifecycleService() {
     fgsType: Int,
   ) {
     Timber.w("Time limit for dataSync foreground service exhausted, detaching and pausing active downloads")
+    dataSyncTimeoutExhausted = true
     isForegroundActive = false
     stopForeground(STOP_FOREGROUND_DETACH)
     stopSelf()
@@ -150,7 +181,6 @@ class ContentCachingService : LifecycleService() {
 
   companion object {
     const val CACHE_ITEM_ACTION = "org.grakovne.lissen.CACHE_ITEM_ACTION"
-    const val CACHING_TASK_EXTRA = "CACHING_TASK_EXTRA"
     const val ACTION_PAUSE_DOWNLOADS = "org.grakovne.lissen.ACTION_PAUSE_DOWNLOADS"
     const val ACTION_RESUME_DOWNLOADS = "org.grakovne.lissen.ACTION_RESUME_DOWNLOADS"
     const val ACTION_DELETE_DOWNLOADS = "org.grakovne.lissen.ACTION_DELETE_DOWNLOADS"
@@ -158,16 +188,37 @@ class ContentCachingService : LifecycleService() {
     const val EXTRA_ITEM_ID = "EXTRA_ITEM_ID"
     const val EXTRA_SERIES_ID = "EXTRA_SERIES_ID"
 
+    @Volatile
+    internal var dataSyncTimeoutExhausted: Boolean = false
+
+    internal fun onAppForegrounded() {
+      dataSyncTimeoutExhausted = false
+    }
+
+    internal fun canRequestForegroundStart(isForegroundCheck: () -> Boolean = ::isProcessInForeground): Boolean {
+      if (!dataSyncTimeoutExhausted) return true
+      if (isForegroundCheck()) {
+        dataSyncTimeoutExhausted = false
+        return true
+      }
+      return false
+    }
+
     fun requestStart(
       context: Context,
       intent: Intent =
         Intent(context, ContentCachingService::class.java).apply {
           action = CACHE_ITEM_ACTION
         },
-    ): Boolean =
-      attemptForegroundStart("Unable to start caching service: foreground start not allowed") {
+    ): Boolean {
+      if (!canRequestForegroundStart()) {
+        Timber.w("Skipping caching service start: dataSync foreground quota exhausted while backgrounded")
+        return false
+      }
+      return attemptForegroundStart("Unable to start caching service: foreground start not allowed") {
         context.startForegroundService(intent)
       }
+    }
 
     private inline fun attemptForegroundStart(
       deniedMessage: String,
@@ -189,7 +240,17 @@ class ContentCachingService : LifecycleService() {
         }
       }
 
-    private fun deniedForegroundStart(ex: Exception): Boolean =
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ex is ForegroundServiceStartNotAllowedException
+    internal fun deniedForegroundStart(ex: Exception): Boolean =
+      ex is SecurityException ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ex is ForegroundServiceStartNotAllowedException)
+
+    private fun isProcessInForeground(): Boolean =
+      runCatching {
+        ProcessLifecycleOwner
+          .get()
+          .lifecycle
+          .currentState
+          .isAtLeast(Lifecycle.State.STARTED)
+      }.getOrDefault(false)
   }
 }

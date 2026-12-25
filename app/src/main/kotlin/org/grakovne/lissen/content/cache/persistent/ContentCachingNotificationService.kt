@@ -46,6 +46,17 @@ class ContentCachingNotificationService
       service.cancel(NOTIFICATION_ID)
     }
 
+    fun buildMinimalForegroundNotification(): Notification {
+      val channelId = ensureNotificationChannel()
+      return Notification
+        .Builder(context, channelId)
+        .setContentTitle(context.getString(R.string.notification_content_caching_title))
+        .setSmallIcon(R.drawable.ic_downloading)
+        .setOngoing(false)
+        .setOnlyAlertOnce(true)
+        .build()
+    }
+
     fun updateCachingNotification(
       items: List<Pair<DetailedItem, CacheState>>,
       force: Boolean = false,

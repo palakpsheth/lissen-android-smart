@@ -21,17 +21,22 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
+import org.grakovne.lissen.R
 import org.grakovne.lissen.channel.common.MediaChannel
+import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.dao.DownloadQueueDao
 import org.grakovne.lissen.content.cache.persistent.entity.DownloadQueueEntity
 import org.grakovne.lissen.domain.AllItemsDownloadOption
+import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookActionTarget
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.DownloadQueueItem
 import org.grakovne.lissen.domain.DownloadQueueState
+import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -51,6 +56,8 @@ class DownloadCoordinatorTest {
   private lateinit var manager: ContentCachingManager
   private lateinit var mediaProvider: LissenMediaProvider
   private lateinit var channel: MediaChannel
+  private lateinit var notificationService: ContentCachingNotificationService
+  private lateinit var localCacheRepository: LocalCacheRepository
   private lateinit var context: Context
   private lateinit var coordinator: DownloadCoordinator
 
@@ -59,8 +66,11 @@ class DownloadCoordinatorTest {
     fakeDao = StatefulFakeDownloadQueueDao()
     queue = DownloadQueueRepository(fakeDao)
     manager = mockk(relaxed = true)
+    every { manager.outOfSpaceMessage() } returns "Not enough free space"
     mediaProvider = mockk(relaxed = true)
     channel = mockk(relaxed = true)
+    notificationService = mockk(relaxed = true)
+    localCacheRepository = mockk(relaxed = true)
     context = mockk(relaxed = true)
 
     every { mediaProvider.provideChannelFor(any()) } returns channel
@@ -76,6 +86,8 @@ class DownloadCoordinatorTest {
         mediaProvider = mediaProvider,
         progressBus = ContentCachingProgress(),
         registry = CachingSessionRegistry(),
+        notificationService = notificationService,
+        localCacheRepository = localCacheRepository,
         context = context,
       ).also {
         it.serviceStarter = { true }
@@ -328,6 +340,298 @@ class DownloadCoordinatorTest {
       assertNull(queue.fetchById("book-2"))
     }
 
+  @Test
+  fun `serviceStarter returning false never leaves statuses stuck in active Caching`() =
+    runBlocking {
+      coordinator.serviceStarter = { false }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "book-1",
+          title = "Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+
+      assertFalse(coordinator.isTransferring())
+      assertFalse(coordinator.statusOf("book-1").status is CacheStatus.Caching)
+      assertEquals(DownloadQueueState.QUEUED, queue.fetchById("book-1")?.state)
+
+      coordinator.enqueueSeries(
+        seriesId = "series-1",
+        seriesTitle = "Saga",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("book-2" to "Book 2", "book-3" to "Book 3"),
+      )
+
+      assertFalse(coordinator.isTransferring())
+      assertFalse(coordinator.statusOf("book-2").status is CacheStatus.Caching)
+      assertFalse(coordinator.statusOf("book-3").status is CacheStatus.Caching)
+
+      coordinator.pause("book-1")
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("book-1").status)
+
+      coordinator.resume("book-1")
+      assertFalse(coordinator.isTransferring())
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("book-1").status)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("book-1")?.state)
+    }
+
+  @Test
+  fun `pause publishes Paused before cancelling job joins worker before writing PAUSED and removes activeCalls by identity`() =
+    runBlocking {
+      val firstStarted = CompletableDeferred<Unit>()
+      val releaseFirstCleanup = CompletableDeferred<Unit>()
+      val secondStarted = CompletableDeferred<Unit>()
+      val firstCall = mockk<Call>(relaxed = true)
+      val secondCall = mockk<Call>(relaxed = true)
+      val events = CopyOnWriteArrayList<String>()
+      val activeWriters = AtomicInteger(0)
+      val maxConcurrentWriters = AtomicInteger(0)
+      val invocation = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val onCall = arg<(Call) -> Unit>(5)
+        val runNumber = invocation.incrementAndGet()
+        flow {
+          val writers = activeWriters.incrementAndGet()
+          maxConcurrentWriters.updateAndGet { maxOf(it, writers) }
+          if (runNumber == 1) {
+            onCall(firstCall)
+            emit(CacheState(CacheStatus.Caching, 0.25, bytesDone = 25, bytesTotal = 100))
+            firstStarted.complete(Unit)
+            try {
+              awaitCancellation()
+            } finally {
+              val statusAtCancel = coordinator.statusOf("book-1").status
+              events += "cancelObservedStatus:${statusAtCancel::class.simpleName}"
+              withContext(NonCancellable) {
+                releaseFirstCleanup.await()
+                activeWriters.decrementAndGet()
+                events += "firstWriterExited"
+              }
+            }
+          } else {
+            onCall(secondCall)
+            emit(CacheState(CacheStatus.Caching, 0.5, bytesDone = 50, bytesTotal = 100))
+            secondStarted.complete(Unit)
+            try {
+              awaitCancellation()
+            } finally {
+              activeWriters.decrementAndGet()
+            }
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "book-1",
+          title = "Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { firstStarted.await() }
+
+      val pauseCompleted = AtomicBoolean(false)
+      val pauseJob =
+        launch {
+          coordinator.pause("book-1")
+          pauseCompleted.set(true)
+          events += "pauseReturned"
+        }
+
+      delay(40)
+      // pause() must still be awaiting cancelAndJoin() while the first writer is cleaning up .part!
+      assertFalse(pauseCompleted.get(), "pause() returned before the cancelled worker exited")
+
+      releaseFirstCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+
+      assertEquals(
+        listOf("cancelObservedStatus:Paused", "firstWriterExited", "pauseReturned"),
+        events,
+      )
+      verify { firstCall.cancel() }
+
+      // Immediate resume registers secondCall; first job completion must not have evicted secondCall.
+      coordinator.resume("book-1")
+      withTimeout(2_000) { secondStarted.await() }
+      assertEquals(1, maxConcurrentWriters.get())
+
+      coordinator.pause("book-1")
+      verify { secondCall.cancel() }
+    }
+
+  @Test
+  fun `77-book series sequential dispatch launches one book at a time and pauses remaining siblings on OutOfSpace`() =
+    runBlocking {
+      // Real-data provenance: user ABS library largest series has 77 books (29.51 GB total).
+      val books = (1..77).map { idx -> "book-%02d".format(idx) to "Series Book $idx" }
+      val activeSequential = AtomicInteger(0)
+      val maxConcurrentSequential = AtomicInteger(0)
+      val book1Started = CompletableDeferred<Unit>()
+      val releaseBook1 = CompletableDeferred<Unit>()
+      val book2Finished = CompletableDeferred<Unit>()
+      val fetchedBooks = CopyOnWriteArrayList<String>()
+
+      coEvery { mediaProvider.fetchBook(any(), any()) } answers {
+        val id = firstArg<String>()
+        fetchedBooks += id
+        OperationResult.Success(detailedItem(id))
+      }
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          val concurrent = activeSequential.incrementAndGet()
+          maxConcurrentSequential.updateAndGet { maxOf(it, concurrent) }
+          try {
+            when (item.id) {
+              "book-01" -> {
+                emit(CacheState(CacheStatus.Caching, progress = 0.5, bytesDone = 500, bytesTotal = 1_000))
+                book1Started.complete(Unit)
+                releaseBook1.await()
+                emit(CacheState(CacheStatus.Completed, progress = 1.0, bytesDone = 1_000, bytesTotal = 1_000))
+              }
+
+              "book-02" -> {
+                emit(CacheState(CacheStatus.Caching, progress = 0.1, bytesDone = 100, bytesTotal = 1_000))
+                emit(CacheState(CacheStatus.Error, message = "Not enough free space"))
+                book2Finished.complete(Unit)
+              }
+
+              else -> {
+                emit(CacheState(CacheStatus.Completed, progress = 1.0))
+              }
+            }
+          } finally {
+            activeSequential.decrementAndGet()
+          }
+        }
+      }
+
+      coordinator.enqueueSeries(
+        seriesId = "series-77",
+        seriesTitle = "77 Book Epic",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = books,
+      )
+
+      withTimeout(2_000) { book1Started.await() }
+      assertEquals(1, maxConcurrentSequential.get())
+      assertEquals(CacheStatus.Caching, coordinator.statusOf("book-01").status)
+      // Unstarted siblings must remain QUEUED (not active Caching in _statuses), keeping notification percent at 50% instead of 1%.
+      assertFalse(coordinator.statusOf("book-02").status is CacheStatus.Caching)
+      val formatter = DownloadNotificationFormatter()
+      assertEquals(50, formatter.format(coordinator.notificationItems()).percent)
+
+      releaseBook1.complete(Unit)
+      withTimeout(2_000) { book2Finished.await() }
+      awaitCondition { !coordinator.isTransferring() }
+
+      assertEquals(1, maxConcurrentSequential.get())
+      assertEquals(listOf("book-01", "book-02"), fetchedBooks)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("book-02").status)
+      val remainingStates = (3..77).map { idx -> queue.fetchById("book-%02d".format(idx))?.state }
+      assertTrue(remainingStates.all { it == DownloadQueueState.PAUSED })
+    }
+
+  @Test
+  fun `handleServiceTimeout pauses active and queued items updates detached notification to Paused and stopAll cancels it`() =
+    runBlocking {
+      val started = CompletableDeferred<Unit>()
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          emit(CacheState(CacheStatus.Caching, progress = 0.35, bytesDone = 350, bytesTotal = 1_000))
+          started.complete(Unit)
+          awaitCancellation()
+        }
+      }
+
+      coordinator.enqueueSeries(
+        seriesId = "series-1",
+        seriesTitle = "Saga",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("book-1" to "Book 1", "book-2" to "Book 2"),
+      )
+      withTimeout(2_000) { started.await() }
+
+      coordinator.handleServiceTimeout().join()
+
+      assertEquals(DownloadStoppingReason.TIMEOUT, coordinator.stoppingReason)
+      assertFalse(coordinator.isTransferring())
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("book-1").status)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("book-1")?.state)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("book-2")?.state)
+      verify {
+        notificationService.updateCachingNotification(
+          match { items -> items.isNotEmpty() && items.all { it.second.status is CacheStatus.Paused } },
+          force = true,
+        )
+      }
+
+      coordinator.stopAll()
+      verify { notificationService.cancel() }
+    }
+
+  @Test
+  fun `removeSeries drops already-downloaded series books via LocalCacheRepository even when queue is empty`() =
+    runBlocking {
+      coEvery { localCacheRepository.fetchLibraries() } returns
+        OperationResult.Success(listOf(Library(id = "lib-1", title = "Audiobooks", type = LibraryType.LIBRARY)))
+      coEvery { localCacheRepository.fetchSeriesItems("lib-1", "series-1", includeFinished = true) } returns
+        OperationResult.Success(
+          listOf(
+            Book(id = "cached-1", subtitle = null, series = "Saga #1", title = "Book 1", author = "Author"),
+            Book(id = "cached-2", subtitle = null, series = "Saga #2", title = "Book 2", author = "Author"),
+          ),
+        )
+
+      coordinator.removeSeries("series-1")
+
+      io.mockk.coVerify { manager.dropCache("cached-1") }
+      io.mockk.coVerify { manager.dropCache("cached-2") }
+    }
+
+  @Test
+  fun `shared toCacheState preserves QUEUED progress reportError updates status and formatOperationError uses localized strings`() {
+    val queuedItem =
+      DownloadQueueItem(
+        itemId = "book-q",
+        title = "Queued Book",
+        seriesId = "s1",
+        seriesTitle = "Saga",
+        option = AllItemsDownloadOption,
+        currentPosition = 0.0,
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        state = DownloadQueueState.QUEUED,
+        sequential = true,
+        bytesDone = 250L,
+        bytesTotal = 1_000L,
+        attempts = 0,
+        lastError = null,
+        enqueuedAt = 1L,
+        updatedAt = 1L,
+      )
+    val mapped = queuedItem.toCacheState()
+    assertEquals(CacheStatus.Caching, mapped.status)
+    assertEquals(0.25, mapped.progress, 0.0001)
+
+    coordinator.reportError("book-err", "Series returned no books")
+    assertEquals(CacheState(CacheStatus.Error, message = "Series returned no books"), coordinator.statusOf("book-err"))
+
+    assertEquals("Server error (502)", coordinator.formatOperationError(OperationError.HttpError(502)))
+    every { context.getString(R.string.download_error_http, 502) } returns "Error del servidor (502)"
+    assertEquals("Error del servidor (502)", coordinator.formatOperationError(OperationError.HttpError(502)))
+  }
+
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {
     withTimeout(2_000) {
       while (!predicate()) {
@@ -402,30 +706,6 @@ private class StatefulFakeDownloadQueueDao : DownloadQueueDao {
             bytesTotal = bytesTotal,
             attempts = attempts,
             lastError = lastError,
-            updatedAt = updatedAt,
-          ),
-        )
-      }
-    }
-    return count
-  }
-
-  override suspend fun updateProgress(
-    itemId: String,
-    bytesDone: Long,
-    bytesTotal: Long,
-    updatedAt: Long,
-  ): Int {
-    var count = 0
-    rows.update { current ->
-      val existing = current[itemId] ?: return@update current
-      count = 1
-      LinkedHashMap(current).apply {
-        put(
-          itemId,
-          existing.copy(
-            bytesDone = bytesDone,
-            bytesTotal = bytesTotal,
             updatedAt = updatedAt,
           ),
         )

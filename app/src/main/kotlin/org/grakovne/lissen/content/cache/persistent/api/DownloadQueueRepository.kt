@@ -200,10 +200,13 @@ class DownloadQueueRepository
       dao.deleteAll()
     }
 
-    suspend fun recoverOnStart(): List<DownloadQueueItem> {
+    suspend fun recoverOnStart(): List<DownloadQueueItem> = recoverOnStart(emptySet())
+
+    suspend fun recoverOnStart(excludeItemIds: Set<String>): List<DownloadQueueItem> {
       val now = System.currentTimeMillis()
       val runnable = mutableListOf<DownloadQueueItem>()
       for (row in dao.fetchAll()) {
+        if (row.itemId in excludeItemIds) continue
         when (row.state) {
           DownloadQueueState.ACTIVE.name -> {
             transitionRow(row, DownloadQueueState.QUEUED, now)

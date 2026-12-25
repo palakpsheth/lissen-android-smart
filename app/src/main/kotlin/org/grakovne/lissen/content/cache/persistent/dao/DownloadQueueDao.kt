@@ -82,22 +82,6 @@ interface DownloadQueueDao {
 
   @Query(
     """
-    UPDATE download_queue
-    SET bytesDone = :bytesDone,
-        bytesTotal = :bytesTotal,
-        updatedAt = :updatedAt
-    WHERE itemId = :itemId
-    """,
-  )
-  suspend fun updateProgress(
-    itemId: String,
-    bytesDone: Long,
-    bytesTotal: Long,
-    updatedAt: Long,
-  ): Int
-
-  @Query(
-    """
     DELETE
     FROM download_queue
     WHERE itemId = :itemId

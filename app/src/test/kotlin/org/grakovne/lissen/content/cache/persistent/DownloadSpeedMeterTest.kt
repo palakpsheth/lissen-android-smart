@@ -56,4 +56,20 @@ class DownloadSpeedMeterTest {
     meter.reset()
     assertEquals(0L, meter.bytesPerSecond())
   }
+
+  @Test
+  fun `5_75 GB remaining download computes 64-bit Long speed and ETA across multi-gigabyte offsets without overflow`() {
+    // Real-data provenance: user ABS library largest single audiobook = 5.75 GB (6,174,015,488 bytes, > Int.MAX_VALUE).
+    val totalBytes = 6_174_015_488L
+    val startOffset = 3_000_000_000L
+    val speedBytesPerSecond = 8_000_000L // 8 MB/s Wi-Fi
+    val meter = DownloadSpeedMeter(windowMillis = 3_000)
+
+    meter.onBytes(1_000L, startOffset)
+    meter.onBytes(4_000L, startOffset + 3L * speedBytesPerSecond)
+
+    assertEquals(speedBytesPerSecond, meter.bytesPerSecond())
+    val remaining = totalBytes - (startOffset + 3L * speedBytesPerSecond)
+    assertEquals(remaining / speedBytesPerSecond, meter.etaSeconds(remaining))
+  }
 }

@@ -17,11 +17,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.BufferedSource
+import okio.buffer
+import okio.source
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
@@ -41,7 +46,10 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicInteger
 
 class ContentCachingManagerTest {
   private val bookRepository = mockk<CachedBookRepository>(relaxed = true)
@@ -670,6 +678,199 @@ class ContentCachingManagerTest {
         assertEquals(payload.length.toLong(), f0.length())
       } finally {
         server.close()
+      }
+    }
+
+    @Test
+    fun `isValidContentRange rejects windowed 206 sub-ranges where end is before total minus one`() {
+      assertFalse(isValidContentRange("bytes 0-99/1000", expectedOffset = 0L, expectedTotal = 1000L))
+      assertFalse(isValidContentRange("bytes 400-799/1000", expectedOffset = 400L, expectedTotal = 1000L))
+      assertFalse(isValidContentRange("bytes 400-799/*", expectedOffset = 400L, expectedTotal = 1000L))
+      assertTrue(isValidContentRange("bytes 400-999/1000", expectedOffset = 400L, expectedTotal = 1000L))
+      assertTrue(isValidContentRange("bytes 0-6174015487/6174015488", expectedOffset = 0L, expectedTotal = 6_174_015_488L))
+    }
+
+    @Test
+    fun `short chunked response preserves partial file and retries via Range resume instead of finalizing truncated audio`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.m4b")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val seenRanges = mutableListOf<String?>()
+      val attempts = AtomicInteger(0)
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            val req = chain.request()
+            seenRanges += req.header("Range")
+            if (attempts.getAndIncrement() == 0) {
+              val unknownLengthShortBody =
+                object : ResponseBody() {
+                  override fun contentType(): MediaType = "audio/mp4".toMediaType()
+
+                  override fun contentLength(): Long = -1L
+
+                  override fun source(): BufferedSource = ByteArrayInputStream("byte".toByteArray()).source().buffer()
+                }
+              Response
+                .Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(unknownLengthShortBody)
+                .build()
+            } else {
+              Response
+                .Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(206)
+                .message("Partial Content")
+                .header("Content-Range", "bytes 4-7/8")
+                .body("s-f0".toResponseBody("audio/mp4".toMediaType()))
+                .build()
+            }
+          }.build()
+
+      val states =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 8L))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals(listOf(null, "bytes=4-"), seenRanges)
+      assertEquals("bytes-f0", f0.readText())
+      assertFalse(partialFile(f0).exists())
+    }
+
+    @Test
+    fun `partial file already at 100 percent of expectedFileSize skips HTTP Range call and finalizes directly`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.m4b")
+      partialFile(f0).writeText("bytes-f0")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      coEvery { bookRepository.fetchBook("book") } returns null
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val httpCalls = AtomicInteger(0)
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            httpCalls.incrementAndGet()
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(416)
+              .message("Range Not Satisfiable")
+              .body("".toResponseBody("audio/mp4".toMediaType()))
+              .build()
+          }.build()
+
+      val states =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 8L))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals(0, httpCalls.get())
+      assertEquals("bytes-f0", f0.readText())
+      assertFalse(partialFile(f0).exists())
+    }
+
+    @Test
+    fun `5_75 GB Long free-space check subtracts partial bytes and finalizes 100 percent partial`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      // Real-data provenance: user ABS library largest single audiobook file size = 5.75 GB (6,174,015,488 bytes, > Int.MAX_VALUE).
+      val totalBytes = 6_174_015_488L
+      val partialBytes = 4_000_000_000L
+      val headroom = 100L * 1024L * 1024L
+      val f0 = File(dir, "giant.m4b")
+      val part = partialFile(f0)
+      try {
+        RandomAccessFile(part, "rw").use { it.setLength(partialBytes) }
+        every { properties.provideMediaCachePatch("book", "f0") } returns f0
+        coEvery { bookRepository.fetchBook("book") } returns null
+        coEvery { channel.provideDownloadClient() } returns OkHttpClient.Builder().build()
+
+        // Remaining needed = (6,174,015,488 - 4,000,000,000) + 100 MiB = 2,278,873,088 bytes (> Int.MAX_VALUE).
+        val requiredRemaining = (totalBytes - partialBytes) + headroom
+        availableSpaceBytes = requiredRemaining - 1L
+
+        val outOfSpaceStates =
+          manager
+            .cacheMediaItem(
+              item(chapters = listOf(chapter("c0", 0.0, 36_000.0)), files = listOf(file("f0", 36_000.0, size = totalBytes))),
+              AllItemsDownloadOption,
+              channel,
+              0.0,
+            ).toList()
+
+        assertEquals(CacheStatus.Error, outOfSpaceStates.last().status)
+        assertEquals("Not enough free space", outOfSpaceStates.last().message)
+        assertEquals(partialBytes, part.length())
+
+        // Once all 5.75 GB are already in .part and only the 100 MiB headroom remains free, resume finalizes directly without HTTP 416.
+        RandomAccessFile(part, "rw").use { it.setLength(totalBytes) }
+        availableSpaceBytes = headroom
+        val httpCalls = AtomicInteger(0)
+        coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { channel.provideDownloadClient() } returns
+          OkHttpClient
+            .Builder()
+            .addInterceptor { chain ->
+              httpCalls.incrementAndGet()
+              Response
+                .Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(416)
+                .message("Range Not Satisfiable")
+                .body("".toResponseBody("audio/mp4".toMediaType()))
+                .build()
+            }.build()
+
+        val completedStates =
+          manager
+            .cacheMediaItem(
+              item(chapters = listOf(chapter("c0", 0.0, 36_000.0)), files = listOf(file("f0", 36_000.0, size = totalBytes))),
+              AllItemsDownloadOption,
+              channel,
+              0.0,
+            ).toList()
+
+        assertEquals(CacheStatus.Completed, completedStates.last().status)
+        assertEquals(0, httpCalls.get())
+        assertEquals(totalBytes, f0.length())
+        assertFalse(part.exists())
+      } finally {
+        part.delete()
+        f0.delete()
       }
     }
   }

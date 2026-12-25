@@ -157,7 +157,13 @@ class ContentCachingManager
             .mapTo(protectedFileIds) { it.id }
 
           deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
-          emit(CacheState(CacheStatus.Error, message = mediaCachingResult.message))
+          emit(
+            CacheState(
+              status = CacheStatus.Error,
+              message = mediaCachingResult.message,
+              outOfSpace = mediaCachingResult.outOfSpace,
+            ),
+          )
         }
       }.flowOn(Dispatchers.IO)
 
@@ -352,7 +358,7 @@ class ContentCachingManager
       val availableBytes = storageSpaceProvider.availableBytes()
       if (availableBytes < requiredBytes) {
         Timber.w("Insufficient storage for $bookId: available=$availableBytes, required=$requiredBytes")
-        return CacheState(CacheStatus.Error, message = outOfSpaceMessage())
+        return CacheState(CacheStatus.Error, message = outOfSpaceMessage(), outOfSpace = true)
       }
 
       val speedMeter = DownloadSpeedMeter()
@@ -406,186 +412,193 @@ class ContentCachingManager
             existingOffset = 0L
           }
 
-          val uri = channel.provideFileUri(bookId, file.id)
-          val requestBuilder = Request.Builder().url(uri.toString())
-          if (existingOffset > 0L) {
-            requestBuilder.header("Range", "bytes=$existingOffset-")
-          }
-
-          val call = client.newCall(requestBuilder.build())
-          onCall(call)
-          val cancelHandle =
-            coroutineContext.job.invokeOnCompletion { cause ->
-              if (cause != null) {
-                call.cancel()
-              }
-            }
-
           var currentFileBytes = existingOffset
-          try {
-            if (isPaused()) {
-              call.cancel()
-              throw DownloadPausedException(
-                buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
-              )
+          if (expectedFileSize == null || existingOffset < expectedFileSize) {
+            val uri = channel.provideFileUri(bookId, file.id)
+            val requestBuilder = Request.Builder().url(uri.toString())
+            if (existingOffset > 0L) {
+              requestBuilder.header("Range", "bytes=$existingOffset-")
             }
 
-            val response = call.execute()
-            if (!coroutineContext.isActive) {
-              response.close()
-              throw CancellationException("Download cancelled")
-            }
-
-            val code = response.code
-            when {
-              code == 416 -> {
-                response.close()
-                part.delete()
-                if (!restartedRangeOnce && existingOffset > 0L) {
-                  restartedRangeOnce = true
-                  continue
+            val call = client.newCall(requestBuilder.build())
+            onCall(call)
+            val cancelHandle =
+              coroutineContext.job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                  call.cancel()
                 }
-                return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
               }
 
-              code == 401 || code == 403 -> {
-                response.close()
-                if (!refreshedAuthOnce) {
-                  refreshedAuthOnce = true
-                  val refreshed = channel.refreshAccessToken()
-                  if (refreshed is OperationResult.Success && refreshed.data) {
-                    continue
-                  }
-                }
-                return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+            try {
+              if (isPaused()) {
+                call.cancel()
+                throw DownloadPausedException(
+                  buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                )
               }
 
-              code == 206 -> {
-                val contentRange = response.header("Content-Range")
-                if (!isValidContentRange(contentRange, existingOffset, expectedFileSize)) {
+              val response = call.execute()
+              if (!coroutineContext.isActive) {
+                response.close()
+                throw CancellationException("Download cancelled")
+              }
+
+              val code = response.code
+              when {
+                code == 416 -> {
                   response.close()
                   part.delete()
-                  if (!restartedRangeOnce) {
+                  if (!restartedRangeOnce && existingOffset > 0L) {
                     restartedRangeOnce = true
                     continue
                   }
-                  return CacheState(CacheStatus.Error, message = "Invalid Content-Range")
+                  return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
                 }
-                val streamError =
-                  streamResponseToFile(
-                    responseBodyStream = response.body.byteStream(),
-                    part = part,
-                    append = existingOffset > 0L,
-                    onChunk = { chunk ->
-                      coroutineContext.ensureActive()
-                      if (isPaused()) {
-                        throw DownloadPausedException(
-                          buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
-                        )
-                      }
-                      currentFileBytes += chunk
-                      if (allSizesKnown && totalFileSize > 0L) {
-                        val now = nowMillis()
-                        val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
-                        if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
-                          lastSpeedSampleMillis = now
-                          speedMeter.onBytes(now, totalDone)
-                        }
-                        if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
-                          lastEmitMillis = now
-                          lastEmittedBytesDone = totalDone
-                          speedMeter.onBytes(now, totalDone)
-                          onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
-                        }
-                      }
-                    },
-                    onClose = { response.close() },
-                  )
-                if (streamError != null) return streamError
-              }
 
-              code == 200 -> {
-                currentFileBytes = 0L
-                val streamError =
-                  streamResponseToFile(
-                    responseBodyStream = response.body.byteStream(),
-                    part = part,
-                    append = false,
-                    onChunk = { chunk ->
-                      coroutineContext.ensureActive()
-                      if (isPaused()) {
-                        throw DownloadPausedException(
-                          buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
-                        )
-                      }
-                      currentFileBytes += chunk
-                      if (allSizesKnown && totalFileSize > 0L) {
-                        val now = nowMillis()
-                        val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
-                        if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
-                          lastSpeedSampleMillis = now
-                          speedMeter.onBytes(now, totalDone)
-                        }
-                        if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
-                          lastEmitMillis = now
-                          lastEmittedBytesDone = totalDone
-                          speedMeter.onBytes(now, totalDone)
-                          onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
-                        }
-                      }
-                    },
-                    onClose = { response.close() },
-                  )
-                if (streamError != null) return streamError
-              }
-
-              else -> {
-                response.close()
-                val opError = OperationError.HttpError(code)
-                val delayMs = if (retryPolicy.isTransient(opError)) retryPolicy.delayForRetry(retryIndex) else null
-                if (delayMs != null) {
-                  retryIndex++
-                  retryDelay(delayMs)
-                  if (isPaused()) {
-                    throw DownloadPausedException(
-                      buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
-                    )
+                code == 401 || code == 403 -> {
+                  response.close()
+                  if (!refreshedAuthOnce) {
+                    refreshedAuthOnce = true
+                    val refreshed = channel.refreshAccessToken()
+                    if (refreshed is OperationResult.Success && refreshed.data) {
+                      continue
+                    }
                   }
-                  continue
+                  return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
                 }
-                return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+
+                code == 206 -> {
+                  val contentRange = response.header("Content-Range")
+                  if (!isValidContentRange(contentRange, existingOffset, expectedFileSize)) {
+                    response.close()
+                    part.delete()
+                    if (!restartedRangeOnce) {
+                      restartedRangeOnce = true
+                      continue
+                    }
+                    return CacheState(CacheStatus.Error, message = "Invalid Content-Range")
+                  }
+                  val contentRangeTotal = parseContentRangeTotal(contentRange)
+                  val responseContentLength = declaredResponseBodyLength(response)?.let { existingOffset + it }
+                  val streamError =
+                    streamResponseToFile(
+                      responseBodyStream = response.body.byteStream(),
+                      part = part,
+                      append = existingOffset > 0L,
+                      onChunk = { chunk ->
+                        coroutineContext.ensureActive()
+                        if (isPaused()) {
+                          throw DownloadPausedException(
+                            buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                          )
+                        }
+                        currentFileBytes += chunk
+                        if (allSizesKnown && totalFileSize > 0L) {
+                          val now = nowMillis()
+                          val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
+                          if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
+                            lastSpeedSampleMillis = now
+                            speedMeter.onBytes(now, totalDone)
+                          }
+                          if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
+                            lastEmitMillis = now
+                            lastEmittedBytesDone = totalDone
+                            speedMeter.onBytes(now, totalDone)
+                            onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
+                          }
+                        }
+                      },
+                      onClose = { response.close() },
+                    )
+                  if (streamError != null) return streamError
+                  verifyPartLength(part, contentRangeTotal ?: responseContentLength ?: expectedFileSize)
+                }
+
+                code == 200 -> {
+                  currentFileBytes = 0L
+                  val responseContentLength = declaredResponseBodyLength(response)
+                  val streamError =
+                    streamResponseToFile(
+                      responseBodyStream = response.body.byteStream(),
+                      part = part,
+                      append = false,
+                      onChunk = { chunk ->
+                        coroutineContext.ensureActive()
+                        if (isPaused()) {
+                          throw DownloadPausedException(
+                            buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                          )
+                        }
+                        currentFileBytes += chunk
+                        if (allSizesKnown && totalFileSize > 0L) {
+                          val now = nowMillis()
+                          val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
+                          if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
+                            lastSpeedSampleMillis = now
+                            speedMeter.onBytes(now, totalDone)
+                          }
+                          if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
+                            lastEmitMillis = now
+                            lastEmittedBytesDone = totalDone
+                            speedMeter.onBytes(now, totalDone)
+                            onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
+                          }
+                        }
+                      },
+                      onClose = { response.close() },
+                    )
+                  if (streamError != null) return streamError
+                  verifyPartLength(part, responseContentLength ?: expectedFileSize)
+                }
+
+                else -> {
+                  response.close()
+                  val opError = OperationError.HttpError(code)
+                  val delayMs = if (retryPolicy.isTransient(opError)) retryPolicy.delayForRetry(retryIndex) else null
+                  if (delayMs != null) {
+                    retryIndex++
+                    retryDelay(delayMs)
+                    if (isPaused()) {
+                      throw DownloadPausedException(
+                        buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                      )
+                    }
+                    continue
+                  }
+                  return CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+                }
               }
-            }
-          } catch (paused: DownloadPausedException) {
-            throw paused
-          } catch (cancelled: CancellationException) {
-            throw cancelled
-          } catch (io: IOException) {
-            if (!coroutineContext.isActive) {
-              throw CancellationException("Download cancelled", io)
-            }
-            if (isPaused()) {
-              throw DownloadPausedException(
-                buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
-              )
-            }
-            val delayMs = retryPolicy.delayForRetry(retryIndex)
-            if (delayMs != null) {
-              Timber.w("Transient download failure for ${file.id} in $bookId (retry ${retryIndex + 1}): ${io.message}")
-              retryIndex++
-              retryDelay(delayMs)
+            } catch (paused: DownloadPausedException) {
+              throw paused
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (io: IOException) {
+              if (!coroutineContext.isActive) {
+                throw CancellationException("Download cancelled", io)
+              }
               if (isPaused()) {
                 throw DownloadPausedException(
                   buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
                 )
               }
-              continue
+              val delayMs = retryPolicy.delayForRetry(retryIndex)
+              if (delayMs != null) {
+                Timber.w("Transient download failure for ${file.id} in $bookId (retry ${retryIndex + 1}): ${io.message}")
+                retryIndex++
+                retryDelay(delayMs)
+                if (isPaused()) {
+                  throw DownloadPausedException(
+                    buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                  )
+                }
+                continue
+              }
+              Timber.e("Unable to cache media content for $bookId due to: ${io.message}")
+              val message = if (io is SocketTimeoutException) stalledMessage() else (io.message ?: "Network error")
+              return CacheState(CacheStatus.Error, message = message)
+            } finally {
+              cancelHandle.dispose()
             }
-            Timber.e("Unable to cache media content for $bookId due to: ${io.message}")
-            val message = if (io is SocketTimeoutException) stalledMessage() else (io.message ?: "Network error")
-            return CacheState(CacheStatus.Error, message = message)
-          } finally {
-            cancelHandle.dispose()
           }
 
           coroutineContext.ensureActive()
@@ -689,7 +702,30 @@ class ContentCachingManager
       )
     }
 
-    private fun outOfSpaceMessage(): String =
+    private fun declaredResponseBodyLength(response: okhttp3.Response): Long? =
+      response
+        .header("Content-Length")
+        ?.trim()
+        ?.toLongOrNull()
+        ?.takeIf { it >= 0L }
+        ?: response.body.contentLength().takeIf { it >= 0L }
+
+    private fun verifyPartLength(
+      part: File,
+      expectedLength: Long?,
+    ) {
+      if (expectedLength == null || expectedLength <= 0L) return
+      val actualLength = part.takeIf { it.exists() }?.length() ?: 0L
+      if (actualLength < expectedLength) {
+        throw IOException("Incomplete download: expected $expectedLength bytes, got $actualLength")
+      }
+      if (actualLength > expectedLength) {
+        part.delete()
+        throw IOException("Oversized download: expected $expectedLength bytes, got $actualLength")
+      }
+    }
+
+    internal fun outOfSpaceMessage(): String =
       runCatching { context.getString(R.string.download_error_out_of_space) }
         .getOrNull()
         ?.takeIf { it.isNotBlank() }
@@ -827,7 +863,13 @@ private class DownloadPausedException(
 
 internal fun partialFile(dest: File): File = File(dest.parentFile, dest.name + PARTIAL_SUFFIX)
 
-internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, TEMP_FILE_SUFFIX, dest.parentFile)
+internal fun parseContentRangeTotal(header: String?): Long? {
+  val raw = header?.trim() ?: return null
+  val match = CONTENT_RANGE_REGEX.matchEntire(raw) ?: return null
+  val totalGroup = match.groupValues[3]
+  if (totalGroup == "*") return null
+  return totalGroup.toLongOrNull()?.takeIf { it > 0L }
+}
 
 internal fun isValidContentRange(
   header: String?,
@@ -842,8 +884,10 @@ internal fun isValidContentRange(
   if (start != expectedOffset || end < start) return false
   if (totalGroup != "*") {
     val total = totalGroup.toLongOrNull() ?: return false
-    if (end >= total) return false
+    if (end != total - 1L) return false
     if (expectedTotal != null && expectedTotal > 0L && total != expectedTotal) return false
+  } else if (expectedTotal != null && expectedTotal > 0L) {
+    if (end != expectedTotal - 1L) return false
   }
   return true
 }

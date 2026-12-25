@@ -149,4 +149,58 @@ class DownloadNotificationContentTest {
     assertEquals("12 min 05 s", formatter.formatEta(725))
     assertEquals("1 h 05 min", formatter.formatEta(3_900))
   }
+
+  @Test
+  fun `29_51 GB 77-book aggregate percent and 5_75 GB single-book ETA avoid 32-bit overflow`() {
+    // Real-data provenance: user ABS library largest series = 77 books totaling 29.51 GB (31,686,123,520 bytes);
+    // largest single audiobook = 5.75 GB (6,174,015,488 bytes), both exceeding 32-bit Int.MAX_VALUE (2,147,483,647).
+    val totalSeriesBytes = 31_686_123_520L
+    val perBookBytes = totalSeriesBytes / 77L
+    val remainderBytes = totalSeriesBytes - (perBookBytes * 76L)
+    val items =
+      (1..77).map { idx ->
+        val bookTotal = if (idx == 77) remainderBytes else perBookBytes
+        val bookDone =
+          when {
+            idx <= 38 -> bookTotal
+            idx == 39 -> bookTotal / 2L
+            else -> 0L
+          }
+        item("book-$idx", "Series Book $idx") to
+          CacheState(
+            status = CacheStatus.Paused,
+            progress = bookDone.toDouble() / bookTotal.toDouble(),
+            bytesDone = bookDone,
+            bytesTotal = bookTotal,
+          )
+      }
+
+    val seriesContent = formatter.format(items)
+    assertEquals(77, seriesContent.totalCount)
+    assertEquals(50, seriesContent.percent)
+    assertTrue(seriesContent.paused)
+    assertEquals(DownloadNotificationAction.RESUME, seriesContent.action)
+
+    val giantBookBytes = 6_174_015_488L
+    val speedBytesPerSec = 1_500_000L // 1.5 MB/s mobile LTE
+    val etaSec = giantBookBytes / speedBytesPerSec // 4,116 s = 1 h 08 min
+    val singleBookContent =
+      formatter.format(
+        listOf(
+          item("giant", "5.75 GB Omnibus") to
+            CacheState(
+              status = CacheStatus.Caching,
+              progress = 0.0,
+              bytesDone = 0L,
+              bytesTotal = giantBookBytes,
+              bytesPerSecond = speedBytesPerSec,
+              etaSeconds = etaSec,
+            ),
+        ),
+      )
+
+    assertEquals(0, singleBookContent.percent)
+    assertEquals("1.5 MB/s", singleBookContent.speedText)
+    assertEquals("1 h 08 min", singleBookContent.etaText)
+  }
 }

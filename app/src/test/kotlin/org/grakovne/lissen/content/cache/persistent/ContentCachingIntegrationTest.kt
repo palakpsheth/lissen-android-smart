@@ -68,6 +68,7 @@ import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -77,6 +78,8 @@ import org.junit.jupiter.api.io.TempDir
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class ContentCachingIntegrationTest {
   private val server = MockWebServer()
@@ -882,6 +885,109 @@ class ContentCachingIntegrationTest {
       assertTrue(refreshed)
       assertEquals(2, fileAttempts)
     }
+
+  @Test
+  fun `windowed 206 sub-range is rejected instead of saving truncated file and restarts cleanly from zero`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      partialFile(dest).writeText("byte")
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) { request ->
+          when (request.headers["Range"]) {
+            "bytes=4-" -> {
+              MockResponse
+                .Builder()
+                .code(206)
+                .addHeader("Content-Range", "bytes 4-5/8")
+                .body("s-")
+                .build()
+            }
+
+            else -> {
+              MockResponse
+                .Builder()
+                .code(200)
+                .body("bytes-f0")
+                .build()
+            }
+          }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals(listOf("bytes=4-", null), rangeHeaders)
+      assertEquals("bytes-f0", dest.readText())
+      assertFalse(partialFile(dest).exists())
+    }
+
+  @Test
+  fun `resumes an uncompressed 44-byte RIFF WAVE PCM audiobook file across a mid-sample Range boundary intact`() =
+    runBlocking {
+      // Real-data provenance: real ABS collection includes uncompressed RIFF/WAVE (audio/wav) tracks (44-byte RIFF/fmt/data header + 16-bit LE PCM).
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val pcmBytes = ByteArray(4_096) { index -> ((index * 37 + 13) and 0xFF).toByte() }
+      val wavBytes = buildRiffWavePcm(pcmBytes)
+      assertEquals(44 + pcmBytes.size, wavBytes.size)
+
+      val wavBook =
+        book.copy(
+          files = listOf(BookFile("f0", "track01.wav", 12.0, wavBytes.size.toLong(), "audio/wav")),
+          chapters = listOf(PlayingChapter(true, null, 12.0, 0.0, 12.0, "Track 1", "c0")),
+        )
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      val splitOffset = 44 + 1_337 // Mid-sample odd byte boundary past the 44-byte RIFF/WAVE header.
+      partialFile(dest).writeBytes(wavBytes.copyOfRange(0, splitOffset))
+
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          val tail = wavBytes.copyOfRange(splitOffset, wavBytes.size)
+          MockResponse
+            .Builder()
+            .code(206)
+            .addHeader("Content-Type", "audio/wav")
+            .addHeader("Content-Range", "bytes $splitOffset-${wavBytes.size - 1}/${wavBytes.size}")
+            .body(Buffer().write(tail))
+            .build()
+        }
+
+      val states = manager.cacheMediaItem(wavBook, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals(listOf("bytes=$splitOffset-"), rangeHeaders)
+      assertFalse(partialFile(dest).exists())
+      assertArrayEquals(wavBytes, dest.readBytes())
+    }
+
+  private fun buildRiffWavePcm(pcmData: ByteArray): ByteArray {
+    val sampleRate = 44_100
+    val channels = 2
+    val bitsPerSample = 16
+    val byteRate = sampleRate * channels * (bitsPerSample / 8)
+    val blockAlign = channels * (bitsPerSample / 8)
+    val buffer = ByteBuffer.allocate(44 + pcmData.size).order(ByteOrder.LITTLE_ENDIAN)
+    buffer.put("RIFF".toByteArray(Charsets.US_ASCII))
+    buffer.putInt(36 + pcmData.size)
+    buffer.put("WAVE".toByteArray(Charsets.US_ASCII))
+    buffer.put("fmt ".toByteArray(Charsets.US_ASCII))
+    buffer.putInt(16)
+    buffer.putShort(1) // PCM format = 1
+    buffer.putShort(channels.toShort())
+    buffer.putInt(sampleRate)
+    buffer.putInt(byteRate)
+    buffer.putShort(blockAlign.toShort())
+    buffer.putShort(bitsPerSample.toShort())
+    buffer.put("data".toByteArray(Charsets.US_ASCII))
+    buffer.putInt(pcmData.size)
+    buffer.put(pcmData)
+    return buffer.array()
+  }
 
   private fun audio(content: String) =
     MockResponse

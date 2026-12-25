@@ -55,6 +55,7 @@ class DownloadQueueRecoveryComponent
           LifecycleEventObserver { _, event ->
             when (event) {
               Lifecycle.Event.ON_START -> {
+                ContentCachingService.onAppForegrounded()
                 isForeground.value = true
               }
 
@@ -83,10 +84,12 @@ class DownloadQueueRecoveryComponent
       }
     }
 
+    internal var serviceStarter: () -> Boolean = { ContentCachingService.requestStart(context) }
+
     internal suspend fun recoverQueuedDownloads() {
-      val runnable = queue.recoverOnStart()
+      val runnable = queue.recoverOnStart(coordinator.activeItemIds())
       coordinator.syncStatusesFromQueue()
-      if (runnable.isNotEmpty() && ContentCachingService.requestStart(context)) {
+      if (runnable.isNotEmpty() && serviceStarter()) {
         coordinator.startQueued()
       }
     }
