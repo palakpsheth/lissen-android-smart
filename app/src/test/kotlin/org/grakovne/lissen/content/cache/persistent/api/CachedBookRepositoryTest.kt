@@ -6,6 +6,8 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
@@ -22,6 +24,7 @@ import org.grakovne.lissen.content.cache.persistent.entity.NameGroupEntry
 import org.grakovne.lissen.content.cache.persistent.entity.PlaylistGroupEntry
 import org.grakovne.lissen.content.cache.persistent.entity.PlaylistMemberEntry
 import org.grakovne.lissen.domain.BookFile
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
@@ -31,6 +34,7 @@ import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.PlaylistItem
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -882,6 +886,129 @@ class CachedBookRepositoryTest {
       val commute = repository.fetchPlaylistsGrouped(LIBRARY_ID, pageSize = 20, pageNumber = 0, libraryType = null).items.single()
 
       assertTrue((commute as LibraryEntry.PlaylistEntry).items.isEmpty())
+    }
+
+  @Test
+  fun `fetchDownloadedIds chunks the request and returns the ids found`() =
+    runBlocking {
+      val ids = (1..1005).map { "b$it" }
+      coEvery { bookDao.fetchBookIds(any()) } answers { firstArg<List<String>>().take(1) }
+
+      val found = repository.fetchDownloadedIds(ids)
+
+      assertEquals(setOf("b1", "b1000"), found)
+      coVerify(exactly = 2) { bookDao.fetchBookIds(any()) }
+    }
+
+  @Test
+  fun `fetchBookProgressMap maps local media progress to BookProgress`() =
+    runBlocking {
+      coEvery { bookDao.fetchMediaProgress(listOf("b1")) } returns
+        listOf(MediaProgressEntity("b1", 30.0, false, 500L))
+
+      assertEquals(
+        mapOf("b1" to BookProgress("b1", 30.0, 0.0, false, 500L)),
+        repository.fetchBookProgressMap(listOf("b1")),
+      )
+    }
+
+  @Test
+  fun `applyMediaProgress upserts progress in chunks of 500`() =
+    runBlocking {
+      val ids = (1..505).map { "b$it" }
+      val chunks = mutableListOf<List<MediaProgressEntity>>()
+      coEvery { bookDao.upsertMediaProgress(capture(chunks)) } returns Unit
+
+      repository.applyMediaProgress(ids, currentTime = 0.0, isFinished = true, lastUpdate = 1234L)
+
+      assertEquals(2, chunks.size)
+      assertEquals(500, chunks[0].size)
+      assertEquals(5, chunks[1].size)
+      assertEquals(MediaProgressEntity("b1", 0.0, true, 1234L), chunks[0].first())
+    }
+
+  @Test
+  fun `observeMediaProgress maps dao updates through converter`() =
+    runBlocking {
+      val progressEntity = MediaProgressEntity("b1", 45.0, false, 900L)
+      val expected = MediaProgress(currentTime = 45.0, isFinished = false, lastUpdate = 900L)
+      every { bookDao.observeMediaProgress("b1") } returns flowOf(progressEntity)
+      every { mediaProgressEntityConverter.apply(progressEntity) } returns expected
+
+      assertEquals(expected, repository.observeMediaProgress("b1").first())
+    }
+
+  @Test
+  fun `dropAllMediaProgress delegates to deleteAllMediaProgress`() =
+    runBlocking {
+      repository.dropAllMediaProgress()
+
+      coVerify { bookDao.deleteAllMediaProgress() }
+    }
+
+  @Test
+  fun `removeBook keeps progress when book is in catalog`() =
+    runBlocking {
+      val book = entity("b1")
+      coEvery { bookDao.fetchBook("b1") } returns book
+      coEvery { bookDao.isInCatalog("b1") } returns true
+
+      repository.removeBook("b1")
+
+      coVerify(exactly = 0) { bookDao.deleteMediaProgress("b1") }
+      coVerify { bookDao.deleteBook(book) }
+    }
+
+  @Test
+  fun `fetchRecentBooks populates seriesName from seriesJson`() =
+    runBlocking {
+      val book1 = entity("b1", seriesId = "ser-1", seriesJson = seriesJson("Dune", "2", "ser-1"))
+      coEvery { bookDao.fetchRecentlyListenedCachedBooks(libraryId = LIBRARY_ID) } returns listOf(book1)
+      coEvery { bookDao.fetchMediaProgress(listOf("b1")) } returns
+        listOf(MediaProgressEntity("b1", 30.0, false, 200L))
+      every { cachedBookEntityRecentConverter.apply(book1, 200L to 30.0) } returns
+        RecentBook("b1", "Title b1", null, null, 30, 200L)
+
+      val result = repository.fetchRecentBooks(LIBRARY_ID)
+
+      assertEquals("Dune #2", result.single().seriesName)
+    }
+
+  @Test
+  fun `fetchDownloadedSeriesProgress selects current and next ordered by lastUpdate`() =
+    runBlocking {
+      val books =
+        listOf(
+          entity("b1", seriesId = "s1", seriesJson = seriesJson("Saga One", "1", "s1")).copy(duration = 100),
+          entity("b2", seriesId = "s1", seriesJson = seriesJson("Saga One", "2", "s1")).copy(duration = 100),
+          entity("b3", seriesId = "s2", seriesJson = seriesJson("Saga Two", "1", "s2")).copy(duration = 100),
+          entity("b4", seriesId = "s2", seriesJson = seriesJson("Saga Two", "2", "s2")).copy(duration = 100),
+          entity("b5", seriesId = "s3", seriesJson = seriesJson("Finished Saga", "1", "s3")).copy(duration = 100),
+          entity("b6", seriesId = "s4", seriesJson = seriesJson("Untouched Saga", "1", "s4")).copy(duration = 100),
+        )
+      coEvery { bookDao.fetchSeriesBooksOfLibrary(LIBRARY_ID) } returns books
+      coEvery { bookDao.fetchMediaProgress(any<List<String>>()) } returns
+        listOf(
+          MediaProgressEntity("b1", 100.0, true, 1000L),
+          MediaProgressEntity("b2", 40.0, false, 2000L),
+          MediaProgressEntity("b3", 100.0, true, 500L),
+          MediaProgressEntity("b5", 100.0, true, 3000L),
+        )
+
+      val result = repository.fetchDownloadedSeriesProgress(LIBRARY_ID)
+
+      assertEquals(2, result.size)
+      assertEquals("s1", result[0].seriesId)
+      assertEquals(SeriesInProgressKind.CURRENT, result[0].kind)
+      assertEquals("b2", result[0].book.id)
+      assertEquals(40, result[0].book.listenedPercentage)
+      assertEquals("2", result[0].sequence)
+
+      assertEquals("s2", result[1].seriesId)
+      assertEquals(SeriesInProgressKind.NEXT, result[1].kind)
+      assertEquals("b4", result[1].book.id)
+      assertEquals(null, result[1].book.listenedPercentage)
+      assertEquals("2", result[1].sequence)
     }
 
   companion object {

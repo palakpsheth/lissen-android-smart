@@ -4,9 +4,12 @@ import android.net.Uri
 import androidx.core.net.toUri
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.common.mergeAuthorNames
+import org.grakovne.lissen.common.seriesSequenceValue
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityDetailedConverter
@@ -14,29 +17,38 @@ import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityRe
 import org.grakovne.lissen.content.cache.persistent.converter.MediaProgressEntityConverter
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
 import org.grakovne.lissen.content.cache.persistent.entity.BookEntity
+import org.grakovne.lissen.content.cache.persistent.entity.BookSeriesDto
 import org.grakovne.lissen.content.cache.persistent.entity.CachedBookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.MediaProgressEntity
 import org.grakovne.lissen.content.cache.persistent.entity.NameGroupEntry
 import org.grakovne.lissen.content.cache.persistent.entity.PlaylistMemberEntry
 import org.grakovne.lissen.content.ordering.ChapterOrdering
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PagedItems
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.PlaylistItem
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgress
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import java.io.File
 import java.time.Instant
+import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.roundToInt
 
 private const val FINISHED_POSITION_EPSILON = 1.0
 
 private const val SQLITE_VARIABLES_LIMIT = 999
+
+private const val BULK_UPSERT_CHUNK_SIZE = 500
 
 private const val PLAYLIST_MEMBERS_FROM =
   """book_playlists
@@ -86,12 +98,16 @@ class CachedBookRepository
       bookDao
         .fetchBook(bookId)
         ?.let {
-          bookDao.deleteMediaProgress(it.id)
+          if (!bookDao.isInCatalog(it.id)) {
+            bookDao.deleteMediaProgress(it.id)
+          }
           bookDao.deleteBook(it)
         }
     }
 
     suspend fun dropCache() = bookDao.dropCache()
+
+    suspend fun dropAllMediaProgress() = bookDao.deleteAllMediaProgress()
 
     suspend fun cacheBook(
       book: DetailedItem,
@@ -527,11 +543,25 @@ class CachedBookRepository
       return SimpleSQLiteQuery(sql, arrayOf<Any>(libraryId))
     }
 
-    private fun BookEntity.primarySeriesName(): String? =
+    private fun BookEntity.decodedSeries(): List<BookSeriesDto> =
       seriesJson
-        ?.let { CachedBookDao.adapter.fromJson(it) }
-        ?.firstOrNull()
+        ?.let { runCatching { CachedBookDao.adapter.fromJson(it) }.getOrNull() }
+        .orEmpty()
+
+    private fun BookEntity.primarySeriesName(): String? =
+      decodedSeries()
+        .firstOrNull()
         ?.title
+
+    private fun BookEntity.primarySeriesLabel(): String? {
+      val entry = decodedSeries().firstOrNull()
+      if (entry != null) {
+        val title = entry.title.trim().takeIf { it.isNotEmpty() } ?: return null
+        val sequence = entry.sequence?.trim()?.takeIf { it.isNotEmpty() }
+        return if (sequence != null) "$title #$sequence" else title
+      }
+      return seriesNames?.trim()?.takeIf { it.isNotEmpty() }
+    }
 
     suspend fun searchBooks(
       libraryId: String,
@@ -560,14 +590,155 @@ class CachedBookRepository
           libraryId = libraryId,
         )
 
+      if (recentBooks.isEmpty()) return emptyList()
+
       val progress =
         bookDao
           .fetchMediaProgress(recentBooks.map { it.id })
           .associate { it.bookId to (it.lastUpdate to it.currentTime) }
 
       return recentBooks
-        .map { cachedBookEntityRecentConverter.apply(it, progress[it.id]) }
+        .map { entity ->
+          val recent = cachedBookEntityRecentConverter.apply(entity, progress[entity.id])
+          val seriesLabel = entity.primarySeriesLabel()
+          if (seriesLabel != null) recent.copy(seriesName = seriesLabel) else recent
+        }
     }
+
+    suspend fun fetchDownloadedSeriesProgress(
+      libraryId: String,
+      limit: Int = 10,
+    ): List<SeriesInProgress> {
+      if (limit <= 0) return emptyList()
+
+      val books = bookDao.fetchSeriesBooksOfLibrary(libraryId)
+      if (books.isEmpty()) return emptyList()
+
+      val progressById =
+        books
+          .map { it.id }
+          .distinct()
+          .chunked(SQLITE_VARIABLES_LIMIT)
+          .flatMap { chunk -> bookDao.fetchMediaProgress(chunk) }
+          .associateBy { it.bookId }
+
+      val membersBySeries = linkedMapOf<String, MutableList<Triple<BookEntity, String, String?>>>()
+      for (book in books) {
+        val decoded = book.decodedSeries()
+        val withIds = decoded.filter { !it.id.isNullOrBlank() }
+        if (withIds.isNotEmpty()) {
+          for (series in withIds) {
+            val seriesId = series.id!!
+            val seriesName = series.title.trim().ifEmpty { seriesId }
+            val sequence = series.sequence?.trim()?.takeIf { it.isNotEmpty() }
+            membersBySeries.getOrPut(seriesId) { mutableListOf() } += Triple(book, seriesName, sequence)
+          }
+        } else {
+          val seriesId = book.seriesId ?: continue
+          val primary = decoded.firstOrNull()
+          val seriesName = primary?.title?.trim()?.takeIf { it.isNotEmpty() } ?: seriesId
+          val sequence = primary?.sequence?.trim()?.takeIf { it.isNotEmpty() }
+          membersBySeries.getOrPut(seriesId) { mutableListOf() } += Triple(book, seriesName, sequence)
+        }
+      }
+
+      val candidates = mutableListOf<Pair<SeriesInProgress, Long>>()
+      for ((seriesId, rawMembers) in membersBySeries) {
+        val members = rawMembers.distinctBy { it.first.id }
+        val seriesName = members.firstNotNullOfOrNull { it.second.takeIf(String::isNotBlank) } ?: seriesId
+        val maxLastUpdate = members.mapNotNull { progressById[it.first.id]?.lastUpdate }.maxOrNull() ?: 0L
+
+        val inProgress =
+          members.mapNotNull { member ->
+            val progress = progressById[member.first.id] ?: return@mapNotNull null
+            if (!progress.isFinished && progress.currentTime > 0.0) member to progress else null
+          }
+
+        if (inProgress.isNotEmpty()) {
+          val (chosen, progress) =
+            inProgress.maxWith(
+              compareBy<Pair<Triple<BookEntity, String, String?>, MediaProgressEntity>> { it.second.lastUpdate }
+                .thenByDescending { seriesSequenceValue(it.first.third) ?: Double.MAX_VALUE }
+                .thenByDescending {
+                  it.first.first.title
+                    .lowercase(Locale.ROOT)
+                }.thenByDescending { it.first.first.id },
+            )
+          val book = chosen.first
+          val sequence = chosen.third
+          val percentage =
+            if (book.duration > 0 && progress.currentTime.isFinite()) {
+              ((progress.currentTime / book.duration.toDouble()) * 100.0).coerceIn(0.0, 100.0).roundToInt()
+            } else {
+              0
+            }
+          val recentBook =
+            RecentBook(
+              id = book.id,
+              title = book.title,
+              subtitle = book.subtitle,
+              author = book.author,
+              listenedPercentage = percentage,
+              listenedLastUpdate = progress.lastUpdate,
+              seriesName = formatSeriesLabel(seriesName, sequence),
+            )
+          candidates +=
+            SeriesInProgress(
+              seriesId = seriesId,
+              seriesName = seriesName,
+              sequence = sequence,
+              book = recentBook,
+              kind = SeriesInProgressKind.CURRENT,
+            ) to maxLastUpdate
+        } else {
+          val hasFinished = members.any { progressById[it.first.id]?.isFinished == true }
+          val unfinished = members.filter { progressById[it.first.id]?.isFinished != true }
+          if (hasFinished && unfinished.isNotEmpty()) {
+            val next =
+              unfinished.minWith(
+                compareBy<Triple<BookEntity, String, String?>, Double?>(nullsLast()) { seriesSequenceValue(it.third) }
+                  .thenBy { seriesSequenceValue(it.third) != null && it.third?.contains('-') == true }
+                  .thenBy { it.first.title.lowercase(Locale.ROOT) }
+                  .thenBy { it.first.id },
+              )
+            val book = next.first
+            val sequence = next.third
+            val recentBook =
+              RecentBook(
+                id = book.id,
+                title = book.title,
+                subtitle = book.subtitle,
+                author = book.author,
+                listenedPercentage = null,
+                listenedLastUpdate = maxLastUpdate,
+                seriesName = formatSeriesLabel(seriesName, sequence),
+              )
+            candidates +=
+              SeriesInProgress(
+                seriesId = seriesId,
+                seriesName = seriesName,
+                sequence = sequence,
+                book = recentBook,
+                kind = SeriesInProgressKind.NEXT,
+              ) to maxLastUpdate
+          }
+        }
+      }
+
+      return candidates
+        .sortedWith(
+          compareByDescending<Pair<SeriesInProgress, Long>> { it.second }
+            .thenBy { it.first.kind != SeriesInProgressKind.CURRENT }
+            .thenBy { it.first.seriesName.lowercase(Locale.ROOT) }
+            .thenBy { it.first.seriesId.orEmpty() },
+        ).take(limit)
+        .map { it.first }
+    }
+
+    private fun formatSeriesLabel(
+      seriesName: String,
+      sequence: String?,
+    ): String = if (sequence.isNullOrBlank()) seriesName else "$seriesName #$sequence"
 
     suspend fun fetchBook(bookId: String): DetailedItem? =
       bookDao
@@ -592,6 +763,58 @@ class CachedBookRepository
       bookDao
         .fetchMediaProgress(playingItemId)
         ?.let { mediaProgressEntityConverter.apply(it) }
+
+    fun observeMediaProgress(bookId: String): Flow<MediaProgress?> =
+      bookDao
+        .observeMediaProgress(bookId)
+        .map { entity -> entity?.let(mediaProgressEntityConverter::apply) }
+
+    suspend fun fetchDownloadedIds(ids: List<String>): Set<String> {
+      if (ids.isEmpty()) return emptySet()
+      return ids
+        .distinct()
+        .chunked(SQLITE_VARIABLES_LIMIT)
+        .flatMap { chunk -> bookDao.fetchBookIds(chunk) }
+        .toSet()
+    }
+
+    suspend fun fetchBookProgressMap(ids: List<String>): Map<String, BookProgress> {
+      if (ids.isEmpty()) return emptyMap()
+      return ids
+        .distinct()
+        .chunked(SQLITE_VARIABLES_LIMIT)
+        .flatMap { chunk -> bookDao.fetchMediaProgress(chunk) }
+        .associate { entity ->
+          entity.bookId to
+            BookProgress(
+              libraryItemId = entity.bookId,
+              currentTime = entity.currentTime,
+              progress = 0.0,
+              isFinished = entity.isFinished,
+              lastUpdate = entity.lastUpdate,
+            )
+        }
+    }
+
+    suspend fun applyMediaProgress(
+      bookIds: List<String>,
+      currentTime: Double,
+      isFinished: Boolean,
+      lastUpdate: Long,
+    ) {
+      if (bookIds.isEmpty()) return
+      bookIds
+        .distinct()
+        .map { bookId ->
+          MediaProgressEntity(
+            bookId = bookId,
+            currentTime = currentTime,
+            isFinished = isFinished,
+            lastUpdate = lastUpdate,
+          )
+        }.chunked(BULK_UPSERT_CHUNK_SIZE)
+        .forEach { chunk -> bookDao.upsertMediaProgress(chunk) }
+    }
 
     suspend fun fetchFinishedBookIds(bookIds: List<String>): Set<String> =
       bookIds
