@@ -62,6 +62,30 @@ class SafeApiCallTest {
     }
 
   @Test
+  fun `500 preserves the http status`() =
+    runTest {
+      val result = safeApiCall<String>(preferences, cache) { Response.error(500, "".toResponseBody()) }
+
+      assertEquals(OperationError.HttpError(500), (result as OperationResult.Error).code)
+    }
+
+  @Test
+  fun `400 preserves the http status`() =
+    runTest {
+      val result = safeApiCall<String>(preferences, cache) { Response.error(400, "".toResponseBody()) }
+
+      assertEquals(OperationError.HttpError(400), (result as OperationResult.Error).code)
+    }
+
+  @Test
+  fun `429 preserves the http status`() =
+    runTest {
+      val result = safeApiCall<String>(preferences, cache) { Response.error(429, "".toResponseBody()) }
+
+      assertEquals(OperationError.HttpError(429), (result as OperationResult.Error).code)
+    }
+
+  @Test
   fun `304 is an error on the plain path`() =
     runTest {
       val result = safeApiCall<String>(preferences, cache) { Response.error(304, "".toResponseBody()) }

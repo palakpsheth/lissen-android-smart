@@ -29,6 +29,11 @@ sealed class OperationError {
   data object UnsupportedError : OperationError()
 
   data object ClientCertificateError : OperationError()
+
+  data class HttpError(
+    val code: Int,
+    val message: String? = null,
+  ) : OperationError()
 }
 
 fun OperationError.makeText(context: Context) =
@@ -83,5 +88,9 @@ fun OperationError.makeText(context: Context) =
 
     OperationError.ClientCertificateError -> {
       context.getString(R.string.login_error_client_cert_error)
+    }
+
+    is OperationError.HttpError -> {
+      context.getString(R.string.operation_error_http, code)
     }
   }

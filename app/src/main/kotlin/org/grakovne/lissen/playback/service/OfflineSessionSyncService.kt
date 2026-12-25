@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.channel.common.OperationError
+import org.grakovne.lissen.channel.common.isTransientFailure
 import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
@@ -129,14 +130,7 @@ class OfflineSessionSyncService
   }
 
 /** Only these errors are worth retrying on their own. Anything else waits for the next sync trigger. */
-internal fun OperationError.isTransient(): Boolean =
-  when (this) {
-    OperationError.NetworkError,
-    OperationError.InternalError,
-    -> true
-
-    else -> false
-  }
+internal fun OperationError.isTransient(): Boolean = isTransientFailure()
 
 internal fun retryDelayMillis(attempt: Int): Long =
   (INITIAL_RETRY_DELAY_MS * (1L shl attempt.coerceIn(0, MAX_RETRY_EXPONENT)))

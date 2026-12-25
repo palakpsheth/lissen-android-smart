@@ -5,6 +5,8 @@ sealed class CacheStatus {
 
   data object Caching : CacheStatus()
 
+  data object Paused : CacheStatus()
+
   data object Completed : CacheStatus()
 
   data object Error : CacheStatus()

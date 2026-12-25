@@ -121,7 +121,7 @@ class AudioBookshelfRepositoryIntegrationTest {
       server.enqueue(MockResponse.Builder().code(401).build())
 
       assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.NotFoundError), repository.fetchLibraries())
-      assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.InternalError), repository.fetchLibraries())
+      assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.HttpError(500)), repository.fetchLibraries())
       assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.Unauthorized), repository.fetchLibraries())
     }
 

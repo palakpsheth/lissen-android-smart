@@ -99,4 +99,11 @@ class OperationErrorTest {
 
     assertEquals("client-cert-error", OperationError.ClientCertificateError.makeText(context))
   }
+
+  @Test
+  fun `HttpError maps to server error message with the status code`() {
+    every { context.getString(R.string.operation_error_http, 503) } returns "server-error-503"
+
+    assertEquals("server-error-503", OperationError.HttpError(503).makeText(context))
+  }
 }
