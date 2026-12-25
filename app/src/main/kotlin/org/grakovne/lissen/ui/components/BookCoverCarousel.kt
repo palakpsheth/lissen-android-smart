@@ -1,7 +1,7 @@
 package org.grakovne.lissen.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,6 +60,8 @@ fun BookCoverCarousel(
   centered: Boolean = false,
   openLabel: String? = null,
   itemTestTag: String? = null,
+  onLongClick: ((CarouselBook) -> Unit)? = null,
+  itemTestTagProvider: ((CarouselBook) -> String)? = null,
 ) {
   val itemWidth = recentBookItemWidth()
 
@@ -81,8 +83,9 @@ fun BookCoverCarousel(
         width = itemWidth,
         imageLoader = imageLoader,
         openLabel = openLabel,
-        testTag = itemTestTag,
+        testTag = itemTestTagProvider?.invoke(book) ?: itemTestTag,
         onClick = { onClick(book) },
+        onLongClick = onLongClick?.let { handler -> { handler(book) } },
       )
     }
   }
@@ -96,6 +99,7 @@ private fun BookCoverCarouselItem(
   openLabel: String?,
   testTag: String?,
   onClick: () -> Unit,
+  onLongClick: (() -> Unit)?,
 ) {
   val context = LocalContext.current
 
@@ -114,10 +118,12 @@ private fun BookCoverCarouselItem(
         .width(width)
         .then(testTag?.let { Modifier.testTag(it) } ?: Modifier)
         .semantics(mergeDescendants = true) {}
-        .clickable(
+        .combinedClickable(
           onClickLabel = openLabel,
           role = Role.Button,
-        ) { onClick() },
+          onClick = onClick,
+          onLongClick = onLongClick,
+        ),
   ) {
     Column(
       modifier = Modifier.fillMaxWidth(),

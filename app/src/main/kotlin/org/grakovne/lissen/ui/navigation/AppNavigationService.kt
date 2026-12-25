@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.navigation
 
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
+import org.grakovne.lissen.domain.LibraryType
 
 class AppNavigationService(
   private val host: NavHostController,
@@ -9,7 +10,13 @@ class AppNavigationService(
   fun showLibrary(clearHistory: Boolean = false) {
     host.navigate(ROUTE_LIBRARY) {
       val startId = host.graph.findStartDestination().id
-      popUpTo(startId) {
+      val popTargetId =
+        if (clearHistory && host.previousBackStackEntry == null) {
+          host.currentBackStackEntry?.destination?.id ?: startId
+        } else {
+          startId
+        }
+      popUpTo(popTargetId) {
         inclusive = clearHistory
         saveState = !clearHistory
       }
@@ -26,6 +33,48 @@ class AppNavigationService(
   fun goBack() {
     if (host.previousBackStackEntry != null) {
       host.popBackStack()
+    }
+  }
+
+  fun goBackOrShowLibrary() {
+    if (host.previousBackStackEntry != null) {
+      host.popBackStack()
+    } else {
+      showLibrary(clearHistory = true)
+    }
+  }
+
+  fun showSeries(
+    seriesId: String,
+    seriesName: String,
+    libraryId: String?,
+    libraryType: LibraryType?,
+  ) {
+    if (seriesId.isBlank()) return
+
+    host.navigate(seriesRoute(seriesId, seriesName, libraryId, libraryType)) {
+      launchSingleTop = true
+    }
+  }
+
+  fun showPlayerFromSeries(
+    seriesRoute: String,
+    bookId: String,
+    bookTitle: String,
+    bookSubtitle: String?,
+  ) {
+    val hasPlayerOnBackStack =
+      runCatching { host.getBackStackEntry(ROUTE_PLAYER_PATTERN) }.isSuccess
+
+    if (hasPlayerOnBackStack && seriesRoute.isNotBlank()) {
+      host.navigate(seriesRoute) {
+        popUpTo(ROUTE_PLAYER_PATTERN) { inclusive = true }
+        launchSingleTop = true
+      }
+    }
+
+    host.navigate(playerRoute(bookId, bookTitle, bookSubtitle)) {
+      launchSingleTop = true
     }
   }
 
