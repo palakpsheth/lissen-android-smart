@@ -17,6 +17,10 @@ data class LibraryItem(
   val id: String,
   val media: Media,
   val collapsedSeries: CollapsedSeries? = null,
+  val libraryId: String? = null,
+  val addedAt: Long? = null,
+  val updatedAt: Long? = null,
+  val ctimeMs: Long? = null,
 )
 
 @Keep
@@ -33,6 +37,7 @@ data class CollapsedSeries(
 data class Media(
   val numChapters: Int?,
   val metadata: LibraryMetadata,
+  val duration: Double? = null,
 )
 
 @Keep
@@ -42,4 +47,9 @@ data class LibraryMetadata(
   val subtitle: String?,
   val seriesName: String?,
   val authorName: String?,
+  val narratorName: String? = null,
+  val genres: List<String>? = null,
+  val publishedYear: String? = null,
+  val publisher: String? = null,
+  val description: String? = null,
 )
