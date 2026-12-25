@@ -20,11 +20,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import coil3.ImageLoader
 import org.grakovne.lissen.common.NetworkService
+import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.grakovne.lissen.ui.screens.library.LibraryScreen
 import org.grakovne.lissen.ui.screens.login.LoginScreen
 import org.grakovne.lissen.ui.screens.player.PlayerScreen
+import org.grakovne.lissen.ui.screens.series.SeriesScreen
 import org.grakovne.lissen.ui.screens.settings.SettingsScreen
 import org.grakovne.lissen.ui.screens.settings.advanced.AdvancedSettingsComposable
 import org.grakovne.lissen.ui.screens.settings.advanced.AppearancePreferencesScreen
@@ -172,6 +174,47 @@ fun AppNavHost(
           bookSubtitle = bookSubtitle,
           playInstantly = startInstantly,
           chapterId = chapterId,
+        )
+      }
+
+      composable(
+        route = ROUTE_SERIES_PATTERN,
+        arguments =
+          listOf(
+            navArgument(ARG_SERIES_ID) { type = NavType.StringType },
+            navArgument(ARG_SERIES_NAME) {
+              type = NavType.StringType
+              nullable = true
+            },
+            navArgument(ARG_SERIES_LIBRARY_ID) {
+              type = NavType.StringType
+              nullable = true
+            },
+            navArgument(ARG_SERIES_LIBRARY_TYPE) {
+              type = NavType.StringType
+              nullable = true
+            },
+          ),
+      ) { backStackEntry ->
+        val seriesId =
+          backStackEntry.arguments?.getString(ARG_SERIES_ID)?.takeIf { it.isNotBlank() }
+            ?: return@composable
+        val seriesName = backStackEntry.arguments?.getString(ARG_SERIES_NAME) ?: ""
+        val libraryId =
+          backStackEntry.arguments?.getString(ARG_SERIES_LIBRARY_ID)?.takeIf { it.isNotBlank() }
+        val libraryType =
+          backStackEntry.arguments
+            ?.getString(ARG_SERIES_LIBRARY_TYPE)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { LibraryType.valueOf(raw) }.getOrNull() }
+
+        SeriesScreen(
+          navController = navigationService,
+          imageLoader = imageLoader,
+          seriesId = seriesId,
+          seriesName = seriesName,
+          libraryId = libraryId,
+          libraryType = libraryType,
         )
       }
 
