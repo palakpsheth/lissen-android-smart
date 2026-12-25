@@ -9,7 +9,10 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.channel.common.ChannelAuthService
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
@@ -17,14 +20,19 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.EpisodeOrderingConfiguration
 import org.grakovne.lissen.common.EpisodeOrderingOption
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
+import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookFile
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
@@ -37,6 +45,9 @@ import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.PlaybackSessionSource
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgress
+import org.grakovne.lissen.domain.SeriesInProgressKind
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -48,6 +59,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import java.io.File
+import javax.inject.Provider
 
 class LissenMediaProviderTest {
   private val preferences = mockk<LibraryPreferences>(relaxed = true)
@@ -56,6 +68,10 @@ class LissenMediaProviderTest {
   private val cachedCoverProvider = mockk<CachedCoverProvider>(relaxed = true)
   private val cachedBookmarkProvider = mockk<CachedBookmarkProvider>(relaxed = true)
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
+  private val catalogRepository = mockk<CatalogRepository>(relaxed = true)
+  private val refreshScope = RefreshScope()
+  private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
+  private val accountDataResetter = mockk<AccountDataResetter>(relaxed = true)
   private val mediaChannel = mockk<MediaChannel>(relaxed = true)
 
   private lateinit var provider: LissenMediaProvider
@@ -72,6 +88,10 @@ class LissenMediaProviderTest {
         cachedCoverProvider,
         cachedBookmarkProvider,
         conditionalCache,
+        catalogRepository,
+        refreshScope,
+        apiHttpCache,
+        Provider { accountDataResetter },
       )
   }
 
@@ -1173,7 +1193,7 @@ class LissenMediaProviderTest {
       }
 
     @Test
-    fun `login drops the offline sessions before the credentials are stored`() =
+    fun `login resets account data before the credentials are stored`() =
       runBlocking {
         val authService = mockk<ChannelAuthService>(relaxed = true)
         every { channelProvider.provideChannelAuth() } returns authService
@@ -1184,7 +1204,7 @@ class LissenMediaProviderTest {
         provider.onPostLogin("https://abs.example", account)
 
         coVerifyOrder {
-          localCacheRepository.dropAllOfflineSessions()
+          accountDataResetter.reset()
           authService.persistCredentials("https://abs.example", "reader", "jwt", null, null)
         }
       }
@@ -1332,6 +1352,494 @@ class LissenMediaProviderTest {
       }
   }
 
+  @Nested
+  inner class MediaProgressAndCatalogPassThroughs {
+    @Test
+    fun `fetchMediaProgress delegates to preferred channel even when force cache enabled`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val progress = listOf(BookProgress("b1", 12.0, 0.2, false, 1000L, "p1"))
+        coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(progress)
+
+        val result = provider.fetchMediaProgress()
+
+        assertEquals(OperationResult.Success(progress), result)
+        coVerify(exactly = 1) { mediaChannel.fetchMediaProgress() }
+      }
+
+    @Test
+    fun `updateMediaProgress delegates to preferred channel even when force cache enabled`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val request = UpdateMediaProgressRequest(isFinished = true)
+        coEvery { mediaChannel.updateMediaProgress("b1", request) } returns OperationResult.Success(Unit)
+
+        val result = provider.updateMediaProgress("b1", request)
+
+        assertEquals(OperationResult.Success(Unit), result)
+        coVerify(exactly = 1) { mediaChannel.updateMediaProgress("b1", request) }
+      }
+
+    @Test
+    fun `batchUpdateMediaProgress delegates to preferred channel even when force cache enabled`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val requests = listOf(UpdateMediaProgressRequest("b1", isFinished = true))
+        coEvery { mediaChannel.batchUpdateMediaProgress(requests) } returns OperationResult.Success(Unit)
+
+        val result = provider.batchUpdateMediaProgress(requests)
+
+        assertEquals(OperationResult.Success(Unit), result)
+        coVerify(exactly = 1) { mediaChannel.batchUpdateMediaProgress(requests) }
+      }
+
+    @Test
+    fun `deleteMediaProgress delegates to preferred channel even when force cache enabled`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        coEvery { mediaChannel.deleteMediaProgress("prog-1") } returns OperationResult.Success(Unit)
+
+        val result = provider.deleteMediaProgress("prog-1")
+
+        assertEquals(OperationResult.Success(Unit), result)
+        coVerify(exactly = 1) { mediaChannel.deleteMediaProgress("prog-1") }
+      }
+
+    @Test
+    fun `fetchAllLibraryItems delegates to library channel without mutating catalog`() =
+      runBlocking {
+        val paged = PagedItems<LibraryItem>(emptyList(), 0, 0)
+        coEvery { mediaChannel.fetchAllLibraryItems("l1") } returns OperationResult.Success(paged)
+
+        val result = provider.fetchAllLibraryItems("l1")
+
+        assertEquals(OperationResult.Success(paged), result)
+        verify { channelProvider.provideMediaChannel(LibraryType.LIBRARY) }
+        coVerify(exactly = 0) { catalogRepository.replaceCatalog(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { catalogRepository.upsertBooks(any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `fetchAllLibrarySeriesCollapsed delegates to library channel without mutating catalog`() =
+      runBlocking {
+        val paged = PagedItems<LibraryItem>(emptyList(), 0, 0)
+        coEvery { mediaChannel.fetchAllLibrarySeriesCollapsed("l1") } returns OperationResult.Success(paged)
+
+        val result = provider.fetchAllLibrarySeriesCollapsed("l1")
+
+        assertEquals(OperationResult.Success(paged), result)
+        verify { channelProvider.provideMediaChannel(LibraryType.LIBRARY) }
+        coVerify(exactly = 0) { catalogRepository.replaceCatalog(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { catalogRepository.upsertLibraryEntries(any(), any(), any()) }
+      }
+  }
+
+  @Nested
+  inner class CacheInvalidationAndRevalidation {
+    @Test
+    fun `invalidateProgressCache clears conditional cache and evicts http progress paths`() =
+      runBlocking {
+        coEvery { apiHttpCache.evictProgressPaths() } returns 2
+
+        provider.invalidateProgressCache()
+
+        verify(exactly = 1) { conditionalCache.invalidateAll() }
+        coVerify(exactly = 1) { apiHttpCache.evictProgressPaths() }
+      }
+
+    @Test
+    fun `revalidating activates refreshScope for block execution`() =
+      runBlocking {
+        assertFalse(refreshScope.isActive)
+
+        val activeInside = provider.revalidating { refreshScope.isActive }
+
+        assertTrue(activeInside)
+        assertFalse(refreshScope.isActive)
+      }
+
+    @Test
+    fun `fetchBookFromServer wraps channel call in refreshScope revalidating`() =
+      runBlocking {
+        var wasRevalidating = false
+        val item = detailedItem("book-1")
+        coEvery { mediaChannel.fetchBook("book-1") } coAnswers {
+          wasRevalidating = refreshScope.isActive
+          OperationResult.Success(item)
+        }
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val result = provider.fetchBookFromServer("book-1")
+
+        assertInstanceOf(OperationResult.Success::class.java, result)
+        assertTrue(wasRevalidating)
+        assertFalse(refreshScope.isActive)
+      }
+  }
+
+  @Nested
+  inner class FetchContinueListening {
+    @Test
+    fun `force cache uses the local repository with forceCache true`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val local = ContinueListening(books = listOf(recent("b1")))
+        coEvery { localCacheRepository.fetchContinueListening("l1", forceCache = true) } returns OperationResult.Success(local)
+
+        assertEquals(OperationResult.Success(local), provider.fetchContinueListening("l1"))
+        coVerify(exactly = 0) { mediaChannel.fetchContinueListening(any()) }
+        coVerify(exactly = 0) { catalogRepository.upsertContinueListening(any(), any(), any()) }
+      }
+
+    @Test
+    fun `remote success is returned and upserted for audiobook library`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        val feed = ContinueListening(series = listOf(SeriesInProgress("s1", "Dune", "1", recent("b1"), SeriesInProgressKind.CURRENT)))
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Success(feed)
+        coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns OperationResult.Success(emptyList())
+
+        assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
+        coVerify(exactly = 1) { catalogRepository.upsertContinueListening(feed, "l1", any()) }
+      }
+
+    @Test
+    fun `remote success merges newer local recent progress into continue listening books`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        val remoteBook = recent("b1", listenedPercentage = 20, lastUpdate = 1000L)
+        val localBook = recent("b1", listenedPercentage = 75, lastUpdate = 2000L)
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns
+          OperationResult.Success(ContinueListening(books = listOf(remoteBook)))
+        coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns
+          OperationResult.Success(listOf(localBook))
+
+        val result = provider.fetchContinueListening("l1") as OperationResult.Success
+
+        assertEquals(
+          75,
+          result.data.books
+            .single()
+            .listenedPercentage,
+        )
+      }
+
+    @Test
+    fun `remote success skips catalog upsert for podcast library`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.PODCAST
+        val feed = ContinueListening(books = listOf(recent("p1")))
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Success(feed)
+        coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns OperationResult.Success(emptyList())
+
+        assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
+        coVerify(exactly = 0) { catalogRepository.upsertContinueListening(any(), any(), any()) }
+      }
+
+    @Test
+    fun `network failure falls back to the local repository when books are non-empty`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        val local = ContinueListening(books = listOf(recent("b1")))
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { localCacheRepository.fetchContinueListening("l1", forceCache = false) } returns OperationResult.Success(local)
+
+        assertEquals(OperationResult.Success(local), provider.fetchContinueListening("l1"))
+      }
+
+    @Test
+    fun `network failure falls back to the local repository when series are non-empty`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        val local = ContinueListening(series = listOf(SeriesInProgress("s1", "Dune", "1", recent("b1"), SeriesInProgressKind.CURRENT)))
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { localCacheRepository.fetchContinueListening("l1", forceCache = false) } returns OperationResult.Success(local)
+
+        assertEquals(OperationResult.Success(local), provider.fetchContinueListening("l1"))
+      }
+
+    @Test
+    fun `network failure keeps the error when nothing is cached locally`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { localCacheRepository.fetchContinueListening("l1", forceCache = false) } returns
+          OperationResult.Success(ContinueListening())
+
+        assertEquals(OperationResult.Error<ContinueListening>(OperationError.NetworkError), provider.fetchContinueListening("l1"))
+      }
+  }
+
+  @Nested
+  inner class OpportunisticCatalogUpserts {
+    @Test
+    fun `fetchLibrary upserts entries into catalog for audiobook library`() =
+      runBlocking {
+        val entry: LibraryEntry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
+        val paged = PagedItems(listOf(entry), 0, 1)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE) } returns OperationResult.Success(paged)
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(paged), result)
+        coVerify(exactly = 1) { catalogRepository.upsertLibraryEntries(listOf(entry), "l1", any()) }
+      }
+
+    @Test
+    fun `fetchLibrary skips catalog upsert for podcast library`() =
+      runBlocking {
+        val entry: LibraryEntry = LibraryEntry.BookEntry(Book("p1", null, null, "Podcast", "Host"))
+        val paged = PagedItems(listOf(entry), 0, 1)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE) } returns OperationResult.Success(paged)
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.PODCAST)
+
+        assertEquals(OperationResult.Success(paged), result)
+        coVerify(exactly = 0) { catalogRepository.upsertLibraryEntries(any(), any(), any()) }
+      }
+
+    @Test
+    fun `fetchLibrary succeeds even when opportunistic catalog upsert fails`() =
+      runBlocking {
+        val entry: LibraryEntry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
+        val paged = PagedItems(listOf(entry), 0, 1)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE) } returns OperationResult.Success(paged)
+        coEvery { catalogRepository.upsertLibraryEntries(any(), any(), any()) } throws IllegalStateException("db busy")
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(paged), result)
+      }
+
+    @Test
+    fun `fetchSeriesItems upserts books with seriesId for audiobook library`() =
+      runBlocking {
+        val books = listOf(Book("b1", null, "Dune #1", "Dune", "Frank Herbert"))
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchSeriesItems("l1", "s1") } returns OperationResult.Success(books)
+
+        val result = provider.fetchSeriesItems("l1", "s1", LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(books), result)
+        coVerify(exactly = 1) { catalogRepository.upsertBooks(books, "l1", any(), "s1") }
+      }
+
+    @Test
+    fun `fetchSeriesItems skips catalog upsert for podcast library`() =
+      runBlocking {
+        val books = listOf(Book("p1", null, null, "Podcast", "Host"))
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchSeriesItems("l1", "s1") } returns OperationResult.Success(books)
+
+        provider.fetchSeriesItems("l1", "s1", LibraryType.PODCAST)
+
+        coVerify(exactly = 0) { catalogRepository.upsertBooks(any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `fetchBook upserts canonical detailed item for audiobook library`() =
+      runBlocking {
+        val item = detailedItem("book-1").copy(libraryType = LibraryType.LIBRARY)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchBook("book-1") } returns OperationResult.Success(item)
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        provider.fetchBook("book-1")
+
+        coVerify(exactly = 1) { catalogRepository.upsertDetailedItem(match { it.id == "book-1" }, any()) }
+      }
+
+    @Test
+    fun `fetchBook skips catalog upsert for podcast item`() =
+      runBlocking {
+        val item = detailedItem("pod-1").copy(libraryType = LibraryType.PODCAST)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchBook("pod-1") } returns OperationResult.Success(item)
+        coEvery { localCacheRepository.fetchPlayingItemProgress("pod-1") } returns null
+
+        provider.fetchBook("pod-1")
+
+        coVerify(exactly = 0) { catalogRepository.upsertDetailedItem(any(), any()) }
+      }
+
+    @Test
+    fun `searchBooks upserts books for audiobook library`() =
+      runBlocking {
+        val books = listOf(Book("b1", null, null, "Dune", "Frank Herbert"))
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        coEvery { mediaChannel.searchBooks("l1", "dune", 20) } returns OperationResult.Success(books)
+
+        val result = provider.searchBooks("l1", "dune", 20)
+
+        assertEquals(OperationResult.Success(books), result)
+        coVerify(exactly = 1) { catalogRepository.upsertBooks(books, "l1", any()) }
+      }
+
+    @Test
+    fun `searchBooks skips catalog upsert for podcast library`() =
+      runBlocking {
+        val books = listOf(Book("p1", null, null, "Pod", "Host"))
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.PODCAST
+        coEvery { mediaChannel.searchBooks("l1", "pod", 20) } returns OperationResult.Success(books)
+
+        provider.searchBooks("l1", "pod", 20)
+
+        coVerify(exactly = 0) { catalogRepository.upsertBooks(any(), any(), any(), any()) }
+      }
+  }
+
+  @Nested
+  inner class OfflineCatalogFallbacks {
+    @Test
+    fun `fetchLibrary falls back to the catalogue when the network fails`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibrary() } returns Library("l1", "Books", LibraryType.LIBRARY)
+        every { preferences.getLibraryGrouping("l1") } returns LibraryGrouping.NONE
+        every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+        every { preferences.getHideCompleted() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", any(), any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+        val entry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
+        coEvery {
+          catalogRepository.fetchLibraryPage("l1", LibraryGrouping.NONE, LibraryOrderingConfiguration.default, false, 0, 20)
+        } returns PagedItems(listOf(entry), 0, 1)
+
+        val result =
+          provider.fetchLibrary(
+            libraryId = "l1",
+            pageSize = 20,
+            pageNumber = 0,
+            grouping = LibraryGrouping.NONE,
+            libraryType = LibraryType.LIBRARY,
+          )
+
+        assertEquals(OperationResult.Success(PagedItems(listOf(entry), 0, 1)), result)
+      }
+
+    @Test
+    fun `fetchLibrary keeps the error when the catalogue is empty`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+        every { preferences.getHideCompleted() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", any(), any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.fetchLibraryPage("l1", any(), any(), any(), any(), any()) } returns PagedItems(emptyList(), 0, 0)
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Error<PagedItems<LibraryEntry>>(OperationError.NetworkError), result)
+      }
+
+    @Test
+    fun `fetchLibrary does not use catalogue fallback for podcast library`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", any(), any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.PODCAST)
+
+        assertEquals(OperationResult.Error<PagedItems<LibraryEntry>>(OperationError.NetworkError), result)
+        coVerify(exactly = 0) { catalogRepository.fetchLibraryPage(any(), any(), any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `fetchLibrary with force cache enabled ignores populated catalogue`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        val downloaded = PagedItems(emptyList<LibraryEntry>(), 0, 0)
+        val catalogEntry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
+        coEvery { localCacheRepository.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE) } returns OperationResult.Success(downloaded)
+        coEvery { catalogRepository.fetchLibraryPage(any(), any(), any(), any(), any(), any()) } returns
+          PagedItems(listOf(catalogEntry), 0, 1)
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(downloaded), result)
+        coVerify(exactly = 0) { catalogRepository.fetchLibraryPage(any(), any(), any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `fetchSeriesItems falls back to the catalogue when the network fails`() =
+      runBlocking {
+        val books = listOf(Book("b1", null, "Saga #1", "Dune", "Author"))
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchSeriesItems("l1", "s1") } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.fetchSeriesBooks("s1") } returns books
+
+        val result = provider.fetchSeriesItems("l1", "s1", LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(books), result)
+      }
+
+    @Test
+    fun `fetchSeriesItems keeps the error when the catalogue is empty`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchSeriesItems("l1", "s1") } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.fetchSeriesBooks("s1") } returns emptyList()
+
+        val result = provider.fetchSeriesItems("l1", "s1", LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Error<List<Book>>(OperationError.NetworkError), result)
+      }
+
+    @Test
+    fun `fetchSeriesItems with force cache enabled ignores populated catalogue`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        coEvery { localCacheRepository.fetchSeriesItems("l1", "s1", includeFinished = false) } returns
+          OperationResult.Success(emptyList())
+        coEvery { catalogRepository.fetchSeriesBooks("s1") } returns listOf(Book("b1", null, "Saga #1", "Dune", "Author"))
+
+        val result = provider.fetchSeriesItems("l1", "s1", LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(emptyList<Book>()), result)
+        coVerify(exactly = 0) { catalogRepository.fetchSeriesBooks(any()) }
+      }
+
+    @Test
+    fun `searchBooks falls back to the catalogue when the network fails`() =
+      runBlocking {
+        val books = listOf(Book("b1", null, null, "Dune", "Author"))
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        coEvery { mediaChannel.searchBooks("l1", "dune", 20) } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.searchBooks("l1", "dune", 20) } returns books
+
+        assertEquals(OperationResult.Success(books), provider.searchBooks("l1", "dune", 20))
+      }
+
+    @Test
+    fun `searchBooks keeps the error when the catalogue is empty`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        coEvery { mediaChannel.searchBooks("l1", "dune", 20) } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.searchBooks("l1", "dune", 20) } returns emptyList()
+
+        assertEquals(OperationResult.Error<List<Book>>(OperationError.NetworkError), provider.searchBooks("l1", "dune", 20))
+      }
+
+    @Test
+    fun `searchBooks with force cache enabled ignores populated catalogue`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns true
+        coEvery { localCacheRepository.searchBooks("l1", "dune", 20) } returns OperationResult.Success(emptyList())
+        coEvery { catalogRepository.searchBooks("l1", "dune", 20) } returns listOf(Book("b1", null, null, "Dune", "Author"))
+
+        assertEquals(OperationResult.Success(emptyList<Book>()), provider.searchBooks("l1", "dune", 20))
+        coVerify(exactly = 0) { catalogRepository.searchBooks(any(), any(), any()) }
+      }
+  }
+
   private fun chapter(
     id: String,
     index: Int,
@@ -1384,6 +1892,19 @@ class LissenMediaProviderTest {
       listenedPercentage = null,
       listenedLastUpdate = null,
     )
+
+  private fun recent(
+    id: String,
+    listenedPercentage: Int? = 50,
+    lastUpdate: Long? = 1000L,
+  ) = RecentBook(
+    id = id,
+    title = "Title",
+    subtitle = null,
+    author = "Author",
+    listenedPercentage = listenedPercentage,
+    listenedLastUpdate = lastUpdate,
+  )
 
   private fun bookmark(
     libraryItemId: String,
