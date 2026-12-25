@@ -1,10 +1,7 @@
 package org.grakovne.lissen.content.cache.persistent
 
-import android.content.Context
-import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,14 +16,12 @@ import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.common.NetworkTypeAutoCache
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
-import org.grakovne.lissen.domain.ContentCachingTask
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.NetworkType
 import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.playback.MediaRepository
 import timber.log.Timber
-import java.io.Serializable
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,12 +30,12 @@ import javax.inject.Singleton
 class ContentAutoCachingService
   @Inject
   constructor(
-    @param:ApplicationContext private val context: Context,
     private val mediaRepository: MediaRepository,
     private val mediaProvider: LissenMediaProvider,
     private val downloadPreferences: DownloadPreferences,
     private val libraryPreferences: LibraryPreferences,
     private val networkService: NetworkService,
+    private val downloadCoordinator: DownloadCoordinator,
   ) : RunningComponent {
     private var delayedJob: Job? = null
     private val scope =
@@ -76,6 +71,8 @@ class ContentAutoCachingService
       val playbackCacheOption = downloadPreferences.getAutoDownloadOption() ?: return null
       val playingMediaItem = playingItem ?: return null
 
+      if (downloadCoordinator.isPaused(playingMediaItem.id)) return null
+
       val isNetworkAvailable = networkService.isNetworkAvailable()
       val currentNetwork = networkService.getCurrentNetworkType() ?: return null
       val preferredNetwork = downloadPreferences.getAutoDownloadNetworkType()
@@ -108,25 +105,14 @@ class ContentAutoCachingService
       if (cacheAvailable.not()) return null
 
       if (downloadPreferences.getAutoDownloadDelayed().not() || delayed) {
-        val task =
-          ContentCachingTask(
-            itemId = playingMediaItem.id,
-            options = playbackCacheOption,
-            currentPosition = currentTotalPosition,
-            libraryType = playingItemLibraryType,
-          )
-
-        val intent =
-          Intent(context, ContentCachingService::class.java).apply {
-            action = ContentCachingService.CACHE_ITEM_ACTION
-            putExtra(ContentCachingService.CACHING_TASK_EXTRA, task as Serializable)
-          }
-
         Timber.d("Auto-cache triggered for ${playingMediaItem.id}: option=$playbackCacheOption, position=${currentTotalPosition.toInt()}s")
 
-        if (ContentCachingService.requestStart(context, intent).not()) {
-          Timber.w("Caching service is unavailable, skipping auto-cache for ${playingMediaItem.id}")
-        }
+        downloadCoordinator.enqueueBook(
+          mediaItem = playingMediaItem,
+          option = playbackCacheOption,
+          currentPosition = currentTotalPosition,
+          libraryType = playingItemLibraryType,
+        )
         return null
       }
 

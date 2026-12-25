@@ -263,6 +263,67 @@ class CachingSessionRegistryTest {
       }
   }
 
+  @Nested
+  inner class PauseResume {
+    @Test
+    fun `paused item is not transferring but is still live work`() {
+      val job = Job()
+      registry.register("book-1", job, seriesId = "series-1")
+      registry.updateStatus(detailedItem("book-1"), CacheState(CacheStatus.Caching, 0.5))
+
+      registry.requestPause("book-1")
+
+      assertTrue(registry.isPaused("book-1"))
+      assertFalse(registry.isTransferring())
+      assertTrue(registry.hasLiveWork())
+      assertEquals(
+        CacheStatus.Paused,
+        registry
+          .snapshot()
+          .single()
+          .cacheState.status,
+      )
+    }
+
+    @Test
+    fun `resume clears the paused state`() {
+      registry.register("book-1", Job(), seriesId = "series-1")
+      registry.updateStatus(detailedItem("book-1"), CacheState(CacheStatus.Caching, 0.5))
+      registry.requestPause("book-1")
+
+      registry.requestResume("book-1")
+
+      assertFalse(registry.isPaused("book-1"))
+      assertTrue(registry.isTransferring())
+    }
+
+    @Test
+    fun `stopping the last paused item leaves no live work`() {
+      registry.register("book-1", Job(), seriesId = "series-1")
+      registry.updateStatus(detailedItem("book-1"), CacheState(CacheStatus.Caching, 0.5))
+      registry.requestPause("book-1")
+
+      registry.requestStop("book-1")
+
+      assertFalse(registry.hasLiveWork())
+      assertTrue(registry.snapshot().isEmpty())
+    }
+
+    @Test
+    fun `requestStopSeries stops every paused or running book of the series`() {
+      registry.register("book-1", Job(), seriesId = "series-1")
+      registry.register("book-2", Job(), seriesId = "series-1")
+      registry.register("book-3", Job(), seriesId = "series-2")
+      registry.requestPause("book-1")
+
+      val stopped = registry.requestStopSeries("series-1")
+
+      assertEquals(setOf("book-1", "book-2"), stopped.toSet())
+      assertFalse(registry.isPaused("book-1"))
+      assertTrue(registry.hasLiveWork())
+    }
+  }
+
   private fun detailedItem(id: String) =
     DetailedItem(
       id = id,

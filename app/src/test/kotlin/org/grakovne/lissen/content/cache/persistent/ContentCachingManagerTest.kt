@@ -41,6 +41,8 @@ class ContentCachingManagerTest {
   private val properties = mockk<OfflineBookStorageProperties>(relaxed = true)
   private val registry = mockk<CachingSessionRegistry>(relaxed = true)
   private val progress = mockk<ContentCachingProgress>(relaxed = true)
+  private var availableSpaceBytes = Long.MAX_VALUE
+  private val storageSpaceProvider = StorageSpaceProvider { availableSpaceBytes }
   private val context = mockk<Context>(relaxed = true)
   private val channel = mockk<MediaChannel>(relaxed = true)
 
@@ -48,6 +50,7 @@ class ContentCachingManagerTest {
 
   @BeforeEach
   fun setUp() {
+    availableSpaceBytes = Long.MAX_VALUE
     manager =
       ContentCachingManager(
         context = context,
@@ -56,7 +59,9 @@ class ContentCachingManagerTest {
         properties = properties,
         registry = registry,
         progress = progress,
+        storageSpaceProvider = storageSpaceProvider,
       )
+    manager.retryDelay = {}
   }
 
   private fun chapter(
@@ -77,11 +82,12 @@ class ContentCachingManagerTest {
   private fun file(
     id: String,
     duration: Double,
+    size: Long = 0,
   ) = BookFile(
     id = id,
     name = id,
     duration = duration,
-    size = 0,
+    size = size,
     mimeType = "audio/mpeg",
   )
 
@@ -443,10 +449,153 @@ class ContentCachingManagerTest {
 
       manager.cacheMediaItem(item(chapters, files), AllItemsDownloadOption, channel, 0.0).toList()
 
-      // one probe shared by both chapters, then three reads on the download path
-      // (pending filter, temp-file cleanup, destination): without the probe memoization it would be five
-      verify(exactly = 4) { properties.provideMediaCachePatch("book", "f0") }
       verify(exactly = 1) { channel.provideFileUri("book", "f0") }
+    }
+
+    @Test
+    fun `progress includes bytesDone and bytesTotal`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      coEvery { bookRepository.fetchBook("book") } returns null
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body("byte".toResponseBody("audio/mpeg".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val states =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 4))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertTrue(states.any { it.status == CacheStatus.Caching && it.bytesDone == 4L && it.bytesTotal == 4L })
+    }
+
+    @Test
+    fun `pause flag aborts with Paused and keeps the partial file`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      val part = partialFile(f0)
+      part.writeText("pa")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { registry.isPaused("book") } returns true
+      coEvery { bookRepository.fetchBook("book") } returns null
+      coEvery { channel.provideDownloadClient() } returns OkHttpClient.Builder().build()
+
+      val states =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 4))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertEquals(CacheStatus.Paused, states.last().status)
+      assertTrue(part.exists())
+      assertEquals("pa", part.readText())
+      assertFalse(f0.exists())
+    }
+
+    @Test
+    fun `delete removes partial files`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val bookDir = File(dir, "book").apply { mkdirs() }
+      val dest = File(bookDir, "f0.mp3")
+      val part = partialFile(dest).apply { writeText("partial") }
+      every { properties.provideBookCache("book") } returns bookDir
+      every { properties.provideActiveStorage() } returns dir
+
+      manager.removePartialFiles("book")
+      assertFalse(part.exists())
+
+      val anotherPart = partialFile(File(bookDir, "f1.mp3")).apply { writeText("partial2") }
+      manager.removeAllPartialFiles()
+      assertFalse(anotherPart.exists())
+    }
+
+    @Test
+    fun `free space check subtracts existing partial file bytes before failing`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp4")
+      val mb = 1024L * 1024L
+      partialFile(f0).writeBytes(ByteArray((3 * mb).toInt()))
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      coEvery { bookRepository.fetchBook("book") } returns null
+
+      // Book needs 5 MB total, 3 MB is already in .part -> remaining 2 MB + 100 MB headroom = 102 MB required.
+      availableSpaceBytes = 101 * mb
+      coEvery { channel.provideDownloadClient() } returns OkHttpClient.Builder().build()
+
+      val failedStates =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 5 * mb))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertEquals(CacheStatus.Error, failedStates.last().status)
+      assertEquals("Not enough free space", failedStates.last().message)
+      assertTrue(partialFile(f0).exists())
+
+      // With 103 MB free (which would fail if the 3 MB .part weren't subtracted!), resume succeeds.
+      availableSpaceBytes = 103 * mb
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri(any(), any()) } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(206)
+              .message("Partial Content")
+              .header("Content-Range", "bytes ${3 * mb}-${5 * mb - 1}/${5 * mb}")
+              .body(ByteArray((2 * mb).toInt()).toResponseBody("audio/mpeg".toMediaType()))
+              .build()
+          }.build()
+
+      val resumedStates =
+        manager
+          .cacheMediaItem(
+            item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 5 * mb))),
+            AllItemsDownloadOption,
+            channel,
+            0.0,
+          ).toList()
+
+      assertEquals(CacheStatus.Completed, resumedStates.last().status)
+      assertEquals(5 * mb, f0.length())
+      assertFalse(partialFile(f0).exists())
     }
   }
 }

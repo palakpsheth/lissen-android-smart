@@ -9,219 +9,161 @@ import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.onCompletion
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.ContentCachingNotificationService.Companion.NOTIFICATION_ID
-import org.grakovne.lissen.domain.CacheStatus
-import org.grakovne.lissen.domain.ContentCachingTask
-import org.grakovne.lissen.domain.DetailedItem
 import timber.log.Timber
-import java.io.Serializable
 import javax.inject.Inject
 
 @AndroidEntryPoint
 class ContentCachingService : LifecycleService() {
   @Inject
-  lateinit var contentCachingManager: ContentCachingManager
-
-  @Inject
-  lateinit var mediaProvider: LissenMediaProvider
-
-  @Inject
-  lateinit var cacheProgressBus: ContentCachingProgress
+  lateinit var coordinator: DownloadCoordinator
 
   @Inject
   lateinit var notificationService: ContentCachingNotificationService
 
-  @Inject
-  lateinit var registry: CachingSessionRegistry
-
   @Volatile
-  private var stopping = false
+  private var isForegroundActive = false
 
-  // sequential tasks (a whole series) take turns, so a long series is fetched one book at a time
-  private val sequentialLock = Mutex()
+  override fun onCreate() {
+    super.onCreate()
+    lifecycleScope.launch {
+      coordinator.stateChanges.collect {
+        reconcileNotificationAndLifecycle()
+      }
+    }
+  }
 
   override fun onStartCommand(
     intent: Intent?,
     flags: Int,
     startId: Int,
   ): Int {
+    super.onStartCommand(intent, flags, startId)
     val action = intent?.action ?: return START_NOT_STICKY
+    val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
+    val seriesId = intent.getStringExtra(EXTRA_SERIES_ID)
 
-    stopping = false
-
-    when {
-      startForegroundWithProgress().not() -> rejectStart(intent)
-      action == CACHE_ITEM_ACTION -> cacheItem(intent)
+    if (!startForegroundWithProgress()) {
+      stopSelf()
+      return START_NOT_STICKY
     }
 
-    return super.onStartCommand(intent, flags, startId)
+    lifecycleScope.launch {
+      when (action) {
+        CACHE_ITEM_ACTION -> {
+          coordinator.startQueued().join()
+        }
+
+        ACTION_RESUME_DOWNLOADS -> {
+          when {
+            itemId != null -> coordinator.resume(itemId)
+            seriesId != null -> coordinator.resumeSeries(seriesId)
+            else -> coordinator.resumeAll()
+          }
+        }
+
+        ACTION_RETRY_DOWNLOADS -> {
+          when {
+            itemId != null -> coordinator.retry(itemId)
+            else -> coordinator.retryErrors()
+          }
+        }
+
+        ACTION_PAUSE_DOWNLOADS -> {
+          when {
+            itemId != null -> coordinator.pause(itemId)
+            seriesId != null -> coordinator.pauseSeries(seriesId)
+            else -> coordinator.pauseAll()
+          }
+        }
+
+        ACTION_DELETE_DOWNLOADS -> {
+          when {
+            itemId != null -> coordinator.stop(itemId)
+            seriesId != null -> coordinator.stopSeries(seriesId)
+            else -> coordinator.stopAll()
+          }
+        }
+      }
+      reconcileNotificationAndLifecycle()
+    }
+
+    return START_NOT_STICKY
   }
 
   private fun startForegroundWithProgress(): Boolean {
-    val notification = notificationService.updateCachingNotification(registry.notificationItems())
+    val notification = notificationService.updateCachingNotification(coordinator.notificationItems(), force = true)
 
-    return attemptForegroundStart("Unable to promote caching service to foreground, rejecting the start") {
-      ServiceCompat.startForeground(
-        this,
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    }
-  }
-
-  private fun rejectStart(intent: Intent) {
-    val task = intent.getSerializableExtraCompat<ContentCachingTask>(CACHING_TASK_EXTRA)
-    abortCaching(rejectedItemId = task?.itemId)
-  }
-
-  private fun abortCaching(rejectedItemId: String? = null) {
-    stopping = true
-
-    val interrupted = (registry.drainAll() + listOfNotNull(rejectedItemId)).distinct()
-
-    lifecycleScope.launch {
-      interrupted.forEach { cacheProgressBus.emit(it, CacheState(CacheStatus.Error)) }
-
-      if (stopping) {
-        finish(errored = interrupted.isNotEmpty())
+    val started =
+      attemptForegroundStart("Unable to promote caching service to foreground, keeping queue rows intact") {
+        ServiceCompat.startForeground(
+          this,
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
       }
+    if (started) {
+      isForegroundActive = true
     }
+    return started
   }
 
-  private fun cacheItem(intent: Intent) {
-    val task = intent.getSerializableExtraCompat<ContentCachingTask>(CACHING_TASK_EXTRA)
-
-    if (task == null) {
-      Timber.w("Received caching intent without a task, stopping")
-
-      if (registry.inProgress().not()) {
-        finish()
-      }
+  private fun reconcileNotificationAndLifecycle() {
+    if (coordinator.isTransferring()) {
+      notificationService.updateCachingNotification(coordinator.notificationItems())
       return
     }
 
-    Timber.d("Starting caching for ${task.itemId}: option=${task.options}")
+    if (!isForegroundActive) return
+    isForegroundActive = false
 
-    val job =
-      lifecycleScope.launch(start = CoroutineStart.LAZY) {
-        when (task.sequential) {
-          true -> sequentialLock.withLock { fetchAndCache(task) }
-          false -> fetchAndCache(task)
-        }
-      }
-
-    registry.register(task.itemId, job, task.seriesId)
-
-    // a queued sequential task has no progress of its own yet, so the sheet would hide its stop control
-    lifecycleScope.launch { cacheProgressBus.emit(task.itemId, CacheState(CacheStatus.Caching)) }
-
-    job.invokeOnCompletion {
-      if (stopping.not() && registry.inProgress().not()) {
-        finish()
-      }
+    if (coordinator.hasNotificationWork()) {
+      stopForeground(STOP_FOREGROUND_DETACH)
+      notificationService.updateCachingNotification(coordinator.notificationItems(), force = true)
+    } else {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      notificationService.cancel()
     }
 
-    job.start()
-  }
-
-  private suspend fun fetchAndCache(task: ContentCachingTask) {
-    mediaProvider
-      .fetchBook(task.itemId, task.libraryType)
-      .foldAsync(
-        onSuccess = { item -> cacheFetchedItem(item, task) },
-        onFailure = {
-          Timber.e("Unable to fetch book ${task.itemId} for caching: ${it.code}")
-          registry.markError()
-          registry.settle(task.itemId, currentCoroutineContext().job)
-          cacheProgressBus.emit(task.itemId, CacheState(CacheStatus.Error))
-        },
-      )
-  }
-
-  private suspend fun cacheFetchedItem(
-    item: DetailedItem,
-    task: ContentCachingTask,
-  ) {
-    val executor =
-      ContentCachingExecutor(
-        item = item,
-        options = task.options,
-        position = task.currentPosition,
-        contentCachingManager = contentCachingManager,
-      )
-
-    executor
-      .run(mediaProvider.provideChannelFor(item.libraryType))
-      .catch { error ->
-        Timber.e(error, "Caching failed for ${item.id}, emitting error state")
-        emit(CacheState(CacheStatus.Error))
-      }.onCompletion {
-        registry.settle(item.id, currentCoroutineContext().job)
-      }.collect { progress ->
-        registry.updateStatus(item, progress)
-        cacheProgressBus.emit(item.id, progress)
-
-        Timber.d("Caching progress updated: $progress")
-
-        if (registry.inProgress()) {
-          notificationService.updateCachingNotification(registry.notificationItems())
-        }
-      }
+    stopSelf()
+    Timber.d("No active transfers remaining, detaching and stopping foreground service")
   }
 
   override fun onTimeout(
     startId: Int,
     fgsType: Int,
   ) {
-    Timber.w("Time limit for the foreground service is exhausted, interrupting caching")
-    abortCaching()
+    Timber.w("Time limit for dataSync foreground service exhausted, detaching and pausing active downloads")
+    isForegroundActive = false
+    stopForeground(STOP_FOREGROUND_DETACH)
+    stopSelf()
+    coordinator.handleServiceTimeout()
   }
 
   override fun onDestroy() {
-    val leftovers = registry.drainAll()
-
-    if (leftovers.isNotEmpty()) {
-      Timber.w("Caching service destroyed with unfinished sessions: $leftovers")
-    }
-
+    isForegroundActive = false
+    coordinator.handleServiceDestroyed()
     super.onDestroy()
-  }
-
-  private fun finish(errored: Boolean = registry.hasErrors()) {
-    when (errored) {
-      true -> {
-        notificationService.updateErrorNotification()
-        stopForeground(STOP_FOREGROUND_DETACH)
-      }
-
-      false -> {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        notificationService.cancel()
-      }
-    }
-
-    stopSelf()
-    Timber.d("All tasks finished, stopping foreground service")
   }
 
   companion object {
     const val CACHE_ITEM_ACTION = "org.grakovne.lissen.CACHE_ITEM_ACTION"
-
     const val CACHING_TASK_EXTRA = "CACHING_TASK_EXTRA"
+    const val ACTION_PAUSE_DOWNLOADS = "org.grakovne.lissen.ACTION_PAUSE_DOWNLOADS"
+    const val ACTION_RESUME_DOWNLOADS = "org.grakovne.lissen.ACTION_RESUME_DOWNLOADS"
+    const val ACTION_DELETE_DOWNLOADS = "org.grakovne.lissen.ACTION_DELETE_DOWNLOADS"
+    const val ACTION_RETRY_DOWNLOADS = "org.grakovne.lissen.ACTION_RETRY_DOWNLOADS"
+    const val EXTRA_ITEM_ID = "EXTRA_ITEM_ID"
+    const val EXTRA_SERIES_ID = "EXTRA_SERIES_ID"
 
     fun requestStart(
       context: Context,
-      intent: Intent,
+      intent: Intent =
+        Intent(context, ContentCachingService::class.java).apply {
+          action = CACHE_ITEM_ACTION
+        },
     ): Boolean =
       attemptForegroundStart("Unable to start caching service: foreground start not allowed") {
         context.startForegroundService(intent)
@@ -251,11 +193,3 @@ class ContentCachingService : LifecycleService() {
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ex is ForegroundServiceStartNotAllowedException
   }
 }
-
-@Suppress("DEPRECATION")
-private inline fun <reified T : Serializable> Intent.getSerializableExtraCompat(key: String): T? =
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-    getSerializableExtra(key, T::class.java)
-  } else {
-    getSerializableExtra(key) as? T
-  }

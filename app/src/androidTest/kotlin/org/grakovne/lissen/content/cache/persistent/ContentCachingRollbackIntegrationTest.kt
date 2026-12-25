@@ -148,7 +148,10 @@ class ContentCachingRollbackIntegrationTest {
         properties = properties,
         registry = CachingSessionRegistry(),
         progress = ContentCachingProgress(),
-      )
+        storageSpaceProvider = StatFsStorageSpaceProvider(properties),
+      ).also {
+        it.retryDelay = {}
+      }
 
     channel = simulatedChannel()
   }
@@ -217,7 +220,7 @@ class ContentCachingRollbackIntegrationTest {
           .toList()
 
       assertEquals(listOf("f0"), servedFileIds)
-      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(CacheStatus.Error, states.last().status)
 
       assertFalse(
         "a failed download must not insert a book row: it would show as downloaded with nothing to play",
@@ -259,7 +262,7 @@ class ContentCachingRollbackIntegrationTest {
           .cacheMediaItem(sharedFileBook, RemainingItemsDownloadOption, failingChannel, 25.0)
           .toList()
 
-      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(CacheStatus.Error, states.last().status)
       assertTrue(
         "a failed download must not delete a file the cached chapter c0 still needs",
         properties.provideMediaCachePatch(book.id, "f0").exists(),
@@ -288,7 +291,7 @@ class ContentCachingRollbackIntegrationTest {
           .cacheMediaItem(book, AllItemsDownloadOption, simulatedChannel(failingFileIds = setOf("f1")), 0.0)
           .toList()
 
-      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(CacheStatus.Error, states.last().status)
       assertTrue(
         "a failed download must not delete files a previous run already downloaded",
         resumed.exists(),
@@ -324,8 +327,8 @@ class ContentCachingRollbackIntegrationTest {
                 .Builder()
                 .request(request)
                 .protocol(Protocol.HTTP_1_1)
-                .code(500)
-                .message("Server Error")
+                .code(404)
+                .message("Not Found")
                 .body("".toResponseBody(null))
                 .build()
             }

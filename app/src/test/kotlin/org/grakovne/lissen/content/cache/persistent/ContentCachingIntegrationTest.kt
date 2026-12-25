@@ -15,10 +15,13 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
+import mockwebserver3.MockResponseBody
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import okhttp3.Cache
 import okhttp3.OkHttpClient
+import okio.Buffer
+import okio.BufferedSink
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
@@ -59,6 +62,7 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.DownloadPreferences
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
@@ -96,6 +100,7 @@ class ContentCachingIntegrationTest {
   private lateinit var context: Context
   private lateinit var properties: OfflineBookStorageProperties
   private lateinit var channel: LibraryAudiobookshelfChannel
+  private lateinit var registry: CachingSessionRegistry
   private lateinit var manager: ContentCachingManager
 
   private val chapters =
@@ -205,6 +210,7 @@ class ContentCachingIntegrationTest {
       )
 
     properties = OfflineBookStorageProperties(context, downloadPreferences)
+    registry = CachingSessionRegistry()
 
     manager =
       ContentCachingManager(
@@ -212,9 +218,11 @@ class ContentCachingIntegrationTest {
         bookRepository = bookRepository,
         libraryRepository = libraryRepository,
         properties = properties,
-        registry = CachingSessionRegistry(),
+        registry = registry,
         progress = ContentCachingProgress(),
+        storageSpaceProvider = StorageSpaceProvider { Long.MAX_VALUE },
       )
+    manager.retryDelay = {}
   }
 
   @AfterEach
@@ -235,8 +243,8 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Completed), states.last())
-      assertTrue(states.contains(CacheState(CacheStatus.Caching)))
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertTrue(states.any { it.status == CacheStatus.Caching })
 
       assertEquals("bytes-f0", properties.provideMediaCachePatch("book", "f0").readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
@@ -267,7 +275,7 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals(CacheStatus.Completed, states.last().status)
       assertEquals(4, server.requestCount)
       assertEquals("bytes-f0", alreadyThere.readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
@@ -296,7 +304,7 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals(CacheStatus.Completed, states.last().status)
       assertEquals("already-cached", properties.provideMediaCachePatch("book", "f0").readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
       assertEquals(
@@ -313,14 +321,11 @@ class ContentCachingIntegrationTest {
         parentFile?.mkdirs()
         writeText("not a directory")
       }
-      server.enqueue(audio("bytes-f0"))
-      server.enqueue(notFound())
-      server.enqueue(libraries())
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Error), states.last())
-      assertEquals(3, server.requestCount)
+      assertEquals(CacheStatus.Error, states.last().status)
+      assertEquals(0, server.requestCount)
     }
 
   @Test
@@ -348,7 +353,7 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(reordered, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals(CacheStatus.Completed, states.last().status)
       assertEquals(4, server.requestCount)
       assertEquals("bytes-f0", alreadyThere.readText())
       assertEquals("bytes-f1", properties.provideMediaCachePatch("book", "f1").readText())
@@ -362,11 +367,12 @@ class ContentCachingIntegrationTest {
       val alreadyThere = properties.provideMediaCachePatch("book", "f0")
       alreadyThere.parentFile?.mkdirs()
       alreadyThere.writeText("bytes-f0")
-      server.enqueue(MockResponse.Builder().code(500).build())
+      repeat(4) { server.enqueue(MockResponse.Builder().code(500).build()) }
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(CacheStatus.Error, states.last().status)
+      assertEquals(4, server.requestCount)
       assertEquals("bytes-f0", alreadyThere.readText())
       assertFalse(properties.provideMediaCachePatch("book", "f1").exists())
 
@@ -377,11 +383,12 @@ class ContentCachingIntegrationTest {
   fun `reports an error and keeps no media when the download fails`() =
     runBlocking {
       coEvery { bookRepository.fetchBook("book") } returns null
-      server.enqueue(MockResponse.Builder().code(500).build())
+      repeat(4) { server.enqueue(MockResponse.Builder().code(500).build()) }
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Error), states.last())
+      assertEquals(CacheStatus.Error, states.last().status)
+      assertEquals(4, server.requestCount)
       assertFalse(properties.provideMediaCachePatch("book", "f0").exists())
       assertTrue(properties.provideBookCache("book").walkTopDown().none { it.name.endsWith(".tmp") })
       coVerify(exactly = 0) { bookRepository.cacheBook(any(), any(), emptyList()) }
@@ -428,7 +435,7 @@ class ContentCachingIntegrationTest {
 
       val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
 
-      assertEquals(CacheState(CacheStatus.Completed), states.last())
+      assertEquals(CacheStatus.Completed, states.last().status)
       assertEquals(
         listOf("/api/items/book/cover", "/api/libraries", "/api/libraries/lib1/playlists"),
         List(server.requestCount) { server.takeRequest().url.encodedPath },
@@ -494,6 +501,386 @@ class ContentCachingIntegrationTest {
 
       assertFalse(orphan.exists(), "orphan temp file must be cleaned on the next run: $orphan")
       assertTrue(liveTemp.exists(), "a fresh temp file may belong to a live download and must survive")
+    }
+
+  private fun singleFileBook(size: Long = 8): DetailedItem =
+    book.copy(
+      files = listOf(BookFile("f0", "f0.mp3", 10.0, size, "audio/mpeg")),
+      chapters = listOf(PlayingChapter(true, null, 10.0, 0.0, 10.0, "Chapter", "c0")),
+    )
+
+  private fun audioDispatcher(
+    rangeHeaders: MutableList<String?>,
+    respond: (RecordedRequest) -> MockResponse,
+  ) = object : Dispatcher() {
+    override fun dispatch(request: RecordedRequest): MockResponse =
+      when (request.url.encodedPath) {
+        "/api/items/book/file/f0" -> {
+          rangeHeaders += request.headers["Range"]
+          respond(request)
+        }
+
+        "/api/items/book/cover" -> {
+          notFound()
+        }
+
+        "/api/libraries" -> {
+          libraries()
+        }
+
+        "/api/libraries/lib1/playlists" -> {
+          playlists()
+        }
+
+        else -> {
+          notFound()
+        }
+      }
+  }
+
+  private fun pauseAfterBytes(
+    content: String,
+    threshold: Int,
+    onThreshold: () -> Unit,
+  ): MockResponseBody =
+    object : MockResponseBody {
+      private val bytes = content.encodeToByteArray()
+      override val contentLength: Long = bytes.size.toLong()
+
+      override fun writeTo(sink: BufferedSink) {
+        val head = threshold.coerceIn(0, bytes.size)
+        sink.write(bytes, 0, head)
+        sink.flush()
+        onThreshold()
+        Thread.sleep(200)
+        if (head < bytes.size) {
+          val rest = Buffer().write(bytes, head, bytes.size - head)
+          try {
+            sink.write(rest, rest.size)
+            sink.flush()
+          } catch (_: Exception) {
+          }
+        }
+      }
+    }
+
+  @Test
+  fun `resumes a partial file with a Range header and completes`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      partialFile(dest).writeText("byte")
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          MockResponse
+            .Builder()
+            .code(206)
+            .addHeader("Content-Range", "bytes 4-7/8")
+            .body("s-f0")
+            .build()
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes-f0", dest.readText())
+      assertEquals(listOf("bytes=4-"), rangeHeaders)
+      assertFalse(partialFile(dest).exists())
+    }
+
+  @Test
+  fun `mismatched Content-Range on 206 discards partial file and restarts from zero`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      partialFile(dest).writeText("byte")
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) { request ->
+          when (request.headers["Range"]) {
+            null -> {
+              MockResponse
+                .Builder()
+                .code(200)
+                .body("bytes-f0")
+                .build()
+            }
+
+            else -> {
+              MockResponse
+                .Builder()
+                .code(206)
+                .addHeader("Content-Range", "bytes 0-7/8")
+                .body("bytes-f0")
+                .build()
+            }
+          }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes-f0", dest.readText())
+      assertEquals(listOf("bytes=4-", null), rangeHeaders)
+      assertFalse(partialFile(dest).exists())
+    }
+
+  @Test
+  fun `server ignoring Range truncates the partial file and completes`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      partialFile(dest).writeText("byte")
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          MockResponse
+            .Builder()
+            .code(200)
+            .body("bytes-f0")
+            .build()
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes-f0", dest.readText())
+      assertEquals(listOf("bytes=4-"), rangeHeaders)
+      assertFalse(partialFile(dest).exists())
+    }
+
+  @Test
+  fun `416 deletes the partial file and retries once from zero`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      partialFile(dest).writeText("byte")
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) { request ->
+          when (request.headers["Range"]) {
+            null -> {
+              MockResponse
+                .Builder()
+                .code(200)
+                .body("bytes-f0")
+                .build()
+            }
+
+            else -> {
+              MockResponse
+                .Builder()
+                .code(416)
+                .addHeader("Content-Range", "bytes */8")
+                .build()
+            }
+          }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes-f0", dest.readText())
+      assertEquals(listOf("bytes=4-", null), rangeHeaders)
+      assertFalse(partialFile(dest).exists())
+    }
+
+  @Test
+  fun `transient 500 is retried with backoff and completes`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val rangeHeaders = mutableListOf<String?>()
+      var failedOnce = false
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          when (failedOnce) {
+            false -> {
+              failedOnce = true
+              MockResponse.Builder().code(500).build()
+            }
+
+            else -> {
+              MockResponse
+                .Builder()
+                .code(200)
+                .body("bytes-f0")
+                .build()
+            }
+          }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals(2, rangeHeaders.size)
+    }
+
+  @Test
+  fun `permanent 404 fails without retrying`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          MockResponse.Builder().code(404).build()
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Error, states.last().status)
+      assertEquals(1, rangeHeaders.size)
+    }
+
+  @Test
+  fun `pausing keeps the partial file and emits Paused instead of Error`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book = singleFileBook(size = 8)
+      val dest = properties.provideMediaCachePatch("book", "f0")
+      dest.parentFile?.mkdirs()
+      val rangeHeaders = mutableListOf<String?>()
+      server.dispatcher =
+        audioDispatcher(rangeHeaders) {
+          val body = pauseAfterBytes("bytes-f0", 4) { registry.requestPause("book") }
+          MockResponse
+            .Builder()
+            .code(200)
+            .body(body)
+            .build()
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Paused, states.last().status)
+      assertEquals(4L, partialFile(dest).length())
+      assertFalse(dest.exists())
+    }
+
+  @Test
+  fun `a book with unknown file sizes falls back to file-count progress`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      val book =
+        book.copy(
+          files =
+            listOf(
+              BookFile("f0", "f0.mp3", 5.0, 0, "audio/mpeg"),
+              BookFile("f1", "f1.mp3", 5.0, 0, "audio/mpeg"),
+            ),
+          chapters = listOf(PlayingChapter(true, null, 10.0, 0.0, 10.0, "Chapter", "c0")),
+        )
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/api/items/book/file/f0", "/api/items/book/file/f1" -> {
+                MockResponse
+                  .Builder()
+                  .code(200)
+                  .body("data")
+                  .build()
+              }
+
+              "/api/items/book/cover" -> {
+                notFound()
+              }
+
+              "/api/libraries" -> {
+                libraries()
+              }
+
+              "/api/libraries/lib1/playlists" -> {
+                playlists()
+              }
+
+              else -> {
+                notFound()
+              }
+            }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertTrue(states.any { it.status == CacheStatus.Caching && it.progress == 0.5 })
+    }
+
+  @Test
+  fun `401 refreshes access token once and retries to completion`() =
+    runBlocking {
+      coEvery { bookRepository.fetchBook("book") } returns null
+      every { session.getRefreshToken() } returns "refresh-token"
+      every { loginResponseConverter.apply(any()) } returns
+        UserAccount(
+          token = null,
+          accessToken = "fresh-access-token",
+          refreshToken = "refresh-token",
+          preferredLibraryId = "lib1",
+          username = "user",
+        )
+      val book = singleFileBook(size = 8)
+      var refreshed = false
+      var fileAttempts = 0
+      server.dispatcher =
+        object : Dispatcher() {
+          override fun dispatch(request: RecordedRequest): MockResponse =
+            when (request.url.encodedPath) {
+              "/auth/refresh" -> {
+                refreshed = true
+                MockResponse
+                  .Builder()
+                  .code(200)
+                  .addHeader("Content-Type", "application/json")
+                  .body("""{"user":{"id":"u1","username":"user","accessToken":"fresh-access-token","refreshToken":"refresh-token"}}""")
+                  .build()
+              }
+
+              "/api/items/book/file/f0" -> {
+                fileAttempts++
+                if (!refreshed) {
+                  MockResponse.Builder().code(401).build()
+                } else {
+                  MockResponse
+                    .Builder()
+                    .code(200)
+                    .body("bytes-f0")
+                    .build()
+                }
+              }
+
+              "/api/items/book/cover" -> {
+                notFound()
+              }
+
+              "/api/libraries" -> {
+                libraries()
+              }
+
+              "/api/libraries/lib1/playlists" -> {
+                playlists()
+              }
+
+              else -> {
+                notFound()
+              }
+            }
+        }
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertTrue(refreshed)
+      assertEquals(2, fileAttempts)
     }
 
   private fun audio(content: String) =

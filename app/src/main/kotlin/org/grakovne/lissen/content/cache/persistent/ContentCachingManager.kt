@@ -3,12 +3,23 @@ package org.grakovne.lissen.content.cache.persistent
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Request
+import org.grakovne.lissen.R
 import org.grakovne.lissen.channel.common.MediaChannel
-import org.grakovne.lissen.common.copyTo
+import org.grakovne.lissen.channel.common.OperationError
+import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.ensureSrgb
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
@@ -23,7 +34,10 @@ import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.PlayingChapter
 import timber.log.Timber
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
@@ -38,101 +52,141 @@ class ContentCachingManager
     private val properties: OfflineBookStorageProperties,
     private val registry: CachingSessionRegistry,
     private val progress: ContentCachingProgress,
+    private val storageSpaceProvider: StorageSpaceProvider,
   ) {
+    internal var retryDelay: suspend (Long) -> Unit = { delay(it) }
+    internal var nowMillis: () -> Long = System::currentTimeMillis
+    private val retryPolicy = DownloadRetryPolicy()
+
     fun cacheMediaItem(
       mediaItem: DetailedItem,
       option: DownloadOption,
       channel: MediaChannel,
       currentTotalPosition: Double,
-    ) = flow {
-      Timber.d("Caching media item ${mediaItem.id}: option=$option, position=${currentTotalPosition.toInt()}s")
-      val context = coroutineContext
+      isPaused: () -> Boolean = { registry.isPaused(mediaItem.id) },
+      onCall: (Call) -> Unit = {},
+    ): Flow<CacheState> =
+      flow {
+        Timber.d("Caching media item ${mediaItem.id}: option=$option, position=${currentTotalPosition.toInt()}s")
+        val collectorContext = coroutineContext
 
-      val requestedChapters =
-        calculateRequestedChapters(
-          book = mediaItem,
-          option = option,
-          currentTotalPosition = currentTotalPosition,
-        )
+        val requestedChapters =
+          calculateRequestedChapters(
+            book = mediaItem,
+            option = option,
+            currentTotalPosition = currentTotalPosition,
+          )
 
-      // compare by id: the cached item is canonical, while the playing one may be reordered with different bounds
-      val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id)
+        // compare by id: the cached item is canonical, while the playing one may be reordered with different bounds
+        val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id)
 
-      // probe only the chapters this request asks for: existence checks are disk I/O and the
-      // collector may run on the main thread. The cached chapter owns the canonical bounds;
-      // one probe per file, shared files are probed once.
-      val requestedExistingChapterIds =
-        withContext(Dispatchers.IO) {
-          val cached = cachedBook ?: return@withContext emptySet<String>()
-          val requestedIds = requestedChapters.mapTo(mutableSetOf()) { it.id }
-          val fileExists = mutableMapOf<String, Boolean>()
-
-          cached.chapters
-            .filter { it.id in requestedIds && it.available }
-            .filter { chapter ->
-              findRelatedFiles(chapter, cached.files).all { file ->
-                fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
-              }
-            }.map { it.id }
-            .toSet()
-        }
-
-      val cachingChapters = requestedChapters.filterNot { it.id in requestedExistingChapterIds }
-
-      val requestedFiles = findRequestedFiles(mediaItem, cachingChapters, CHAPTER_FILE_OVERLAP_EPSILON)
-
-      if (requestedFiles.isEmpty()) {
-        emit(CacheState(CacheStatus.Completed))
-        return@flow
-      }
-
-      emit(CacheState(CacheStatus.Caching))
-
-      val mediaCachingResult =
-        cacheBookMedia(
-          mediaItem.id,
-          requestedFiles,
-          channel,
-        ) { withContext(context) { emit(CacheState(CacheStatus.Caching, it)) } }
-
-      // cover, author images and libraries are incidental: their failure must not wipe downloaded audio
-      cacheBookCover(mediaItem, channel)
-      cacheAuthorImages(mediaItem, channel)
-      cacheLibraries(channel)
-
-      if (mediaCachingResult.status == CacheStatus.Completed) {
-        cacheBookInfo(mediaItem, channel, requestedChapters)
-        emit(CacheState(CacheStatus.Completed))
-      } else {
-        // keep files a cached chapter still needs; never write a zero-chapter book row
-        val existingChapterIds =
+        // probe only the chapters this request asks for: existence checks are disk I/O and the
+        // collector may run on the main thread. The cached chapter owns the canonical bounds;
+        // one probe per file, shared files are probed once.
+        val requestedExistingChapterIds =
           withContext(Dispatchers.IO) {
             val cached = cachedBook ?: return@withContext emptySet<String>()
+            val requestedIds = requestedChapters.mapTo(mutableSetOf()) { it.id }
+            val fileExists = mutableMapOf<String, Boolean>()
 
             cached.chapters
-              .filter { it.available }
+              .filter { it.id in requestedIds && it.available }
               .filter { chapter ->
                 findRelatedFiles(chapter, cached.files).all { file ->
-                  properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+                  fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
                 }
               }.map { it.id }
               .toSet()
           }
 
-        val protectedFileIds =
-          findRequestedFiles(
-            mediaItem,
-            mediaItem.chapters.filter { it.id in existingChapterIds },
-          ).mapTo(mutableSetOf()) { it.id }
+        val cachingChapters = requestedChapters.filterNot { it.id in requestedExistingChapterIds }
 
-        // resumed files are progress too: a later failure must not delete files an earlier attempt already wrote
-        requestedFiles
-          .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
-          .mapTo(protectedFileIds) { it.id }
+        val requestedFiles = findRequestedFiles(mediaItem, cachingChapters, CHAPTER_FILE_OVERLAP_EPSILON)
 
-        deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
-        emit(CacheState(CacheStatus.Error))
+        if (requestedFiles.isEmpty()) {
+          emit(CacheState(CacheStatus.Completed))
+          return@flow
+        }
+
+        emit(CacheState(CacheStatus.Caching))
+
+        val mediaCachingResult =
+          try {
+            cacheBookMedia(
+              bookId = mediaItem.id,
+              files = requestedFiles,
+              channel = channel,
+              isPaused = isPaused,
+              onCall = onCall,
+            ) { state ->
+              withContext(collectorContext) { emit(state) }
+            }
+          } catch (paused: DownloadPausedException) {
+            emit(paused.state)
+            return@flow
+          } catch (cancelled: CancellationException) {
+            throw cancelled
+          }
+
+        if (mediaCachingResult.status == CacheStatus.Completed) {
+          // cover, author images and libraries are incidental: their failure must not wipe downloaded audio
+          cacheBookCover(mediaItem, channel)
+          cacheAuthorImages(mediaItem, channel)
+          cacheLibraries(channel)
+          cacheBookInfo(mediaItem, channel, requestedChapters)
+          emit(CacheState(CacheStatus.Completed))
+        } else {
+          // keep files a cached chapter still needs; never write a zero-chapter book row
+          val existingChapterIds =
+            withContext(Dispatchers.IO) {
+              val cached = cachedBook ?: return@withContext emptySet<String>()
+
+              cached.chapters
+                .filter { it.available }
+                .filter { chapter ->
+                  findRelatedFiles(chapter, cached.files).all { file ->
+                    properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+                  }
+                }.map { it.id }
+                .toSet()
+            }
+
+          val protectedFileIds =
+            findRequestedFiles(
+              mediaItem,
+              mediaItem.chapters.filter { it.id in existingChapterIds },
+            ).mapTo(mutableSetOf()) { it.id }
+
+          // resumed files are progress too: a later failure must not delete files an earlier attempt already wrote
+          requestedFiles
+            .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
+            .mapTo(protectedFileIds) { it.id }
+
+          deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
+          emit(CacheState(CacheStatus.Error, message = mediaCachingResult.message))
+        }
       }
+
+    fun partialFiles(bookId: String): List<File> {
+      val bookDir = properties.provideBookCache(bookId)
+      if (!bookDir.exists()) return emptyList()
+      return bookDir
+        .walkTopDown()
+        .filter { it.isFile && it.name.endsWith(PARTIAL_SUFFIX) }
+        .toList()
+    }
+
+    fun removePartialFiles(bookId: String) {
+      partialFiles(bookId).forEach { it.delete() }
+    }
+
+    fun removeAllPartialFiles() {
+      val root = properties.provideActiveStorage()
+      if (!root.exists()) return
+      root
+        .walkTopDown()
+        .filter { it.isFile && it.name.endsWith(PARTIAL_SUFFIX) }
+        .forEach { it.delete() }
     }
 
     suspend fun dropCache(
@@ -222,23 +276,35 @@ class ContentCachingManager
       bookId: String,
       files: List<BookFile>,
       channel: MediaChannel,
-      onProgress: suspend (Double) -> Unit,
+      isPaused: () -> Boolean,
+      onCall: (Call) -> Unit,
+      onProgress: suspend (CacheState) -> Unit,
     ): CacheState =
       withContext(Dispatchers.IO) {
-        val client =
+        val baseClient =
           channel.provideDownloadClient()
             ?: run {
               Timber.e("Unable to cache media content for $bookId: no download client available")
-              return@withContext CacheState(CacheStatus.Error)
+              return@withContext CacheState(CacheStatus.Error, message = "Download client unavailable")
             }
 
-        val pendingFiles = files.filterNot { properties.provideMediaCachePatch(bookId, it.id).exists() }
+        val client =
+          baseClient
+            .newBuilder()
+            .cache(null)
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+
+        val destinations = files.associate { it.id to properties.provideMediaCachePatch(bookId, it.id) }
+        val pendingFiles = files.filterNot { destinations.getValue(it.id).exists() }
 
         // a killed process leaves <name>.tmp files behind; only stale ones are removed, so a live
         // writer's fresh temp file is never deleted by a replacement download
-        val orphanCutoff = System.currentTimeMillis() - TEMP_FILE_MAX_AGE_MS
-        files
-          .mapNotNull { properties.provideMediaCachePatch(bookId, it.id).parentFile }
+        val orphanCutoff = nowMillis() - TEMP_FILE_MAX_AGE_MS
+        destinations
+          .values
+          .mapNotNull { it.parentFile }
           .distinct()
           .forEach { dir ->
             dir
@@ -248,72 +314,410 @@ class ContentCachingManager
 
         if (pendingFiles.isEmpty()) return@withContext CacheState(CacheStatus.Completed)
 
-        // resumed files are progress too: the fraction must span every requested file, not only the pending ones
-        val skippedFileSize = files.filterNot { it in pendingFiles }.mapNotNull { it.size }.sum()
-        val totalFileSize = skippedFileSize + pendingFiles.mapNotNull { it.size }.sum()
-        val reportingSizeThreshold = totalFileSize / 100.0
-        var fetchedFileSize = skippedFileSize.toDouble()
+        val allSizesKnown = files.isNotEmpty() && files.all { (it.size ?: 0L) > 0L }
+        val skippedFiles = files.filterNot { it in pendingFiles }
+        val skippedFileSize = if (allSizesKnown) skippedFiles.sumOf { it.size ?: 0L } else 0L
+        val totalFileSize = if (allSizesKnown) files.sumOf { it.size ?: 0L } else 0L
 
-        if (totalFileSize > 0 && fetchedFileSize > 0) {
-          onProgress(fetchedFileSize / totalFileSize.toDouble())
-        }
-
-        pendingFiles.forEach { file ->
-          val uri = channel.provideFileUri(bookId, file.id)
-          val request = Request.Builder().url(uri.toString()).build()
-          val response =
-            try {
-              client.newCall(request).execute()
-            } catch (ex: IOException) {
-              Timber.e("Unable to cache media content for $bookId due to: ${ex.message}")
-              return@withContext CacheState(CacheStatus.Error)
+        val initialPartialBytes =
+          if (allSizesKnown) {
+            pendingFiles.sumOf { file ->
+              partialFile(destinations.getValue(file.id)).takeIf { it.exists() }?.length()?.coerceAtLeast(0L) ?: 0L
             }
-
-          if (!response.isSuccessful) {
-            Timber.e("Unable to cache media content: $response")
-            response.close()
-            return@withContext CacheState(CacheStatus.Error)
+          } else {
+            0L
           }
 
-          val body = response.body
-          val dest = properties.provideMediaCachePatch(bookId, file.id)
-          dest.parentFile?.mkdirs()
-          val tempDest =
-            try {
-              cacheTempFile(dest)
-            } catch (ex: Exception) {
-              Timber.e(ex, "Unable to prepare a temp file for ${file.id} in $bookId")
-              response.close()
-              return@withContext CacheState(CacheStatus.Error)
+        fun buildPausedState(
+          bytesDone: Long,
+          completedFiles: Int,
+        ): CacheState {
+          val fraction =
+            when {
+              allSizesKnown && totalFileSize > 0L -> (bytesDone.toDouble() / totalFileSize.toDouble()).coerceIn(0.0, 1.0)
+              files.isNotEmpty() -> ((skippedFiles.size + completedFiles).toDouble() / files.size.toDouble()).coerceIn(0.0, 1.0)
+              else -> 0.0
+            }
+          return CacheState(
+            status = CacheStatus.Paused,
+            progress = fraction,
+            bytesDone = if (allSizesKnown) bytesDone else 0L,
+            bytesTotal = if (allSizesKnown) totalFileSize else 0L,
+          )
+        }
+
+        if (isPaused()) {
+          throw DownloadPausedException(buildPausedState(skippedFileSize + initialPartialBytes, 0))
+        }
+
+        val requiredBytes =
+          pendingFiles.sumOf { file ->
+            val partLen = partialFile(destinations.getValue(file.id)).takeIf { it.exists() }?.length()?.coerceAtLeast(0L) ?: 0L
+            ((file.size ?: 0L) - partLen).coerceAtLeast(0L)
+          } + FREE_SPACE_HEADROOM_BYTES
+
+        val availableBytes = storageSpaceProvider.availableBytes()
+        if (availableBytes < requiredBytes) {
+          Timber.w("Insufficient storage for $bookId: available=$availableBytes, required=$requiredBytes")
+          return@withContext CacheState(CacheStatus.Error, message = outOfSpaceMessage())
+        }
+
+        val speedMeter = DownloadSpeedMeter()
+        var completedPendingBytes = 0L
+        var completedPendingCount = 0
+        var lastEmitMillis = 0L
+        var lastSpeedSampleMillis = 0L
+        var lastEmittedBytesDone = -1L
+
+        if (allSizesKnown && totalFileSize > 0L && skippedFileSize > 0L) {
+          val fraction = (skippedFileSize.toDouble() / totalFileSize.toDouble()).coerceIn(0.0, 1.0)
+          lastEmittedBytesDone = skippedFileSize
+          onProgress(
+            CacheState(
+              status = CacheStatus.Caching,
+              progress = fraction,
+              bytesDone = skippedFileSize,
+              bytesTotal = totalFileSize,
+            ),
+          )
+        }
+
+        for (file in pendingFiles) {
+          coroutineContext.ensureActive()
+          val dest = destinations.getValue(file.id)
+          val part = partialFile(dest)
+
+          val parent = dest.parentFile
+          if (parent != null && !parent.isDirectory && !parent.mkdirs()) {
+            Timber.e("Unable to create cache directory for ${file.id} in $bookId")
+            return@withContext CacheState(CacheStatus.Error, message = "Unable to create cache directory")
+          }
+
+          var retryIndex = 0
+          var restartedRangeOnce = false
+          var refreshedAuthOnce = false
+
+          while (true) {
+            coroutineContext.ensureActive()
+            val prePartLen = part.takeIf { it.exists() }?.length()?.coerceAtLeast(0L) ?: 0L
+            if (isPaused()) {
+              throw DownloadPausedException(
+                buildPausedState(skippedFileSize + completedPendingBytes + prePartLen, completedPendingCount),
+              )
             }
 
-          try {
-            tempDest.outputStream().use { output ->
-              body.byteStream().use { input ->
-                var lastReportedSize = 0.0
-                input.copyTo(output) {
-                  fetchedFileSize += it
+            val expectedFileSize = file.size?.takeIf { it > 0L }
+            var existingOffset = prePartLen
+            if (expectedFileSize != null && existingOffset > expectedFileSize) {
+              part.delete()
+              existingOffset = 0L
+            }
 
-                  if (totalFileSize > 0 && fetchedFileSize - lastReportedSize >= reportingSizeThreshold) {
-                    lastReportedSize = fetchedFileSize
-                    onProgress(fetchedFileSize / totalFileSize.toDouble())
+            val uri = channel.provideFileUri(bookId, file.id)
+            val requestBuilder = Request.Builder().url(uri.toString())
+            if (existingOffset > 0L) {
+              requestBuilder.header("Range", "bytes=$existingOffset-")
+            }
+
+            val call = client.newCall(requestBuilder.build())
+            onCall(call)
+            val parentJob = coroutineContext.job
+            val cancelWatcher =
+              launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                  awaitCancellation()
+                } finally {
+                  if (parentJob.isCancelled) {
+                    call.cancel()
                   }
                 }
               }
+
+            var currentFileBytes = existingOffset
+            try {
+              if (isPaused()) {
+                call.cancel()
+                throw DownloadPausedException(
+                  buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                )
+              }
+
+              val response = call.execute()
+              if (!coroutineContext.isActive) {
+                response.close()
+                throw CancellationException("Download cancelled")
+              }
+
+              val code = response.code
+              when {
+                code == 416 -> {
+                  response.close()
+                  part.delete()
+                  if (!restartedRangeOnce && existingOffset > 0L) {
+                    restartedRangeOnce = true
+                    continue
+                  }
+                  return@withContext CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+                }
+
+                code == 401 || code == 403 -> {
+                  response.close()
+                  if (!refreshedAuthOnce) {
+                    refreshedAuthOnce = true
+                    val refreshed = channel.refreshAccessToken()
+                    if (refreshed is OperationResult.Success && refreshed.data) {
+                      continue
+                    }
+                  }
+                  return@withContext CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+                }
+
+                code == 206 -> {
+                  val contentRange = response.header("Content-Range")
+                  if (!isValidContentRange(contentRange, existingOffset, expectedFileSize)) {
+                    response.close()
+                    part.delete()
+                    if (!restartedRangeOnce) {
+                      restartedRangeOnce = true
+                      continue
+                    }
+                    return@withContext CacheState(CacheStatus.Error, message = "Invalid Content-Range")
+                  }
+                  val streamError =
+                    streamResponseToFile(
+                      responseBodyStream = response.body.byteStream(),
+                      part = part,
+                      append = existingOffset > 0L,
+                      onChunk = { chunk ->
+                        coroutineContext.ensureActive()
+                        if (isPaused()) {
+                          throw DownloadPausedException(
+                            buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                          )
+                        }
+                        currentFileBytes += chunk
+                        if (allSizesKnown && totalFileSize > 0L) {
+                          val now = nowMillis()
+                          val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
+                          if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
+                            lastSpeedSampleMillis = now
+                            speedMeter.onBytes(now, totalDone)
+                          }
+                          if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
+                            lastEmitMillis = now
+                            lastEmittedBytesDone = totalDone
+                            speedMeter.onBytes(now, totalDone)
+                            onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
+                          }
+                        }
+                      },
+                      onClose = { response.close() },
+                    )
+                  if (streamError != null) return@withContext streamError
+                }
+
+                code == 200 -> {
+                  currentFileBytes = 0L
+                  val streamError =
+                    streamResponseToFile(
+                      responseBodyStream = response.body.byteStream(),
+                      part = part,
+                      append = false,
+                      onChunk = { chunk ->
+                        coroutineContext.ensureActive()
+                        if (isPaused()) {
+                          throw DownloadPausedException(
+                            buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                          )
+                        }
+                        currentFileBytes += chunk
+                        if (allSizesKnown && totalFileSize > 0L) {
+                          val now = nowMillis()
+                          val totalDone = skippedFileSize + completedPendingBytes + currentFileBytes
+                          if (lastSpeedSampleMillis == 0L || now - lastSpeedSampleMillis >= SPEED_SAMPLE_INTERVAL_MS) {
+                            lastSpeedSampleMillis = now
+                            speedMeter.onBytes(now, totalDone)
+                          }
+                          if (lastEmitMillis == 0L || now - lastEmitMillis >= PROGRESS_EMIT_INTERVAL_MS) {
+                            lastEmitMillis = now
+                            lastEmittedBytesDone = totalDone
+                            speedMeter.onBytes(now, totalDone)
+                            onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
+                          }
+                        }
+                      },
+                      onClose = { response.close() },
+                    )
+                  if (streamError != null) return@withContext streamError
+                }
+
+                else -> {
+                  response.close()
+                  val opError = OperationError.HttpError(code)
+                  val delayMs = if (retryPolicy.isTransient(opError)) retryPolicy.delayForRetry(retryIndex) else null
+                  if (delayMs != null) {
+                    retryIndex++
+                    retryDelay(delayMs)
+                    if (isPaused()) {
+                      throw DownloadPausedException(
+                        buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                      )
+                    }
+                    continue
+                  }
+                  return@withContext CacheState(CacheStatus.Error, message = httpErrorMessage(code))
+                }
+              }
+            } catch (paused: DownloadPausedException) {
+              throw paused
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (io: IOException) {
+              if (!coroutineContext.isActive) {
+                throw CancellationException("Download cancelled", io)
+              }
+              if (isPaused()) {
+                throw DownloadPausedException(
+                  buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                )
+              }
+              val delayMs = retryPolicy.delayForRetry(retryIndex)
+              if (delayMs != null) {
+                Timber.w("Transient download failure for ${file.id} in $bookId (retry ${retryIndex + 1}): ${io.message}")
+                retryIndex++
+                retryDelay(delayMs)
+                if (isPaused()) {
+                  throw DownloadPausedException(
+                    buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+                  )
+                }
+                continue
+              }
+              Timber.e("Unable to cache media content for $bookId due to: ${io.message}")
+              val message = if (io is SocketTimeoutException) stalledMessage() else (io.message ?: "Network error")
+              return@withContext CacheState(CacheStatus.Error, message = message)
+            } finally {
+              cancelWatcher.cancel()
             }
-            if (!tempDest.renameTo(dest)) {
-              return@withContext CacheState(CacheStatus.Error)
+
+            coroutineContext.ensureActive()
+            if (isPaused()) {
+              throw DownloadPausedException(
+                buildPausedState(skippedFileSize + completedPendingBytes + currentFileBytes, completedPendingCount),
+              )
             }
-          } catch (ex: Exception) {
-            Timber.e("Unable to cache media file ${file.id} for $bookId due to: ${ex.message}")
-            return@withContext CacheState(CacheStatus.Error)
-          } finally {
-            tempDest.delete()
+
+            if (dest.exists()) {
+              dest.delete()
+            }
+            if (!part.renameTo(dest)) {
+              return@withContext CacheState(CacheStatus.Error, message = "Unable to finalize cached file")
+            }
+
+            completedPendingBytes += currentFileBytes
+            completedPendingCount++
+
+            if (allSizesKnown && totalFileSize > 0L) {
+              val totalDone = skippedFileSize + completedPendingBytes
+              if (totalDone != lastEmittedBytesDone) {
+                val now = nowMillis()
+                lastEmitMillis = now
+                lastEmittedBytesDone = totalDone
+                speedMeter.onBytes(now, totalDone)
+                onProgress(buildByteProgressState(totalDone, totalFileSize, speedMeter))
+              }
+            } else if (files.isNotEmpty()) {
+              val fraction = ((skippedFiles.size + completedPendingCount).toDouble() / files.size.toDouble()).coerceIn(0.0, 1.0)
+              onProgress(CacheState(status = CacheStatus.Caching, progress = fraction))
+            }
+            break
           }
         }
 
         CacheState(CacheStatus.Completed)
       }
+
+    private suspend fun streamResponseToFile(
+      responseBodyStream: java.io.InputStream,
+      part: File,
+      append: Boolean,
+      onChunk: suspend (Int) -> Unit,
+      onClose: () -> Unit,
+    ): CacheState? {
+      val output =
+        try {
+          FileOutputStream(part, append)
+        } catch (ex: IOException) {
+          onClose()
+          Timber.e(ex, "Unable to open partial file $part")
+          return CacheState(CacheStatus.Error, message = ex.message ?: "Unable to open partial file")
+        }
+
+      try {
+        output.use { out ->
+          responseBodyStream.use { input ->
+            val buffer = ByteArray(COPY_BUFFER_SIZE)
+            var read = input.read(buffer)
+            while (read >= 0) {
+              try {
+                out.write(buffer, 0, read)
+              } catch (diskEx: IOException) {
+                Timber.e(diskEx, "Disk write failed for $part")
+                return CacheState(CacheStatus.Error, message = diskEx.message ?: "Disk write failed")
+              }
+              if (read > 0) {
+                onChunk(read)
+              }
+              read = input.read(buffer)
+            }
+          }
+        }
+      } finally {
+        onClose()
+      }
+      return null
+    }
+
+    private fun buildByteProgressState(
+      bytesDone: Long,
+      bytesTotal: Long,
+      speedMeter: DownloadSpeedMeter,
+    ): CacheState {
+      val progressFraction =
+        if (bytesTotal > 0L) {
+          (bytesDone.toDouble() / bytesTotal.toDouble()).coerceIn(0.0, 1.0)
+        } else {
+          0.0
+        }
+      val speed = speedMeter.bytesPerSecond()
+      val remaining = (bytesTotal - bytesDone).coerceAtLeast(0L)
+      return CacheState(
+        status = CacheStatus.Caching,
+        progress = progressFraction,
+        bytesDone = bytesDone,
+        bytesTotal = bytesTotal,
+        bytesPerSecond = speed,
+        etaSeconds = speedMeter.etaSeconds(remaining),
+      )
+    }
+
+    private fun outOfSpaceMessage(): String =
+      runCatching { context.getString(R.string.download_error_out_of_space) }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: "Not enough free space"
+
+    private fun stalledMessage(): String =
+      runCatching { context.getString(R.string.download_error_stalled) }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: "Download timed out"
+
+    private fun httpErrorMessage(code: Int): String =
+      runCatching { context.getString(R.string.download_error_http, code) }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: "Server error ($code)"
 
     private suspend fun cacheBookCover(
       book: DetailedItem,
@@ -429,7 +833,40 @@ class ContentCachingManager
         .distinctBy { it.id }
   }
 
+private class DownloadPausedException(
+  val state: CacheState,
+) : Exception("Download paused")
+
+internal fun partialFile(dest: File): File = File(dest.parentFile, dest.name + PARTIAL_SUFFIX)
+
 internal fun cacheTempFile(dest: File): File = File.createTempFile(dest.name, TEMP_FILE_SUFFIX, dest.parentFile)
 
+internal fun isValidContentRange(
+  header: String?,
+  expectedOffset: Long,
+  expectedTotal: Long?,
+): Boolean {
+  val raw = header?.trim() ?: return false
+  val match = CONTENT_RANGE_REGEX.matchEntire(raw) ?: return false
+  val start = match.groupValues[1].toLongOrNull() ?: return false
+  val end = match.groupValues[2].toLongOrNull() ?: return false
+  val totalGroup = match.groupValues[3]
+  if (start != expectedOffset || end < start) return false
+  if (totalGroup != "*") {
+    val total = totalGroup.toLongOrNull() ?: return false
+    if (end >= total) return false
+    if (expectedTotal != null && expectedTotal > 0L && total != expectedTotal) return false
+  }
+  return true
+}
+
+internal const val PARTIAL_SUFFIX = ".part"
 internal const val TEMP_FILE_SUFFIX = ".tmp"
 private const val TEMP_FILE_MAX_AGE_MS = 60L * 60L * 1000L
+private const val COPY_BUFFER_SIZE = 64 * 1024
+private const val PROGRESS_EMIT_INTERVAL_MS = 500L
+private const val SPEED_SAMPLE_INTERVAL_MS = 100L
+private const val FREE_SPACE_HEADROOM_BYTES = 100L * 1024L * 1024L
+private const val CONNECT_TIMEOUT_SECONDS = 20L
+private const val READ_TIMEOUT_SECONDS = 30L
+private val CONTENT_RANGE_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)

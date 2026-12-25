@@ -128,6 +128,10 @@
             android:enabled="true" />
 
         <receiver
+            android:name=".content.cache.persistent.DownloadActionReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".widget.state.PlayerStateWidgetReceiver"
             android:label="@string/player_state_widget_label"
             android:exported="true">

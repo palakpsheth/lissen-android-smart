@@ -1,5 +1,6 @@
 package org.grakovne.lissen.content.cache.persistent
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import javax.inject.Inject
@@ -17,5 +18,10 @@ class ContentCachingProgress
       progress: CacheState,
     ) {
       _statusFlow.emit(itemId to progress)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun clear() {
+      _statusFlow.resetReplayCache()
     }
   }
