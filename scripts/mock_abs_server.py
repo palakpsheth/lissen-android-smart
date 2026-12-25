@@ -11,6 +11,8 @@ chapter marks leave a 40 s gap, the shape that used to desync the player.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import math
 import os
@@ -34,9 +36,10 @@ AUDIO_DURATION_SEC = 300
 AUDIO_NUM_SAMPLES = SAMPLE_RATE * AUDIO_DURATION_SEC
 
 
-def build_wav_bytes() -> bytes:
-    """Generate a gentle 300s 24 kHz 16-bit mono PCM WAV (220 Hz low-amplitude tone)."""
-    data_size = AUDIO_NUM_SAMPLES * 2
+def build_wav_bytes(duration_sec: int = AUDIO_DURATION_SEC) -> bytes:
+    """Generate a gentle 24 kHz 16-bit mono PCM WAV (220 Hz low-amplitude tone)."""
+    num_samples = SAMPLE_RATE * duration_sec
+    data_size = num_samples * 2
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
@@ -53,12 +56,12 @@ def build_wav_bytes() -> bytes:
         b"data",
         data_size,
     )
-    # 1-second periodic chunk repeated AUDIO_DURATION_SEC times so generation takes <5 ms
+    # 1-second periodic chunk repeated duration_sec times so generation takes <5 ms
     one_sec = bytearray(SAMPLE_RATE * 2)
     for i in range(SAMPLE_RATE):
         sample = int(1200 * math.sin(2.0 * math.pi * 220.0 * i / SAMPLE_RATE))
         struct.pack_into("<h", one_sec, i * 2, sample)
-    return header + bytes(one_sec) * AUDIO_DURATION_SEC
+    return header + bytes(one_sec) * duration_sec
 
 
 def build_cover_png(rgb: tuple[int, int, int]) -> bytes:
@@ -81,11 +84,17 @@ def build_cover_png(rgb: tuple[int, int, int]) -> bytes:
     )
 
 
-WAV_BYTES = build_wav_bytes()
+WAV_BYTES = build_wav_bytes(AUDIO_DURATION_SEC)
+HALF_WAV_BYTES = build_wav_bytes(AUDIO_DURATION_SEC // 2)
 COVERS = {
     "book-1": build_cover_png((235, 118, 52)),
     "book-2": build_cover_png((56, 114, 178)),
     "book-3": build_cover_png((120, 160, 90)),
+    "book-4": build_cover_png((164, 92, 178)),
+    "book-5": build_cover_png((80, 150, 150)),
+    "book-6": build_cover_png((175, 68, 92)),
+    "book-7": build_cover_png((66, 72, 134)),
+    "book-8": build_cover_png((188, 146, 56)),
 }
 
 # Deliberately inconsistent server chapter metadata: unsorted, one inverted span, one
@@ -128,17 +137,24 @@ BOOKS = [
         "ino": "1001",
         "libraryId": LIBRARY_ID,
         "addedAt": 1700000000000,
+        "updatedAt": 1700000000000,
         "ctimeMs": 1700000000000,
         "title": "A Sleepy Hollow Journey",
         "subtitle": "Smart Timer Verification Edition",
         "authorId": "author-1",
         "authorName": "Washington Irving",
+        "authorNameLF": "Irving, Washington",
         "narrator": "Local Narrator",
         "genre": "Classic",
+        "genres": ["Classic"],
         "seriesId": "series-1",
         "seriesName": "Midnight Tales",
         "seriesSeq": "1",
+        "series": [{"id": "series-1", "name": "Midnight Tales", "sequence": "1"}],
         "description": "Deterministic five-chapter audiobook for Lissen Smart KVM UI/E2E verification.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
         "fileIno": "file-book-1-main",
         "filename": "sleepy_hollow.wav",
         "chapters": [
@@ -159,17 +175,24 @@ BOOKS = [
         "ino": "1002",
         "libraryId": LIBRARY_ID,
         "addedAt": 1700000100000,
+        "updatedAt": 1700000100000,
         "ctimeMs": 1700000100000,
         "title": "Zephyr Night Stories",
         "subtitle": "Second Verification Volume",
         "authorId": "author-2",
         "authorName": "Clara Vance",
+        "authorNameLF": "Vance, Clara",
         "narrator": "Local Narrator",
         "genre": "Fiction",
+        "genres": ["Fiction"],
         "seriesId": "series-1",
         "seriesName": "Midnight Tales",
         "seriesSeq": "2",
+        "series": [{"id": "series-1", "name": "Midnight Tales", "sequence": "2"}],
         "description": "Second deterministic test audiobook for E2E library and progress checks.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
         "fileIno": "file-book-2-main",
         "filename": "zephyr_nights.wav",
         "chapters": [
@@ -189,17 +212,24 @@ BOOKS = [
         "ino": "1004",
         "libraryId": LIBRARY_ID,
         "addedAt": 1699999900000,
+        "updatedAt": 1699999900000,
         "ctimeMs": 1699999900000,
         "title": "Middle Night Gaps",
         "subtitle": "Gapped Chapters Edition",
         "authorId": "author-3",
         "authorName": "Ada Marsh",
+        "authorNameLF": "Marsh, Ada",
         "narrator": "Local Narrator",
         "genre": "Fiction",
+        "genres": ["Fiction"],
         "seriesId": "series-1",
         "seriesName": "Midnight Tales",
         "seriesSeq": "3",
+        "series": [{"id": "series-1", "name": "Midnight Tales", "sequence": "3"}],
         "description": "Deterministic three-chapter audiobook whose marks leave a 40 s gap.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
         "fileIno": "file-book-4-main",
         "filename": "middle_night_gaps.wav",
         "chapters": [
@@ -218,22 +248,273 @@ BOOKS = [
         "ino": "1003",
         "libraryId": LIBRARY_ID,
         "addedAt": 1700000200000,
+        "updatedAt": 1700000200000,
         "ctimeMs": 1700000200000,
         "title": "Zzz Pathological Chapters",
         "subtitle": "Inconsistent Chapter Metadata",
         "authorId": "author-3",
         "authorName": "Fixture Author",
+        "authorNameLF": "Author, Fixture",
         "narrator": "Local Narrator",
         "genre": "Fiction",
-        "seriesId": "series-1",
-        "seriesName": "Midnight Tales",
-        "seriesSeq": "3",
+        "genres": ["Fiction"],
+        "seriesId": "series-2",
+        "seriesName": "Midnight Tales II",
+        "seriesSeq": "1",
+        "series": [{"id": "series-2", "name": "Midnight Tales II", "sequence": "1"}],
         "description": "Deterministic audiobook with inconsistent chapter metadata.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
         "fileIno": "file-book-3-main",
         "filename": "pathological.wav",
     },
+    {
+        "id": "book-5",
+        "ino": "1005",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000300000,
+        "updatedAt": 1700000300000,
+        "ctimeMs": 1700000300000,
+        "title": "Solo Drift Chronicles",
+        "subtitle": "Standalone Verification Edition",
+        "authorId": "author-4",
+        "authorName": "Morgan Hale",
+        "authorNameLF": "Hale, Morgan",
+        "narrator": "Local Narrator",
+        "genre": "Science Fiction",
+        "genres": ["Science Fiction"],
+        "seriesId": None,
+        "seriesName": "",
+        "seriesSeq": "",
+        "series": [],
+        "description": "Standalone deterministic audiobook with no series membership.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-5-main",
+        "filename": "solo_drift.wav",
+    },
+    {
+        "id": "book-6",
+        "ino": "1006",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000400000,
+        "updatedAt": 1700000400000,
+        "ctimeMs": 1700000400000,
+        "title": "The Utterly Uninteresting Tales of Fred",
+        "subtitle": "Comma-in-Series-Name Fixture",
+        "authorId": "author-5",
+        "authorName": "Drew Hayes",
+        "authorNameLF": "Hayes, Drew",
+        "narrator": "Kirby Heyborne",
+        "genre": "Urban Fantasy",
+        "genres": ["Urban Fantasy"],
+        "seriesId": "series-fred",
+        "seriesName": "Fred, the Vampire Accountant",
+        "seriesSeq": "01",
+        "series": [
+            {
+                "id": "series-fred",
+                "name": "Fred, the Vampire Accountant",
+                "sequence": "01",
+            }
+        ],
+        "description": "Real-provenance ABS 2.37.1 fixture with a comma inside the series name.",
+        "publisher": "Tantor Audio",
+        "publishedYear": "2015",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-6-main",
+        "filename": "fred_vampire_01.wav",
+    },
+    {
+        "id": "book-7",
+        "ino": "1007",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000500000,
+        "updatedAt": 1700000500000,
+        "ctimeMs": 1700000500000,
+        "title": "Night Fall",
+        "subtitle": "Dual-Series Fixture",
+        "authorId": "author-6",
+        "authorName": "Simon R. Green",
+        "authorNameLF": "Green, Simon R.",
+        "narrator": "Gideon Emery",
+        "genre": "Urban Fantasy",
+        "genres": ["Urban Fantasy", "Mystery"],
+        "seriesId": "series-eddie-drood",
+        "seriesName": "Secret Histories (Eddie Drood)",
+        "seriesSeq": "12",
+        "series": [
+            {
+                "id": "series-eddie-drood",
+                "name": "Secret Histories (Eddie Drood)",
+                "sequence": "12",
+            },
+            {
+                "id": "series-nightside",
+                "name": "Nightside",
+                "sequence": "13",
+            },
+        ],
+        "description": "Real-provenance ABS 2.37.1 fixture belonging to two distinct series.",
+        "publisher": "Recorded Books",
+        "publishedYear": "2018",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-7-main",
+        "filename": "night_fall.wav",
+    },
+    {
+        "id": "book-8",
+        "ino": "1008",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000600000,
+        "updatedAt": 1700000600000,
+        "ctimeMs": 1700000600000,
+        "title": "Multi-Part Resonance",
+        "subtitle": "Two Audio Files Fixture",
+        "authorId": "author-7",
+        "authorName": "Nora Sterling",
+        "authorNameLF": "Sterling, Nora",
+        "narrator": "Local Narrator",
+        "genre": "Fiction",
+        "genres": ["Fiction"],
+        "seriesId": None,
+        "seriesName": "",
+        "seriesSeq": "",
+        "series": [],
+        "description": "Deterministic standalone audiobook split across two WAV audio files.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
+        "audioFiles": [
+            {
+                "index": 1,
+                "ino": "file-book-8-part1",
+                "duration": float(AUDIO_DURATION_SEC // 2),
+                "filename": "multi_part_01.wav",
+                "bytes": HALF_WAV_BYTES,
+            },
+            {
+                "index": 2,
+                "ino": "file-book-8-part2",
+                "duration": float(AUDIO_DURATION_SEC // 2),
+                "filename": "multi_part_02.wav",
+                "bytes": HALF_WAV_BYTES,
+            },
+        ],
+        "chapters": [
+            {"id": "0", "start": 0.0, "end": 150.0, "title": "Part 1 - Signal"},
+            {
+                "id": "1",
+                "start": 150.0,
+                "end": float(AUDIO_DURATION_SEC),
+                "title": "Part 2 - Echo",
+            },
+        ],
+    },
 ]
 BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
+
+
+def audio_files_for(b: dict) -> list[dict]:
+    if b.get("audioFiles"):
+        return list(b["audioFiles"])
+    return [
+        {
+            "index": 1,
+            "ino": b["fileIno"],
+            "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
+            "filename": b["filename"],
+            "bytes": WAV_BYTES,
+        }
+    ]
+
+
+def audio_bytes_for(item_id: str, file_ino: str) -> bytes:
+    book = BOOKS_BY_ID.get(item_id)
+    if book is not None:
+        for af in audio_files_for(book):
+            if af["ino"] == file_ino:
+                return af["bytes"]
+    return WAV_BYTES
+
+
+def media_size_for(b: dict) -> int:
+    return sum(len(af["bytes"]) for af in audio_files_for(b))
+
+
+def series_entries_for(b: dict) -> list[dict]:
+    if "series" in b:
+        return list(b["series"])
+    if b.get("seriesName"):
+        return [
+            {
+                "id": b.get("seriesId") or "",
+                "name": b["seriesName"],
+                "sequence": b.get("seriesSeq", ""),
+            }
+        ]
+    return []
+
+
+def format_series_name(b: dict) -> str:
+    parts = []
+    for entry in series_entries_for(b):
+        name = entry.get("name") or ""
+        if not name:
+            continue
+        seq = entry.get("sequence")
+        parts.append(f"{name} #{seq}" if seq else name)
+    return ", ".join(parts)
+
+
+def sequence_sort_key(seq: str | None, fallback_title: str) -> tuple:
+    raw = (seq or "").strip()
+    if raw:
+        m = re.match(r"^(-?\d+(?:\.\d+)?)", raw)
+        if m:
+            return (0, float(m.group(1)), raw, fallback_title.lower())
+    return (1, float("inf"), raw, fallback_title.lower())
+
+
+def ignore_prefix(name: str) -> str:
+    lower = name.lower()
+    for prefix in ("the ", "a ", "an "):
+        if lower.startswith(prefix):
+            return name[len(prefix) :]
+    return name
+
+
+def weak_etag(raw: bytes) -> str:
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    return f'W/"{len(raw)}-{digest}"'
+
+
+def etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag[2:] if etag.startswith("W/") else etag
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if token == "*":
+            return True
+        candidate = token[2:] if token.startswith("W/") else token
+        if candidate == target:
+            return True
+    return False
+
+
+def decode_series_filter(filter_value: str) -> str | None:
+    if not filter_value.startswith("series."):
+        return None
+    raw_b64 = filter_value[len("series.") :].strip().replace(" ", "+")
+    raw_b64 = raw_b64.replace("-", "+").replace("_", "/")
+    padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+    try:
+        return base64.b64decode(padded).decode("utf-8")
+    except Exception:
+        return None
 
 
 class MockAbsState:
@@ -243,18 +524,34 @@ class MockAbsState:
         self.bookmarks: list[dict] = []
         self.sessions: dict[str, str] = {}
         self._session_counter = 0
+        self.download_config: dict = {}
         self.reset()
+
+    def _default_download_config(self) -> dict:
+        return {
+            "chunkDelayMs": 0,
+            "chunkSize": 65536,
+            "failItemIds": {},
+            "failStatus": 500,
+            "failRemaining": {},
+            "failAfterBytes": None,
+        }
 
     def reset(self) -> None:
         with self.lock:
             now_ms = int(time.time() * 1000)
             self.progress = {
                 b["id"]: {
+                    "id": f"prog-{b['id']}",
                     "libraryItemId": b["id"],
                     "episodeId": None,
+                    "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
                     "currentTime": 0.0,
                     "isFinished": False,
+                    "hideFromContinueListening": False,
                     "lastUpdate": now_ms,
+                    "startedAt": now_ms,
+                    "finishedAt": None,
                     "progress": 0.0,
                 }
                 for b in BOOKS
@@ -262,6 +559,70 @@ class MockAbsState:
             self.bookmarks = []
             self.sessions = {}
             self._session_counter = 0
+            self.download_config = self._default_download_config()
+
+    def set_download_config(self, payload: dict) -> dict:
+        with self.lock:
+            cfg = self.download_config
+            delay_val = payload.get("chunkDelayMs", payload.get("chunk_delay_ms"))
+            if delay_val is not None:
+                cfg["chunkDelayMs"] = max(0, int(delay_val))
+            size_val = payload.get("chunkSize", payload.get("chunk_size"))
+            if size_val is not None:
+                cfg["chunkSize"] = max(1024, int(size_val))
+            status_val = payload.get("failStatus", payload.get("fail_status"))
+            if status_val is not None:
+                cfg["failStatus"] = int(status_val)
+            fail_after = payload.get("failAfterBytes", payload.get("fail_after_bytes"))
+            if "failAfterBytes" in payload or "fail_after_bytes" in payload:
+                cfg["failAfterBytes"] = int(fail_after) if fail_after is not None else None
+            fail_items = payload.get("failItemIds", payload.get("fail_item_ids"))
+            if fail_items is not None:
+                if isinstance(fail_items, dict):
+                    cfg["failItemIds"] = {str(k): int(v) for k, v in fail_items.items()}
+                elif isinstance(fail_items, list):
+                    cfg["failItemIds"] = {str(k): int(cfg["failStatus"]) for k in fail_items}
+                else:
+                    cfg["failItemIds"] = {}
+                cfg["failRemaining"] = {}
+            fail_count = payload.get("failCount", payload.get("fail_count"))
+            if fail_count is not None:
+                count_int = max(0, int(fail_count))
+                cfg["failRemaining"] = {k: count_int for k in cfg["failItemIds"]}
+            return {
+                "chunkDelayMs": cfg["chunkDelayMs"],
+                "chunkSize": cfg["chunkSize"],
+                "failItemIds": dict(cfg["failItemIds"]),
+                "failStatus": cfg["failStatus"],
+                "failAfterBytes": cfg["failAfterBytes"],
+            }
+
+    def get_download_config(self) -> dict:
+        with self.lock:
+            cfg = self.download_config
+            return {
+                "chunkDelayMs": cfg["chunkDelayMs"],
+                "chunkSize": cfg["chunkSize"],
+                "failItemIds": dict(cfg["failItemIds"]),
+                "failStatus": cfg["failStatus"],
+                "failAfterBytes": cfg["failAfterBytes"],
+            }
+
+    def check_download_failure(self, item_id: str) -> int | None:
+        with self.lock:
+            cfg = self.download_config
+            if item_id not in cfg["failItemIds"]:
+                return None
+            if item_id in cfg["failRemaining"]:
+                if cfg["failRemaining"][item_id] <= 0:
+                    return None
+                cfg["failRemaining"][item_id] -= 1
+            return int(cfg["failItemIds"][item_id])
+
+    def get_download_stream_params(self) -> tuple[int, int, int | None]:
+        with self.lock:
+            cfg = self.download_config
+            return (cfg["chunkDelayMs"], cfg["chunkSize"], cfg["failAfterBytes"])
 
     def open_session(self, item_id: str) -> dict:
         with self.lock:
@@ -275,28 +636,95 @@ class MockAbsState:
         item_id: str,
         current_time: float | None = None,
         is_finished: bool | None = None,
+        progress: float | None = None,
+        duration: float | None = None,
+        hide_from_continue_listening: bool | None = None,
+        finished_at: int | None = None,
     ) -> dict:
         with self.lock:
+            now_ms = int(time.time() * 1000)
+            default_duration = float(
+                BOOKS_BY_ID.get(item_id, {}).get("duration", AUDIO_DURATION_SEC)
+            )
             entry = self.progress.setdefault(
                 item_id,
                 {
+                    "id": f"prog-{item_id}",
                     "libraryItemId": item_id,
                     "episodeId": None,
+                    "duration": default_duration,
                     "currentTime": 0.0,
                     "isFinished": False,
-                    "lastUpdate": int(time.time() * 1000),
+                    "hideFromContinueListening": False,
+                    "lastUpdate": now_ms,
+                    "startedAt": now_ms,
+                    "finishedAt": None,
                     "progress": 0.0,
                 },
             )
-            if current_time is not None:
-                entry["currentTime"] = float(current_time)
-                entry["progress"] = min(
-                    1.0, max(0.0, float(current_time) / AUDIO_DURATION_SEC)
-                )
+            if duration is not None:
+                entry["duration"] = float(duration)
+
+            # ABS 2.37.1 MediaProgress.js:193-214
             if is_finished is not None:
-                entry["isFinished"] = bool(is_finished)
-            entry["lastUpdate"] = int(time.time() * 1000)
+                new_finished = bool(is_finished)
+                if entry["isFinished"] != new_finished:
+                    entry["isFinished"] = new_finished
+                    if new_finished:
+                        entry["progress"] = 1.0
+                        entry["finishedAt"] = (
+                            int(finished_at) if finished_at is not None else now_ms
+                        )
+                    else:
+                        entry["progress"] = 0.0
+                        entry["currentTime"] = 0.0
+                        entry["finishedAt"] = None
+                elif new_finished:
+                    entry["progress"] = 1.0
+                    if entry.get("finishedAt") is None:
+                        entry["finishedAt"] = (
+                            int(finished_at) if finished_at is not None else now_ms
+                        )
+
+            # ABS 2.37.1 MediaProgress.js:216-235
+            if progress is not None:
+                new_progress = min(1.0, max(0.0, float(progress)))
+                if entry["progress"] != new_progress:
+                    entry["progress"] = new_progress
+                    if is_finished is None:
+                        if new_progress >= 1.0:
+                            entry["isFinished"] = True
+                            entry["finishedAt"] = now_ms
+                        elif entry["isFinished"]:
+                            entry["isFinished"] = False
+                            entry["finishedAt"] = None
+
+            # ABS 2.37.1 MediaProgress.js:237-248 (line 245 reverts isFinished if currentTime changes < duration)
+            if current_time is not None:
+                new_time = float(current_time)
+                if entry["currentTime"] != new_time:
+                    entry["currentTime"] = new_time
+                    if progress is None and entry["duration"] > 0:
+                        entry["progress"] = min(
+                            1.0, max(0.0, new_time / entry["duration"])
+                        )
+                    if entry["isFinished"] and new_time < entry["duration"]:
+                        entry["isFinished"] = False
+                        entry["finishedAt"] = None
+
+            if hide_from_continue_listening is not None:
+                entry["hideFromContinueListening"] = bool(hide_from_continue_listening)
+
+            entry["lastUpdate"] = max(now_ms, int(entry.get("lastUpdate", 0)) + 1)
             return dict(entry)
+
+    def delete_progress(self, progress_id: str) -> bool:
+        with self.lock:
+            for item_id, entry in list(self.progress.items()):
+                if entry.get("id") == progress_id:
+                    del self.progress[item_id]
+                    return True
+            return False
 
     def create_bookmark(self, item_id: str, title: str, time_sec: float) -> dict:
         with self.lock:
@@ -328,15 +756,37 @@ class MockAbsState:
 
 
 def book_to_library_item(b: dict) -> dict:
+    size = media_size_for(b)
+    genres = list(b.get("genres", [b["genre"]] if b.get("genre") else []))
     return {
         "id": b["id"],
+        "ino": b["ino"],
+        "libraryId": b["libraryId"],
+        "addedAt": b["addedAt"],
+        "updatedAt": b.get("updatedAt", b["addedAt"]),
+        "size": size,
+        "mediaSize": size,
         "media": {
             "numChapters": len(chapters_for(b)),
+            "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
+            "size": size,
             "metadata": {
                 "title": b["title"],
-                "subtitle": b["subtitle"],
-                "seriesName": f"{b['seriesName']} #{b['seriesSeq']}",
+                "subtitle": b.get("subtitle"),
+                "seriesName": format_series_name(b),
                 "authorName": b["authorName"],
+                "authorNameLF": b.get("authorNameLF", b["authorName"]),
+                "narratorName": b.get("narrator", ""),
+                "genres": genres,
+                "publishedYear": b.get("publishedYear", "2026"),
+                "publishedDate": b.get("publishedDate"),
+                "publisher": b.get("publisher", "Lissen Smart Test Press"),
+                "description": b.get("description", ""),
+                "isbn": b.get("isbn"),
+                "asin": b.get("asin"),
+                "language": b.get("language", "English"),
+                "explicit": bool(b.get("explicit", False)),
+                "abridged": bool(b.get("abridged", False)),
             },
         },
         "collapsedSeries": None,
@@ -344,43 +794,49 @@ def book_to_library_item(b: dict) -> dict:
 
 
 def book_to_detail(b: dict) -> dict:
+    genres = list(b.get("genres", [b["genre"]] if b.get("genre") else []))
+    series = [
+        {
+            "id": entry["id"],
+            "name": entry["name"],
+            "sequence": entry.get("sequence", ""),
+        }
+        for entry in series_entries_for(b)
+    ]
     return {
         "id": b["id"],
         "ino": b["ino"],
         "libraryId": b["libraryId"],
         "addedAt": b["addedAt"],
+        "updatedAt": b.get("updatedAt", b["addedAt"]),
         "ctimeMs": b["ctimeMs"],
         "media": {
+            "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
             "metadata": {
                 "title": b["title"],
-                "subtitle": b["subtitle"],
+                "subtitle": b.get("subtitle"),
                 "authors": [{"id": b["authorId"], "name": b["authorName"]}],
                 "narrators": [b["narrator"]],
-                "genres": [b["genre"]],
-                "series": [
-                    {
-                        "id": b["seriesId"],
-                        "name": b["seriesName"],
-                        "sequence": b["seriesSeq"],
-                    }
-                ],
-                "description": b["description"],
-                "publisher": "Lissen Smart Test Press",
-                "publishedYear": "2026",
+                "genres": genres,
+                "series": series,
+                "description": b.get("description", ""),
+                "publisher": b.get("publisher", "Lissen Smart Test Press"),
+                "publishedYear": b.get("publishedYear", "2026"),
             },
             "audioFiles": [
                 {
-                    "index": 1,
-                    "ino": b["fileIno"],
-                    "duration": float(AUDIO_DURATION_SEC),
+                    "index": af["index"],
+                    "ino": af["ino"],
+                    "duration": float(af["duration"]),
                     "metadata": {
-                        "filename": b["filename"],
+                        "filename": af["filename"],
                         "ext": ".wav",
-                        "size": len(WAV_BYTES),
+                        "size": len(af["bytes"]),
                     },
                     "metaTags": {"tagTitle": b["title"]},
                     "mimeType": "audio/wav",
                 }
+                for af in audio_files_for(b)
             ],
             "chapters": chapters_for(b),
         },
@@ -405,10 +861,36 @@ def make_handler(state: MockAbsState):
             if os.environ.get("MOCK_ABS_VERBOSE") == "1":
                 sys.stderr.write("[mock-abs] " + (fmt % args) + "\n")
 
-        def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
+        def _send_json(
+            self,
+            payload: object,
+            status: int = HTTPStatus.OK,
+            etag: bool = False,
+        ) -> None:
             raw = json.dumps(payload).encode("utf-8")
+            tag = weak_etag(raw) if etag and status == HTTPStatus.OK else None
+            if tag and etag_matches(self.headers.get("If-None-Match"), tag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", tag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            if tag:
+                self.send_header("ETag", tag)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_text(
+            self,
+            text: str,
+            status: int = HTTPStatus.OK,
+        ) -> None:
+            raw = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -419,27 +901,83 @@ def make_handler(state: MockAbsState):
             content_type: str,
             status: int = HTTPStatus.OK,
             head_only: bool = False,
+            etag: bool = False,
         ) -> None:
+            tag = weak_etag(data) if etag and status == HTTPStatus.OK else None
+            if tag and etag_matches(self.headers.get("If-None-Match"), tag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", tag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Accept-Ranges", "bytes")
+            if tag:
+                self.send_header("ETag", tag)
             self.end_headers()
             if not head_only:
                 self.wfile.write(data)
 
-        def _read_json(self) -> dict:
+        def _read_json(self) -> object:
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
-                return {}
+                return None
             body = self.rfile.read(length)
             try:
                 return json.loads(body.decode("utf-8"))
             except Exception:
-                return {}
+                return None
 
-        def _serve_audio_with_range(self, head_only: bool = False) -> None:
-            total = len(WAV_BYTES)
+        def _write_stream_chunked(
+            self,
+            data: bytes,
+            chunk_delay_ms: int,
+            chunk_size: int,
+            fail_after_bytes: int | None,
+        ) -> None:
+            if chunk_delay_ms <= 0 and fail_after_bytes is None:
+                self.wfile.write(data)
+                return
+            sent = 0
+            total_len = len(data)
+            try:
+                while sent < total_len:
+                    if fail_after_bytes is not None and sent >= fail_after_bytes:
+                        self.close_connection = True
+                        return
+                    end = min(total_len, sent + chunk_size)
+                    if fail_after_bytes is not None:
+                        end = min(end, fail_after_bytes)
+                    self.wfile.write(data[sent:end])
+                    self.wfile.flush()
+                    sent = end
+                    if sent < total_len and chunk_delay_ms > 0:
+                        time.sleep(chunk_delay_ms / 1000.0)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        def _serve_audio_with_range(
+            self,
+            item_id: str,
+            file_ino: str,
+            head_only: bool = False,
+        ) -> None:
+            if not head_only:
+                fail_status = state.check_download_failure(item_id)
+                if fail_status is not None:
+                    self._send_json(
+                        {"error": f"injected download failure for {item_id}"},
+                        fail_status,
+                    )
+                    return
+
+            audio_bytes = audio_bytes_for(item_id, file_ino)
+            total = len(audio_bytes)
+            chunk_delay_ms, chunk_size, fail_after_bytes = (
+                state.get_download_stream_params()
+            )
             range_hdr = self.headers.get("Range")
             if range_hdr:
                 m = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr.strip())
@@ -470,7 +1008,7 @@ def make_handler(state: MockAbsState):
                             self.end_headers()
                             return
                         end = min(end, total - 1)
-                    chunk = WAV_BYTES[start : end + 1]
+                    chunk = audio_bytes[start : end + 1]
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self.send_header("Content-Type", "audio/wav")
                     self.send_header("Accept-Ranges", "bytes")
@@ -478,25 +1016,42 @@ def make_handler(state: MockAbsState):
                     self.send_header("Content-Length", str(len(chunk)))
                     self.end_headers()
                     if not head_only:
-                        self.wfile.write(chunk)
+                        self._write_stream_chunked(
+                            chunk, chunk_delay_ms, chunk_size, fail_after_bytes
+                        )
                     return
                 self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 self.send_header("Content-Range", f"bytes */{total}")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self._send_bytes(WAV_BYTES, "audio/wav", HTTPStatus.OK, head_only=head_only)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            if not head_only:
+                self._write_stream_chunked(
+                    audio_bytes, chunk_delay_ms, chunk_size, fail_after_bytes
+                )
 
         def do_HEAD(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            if re.match(r"^/api/items/([^/]+)/file/([^/]+)$", path):
-                self._serve_audio_with_range(head_only=True)
+            m = re.match(r"^/api/items/([^/]+)/file/([^/]+)$", path)
+            if m:
+                self._serve_audio_with_range(
+                    urllib.parse.unquote(m.group(1)),
+                    urllib.parse.unquote(m.group(2)),
+                    head_only=True,
+                )
                 return
             m = re.match(r"^/api/items/([^/]+)/cover$", path)
             if m:
                 cover = COVERS.get(m.group(1), COVERS["book-1"])
-                self._send_bytes(cover, "image/png", HTTPStatus.OK, head_only=True)
+                self._send_bytes(
+                    cover, "image/png", HTTPStatus.OK, head_only=True, etag=True
+                )
                 return
             self.send_response(HTTPStatus.NOT_FOUND)
             self.send_header("Content-Length", "0")
@@ -511,16 +1066,21 @@ def make_handler(state: MockAbsState):
                 self._send_json({"ok": True})
                 return
 
+            if path == "/__download_config":
+                self._send_json(state.get_download_config())
+                return
+
             if path == "/status":
                 self._send_json(
                     {
                         "app": "audiobookshelf",
                         "isInit": True,
                         "language": "en-us",
-                        "serverVersion": "2.33.1-mock",
+                        "serverVersion": "2.37.1-mock",
                         "authMethods": ["local"],
                         "authFormData": {"authOpenIDButtonText": None},
-                    }
+                    },
+                    etag=True,
                 )
                 return
 
@@ -530,19 +1090,19 @@ def make_handler(state: MockAbsState):
                         "mediaProgress": [dict(v) for v in state.progress.values()],
                         "bookmarks": [dict(b) for b in state.bookmarks],
                     }
-                self._send_json(me_payload)
+                self._send_json(me_payload, etag=True)
                 return
 
             m = re.match(r"^/api/me/progress/([^/]+)$", path)
             if m:
-                item_id = m.group(1)
+                item_id = urllib.parse.unquote(m.group(1))
                 with state.lock:
                     raw_entry = state.progress.get(item_id)
                     entry = dict(raw_entry) if raw_entry is not None else None
                 if entry is None:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 else:
-                    self._send_json(entry)
+                    self._send_json(entry, etag=True)
                 return
 
             m = re.match(r"^/api/me/bookmarks/([^/]+)$", path)
@@ -557,7 +1117,7 @@ def make_handler(state: MockAbsState):
                         for b in state.bookmarks
                         if b["libraryItemId"] == item_id
                     ]
-                self._send_json({"bookmarks": item_bookmarks})
+                self._send_json({"bookmarks": item_bookmarks}, etag=True)
                 return
 
             if path == "/api/libraries":
@@ -571,11 +1131,22 @@ def make_handler(state: MockAbsState):
                                 "displayOrder": 1,
                             }
                         ]
-                    }
+                    },
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}":
+                authors_map: dict[str, str] = {}
+                series_map: dict[str, str] = {}
+                genres_set: set[str] = set()
+                for b in BOOKS:
+                    authors_map.setdefault(b["authorId"], b["authorName"])
+                    for g in b.get("genres", [b["genre"]] if b.get("genre") else []):
+                        genres_set.add(g)
+                    for s in series_entries_for(b):
+                        if s.get("id") and s.get("name"):
+                            series_map.setdefault(s["id"], s["name"])
                 self._send_json(
                     {
                         "library": {
@@ -586,18 +1157,27 @@ def make_handler(state: MockAbsState):
                         },
                         "filterdata": {
                             "authors": [
-                                {"id": b["authorId"], "name": b["authorName"]}
-                                for b in BOOKS
+                                {"id": aid, "name": name}
+                                for aid, name in authors_map.items()
                             ],
-                            "genres": sorted({b["genre"] for b in BOOKS}),
+                            "genres": sorted(genres_set),
                             "tags": [],
-                            "series": [{"id": "series-1", "name": "Midnight Tales"}],
+                            "series": [
+                                {"id": sid, "name": name}
+                                for sid, name in sorted(
+                                    series_map.items(), key=lambda kv: kv[1].lower()
+                                )
+                            ],
                         },
-                    }
+                    },
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/personalized":
+                book0_item = book_to_library_item(BOOKS[0])
+                book3 = BOOKS[3]
+                book3_series = series_entries_for(book3)[0]
                 self._send_json(
                     [
                         {
@@ -612,68 +1192,239 @@ def make_handler(state: MockAbsState):
                                         "metadata": {
                                             "title": BOOKS[0]["title"],
                                             "subtitle": BOOKS[0]["subtitle"],
+                                            "seriesName": book0_item["media"][
+                                                "metadata"
+                                            ]["seriesName"],
                                             "authorName": BOOKS[0]["authorName"],
                                             "author": BOOKS[0]["authorName"],
                                         },
                                     },
                                 }
                             ],
-                        }
-                    ]
+                        },
+                        {
+                            "id": "continue-series",
+                            "labelStringKey": "LabelContinueSeries",
+                            "entities": [
+                                {
+                                    "id": book3["id"],
+                                    "libraryId": LIBRARY_ID,
+                                    "media": {
+                                        "id": book3["id"],
+                                        "metadata": {
+                                            "title": book3["title"],
+                                            "subtitle": book3["subtitle"],
+                                            "seriesName": "",
+                                            "series": {
+                                                "id": book3_series["id"],
+                                                "name": book3_series["name"],
+                                                "sequence": book3_series["sequence"],
+                                            },
+                                            "authorName": book3["authorName"],
+                                            "author": book3["authorName"],
+                                        },
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "id": "recent-series",
+                            "labelStringKey": "LabelRecentSeries",
+                            "type": "series",
+                            "entities": [
+                                {
+                                    "id": "series-1",
+                                    "name": "Midnight Tales",
+                                    "libraryId": LIBRARY_ID,
+                                    "books": [book0_item],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "newest-authors",
+                            "labelStringKey": "LabelNewestAuthors",
+                            "type": "authors",
+                            "entities": [
+                                {
+                                    "id": BOOKS[0]["authorId"],
+                                    "name": BOOKS[0]["authorName"],
+                                    "libraryId": LIBRARY_ID,
+                                    "numBooks": 1,
+                                }
+                            ],
+                        },
+                    ],
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/items":
-                items = list(BOOKS)
                 desc = qs.get("desc", ["0"])[0] == "1"
-                items.sort(key=lambda b: b["title"].lower(), reverse=desc)
+                sort_field = (qs.get("sort", ["media.metadata.title"])[0] or "").strip()
                 limit = int(qs.get("limit", ["50"])[0] or "50")
                 page = int(qs.get("page", ["0"])[0] or "0")
-                start = page * limit
-                page_items = [
-                    book_to_library_item(b) for b in items[start : start + limit]
-                ]
+                filter_val = (qs.get("filter", [""])[0] or "").strip()
+                collapse_series = qs.get("collapseseries", ["0"])[0] == "1"
+                series_filter_id = (
+                    decode_series_filter(filter_val) if filter_val else None
+                )
+
+                def _book_sort_key(b: dict, target_series_id: str | None = None):
+                    if sort_field in ("sequence", "book.series.sequence"):
+                        seq = None
+                        for s in series_entries_for(b):
+                            if target_series_id is None or s["id"] == target_series_id:
+                                seq = s.get("sequence")
+                                break
+                        return sequence_sort_key(seq, b["title"])
+                    if sort_field in ("addedAt", "added_at"):
+                        return (b["addedAt"], b["title"].lower())
+                    if sort_field in (
+                        "media.metadata.authorName",
+                        "author",
+                        "authorName",
+                    ):
+                        return (b["authorName"].lower(), b["title"].lower())
+                    if sort_field in ("media.duration", "duration"):
+                        return (
+                            float(b.get("duration", AUDIO_DURATION_SEC)),
+                            b["title"].lower(),
+                        )
+                    return b["title"].lower()
+
+                if series_filter_id is not None:
+                    filtered = [
+                        b
+                        for b in BOOKS
+                        if any(
+                            s["id"] == series_filter_id for s in series_entries_for(b)
+                        )
+                    ]
+                    filtered.sort(
+                        key=lambda b: _book_sort_key(b, series_filter_id), reverse=desc
+                    )
+                    results = [book_to_library_item(b) for b in filtered]
+                elif collapse_series:
+                    series_groups: dict[str, tuple[str, list[tuple[str, dict]]]] = {}
+                    standalones: list[dict] = []
+                    for b in BOOKS:
+                        entries = series_entries_for(b)
+                        if not entries:
+                            standalones.append(b)
+                            continue
+                        for entry in entries:
+                            sid = entry["id"]
+                            sname = entry["name"]
+                            sseq = entry.get("sequence", "")
+                            if sid not in series_groups:
+                                series_groups[sid] = (sname, [])
+                            series_groups[sid][1].append((sseq, b))
+
+                    combined: list[tuple[object, dict]] = []
+                    for sid, (sname, members) in series_groups.items():
+                        members.sort(
+                            key=lambda pair: sequence_sort_key(
+                                pair[0], pair[1]["title"]
+                            )
+                        )
+                        first_seq, first_book = members[0]
+                        item = book_to_library_item(first_book)
+                        item["collapsedSeries"] = {
+                            "id": sid,
+                            "name": sname,
+                            "nameIgnorePrefix": ignore_prefix(sname),
+                            "sequence": first_seq,
+                            "numBooks": len(members),
+                            "libraryItemIds": [m[1]["id"] for m in members],
+                        }
+                        if sort_field in ("addedAt", "added_at"):
+                            skey: object = (
+                                max(m[1]["addedAt"] for m in members),
+                                ignore_prefix(sname).lower(),
+                            )
+                        else:
+                            skey = ignore_prefix(sname).lower()
+                        combined.append((skey, item))
+
+                    for b in standalones:
+                        item = book_to_library_item(b)
+                        if sort_field in ("addedAt", "added_at"):
+                            skey = (b["addedAt"], b["title"].lower())
+                        else:
+                            skey = b["title"].lower()
+                        combined.append((skey, item))
+
+                    combined.sort(key=lambda pair: pair[0], reverse=desc)
+                    results = [pair[1] for pair in combined]
+                else:
+                    items = list(BOOKS)
+                    items.sort(key=lambda b: _book_sort_key(b), reverse=desc)
+                    results = [book_to_library_item(b) for b in items]
+
+                if limit <= 0:
+                    page_items = results
+                else:
+                    start = page * limit
+                    page_items = results[start : start + limit]
                 self._send_json(
-                    {"results": page_items, "page": page, "total": len(items)}
+                    {"results": page_items, "page": page, "total": len(results)},
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/authors":
+                author_counts: dict[str, dict] = {}
+                for b in BOOKS:
+                    rec = author_counts.setdefault(
+                        b["authorId"],
+                        {"id": b["authorId"], "name": b["authorName"], "numBooks": 0},
+                    )
+                    rec["numBooks"] += 1
+                author_list = list(author_counts.values())
                 self._send_json(
                     {
-                        "results": [
-                            {
-                                "id": b["authorId"],
-                                "name": b["authorName"],
-                                "numBooks": 1,
-                            }
-                            for b in BOOKS
-                        ],
+                        "results": author_list,
                         "page": 0,
-                        "total": len(BOOKS),
-                    }
+                        "total": len(author_list),
+                    },
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/stats":
+                genre_counts: dict[str, int] = {}
+                for b in BOOKS:
+                    for g in b.get("genres", [b["genre"]] if b.get("genre") else []):
+                        genre_counts[g] = genre_counts.get(g, 0) + 1
                 self._send_json(
                     {
                         "genresWithCount": [
-                            {"genre": "Classic", "count": 1},
-                            {"genre": "Fiction", "count": 1},
+                            {"genre": g, "count": c}
+                            for g, c in sorted(genre_counts.items())
                         ]
-                    }
+                    },
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/narrators":
+                narrator_counts: dict[str, int] = {}
+                for b in BOOKS:
+                    n = b.get("narrator", "Local Narrator")
+                    narrator_counts[n] = narrator_counts.get(n, 0) + 1
                 self._send_json(
-                    {"narrators": [{"name": "Local Narrator", "numBooks": len(BOOKS)}]}
+                    {
+                        "narrators": [
+                            {"name": n, "numBooks": c}
+                            for n, c in sorted(narrator_counts.items())
+                        ]
+                    },
+                    etag=True,
                 )
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/playlists":
-                self._send_json({"results": []})
+                self._send_json({"results": []}, etag=True)
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/search":
@@ -687,18 +1438,23 @@ def make_handler(state: MockAbsState):
                     if q
                     else []
                 )
-                self._send_json({"book": matched, "authors": [], "series": []})
+                self._send_json(
+                    {"book": matched, "authors": [], "series": []}, etag=True
+                )
                 return
 
             m = re.match(r"^/api/items/([^/]+)/cover$", path)
             if m:
                 cover = COVERS.get(m.group(1), COVERS["book-1"])
-                self._send_bytes(cover, "image/png", HTTPStatus.OK)
+                self._send_bytes(cover, "image/png", HTTPStatus.OK, etag=True)
                 return
 
             m = re.match(r"^/api/items/([^/]+)/file/([^/]+)$", path)
             if m:
-                self._serve_audio_with_range()
+                self._serve_audio_with_range(
+                    urllib.parse.unquote(m.group(1)),
+                    urllib.parse.unquote(m.group(2)),
+                )
                 return
 
             m = re.match(r"^/api/items/([^/]+)$", path)
@@ -707,7 +1463,7 @@ def make_handler(state: MockAbsState):
                 if book is None:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 else:
-                    self._send_json(book_to_detail(book))
+                    self._send_json(book_to_detail(book), etag=True)
                 return
 
             m = re.match(r"^/api/authors/([^/]+)$", path)
@@ -717,13 +1473,14 @@ def make_handler(state: MockAbsState):
                     book_to_library_item(b) for b in BOOKS if b["authorId"] == aid
                 ]
                 self._send_json(
-                    {"id": aid, "name": "Author", "libraryItems": author_books}
+                    {"id": aid, "name": "Author", "libraryItems": author_books},
+                    etag=True,
                 )
                 return
 
             m = re.match(r"^/api/authors/([^/]+)/image$", path)
             if m:
-                self._send_bytes(COVERS["book-1"], "image/png", HTTPStatus.OK)
+                self._send_bytes(COVERS["book-1"], "image/png", HTTPStatus.OK, etag=True)
                 return
 
             self._send_json({"error": f"unhandled GET {path}"}, HTTPStatus.NOT_FOUND)
@@ -731,11 +1488,16 @@ def make_handler(state: MockAbsState):
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            payload = self._read_json()
+            raw_payload = self._read_json()
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
 
             if path == "/__reset":
                 state.reset()
                 self._send_json({"ok": True})
+                return
+
+            if path == "/__download_config":
+                self._send_json(state.set_download_config(payload))
                 return
 
             if path == "/login":
@@ -781,7 +1543,7 @@ def make_handler(state: MockAbsState):
                     {
                         "user": {"username": "demo"},
                         "serverSettings": {
-                            "version": "2.33.1-mock",
+                            "version": "2.37.1-mock",
                             "buildNumber": "1",
                         },
                     }
@@ -844,16 +1606,47 @@ def make_handler(state: MockAbsState):
         def do_PATCH(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
-            payload = self._read_json()
+            raw_payload = self._read_json()
+
+            if path == "/api/me/progress/batch/update":
+                if not isinstance(raw_payload, list) or len(raw_payload) == 0:
+                    self._send_text("Bad Request", HTTPStatus.BAD_REQUEST)
+                    return
+                for entry in raw_payload:
+                    if not isinstance(entry, dict):
+                        continue
+                    item_id = entry.get("libraryItemId")
+                    if not item_id:
+                        continue
+                    state.update_progress(
+                        str(item_id),
+                        current_time=entry.get("currentTime"),
+                        is_finished=entry.get("isFinished"),
+                        progress=entry.get("progress"),
+                        duration=entry.get("duration"),
+                        hide_from_continue_listening=entry.get(
+                            "hideFromContinueListening"
+                        ),
+                        finished_at=entry.get("finishedAt"),
+                    )
+                self._send_text("OK", HTTPStatus.OK)
+                return
 
             m = re.match(r"^/api/me/progress/([^/]+)$", path)
             if m:
-                updated = state.update_progress(
-                    m.group(1),
+                payload = raw_payload if isinstance(raw_payload, dict) else {}
+                state.update_progress(
+                    urllib.parse.unquote(m.group(1)),
                     current_time=payload.get("currentTime"),
                     is_finished=payload.get("isFinished"),
+                    progress=payload.get("progress"),
+                    duration=payload.get("duration"),
+                    hide_from_continue_listening=payload.get(
+                        "hideFromContinueListening"
+                    ),
+                    finished_at=payload.get("finishedAt"),
                 )
-                self._send_json(updated)
+                self._send_text("OK", HTTPStatus.OK)
                 return
 
             self._send_json({"error": f"unhandled PATCH {path}"}, HTTPStatus.NOT_FOUND)
@@ -861,6 +1654,13 @@ def make_handler(state: MockAbsState):
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            m = re.match(r"^/api/me/progress/([^/]+)$", path)
+            if m:
+                if state.delete_progress(urllib.parse.unquote(m.group(1))):
+                    self._send_text("OK", HTTPStatus.OK)
+                else:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                return
             m = re.match(r"^/api/me/item/([^/]+)/bookmark/(\d+)$", path)
             if m:
                 state.drop_bookmark(m.group(1), int(m.group(2)))
@@ -883,7 +1683,7 @@ def run_selftest() -> None:
         def req(
             method: str,
             path: str,
-            body: dict | None = None,
+            body: object | None = None,
             headers: dict | None = None,
         ):
             data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -909,16 +1709,273 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw)["user"]["accessToken"] == ACCESS_TOKEN
         st, raw, _ = req("GET", "/api/libraries")
         assert st == 200 and json.loads(raw)["libraries"][0]["id"] == LIBRARY_ID
-        st, raw, _ = req(
+        st, raw, hdrs = req(
             "GET",
             f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0",
         )
         library_items = json.loads(raw)["results"]
-        assert st == 200 and len(library_items) == 4
+        assert st == 200 and len(library_items) == len(BOOKS)
+        assert hdrs.get("ETag", "").startswith('W/"')
+        etag_items = hdrs["ETag"]
+        st_304, raw_304, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0",
+            headers={"If-None-Match": etag_items},
+        )
+        assert st_304 == 304 and raw_304 == b""
         num_chapters = {
             item["id"]: item["media"]["numChapters"] for item in library_items
         }
-        assert num_chapters == {"book-1": 5, "book-2": 2, "book-3": 6, "book-4": 3}
+        assert num_chapters["book-1"] == 5
+        assert num_chapters["book-2"] == 2
+        assert num_chapters["book-3"] == 6
+        assert num_chapters["book-4"] == 3
+
+        # limit=0 returns all items with full minified metadata
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=title&desc=0&minified=1&collapseseries=0",
+        )
+        all_items = json.loads(raw)["results"]
+        assert st == 200 and len(all_items) == len(BOOKS) and len(all_items) >= 8
+        assert all_items[0]["id"] == "book-1"
+        assert all(item.get("libraryId") == LIBRARY_ID for item in all_items)
+        assert all("addedAt" in item and "updatedAt" in item for item in all_items)
+        assert all("mediaSize" in item for item in all_items)
+        assert all("duration" in item["media"] for item in all_items)
+        items_by_id = {item["id"]: item for item in all_items}
+        assert items_by_id["book-5"]["media"]["metadata"]["seriesName"] == ""
+        assert (
+            items_by_id["book-6"]["media"]["metadata"]["seriesName"]
+            == "Fred, the Vampire Accountant #01"
+        )
+        assert (
+            items_by_id["book-7"]["media"]["metadata"]["seriesName"]
+            == "Secret Histories (Eddie Drood) #12, Nightside #13"
+        )
+
+        # Series filter + sequence sorting
+        series_filter = "series." + base64.b64encode(b"series-1").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&collapseseries=0&filter={series_filter}",
+        )
+        series_items = json.loads(raw)["results"]
+        assert st == 200 and [item["id"] for item in series_items] == [
+            "book-1",
+            "book-2",
+            "book-4",
+        ]
+
+        # Comma-series filter & two-series book filters
+        fred_filter = "series." + base64.b64encode(b"series-fred").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&filter={fred_filter}",
+        )
+        assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
+            "book-6"
+        ]
+        eddie_filter = "series." + base64.b64encode(b"series-eddie-drood").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&filter={eddie_filter}",
+        )
+        assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
+            "book-7"
+        ]
+        nightside_filter = "series." + base64.b64encode(b"series-nightside").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&filter={nightside_filter}",
+        )
+        assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
+            "book-7"
+        ]
+
+        # collapseseries=1 returns collapsed series + standalone books
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=title&desc=0&minified=1&collapseseries=1",
+        )
+        collapsed = json.loads(raw)["results"]
+        assert st == 200
+        collapsed_series = {
+            item["collapsedSeries"]["id"]: item["collapsedSeries"]
+            for item in collapsed
+            if item.get("collapsedSeries") is not None
+        }
+        standalone_ids = {
+            item["id"] for item in collapsed if item.get("collapsedSeries") is None
+        }
+        assert collapsed_series["series-1"]["libraryItemIds"] == [
+            "book-1",
+            "book-2",
+            "book-4",
+        ]
+        assert collapsed_series["series-1"]["numBooks"] == 3
+        assert collapsed_series["series-2"]["libraryItemIds"] == ["book-3"]
+        assert (
+            collapsed_series["series-fred"]["name"] == "Fred, the Vampire Accountant"
+        )
+        assert collapsed_series["series-eddie-drood"]["libraryItemIds"] == ["book-7"]
+        assert collapsed_series["series-nightside"]["libraryItemIds"] == ["book-7"]
+        assert {"book-5", "book-8"}.issubset(standalone_ids)
+
+        # Personalized shelves: continue-listening, continue-series, media-less shelves
+        st, raw, hdrs = req("GET", f"/api/libraries/{LIBRARY_ID}/personalized")
+        assert st == 200 and hdrs.get("ETag", "").startswith('W/"')
+        shelves = {s["id"]: s for s in json.loads(raw)}
+        assert shelves["continue-listening"]["entities"][0]["media"]["metadata"][
+            "seriesName"
+        ].startswith("Midnight Tales")
+        assert shelves["continue-series"]["entities"][0]["media"]["metadata"][
+            "series"
+        ] == {"id": "series-2", "name": "Midnight Tales II", "sequence": "1"}
+        assert (
+            shelves["continue-series"]["entities"][0]["media"]["metadata"]["seriesName"]
+            == ""
+        )
+        assert shelves["recent-series"]["labelStringKey"] == "LabelRecentSeries"
+        assert "media" not in shelves["recent-series"]["entities"][0]
+        assert shelves["newest-authors"]["labelStringKey"] == "LabelNewestAuthors"
+        assert "media" not in shelves["newest-authors"]["entities"][0]
+
+        # Multi-file book detail & second file streaming
+        st, raw, _ = req("GET", "/api/items/book-8")
+        book8_detail = json.loads(raw)
+        assert st == 200 and len(book8_detail["media"]["audioFiles"]) == 2
+        st, raw, hdrs = req("HEAD", "/api/items/book-8/file/file-book-8-part2")
+        assert (
+            st == 200
+            and raw == b""
+            and int(hdrs["Content-Length"])
+            == book8_detail["media"]["audioFiles"][1]["metadata"]["size"]
+        )
+
+        # Distinct cover for book-4 + weak ETag / 304 on cover
+        st, cover1, _ = req("GET", "/api/items/book-1/cover")
+        st4, cover4, hdrs4 = req("GET", "/api/items/book-4/cover")
+        assert st == 200 and st4 == 200 and cover4.startswith(b"\x89PNG")
+        assert cover4 != cover1
+        assert hdrs4.get("ETag", "").startswith('W/"')
+        st4_304, raw4_304, _ = req(
+            "GET", "/api/items/book-4/cover", headers={"If-None-Match": hdrs4["ETag"]}
+        )
+        assert st4_304 == 304 and raw4_304 == b""
+
+        # ABS 2.37.1 progress wire parity (text/plain "OK", 400 on empty batch, MediaProgress.js:245, DELETE)
+        st, raw, _ = req("PATCH", "/api/me/progress/batch/update", [])
+        assert st == 400
+        # Prime book-2 with currentTime=50.0, then verify MediaProgress.js:245 trap
+        st, raw, hdrs = req(
+            "PATCH", "/api/me/progress/book-2", {"currentTime": 50.0, "progress": 0.5}
+        )
+        assert st == 200 and raw == b"OK" and hdrs.get("Content-Type", "").startswith("text/plain")
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"isFinished": True, "currentTime": 0.0}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 200 and json.loads(raw)["isFinished"] is False
+
+        # Re-prime book-2 to 50.0, then mark finished cleanly via batch/update without currentTime
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"currentTime": 50.0, "progress": 0.5}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, hdrs = req(
+            "PATCH",
+            "/api/me/progress/batch/update",
+            [{"libraryItemId": "book-2", "isFinished": True}],
+        )
+        assert st == 200 and raw == b"OK" and hdrs.get("Content-Type", "").startswith("text/plain")
+        st, raw, me_hdrs = req("GET", "/api/me/progress/book-2")
+        assert st == 200 and json.loads(raw)["isFinished"] is True
+        etag_before = me_hdrs["ETag"]
+        # Un-finishing a finished book resets currentTime and progress to 0.0
+        st, raw, _ = req("PATCH", "/api/me/progress/book-2", {"isFinished": False})
+        assert st == 200 and raw == b"OK"
+        st, raw, me_hdrs2 = req("GET", "/api/me/progress/book-2")
+        prog_after_unfinish = json.loads(raw)
+        assert (
+            st == 200
+            and prog_after_unfinish["currentTime"] == 0.0
+            and prog_after_unfinish["progress"] == 0.0
+            and prog_after_unfinish["isFinished"] is False
+        )
+        assert me_hdrs2["ETag"] != etag_before
+
+        # In-progress reset via currentTime=0.0, progress=0.0 + DELETE /api/me/progress/{id}
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"currentTime": 50.0, "progress": 0.5}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"currentTime": 0.0, "progress": 0.0}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        prog_obj = json.loads(raw)
+        assert (
+            st == 200
+            and prog_obj["currentTime"] == 0.0
+            and prog_obj["progress"] == 0.0
+            and prog_obj["isFinished"] is False
+        )
+        prog_id = prog_obj.get("id")
+        assert prog_id
+        st, _, _ = req("DELETE", f"/api/me/progress/{prog_id}")
+        assert st == 200
+        st, _, _ = req("DELETE", f"/api/me/progress/{prog_id}")
+        assert st == 404
+        st, _, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 404
+        st, raw, _ = req("GET", "/api/me")
+        assert st == 200 and all(
+            p["libraryItemId"] != "book-2" for p in json.loads(raw)["mediaProgress"]
+        )
+
+        # Per-test /__download_config failure (including transient failCount) + delay hooks and reset in /__reset
+        st, raw, _ = req(
+            "POST",
+            "/__download_config",
+            {
+                "failItemIds": {"book-2": 503},
+                "failCount": 1,
+                "chunkDelayMs": 5,
+                "chunkSize": 1024,
+            },
+        )
+        assert st == 200 and json.loads(raw)["chunkDelayMs"] == 5
+        st, _, _ = req("GET", "/api/items/book-2/file/file-book-2-main")
+        assert st == 503
+        st, raw, _ = req(
+            "GET",
+            "/api/items/book-2/file/file-book-2-main",
+            headers={"Range": "bytes=0-43"},
+        )
+        assert st == 206 and len(raw) == 44
+        st, raw, _ = req(
+            "GET",
+            "/api/items/book-1/file/file-book-1-main",
+            headers={"Range": "bytes=0-2047"},
+        )
+        assert st == 206 and len(raw) == 2048
+        st, _, _ = req("POST", "/__reset")
+        assert st == 200
+        st, raw, _ = req("GET", "/__download_config")
+        assert (
+            st == 200
+            and json.loads(raw)["chunkDelayMs"] == 0
+            and json.loads(raw)["failItemIds"] == {}
+        )
+        st, raw, _ = req(
+            "GET",
+            "/api/items/book-2/file/file-book-2-main",
+            headers={"Range": "bytes=0-43"},
+        )
+        assert st == 206 and len(raw) == 44
         st, raw, _ = req("GET", "/api/items/book-1")
         detail = json.loads(raw)
         assert st == 200 and [
