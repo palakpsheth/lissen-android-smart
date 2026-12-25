@@ -23,6 +23,7 @@ class CachedCoverProvider
   constructor(
     @param:ApplicationContext private val context: Context,
     private val properties: ShortTermCacheStorageProperties,
+    private val pruner: CoverCachePruner,
   ) {
     private val locks = ConcurrentHashMap<String, Mutex>()
 
@@ -67,18 +68,23 @@ class CachedCoverProvider
       val dest = properties.provideCoverPath(cacheKey)
 
       return withContext(Dispatchers.IO) {
-        fetch()
-          .fold(
-            onSuccess = { source ->
-              val blurred = source.withBlur(context)
-              dest.parentFile?.mkdirs()
-              blurred.copyTo(dest, overwrite = true)
-              if (blurred != source) blurred.delete()
-              source.delete()
-              OperationResult.Success(dest.ensureSrgb())
-            },
-            onFailure = { OperationResult.Error(OperationError.InternalError, it.message) },
-          )
+        when (val result = fetch()) {
+          is OperationResult.Success -> {
+            val source = result.data
+            val blurred = source.withBlur(context)
+            dest.parentFile?.mkdirs()
+            blurred.copyTo(dest, overwrite = true)
+            if (blurred != source) blurred.delete()
+            source.delete()
+            val cached = dest.ensureSrgb()
+            pruner.maybePrune(properties.provideCoverCacheFolder(), cached.length())
+            OperationResult.Success(cached)
+          }
+
+          is OperationResult.Error -> {
+            OperationResult.Error(OperationError.InternalError, result.message)
+          }
+        }
       }
     }
   }

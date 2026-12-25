@@ -3,6 +3,7 @@ package org.grakovne.lissen.content.cache.temporary
 import android.content.Context
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -14,7 +15,7 @@ class ShortTermCacheStoragePropertiesTest {
   private fun properties(dir: File): ShortTermCacheStorageProperties {
     val context =
       mockk<Context> {
-        every { externalCacheDir } returns dir
+        every { cacheDir } returns dir
       }
     return ShortTermCacheStorageProperties(context)
   }
@@ -27,6 +28,7 @@ class ShortTermCacheStoragePropertiesTest {
 
     val path = properties.provideCoverPath("book-1")
 
+    assertTrue(path.startsWith(dir))
     assertEquals(properties.provideCoverCacheFolder(), path.parentFile)
     assertTrue(path.name.matches(Regex("[0-9a-f]{64}")))
   }
@@ -54,18 +56,20 @@ class ShortTermCacheStoragePropertiesTest {
   }
 
   @Test
-  fun `falls back to internal cache when external cache is unavailable`(
+  fun `externalCacheDirIsNotUsed`(
     @TempDir dir: File,
   ) {
     val context =
       mockk<Context> {
-        every { externalCacheDir } returns null
         every { cacheDir } returns dir
       }
     val properties = ShortTermCacheStorageProperties(context)
 
-    val path = properties.provideCoverPath("book-1")
+    val coverPath = properties.provideCoverPath("book-1")
+    val groupPath = properties.provideGroupCoverPath("ser-1")
 
-    assertTrue(path.startsWith(dir))
+    assertTrue(coverPath.startsWith(dir))
+    assertTrue(groupPath.startsWith(dir))
+    verify(exactly = 0) { context.externalCacheDir }
   }
 }

@@ -22,7 +22,8 @@ class GroupCoverProviderTest {
   private val mediaProvider = mockk<LissenMediaProvider>()
   private val composer = mockk<GroupCoverComposer>()
   private val properties = mockk<ShortTermCacheStorageProperties>()
-  private val provider = GroupCoverProvider(mediaProvider, composer, properties)
+  private val pruner = CoverCachePruner()
+  private val provider = GroupCoverProvider(mediaProvider, composer, properties, pruner)
 
   @Test
   fun `returns the cached composite without fetching or recomposing`(
@@ -45,6 +46,7 @@ class GroupCoverProviderTest {
   ) = runBlocking {
     val dest = File(dir, "composed")
     every { properties.provideGroupCoverPath(any()) } returns dest
+    every { properties.provideGroupCoverCacheFolder() } returns dir
     coEvery { mediaProvider.fetchBookCover("b1") } returns OperationResult.Success(File(dir, "b1"))
     coEvery { mediaProvider.fetchBookCover("b2") } returns OperationResult.Success(File(dir, "b2"))
     every { composer.compose(any()) } returns Buffer().apply { writeUtf8("PNGBYTES") }
@@ -64,6 +66,7 @@ class GroupCoverProviderTest {
   ) = runBlocking {
     val dest = File(dir, "composed")
     every { properties.provideGroupCoverPath(any()) } returns dest
+    every { properties.provideGroupCoverCacheFolder() } returns dir
     coEvery { mediaProvider.fetchBookCover("b1") } returns OperationResult.Error(OperationError.NetworkError)
     coEvery { mediaProvider.fetchBookCover("b2") } returns OperationResult.Success(File(dir, "b2"))
     every { composer.compose(any()) } returns Buffer().apply { writeUtf8("PNG") }
@@ -86,5 +89,35 @@ class GroupCoverProviderTest {
 
     assertInstanceOf(OperationResult.Error::class.java, result)
     assertEquals(OperationError.InternalError, (result as OperationResult.Error).code)
+  }
+
+  @Test
+  fun `prunes older group covers after writing when over cap`(
+    @TempDir dir: File,
+  ) = runBlocking {
+    val smallPruner =
+      CoverCachePruner(
+        maxBytes = 20,
+        pruneToRatio = 0.5,
+        debounceBytes = 1,
+        debounceMillis = 0L,
+      )
+    val pruningProvider = GroupCoverProvider(mediaProvider, composer, properties, smallPruner)
+    val stale =
+      File(dir, "stale_cover").apply {
+        writeBytes(ByteArray(20))
+        setLastModified(1_000L)
+      }
+    val dest = File(dir, "fresh_cover")
+    every { properties.provideGroupCoverPath(any()) } returns dest
+    every { properties.provideGroupCoverCacheFolder() } returns dir
+    coEvery { mediaProvider.fetchBookCover("b1") } returns OperationResult.Success(File(dir, "b1"))
+    every { composer.compose(any()) } returns Buffer().apply { writeUtf8("PNGBYTES") }
+
+    val result = pruningProvider.provideGroupCover("ser-1", listOf("b1"))
+
+    assertInstanceOf(OperationResult.Success::class.java, result)
+    assertTrue(dest.exists())
+    assertTrue(!stale.exists())
   }
 }

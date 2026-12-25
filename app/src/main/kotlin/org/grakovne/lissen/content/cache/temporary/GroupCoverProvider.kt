@@ -25,6 +25,7 @@ class GroupCoverProvider
     private val mediaProvider: LissenMediaProvider,
     private val composer: GroupCoverComposer,
     private val properties: ShortTermCacheStorageProperties,
+    private val pruner: CoverCachePruner,
   ) {
     private val locks = ConcurrentHashMap<String, Mutex>()
 
@@ -80,6 +81,7 @@ class GroupCoverProvider
         when {
           covers.size == coverItemIds.size -> {
             composed.writeToFile(dest)
+            pruner.maybePrune(properties.provideGroupCoverCacheFolder(), dest.length())
             OperationResult.Success(dest)
           }
 
@@ -87,6 +89,7 @@ class GroupCoverProvider
             Timber.w("Composed partial group cover for $key (${covers.size}/${coverItemIds.size}), skipping persistent cache")
             val temp = File.createTempFile("group_cover_", null, dest.parentFile)
             composed.writeToFile(temp)
+            pruner.maybePrune(properties.provideGroupCoverCacheFolder(), temp.length())
             OperationResult.Success(temp)
           }
         }

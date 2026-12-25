@@ -31,11 +31,7 @@ class ShortTermCacheStorageProperties
         .resolve(SHORT_TERM_CACHE_FOLDER)
         .resolve(GROUP_COVER_CACHE_FOLDER_NAME)
 
-    private fun baseFolder(): File =
-      context
-        .externalCacheDir
-        ?.takeIf { it.exists() && it.canWrite() }
-        ?: context.cacheDir
+    private fun baseFolder(): File = context.cacheDir
 
     companion object {
       const val SHORT_TERM_CACHE_FOLDER = "short_term_cache"
