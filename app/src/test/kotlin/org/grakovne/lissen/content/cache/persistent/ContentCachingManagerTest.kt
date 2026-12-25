@@ -7,8 +7,16 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -596,6 +604,73 @@ class ContentCachingManagerTest {
       assertEquals(CacheStatus.Completed, resumedStates.last().status)
       assertEquals(5 * mb, f0.length())
       assertFalse(partialFile(f0).exists())
+    }
+
+    @Test
+    fun `collecting on Dispatchers IO with CoroutineExceptionHandler emits progress and completes`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val server = MockWebServer()
+      server.start()
+      try {
+        val payload = "a".repeat(128 * 1024)
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "audio/mpeg")
+            .body(payload)
+            .build(),
+        )
+        val f0 = File(dir, "f0.mp4")
+        every { properties.provideMediaCachePatch("book", "f0") } returns f0
+        coEvery { bookRepository.fetchBook("book") } returns null
+        coEvery { channel.provideDownloadClient() } returns OkHttpClient.Builder().build()
+        val fileUri = mockk<Uri>()
+        every { fileUri.toString() } returns server.url("/api/items/book/file/f0").toString()
+        every { channel.provideFileUri("book", "f0") } returns fileUri
+        coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+        coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+        var failure: Throwable? = null
+        val collected = mutableListOf<CacheState>()
+        val scope =
+          CoroutineScope(
+            SupervisorJob() + Dispatchers.IO +
+              CoroutineExceptionHandler { _, throwable ->
+                failure = throwable
+              },
+          )
+        val job =
+          scope.launch(start = CoroutineStart.LAZY) {
+            try {
+              manager
+                .cacheMediaItem(
+                  item(
+                    chapters = listOf(chapter("c0", 0.0, 20.0)),
+                    files = listOf(file("f0", 20.0, size = payload.length.toLong())),
+                  ),
+                  AllItemsDownloadOption,
+                  channel,
+                  0.0,
+                ).collect { state ->
+                  collected += state
+                }
+            } catch (ex: Throwable) {
+              failure = ex
+            }
+          }
+        job.start()
+        job.join()
+
+        failure?.let { throw it }
+        assertTrue(collected.any { it.status == CacheStatus.Caching && it.bytesDone > 0L && it.bytesTotal == payload.length.toLong() })
+        assertEquals(CacheStatus.Completed, collected.last().status)
+        assertTrue(f0.exists())
+        assertEquals(payload.length.toLong(), f0.length())
+      } finally {
+        server.close()
+      }
     }
   }
 }
