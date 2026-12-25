@@ -10,4 +10,5 @@ data class RecentBook(
   val author: String?,
   val listenedPercentage: Int?,
   val listenedLastUpdate: Long?,
+  val seriesName: String? = null,
 )

@@ -8,29 +8,39 @@ import com.squareup.moshi.JsonClass
 data class PersonalizedFeedResponse(
   val id: String,
   val labelStringKey: String,
-  val entities: List<PersonalizedFeedItemResponse>,
+  val entities: List<PersonalizedFeedItemResponse> = emptyList(),
 )
 
 @Keep
 @JsonClass(generateAdapter = true)
 data class PersonalizedFeedItemResponse(
   val id: String,
-  val libraryId: String,
-  val media: PersonalizedFeedItemMediaResponse?,
+  val libraryId: String? = null,
+  val media: PersonalizedFeedItemMediaResponse? = null,
 )
 
 @Keep
 @JsonClass(generateAdapter = true)
 data class PersonalizedFeedItemMediaResponse(
-  val id: String,
-  val metadata: PersonalizedFeedItemMetadataResponse,
+  val id: String? = null,
+  val metadata: PersonalizedFeedItemMetadataResponse? = null,
 )
 
 @Keep
 @JsonClass(generateAdapter = true)
 data class PersonalizedFeedItemMetadataResponse(
-  val title: String,
-  val subtitle: String?,
-  val authorName: String?,
-  val author: String?,
+  val title: String = "",
+  val subtitle: String? = null,
+  val authorName: String? = null,
+  val author: String? = null,
+  val seriesName: String? = null,
+  val series: PersonalizedFeedSeriesResponse? = null,
+)
+
+@Keep
+@JsonClass(generateAdapter = true)
+data class PersonalizedFeedSeriesResponse(
+  val id: String? = null,
+  val name: String? = null,
+  val sequence: String? = null,
 )

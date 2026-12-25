@@ -3,6 +3,7 @@ package org.grakovne.lissen.channel.common
 import android.content.Context
 import com.squareup.moshi.Moshi
 import okhttp3.Interceptor
+import org.grakovne.lissen.channel.audiobookshelf.common.model.user.PersonalizedFeedSeriesAdapter
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.domain.fixUriScheme
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
@@ -35,6 +36,7 @@ class ApiClient(
     private val moshi: Moshi =
       Moshi
         .Builder()
+        .add(PersonalizedFeedSeriesAdapter())
         .build()
   }
 }
