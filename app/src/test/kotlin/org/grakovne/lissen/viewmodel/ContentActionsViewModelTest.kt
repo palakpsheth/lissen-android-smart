@@ -1,0 +1,364 @@
+package org.grakovne.lissen.viewmodel
+
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.coVerifyOrder
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.grakovne.lissen.channel.common.OperationError
+import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.persistent.CacheState
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
+import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.outbox.PendingActionProcessor
+import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
+import org.grakovne.lissen.domain.AllItemsDownloadOption
+import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookActionTarget
+import org.grakovne.lissen.domain.BookProgress
+import org.grakovne.lissen.domain.BookProgressState
+import org.grakovne.lissen.domain.CacheStatus
+import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.DownloadQueueItem
+import org.grakovne.lissen.domain.DownloadQueueState
+import org.grakovne.lissen.domain.Library
+import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.PendingAction
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
+import org.grakovne.lissen.domain.ProgressUpdatePayload
+import org.grakovne.lissen.domain.SeriesActionTarget
+import org.grakovne.lissen.persistence.preferences.LibraryPreferences
+import org.grakovne.lissen.playback.MediaRepository
+import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ContentActionsViewModelTest {
+  private val testDispatcher = UnconfinedTestDispatcher()
+  private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
+  private val localCacheRepository = mockk<LocalCacheRepository>(relaxed = true)
+  private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
+  private val downloadQueueRepository = mockk<DownloadQueueRepository>(relaxed = true)
+  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
+  private val pendingActionProcessor = mockk<PendingActionProcessor>(relaxed = true)
+  private val catalogRepository = mockk<CatalogRepository>(relaxed = true)
+  private val libraryPreferences = mockk<LibraryPreferences>(relaxed = true)
+  private val progressChangeNotifier = ProgressChangeNotifier()
+  private val mediaRepository = mockk<MediaRepository>(relaxed = true)
+  private val playbackSynchronizationService = mockk<PlaybackSynchronizationService>(relaxed = true)
+  private val playingBook = MutableStateFlow<DetailedItem?>(null)
+  private val forceCacheFlow = MutableStateFlow(false)
+
+  private lateinit var viewModel: ContentActionsViewModel
+
+  @BeforeEach
+  fun setup() {
+    Dispatchers.setMain(testDispatcher)
+    every { mediaRepository.playingBook } returns playingBook
+    every { libraryPreferences.forceCacheFlow } returns forceCacheFlow
+    every { libraryPreferences.isForceCache() } returns false
+    every { libraryPreferences.getPreferredLibrary() } returns Library("lib-1", "Audiobooks", LibraryType.LIBRARY)
+    every { downloadQueueRepository.observeAll() } returns flowOf(emptyList())
+    every { pendingActionRepository.observeCount(any()) } returns flowOf(0)
+    every { localCacheRepository.observeMediaProgress(any()) } returns flowOf(null)
+    every { downloadCoordinator.statusOf(any()) } returns CacheState(CacheStatus.Idle)
+
+    viewModel =
+      ContentActionsViewModel(
+        mediaChannel = mediaChannel,
+        localCacheRepository = localCacheRepository,
+        downloadCoordinator = downloadCoordinator,
+        downloadQueueRepository = downloadQueueRepository,
+        pendingActionRepository = pendingActionRepository,
+        pendingActionProcessor = pendingActionProcessor,
+        catalogRepository = catalogRepository,
+        libraryPreferences = libraryPreferences,
+        progressChangeNotifier = progressChangeNotifier,
+        mediaRepository = mediaRepository,
+        playbackSynchronizationService = playbackSynchronizationService,
+      )
+  }
+
+  @AfterEach
+  fun teardown() {
+    Dispatchers.resetMain()
+  }
+
+  @Test
+  fun `markBookCompleted updates local progress, enqueues outbox without currentTime, triggers drain and notifies`() =
+    runTest {
+      viewModel.markBookCompleted(BookActionTarget(bookId = "b1", title = "Dune"))
+
+      coVerify {
+        localCacheRepository.applyProgressMark(
+          bookIds = listOf("b1"),
+          isFinished = true,
+          outboxPayloads = listOf(ProgressUpdatePayload(libraryItemId = "b1", isFinished = true)),
+          now = any(),
+        )
+      }
+      verify { pendingActionProcessor.requestDrain() }
+    }
+
+  @Test
+  fun `markBookNew prefers deleteProgressId when server progressId is known and falls back to zeroed payload otherwise`() =
+    runTest {
+      coEvery { localCacheRepository.fetchBookProgressMap(listOf("b1", "b2")) } returns
+        mapOf(
+          "b1" to BookProgress("b1", currentTime = 120.0, progress = 0.5, isFinished = false, lastUpdate = 10L, progressId = "prog-1"),
+        )
+
+      viewModel.applyProgressMark(listOf("b1", "b2"), isFinished = false)
+
+      coVerify {
+        localCacheRepository.applyProgressMark(
+          bookIds = listOf("b1", "b2"),
+          isFinished = false,
+          outboxPayloads =
+            listOf(
+              ProgressUpdatePayload(libraryItemId = "b1", deleteProgressId = "prog-1"),
+              ProgressUpdatePayload(libraryItemId = "b2", isFinished = false, currentTime = 0.0, progress = 0.0),
+            ),
+          now = any(),
+        )
+      }
+      verify { pendingActionProcessor.requestDrain() }
+    }
+
+  @Test
+  fun `marking the playing book resets sync before transaction and restarts playback after`() =
+    runTest {
+      playingBook.value = detailedItem("b1")
+
+      viewModel.applyProgressMark(listOf("b1"), isFinished = true)
+
+      coVerifyOrder {
+        playbackSynchronizationService.resetForManualMark("b1")
+        localCacheRepository.applyProgressMark(
+          bookIds = listOf("b1"),
+          isFinished = true,
+          outboxPayloads = listOf(ProgressUpdatePayload(libraryItemId = "b1", isFinished = true)),
+          now = any(),
+        )
+        pendingActionProcessor.requestDrain()
+        mediaRepository.restartFromBeginning(isFinished = true)
+      }
+    }
+
+  @Test
+  fun `marking another book leaves playback untouched`() =
+    runTest {
+      playingBook.value = detailedItem("b2")
+
+      viewModel.applyProgressMark(listOf("b1"), isFinished = false)
+
+      verify(exactly = 0) { playbackSynchronizationService.resetForManualMark(any()) }
+      verify(exactly = 0) { mediaRepository.restartFromBeginning(any()) }
+    }
+
+  @Test
+  fun `markSeriesCompleted and markSeriesNew resolve series books when target bookIds are empty`() =
+    runTest {
+      val target = SeriesActionTarget(seriesId = "s1", seriesName = "Dune Saga", libraryId = "lib-1", libraryType = LibraryType.LIBRARY)
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "s1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(
+          listOf(
+            Book(id = "b1", subtitle = null, series = "Dune Saga #1", title = "Dune", author = "Frank Herbert"),
+            Book(id = "b2", subtitle = null, series = "Dune Saga #2", title = "Dune Messiah", author = "Frank Herbert"),
+          ),
+        )
+
+      viewModel.markSeriesCompleted(target)
+
+      coVerify {
+        localCacheRepository.applyProgressMark(
+          bookIds = listOf("b1", "b2"),
+          isFinished = true,
+          outboxPayloads =
+            listOf(
+              ProgressUpdatePayload(libraryItemId = "b1", isFinished = true),
+              ProgressUpdatePayload(libraryItemId = "b2", isFinished = true),
+            ),
+          now = any(),
+        )
+      }
+    }
+
+  @Test
+  fun `book download controls route through DownloadCoordinator`() =
+    runTest {
+      val target = BookActionTarget(bookId = "b1", title = "Dune", libraryId = "lib-1", libraryType = LibraryType.LIBRARY)
+
+      viewModel.downloadBook(target)
+      viewModel.pauseDownload("b1")
+      viewModel.resumeDownload("b1")
+      viewModel.stopDownload("b1")
+      viewModel.removeDownload("b1")
+      viewModel.retryDownload("b1")
+
+      coVerifyOrder {
+        downloadCoordinator.enqueueBook(target, AllItemsDownloadOption, 0.0)
+        downloadCoordinator.pause("b1")
+        downloadCoordinator.resume("b1")
+        downloadCoordinator.stop("b1")
+        downloadCoordinator.remove("b1")
+        downloadCoordinator.retry("b1")
+      }
+    }
+
+  @Test
+  fun `downloadSeries sorts by series sequence and filters out finished, downloaded and queued books`() =
+    runTest {
+      val target = SeriesActionTarget(seriesId = "s1", seriesName = "Saga", libraryId = "lib-1", libraryType = LibraryType.LIBRARY)
+      val b1 = Book(id = "b1", subtitle = null, series = "Saga #1", title = "One", author = null)
+      val b2 = Book(id = "b2", subtitle = null, series = "Saga #2", title = "Two", author = null)
+      val b3 = Book(id = "b3", subtitle = null, series = "Saga #3", title = "Three", author = null)
+      val b4 = Book(id = "b4", subtitle = null, series = "Saga #4", title = "Four", author = null)
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "s1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(b4, b2, b3, b1))
+      coEvery { localCacheRepository.fetchFinishedBookIds(any()) } returns setOf("b1")
+      coEvery { localCacheRepository.fetchDownloadedIds(any()) } returns setOf("b2")
+      coEvery { downloadQueueRepository.fetchAll() } returns
+        listOf(
+          DownloadQueueItem(
+            itemId = "b3",
+            title = "Three",
+            seriesId = "s1",
+            seriesTitle = "Saga",
+            option = AllItemsDownloadOption,
+            currentPosition = 0.0,
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            state = DownloadQueueState.QUEUED,
+            sequential = true,
+            bytesDone = 0L,
+            bytesTotal = 0L,
+            attempts = 0,
+            lastError = null,
+            enqueuedAt = 1L,
+            updatedAt = 1L,
+          ),
+        )
+
+      viewModel.downloadSeries(target)
+
+      coVerify(exactly = 1) { downloadCoordinator.enqueueSeries(target, listOf(b4)) }
+    }
+
+  @Test
+  fun `series download controls route pause, resume, stop and remove including already-downloaded series books`() =
+    runTest {
+      val target =
+        SeriesActionTarget(
+          seriesId = "s1",
+          seriesName = "Saga",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          bookIds = listOf("b1", "b2"),
+        )
+      coEvery { localCacheRepository.fetchDownloadedIds(listOf("b1", "b2")) } returns setOf("b1")
+
+      viewModel.pauseSeriesDownloads(target)
+      viewModel.resumeSeriesDownloads(target)
+      viewModel.stopSeriesDownloads(target)
+      viewModel.removeSeriesDownloads(target)
+
+      coVerifyOrder {
+        downloadCoordinator.pauseSeries("s1")
+        downloadCoordinator.resumeSeries("s1")
+        downloadCoordinator.stopSeries("s1")
+        downloadCoordinator.removeSeries("s1")
+        downloadCoordinator.remove("b1")
+      }
+      coVerify(exactly = 0) { downloadCoordinator.remove("b2") }
+    }
+
+  @Test
+  fun `retrySync delegates to PendingActionProcessor retryBlocked`() =
+    runTest {
+      viewModel.retrySync()
+
+      coVerify(exactly = 1) { pendingActionProcessor.retryBlocked() }
+    }
+
+  @Test
+  fun `observeBookState reflects progress, download status, queue row and pending sync`() =
+    runTest {
+      coEvery { localCacheRepository.fetchBookProgressMap(listOf("b1")) } returns
+        mapOf("b1" to BookProgress("b1", currentTime = 50.0, progress = 0.25, isFinished = false, lastUpdate = 1L))
+      coEvery { catalogRepository.fetchDurations(listOf("b1")) } returns mapOf("b1" to 200.0)
+      coEvery { localCacheRepository.fetchDownloadedIds(listOf("b1")) } returns setOf("b1")
+      coEvery { pendingActionRepository.fetchById("progress:b1") } returns
+        PendingAction(
+          id = "progress:b1",
+          type = PendingActionType.PROGRESS_UPDATE,
+          payload = "{}",
+          createdAt = 1L,
+          updatedAt = 1L,
+          attempts = 1,
+          lastError = "Network error",
+          state = PendingActionState.BLOCKED,
+        )
+
+      val state = viewModel.observeBookState("b1").first()
+
+      assertEquals(BookProgressState.InProgress(25), state.progressState)
+      assertTrue(state.isDownloaded)
+      assertTrue(state.pendingSync)
+    }
+
+  @Test
+  fun `seriesBooks falls back to catalogRepository on channel error and resolveSeriesId queries preferred library`() =
+    runTest {
+      val fallbackBook = Book(id = "b1", subtitle = null, series = "Saga #1", title = "One", author = null)
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "s1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Error(OperationError.NetworkError)
+      coEvery { catalogRepository.fetchSeriesBooks("s1") } returns listOf(fallbackBook)
+      coEvery { catalogRepository.findSeriesIdByName("lib-1", "Saga") } returns "s1"
+
+      val books = viewModel.seriesBooks(SeriesActionTarget(seriesId = "s1", seriesName = "Saga"))
+      val resolvedId = viewModel.resolveSeriesId("Saga")
+
+      assertEquals(listOf(fallbackBook), books)
+      assertEquals("s1", resolvedId)
+    }
+
+  private fun detailedItem(id: String) =
+    DetailedItem(
+      id = id,
+      title = "Title $id",
+      subtitle = null,
+      author = "Author",
+      narrator = null,
+      publisher = null,
+      series = emptyList(),
+      year = null,
+      abstract = null,
+      files = emptyList(),
+      chapters = emptyList(),
+      progress = null,
+      libraryId = "lib-1",
+      localProvided = false,
+      createdAt = 0L,
+      updatedAt = 0L,
+    )
+}

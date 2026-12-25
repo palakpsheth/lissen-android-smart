@@ -23,6 +23,7 @@ import org.grakovne.lissen.channel.common.DEFAULT_USER_AGENT
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.logging.LogExportScheduler
@@ -30,7 +31,6 @@ import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.grakovne.lissen.playback.MediaRepository
-import org.grakovne.lissen.playback.service.OfflineSessionSyncService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -43,7 +43,7 @@ class ConnectionSettingsViewModelTest {
   private val session = mockk<SessionPreferences>(relaxed = true)
   private val connection = mockk<ConnectionPreferences>(relaxed = true)
   private val preferencesReset = mockk<PreferencesReset>(relaxed = true)
-  private val offlineSessionSyncService = mockk<OfflineSessionSyncService>(relaxed = true)
+  private val accountDataResetter = mockk<AccountDataResetter>(relaxed = true)
   private val mediaRepository = mockk<MediaRepository>(relaxed = true)
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
@@ -59,7 +59,7 @@ class ConnectionSettingsViewModelTest {
       connection,
       mediaRepository,
       preferencesReset,
-      offlineSessionSyncService,
+      accountDataResetter,
       conditionalCache,
       hostProvider,
       schemeResolver,
@@ -347,14 +347,15 @@ class ConnectionSettingsViewModelTest {
     }
 
     @Test
-    fun `logout drops the offline rows after the account is cleared`() {
+    fun `logout resets account data after the account is cleared`() {
       viewModel.logout()
 
       verifyOrder {
         logExportScheduler.cancelPendingSync()
+        conditionalCache.invalidateAll()
         mediaRepository.clearPlayingBook()
         preferencesReset.clearAll()
-        offlineSessionSyncService.dropAllSessions()
+        accountDataResetter.resetAsync()
       }
     }
   }

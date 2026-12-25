@@ -1,0 +1,176 @@
+package org.grakovne.lissen.content.outbox
+
+import android.content.Context
+import android.content.Intent
+import androidx.room.withTransaction
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.coVerifyOrder
+import io.mockk.mockk
+import io.mockk.mockkConstructor
+import io.mockk.mockkStatic
+import io.mockk.slot
+import io.mockk.unmockkConstructor
+import io.mockk.unmockkStatic
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runTest
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
+import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
+import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
+import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import java.util.concurrent.atomic.AtomicInteger
+
+class AccountDataResetterTest {
+  private val outboxGate = OutboxGate()
+  private val syncService = mockk<PlaybackSynchronizationService>(relaxed = true)
+  private val processor = mockk<PendingActionProcessor>(relaxed = true)
+  private val catalogSync = mockk<CatalogSyncService>(relaxed = true)
+  private val coordinator = mockk<DownloadCoordinator>(relaxed = true)
+  private val database = mockk<LocalCacheStorage>(relaxed = true)
+  private val pendingActions = mockk<PendingActionRepository>(relaxed = true)
+  private val downloadQueue = mockk<DownloadQueueRepository>(relaxed = true)
+  private val catalog = mockk<CatalogRepository>(relaxed = true)
+  private val localCache = mockk<LocalCacheRepository>(relaxed = true)
+  private val bookmarks = mockk<CachedBookmarkRepository>(relaxed = true)
+  private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
+  private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
+  private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
+  private val notifier = mockk<ProgressChangeNotifier>(relaxed = true)
+  private val context = mockk<Context>(relaxed = true)
+
+  private lateinit var resetter: AccountDataResetterImpl
+
+  @BeforeEach
+  fun setup() {
+    mockkConstructor(Intent::class)
+    mockkStatic("androidx.room.RoomDatabaseKt")
+    val txSlot = slot<suspend () -> Any?>()
+    coEvery { database.withTransaction(capture(txSlot)) } coAnswers { txSlot.captured.invoke() }
+
+    resetter =
+      AccountDataResetterImpl(
+        outboxGate = outboxGate,
+        playbackSynchronizationService = syncService,
+        pendingActionProcessor = processor,
+        catalogSyncServiceProvider = { catalogSync },
+        downloadCoordinator = coordinator,
+        database = database,
+        pendingActions = pendingActions,
+        downloadQueue = downloadQueue,
+        catalogRepository = catalog,
+        localCache = localCache,
+        bookmarks = bookmarks,
+        conditionalCache = conditionalCache,
+        apiHttpCache = apiHttpCache,
+        contentCachingManager = contentCachingManager,
+        progressChangeNotifier = notifier,
+        context = context,
+      )
+  }
+
+  @AfterEach
+  fun teardown() {
+    unmockkStatic("androidx.room.RoomDatabaseKt")
+    unmockkConstructor(Intent::class)
+  }
+
+  @Test
+  fun `reset advances generation, stops workers outside dbMutex, wipes stores in one transaction and clears caches`() =
+    runTest {
+      var generationDuringCancel = -1L
+      var dbLockedDuringCancel = true
+      var dbLockedDuringTx = false
+
+      coEvery { processor.cancelDrain() } coAnswers {
+        generationDuringCancel = outboxGate.generation()
+        dbLockedDuringCancel = outboxGate.dbMutex.isLocked
+      }
+      coEvery { catalogSync.cancelAndJoin() } coAnswers {
+        assertFalse(outboxGate.dbMutex.isLocked)
+      }
+      coEvery { coordinator.stopAllAndJoin(suppressPersist = true) } coAnswers {
+        assertFalse(outboxGate.dbMutex.isLocked)
+      }
+      coEvery { downloadQueue.clearAll() } coAnswers {
+        dbLockedDuringTx = outboxGate.dbMutex.isLocked
+      }
+
+      assertEquals(0L, outboxGate.generation())
+
+      resetter.reset()
+
+      assertEquals(1L, outboxGate.generation())
+      assertEquals(1L, generationDuringCancel)
+      assertFalse(dbLockedDuringCancel)
+      assertTrue(dbLockedDuringTx)
+
+      coVerifyOrder {
+        syncService.cancelSynchronization()
+        processor.cancelDrain()
+        catalogSync.cancelAndJoin()
+        coordinator.stopAllAndJoin(suppressPersist = true)
+        contentCachingManager.removeAllPartialFiles()
+        downloadQueue.clearAll()
+        catalog.clearAll()
+        pendingActions.dropAll()
+        bookmarks.dropPending()
+        localCache.dropAllMediaProgress()
+        coordinator.clear()
+        context.stopService(any())
+        conditionalCache.invalidateAll()
+        apiHttpCache.evictAll()
+        notifier.clear()
+      }
+      coVerify(exactly = 1) { database.withTransaction(any<suspend () -> Any?>()) }
+    }
+
+  @Test
+  fun `resetMutex serializes concurrent resetAsync and suspend reset calls`() =
+    runTest {
+      val firstInsideCancel = CompletableDeferred<Unit>()
+      val releaseFirst = CompletableDeferred<Unit>()
+      val activeResets = AtomicInteger(0)
+      val maxConcurrentResets = AtomicInteger(0)
+
+      coEvery { processor.cancelDrain() } coAnswers {
+        val current = activeResets.incrementAndGet()
+        maxConcurrentResets.updateAndGet { maxOf(it, current) }
+        if (!firstInsideCancel.isCompleted) {
+          firstInsideCancel.complete(Unit)
+          releaseFirst.await()
+        }
+      }
+      coEvery { notifier.clear() } answers {
+        activeResets.decrementAndGet()
+      }
+
+      val asyncJob = resetter.resetAsync()
+      firstInsideCancel.await()
+
+      val secondReset = async { resetter.reset() }
+      releaseFirst.complete(Unit)
+
+      asyncJob.join()
+      secondReset.await()
+
+      assertEquals(1, maxConcurrentResets.get())
+      assertEquals(2L, outboxGate.generation())
+      coVerify(exactly = 2) { downloadQueue.clearAll() }
+      coVerify(exactly = 2) { apiHttpCache.evictAll() }
+    }
+}

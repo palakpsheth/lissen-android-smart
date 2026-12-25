@@ -50,4 +50,13 @@ interface CachedBookmarkDao {
     syncState: Int,
     createdAt: Long,
   ): Int
+
+  @Query(
+    """
+    DELETE
+    FROM cached_bookmark
+    WHERE syncState IN (2, 3)
+    """,
+  )
+  suspend fun deletePending(): Int
 }

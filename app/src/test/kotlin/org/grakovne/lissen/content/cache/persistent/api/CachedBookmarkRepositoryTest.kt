@@ -93,4 +93,12 @@ class CachedBookmarkRepositoryTest {
 
       assertFalse(repository.deleteBookmark("book-1", 10.0))
     }
+
+  @Test
+  fun `dropPending delegates to dao deletePending`() =
+    runBlocking {
+      repository.dropPending()
+
+      coVerify(exactly = 1) { dao.deletePending() }
+    }
 }

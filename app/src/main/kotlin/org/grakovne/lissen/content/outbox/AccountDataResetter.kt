@@ -1,11 +1,37 @@
 package org.grakovne.lissen.content.outbox
 
+import android.content.Context
+import android.content.Intent
+import androidx.room.withTransaction
+import dagger.Binds
 import dagger.Module
-import dagger.Provides
 import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
+import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.ContentCachingService
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
+import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
+import timber.log.Timber
+import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 
 interface AccountDataResetter {
@@ -14,21 +40,79 @@ interface AccountDataResetter {
   suspend fun reset()
 }
 
-/**
- * Temporary Wave 3.0 Hilt binding so component generation stays green across Waves 3.0-3C
- * before Wave 3.5 replaces this with AccountDataResetterImpl and a @Binds module.
- */
-@Module
-@InstallIn(SingletonComponent::class)
-internal object TemporaryAccountDataResetterModule {
-  @Provides
-  @Singleton
-  fun provideTemporaryAccountDataResetter(localCacheRepository: LocalCacheRepository): AccountDataResetter =
-    object : AccountDataResetter {
-      override fun resetAsync(): Job = Job().apply { complete() }
+@Singleton
+class AccountDataResetterImpl
+  @Inject
+  constructor(
+    private val outboxGate: OutboxGate,
+    private val playbackSynchronizationService: PlaybackSynchronizationService,
+    private val pendingActionProcessor: PendingActionProcessor,
+    private val catalogSyncServiceProvider: Provider<CatalogSyncService>,
+    private val downloadCoordinator: DownloadCoordinator,
+    private val database: LocalCacheStorage,
+    private val pendingActions: PendingActionRepository,
+    private val downloadQueue: DownloadQueueRepository,
+    private val catalogRepository: CatalogRepository,
+    private val localCache: LocalCacheRepository,
+    private val bookmarks: CachedBookmarkRepository,
+    private val conditionalCache: ConditionalCache,
+    private val apiHttpCache: ApiHttpCache,
+    private val contentCachingManager: ContentCachingManager,
+    private val progressChangeNotifier: ProgressChangeNotifier,
+    @param:ApplicationContext private val context: Context,
+  ) : AccountDataResetter {
+    private val resetMutex = Mutex()
+    private val scope =
+      CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+          CoroutineExceptionHandler { _, throwable ->
+            Timber.e(throwable, "Account data reset failed")
+          },
+      )
 
-      override suspend fun reset() {
-        localCacheRepository.dropAllOfflineSessions()
+    override fun resetAsync(): Job =
+      scope.launch {
+        reset()
+      }
+
+    override suspend fun reset() {
+      resetMutex.withLock {
+        outboxGate.nextGeneration()
+
+        playbackSynchronizationService.cancelSynchronization()
+        pendingActionProcessor.cancelDrain()
+        catalogSyncServiceProvider.get().cancelAndJoin()
+        downloadCoordinator.stopAllAndJoin(suppressPersist = true)
+
+        contentCachingManager.removeAllPartialFiles()
+
+        outboxGate.withDbLock {
+          database.withTransaction {
+            downloadQueue.clearAll()
+            catalogRepository.clearAll()
+            pendingActions.dropAll()
+            bookmarks.dropPending()
+            localCache.dropAllMediaProgress()
+          }
+        }
+
+        downloadCoordinator.clear()
+        try {
+          context.stopService(Intent(context, ContentCachingService::class.java))
+        } catch (ex: Exception) {
+          Timber.w(ex, "Unable to stop caching service during account reset")
+        }
+        conditionalCache.invalidateAll()
+        apiHttpCache.evictAll()
+        progressChangeNotifier.clear()
       }
     }
+  }
+
+@Module
+@InstallIn(SingletonComponent::class)
+interface AccountDataResetterModule {
+  @Binds
+  @Singleton
+  fun bindAccountDataResetter(impl: AccountDataResetterImpl): AccountDataResetter
 }

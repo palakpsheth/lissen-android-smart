@@ -54,8 +54,8 @@ fun DisconnectServerComposable(
       confirmLabel = stringResource(R.string.disconnect_from_server_confirm),
       onConfirm = {
         showConfirmation = false
-        navController.showLogin()
         viewModel.logout()
+        navController.showLogin()
       },
       onDismissRequest = { showConfirmation = false },
     )

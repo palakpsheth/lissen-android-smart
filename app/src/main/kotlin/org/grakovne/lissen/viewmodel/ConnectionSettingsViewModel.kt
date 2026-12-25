@@ -22,6 +22,7 @@ import org.grakovne.lissen.channel.common.DEFAULT_USER_AGENT
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.LocalUrl.Companion.clean
 import org.grakovne.lissen.domain.connection.LocalUrl.Companion.isReachable
@@ -32,7 +33,6 @@ import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.grakovne.lissen.playback.MediaRepository
-import org.grakovne.lissen.playback.service.OfflineSessionSyncService
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -46,7 +46,7 @@ class ConnectionSettingsViewModel
     private val connection: ConnectionPreferences,
     private val mediaRepository: MediaRepository,
     private val preferencesReset: PreferencesReset,
-    private val offlineSessionSyncService: OfflineSessionSyncService,
+    private val accountDataResetter: AccountDataResetter,
     private val conditionalCache: ConditionalCache,
     private val hostProvider: AudiobookshelfHostProvider,
     private val schemeResolver: SchemeResolver,
@@ -171,8 +171,7 @@ class ConnectionSettingsViewModel
       mediaRepository.clearPlayingBook()
       preferencesReset.clearAll()
 
-      // There is no account left to upload the offline rows to, so they are dropped too.
-      offlineSessionSyncService.dropAllSessions()
+      accountDataResetter.resetAsync()
     }
 
     private fun fetchConnectionHost() {
