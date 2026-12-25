@@ -76,7 +76,8 @@ class ContentCachingNotificationServiceTest {
 
     assertTrue("Expected book title in '$title'", title.contains("Black Ops"))
     assertTrue("Expected queue position '2 of 3' in '$title'", title.contains("2 of 3"))
-    assertTrue("Expected percent '42%' in '$text'", text.contains("42%"))
+    // 420 / (1_000 + 1_000) across active items b2 + b3
+    assertTrue("Expected percent '21%' in '$text'", text.contains("21%"))
     assertTrue("Expected speed '3.2 MB/s' in '$text'", text.contains("3.2 MB/s"))
     assertTrue("Expected ETA '12 min 05 s' in '$text'", text.contains("12 min 05 s"))
     assertTrue(notification.flags and Notification.FLAG_ONGOING_EVENT != 0)
