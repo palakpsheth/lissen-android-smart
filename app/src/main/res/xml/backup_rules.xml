@@ -9,4 +9,16 @@
     <exclude
         domain="root"
         path="no_backup" />
+    <exclude
+        domain="database"
+        path="lissen_local_cache_storage" />
+    <exclude
+        domain="database"
+        path="lissen_local_cache_storage-wal" />
+    <exclude
+        domain="database"
+        path="lissen_local_cache_storage-shm" />
+    <exclude
+        domain="database"
+        path="lissen_local_cache_storage-journal" />
 </full-backup-content>
