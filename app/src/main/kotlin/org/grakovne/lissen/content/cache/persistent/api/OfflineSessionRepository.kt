@@ -56,7 +56,7 @@ class OfflineSessionRepository
 
     suspend fun fetch(): List<OfflineSession> =
       pendingActions
-        .fetchAll()
+        .fetchPending()
         .asSequence()
         .filter { it.type == PendingActionType.OFFLINE_SESSION }
         .mapNotNull { decodeSession(it.payload) }

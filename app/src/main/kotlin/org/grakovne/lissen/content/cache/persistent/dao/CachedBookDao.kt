@@ -147,6 +147,8 @@ interface CachedBookDao {
         }
         ?: cachedBook?.playlists.orEmpty()
 
+    val existingProgress = cachedBook?.progress ?: fetchMediaProgress(book.id)
+
     val mediaProgress =
       book
         .progress
@@ -156,6 +158,7 @@ interface CachedBookDao {
             currentTime = progress.currentTime,
             isFinished = progress.isFinished,
             lastUpdate = progress.lastUpdate,
+            progressId = existingProgress?.progressId,
           )
         }
 
@@ -199,7 +202,13 @@ interface CachedBookDao {
   @Query("SELECT * FROM detailed_books WHERE seriesId IN (:seriesIds)")
   suspend fun fetchBooksBySeriesIds(seriesIds: List<String>): List<BookEntity>
 
-  @Query("SELECT * FROM detailed_books WHERE (libraryId IS NULL OR libraryId = :libraryId) AND seriesId IS NOT NULL")
+  @Query(
+    """
+    SELECT * FROM detailed_books
+    WHERE (libraryId IS NULL OR libraryId = :libraryId)
+      AND (seriesId IS NOT NULL OR (seriesJson IS NOT NULL AND seriesJson != '[]'))
+    """,
+  )
   suspend fun fetchSeriesBooksOfLibrary(libraryId: String): List<BookEntity>
 
   @Query("SELECT EXISTS(SELECT 1 FROM catalog_books WHERE id = :bookId)")

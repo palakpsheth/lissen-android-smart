@@ -26,6 +26,7 @@ import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityRe
 import org.grakovne.lissen.content.cache.persistent.converter.MediaProgressEntityConverter
 import org.grakovne.lissen.content.cache.persistent.entity.BookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.BookSeriesDto
+import org.grakovne.lissen.content.cache.persistent.entity.CachedBookmarkEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogSeriesEntity
 import org.grakovne.lissen.content.cache.persistent.entity.MediaProgressEntity
@@ -145,6 +146,8 @@ class CatalogRepositoryTest {
   @Test
   fun replaceCatalogPreservesMultiSeriesBookInBothSeriesWithDistinctSequences() =
     runBlocking {
+      // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — Night Fall (aaf3c755-4065-42ea-8538-32c7e97754c4)
+      // belongs to Secret Histories (Eddie Drood) #12 and Nightside #13 in collapsedSeries.libraryItemIds.
       val collapsedSh =
         item("sh11", "Drood 11", collapsed = CollapsedSeries("ser-sh", "Secret Histories (Eddie Drood)", 3, listOf("sh11", "nf", "sh13")))
       val collapsedNs =
@@ -451,5 +454,162 @@ class CatalogRepositoryTest {
 
       repository.upsertBooks(listOf(Book("b1", null, null, "Book 1", "Author")), "lib-1", 1000L)
       assertEquals(listOf("b1"), repository.searchBooks("lib-1", "Book 1", 10).map { it.id })
+    }
+
+  @Test
+  fun applyRemoteProgressPersistsProgressIdAndFetchBookProgressMapReturnsIt() =
+    runBlocking {
+      val cachedBookRepository =
+        CachedBookRepository(
+          bookDao = database.cachedBookDao(),
+          properties = mockk<OfflineBookStorageProperties>(relaxed = true),
+          cachedBookEntityConverter = CachedBookEntityConverter(),
+          cachedBookEntityDetailedConverter = mockk<CachedBookEntityDetailedConverter>(relaxed = true),
+          cachedBookEntityRecentConverter = CachedBookEntityRecentConverter(),
+          mediaProgressEntityConverter = MediaProgressEntityConverter(),
+          cachedLibraryRepository = mockk<CachedLibraryRepository>(relaxed = true),
+          preferences = mockk<LibraryPreferences>(relaxed = true),
+        )
+
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress =
+          listOf(
+            BookProgress("b1", currentTime = 42.5, progress = 0.425, isFinished = false, lastUpdate = 1000L, progressId = "mp-server-1"),
+            BookProgress("b2", currentTime = 100.0, progress = 1.0, isFinished = true, lastUpdate = 2000L, progressId = "mp-server-2"),
+          ),
+        pendingBookIds = emptySet(),
+      )
+
+      val progressMap = cachedBookRepository.fetchBookProgressMap(listOf("b1", "b2"))
+      assertEquals("mp-server-1", progressMap["b1"]?.progressId)
+      assertEquals(42.5, progressMap["b1"]?.currentTime)
+      assertEquals("mp-server-2", progressMap["b2"]?.progressId)
+      assertEquals(true, progressMap["b2"]?.isFinished)
+
+      cachedBookRepository.applyMediaProgress(listOf("b1"), currentTime = 0.0, isFinished = true, lastUpdate = 3000L)
+      assertEquals("mp-server-1", cachedBookRepository.fetchBookProgressMap(listOf("b1"))["b1"]?.progressId)
+
+      cachedBookRepository.applyMediaProgress(listOf("b1"), currentTime = 0.0, isFinished = false, lastUpdate = 4000L)
+      assertNull(cachedBookRepository.fetchBookProgressMap(listOf("b1"))["b1"]?.progressId)
+    }
+
+  @Test
+  fun realCollectionFloatCollisionsCommaSeriesZeroChaptersAndLikeEscapingBehaveDeterministically() =
+    runBlocking {
+      // Real-data provenance: ABS 2.37.1 live DB (2026-12-24):
+      // - 3 float-collision series: Star Wars: The New Jedi Order ('01'/'1-19'),
+      //   Descendants of War ('4'/'04'), Star Wars: Rise of the Empire Era (Legends) ('01'/'01').
+      // - 3 comma-in-name series: Fred, the Vampire Accountant (9 books),
+      //   Fred, the Vampire Accountant (GraphicAudio) (8 books), Have Sword, Will Travel (2 books).
+      // - 291/1,943 books have numChapters = 0 with valid audioFiles duration.
+      val collapsedNjo =
+        item(
+          "njo-all",
+          "A Complete Omnibus",
+          collapsed = CollapsedSeries("ser-njo", "Star Wars: The New Jedi Order", 2, listOf("njo-all", "njo-1")),
+        )
+      val collapsedDow =
+        item(
+          "dow-4",
+          "Beta Book",
+          collapsed = CollapsedSeries("ser-dow", "Descendants of War", 2, listOf("dow-4", "dow-04")),
+        )
+      val collapsedRise =
+        item(
+          "rise-b",
+          "Same Title",
+          collapsed = CollapsedSeries("ser-rise", "Star Wars: Rise of the Empire Era (Legends)", 2, listOf("rise-b", "rise-a")),
+        )
+      val collapsedFred =
+        item(
+          "fred-2",
+          "Deadly Assessments",
+          collapsed = CollapsedSeries("ser-fred", "Fred, the Vampire Accountant", 2, listOf("fred-2", "fred-1")),
+        )
+      val zeroChapterBook =
+        LibraryItem(
+          id = "zero-ch",
+          libraryId = "lib-1",
+          media =
+            Media(
+              numChapters = 0,
+              metadata =
+                LibraryMetadata(
+                  title = "100% Pure_Audio\\Edition",
+                  subtitle = null,
+                  seriesName = null,
+                  authorName = "Author",
+                ),
+              duration = 36_000.0,
+            ),
+        )
+
+      repository.replaceCatalog(
+        libraryId = "lib-1",
+        items =
+          listOf(
+            item("njo-all", "A Complete Omnibus", "Star Wars: The New Jedi Order #1-19"),
+            item("njo-1", "Vector Prime", "Star Wars: The New Jedi Order #01"),
+            item("dow-4", "Beta Book", "Descendants of War #4"),
+            item("dow-04", "Alpha Book", "Descendants of War #04"),
+            item("rise-b", "Same Title", "Star Wars: Rise of the Empire Era (Legends) #01"),
+            item("rise-a", "Same Title", "Star Wars: Rise of the Empire Era (Legends) #01"),
+            item("fred-2", "Deadly Assessments", "Fred, the Vampire Accountant #02"),
+            item(
+              "fred-1",
+              "The Utterly Uninteresting and Unadventurous Tales of Fred, the Vampire Accountant",
+              "Fred, the Vampire Accountant #01",
+            ),
+            zeroChapterBook,
+          ),
+        collapsedSeriesItems = listOf(collapsedNjo, collapsedDow, collapsedRise, collapsedFred),
+        now = 100L,
+      )
+
+      assertEquals(listOf("njo-1", "njo-all"), repository.fetchSeriesBooks("ser-njo").map { it.id })
+      assertEquals(listOf("dow-04", "dow-4"), repository.fetchSeriesBooks("ser-dow").map { it.id })
+      assertEquals(listOf("rise-a", "rise-b"), repository.fetchSeriesBooks("ser-rise").map { it.id })
+      assertEquals(listOf("fred-1", "fred-2"), repository.fetchSeriesBooks("ser-fred").map { it.id })
+      assertEquals(36_000.0, repository.fetchDurations(listOf("zero-ch"))["zero-ch"])
+
+      // Literal %, _, and \ search terms must not match unrelated books via SQLite LIKE wildcards
+      assertEquals(listOf("zero-ch"), repository.searchBooks("lib-1", "100%", 10).map { it.id })
+      assertEquals(listOf("zero-ch"), repository.searchBooks("lib-1", "Pure_Audio", 10).map { it.id })
+      assertEquals(listOf("zero-ch"), repository.searchBooks("lib-1", """Audio\Edition""", 10).map { it.id })
+    }
+
+  @Test
+  fun cachedBookmarkCleanupDeletesPendingAndNonDownloadedSyncedWhilePreservingDownloadedSynced() =
+    runBlocking {
+      database.cachedBookDao().upsertBook(
+        BookEntity(
+          id = "dl-book",
+          title = "Downloaded",
+          subtitle = null,
+          author = null,
+          narrator = null,
+          year = null,
+          abstract = null,
+          publisher = null,
+          duration = 100,
+          libraryId = "lib-1",
+          seriesJson = null,
+          seriesNames = null,
+          seriesId = null,
+          createdAt = 0L,
+          updatedAt = 0L,
+        ),
+      )
+      val bookmarkDao = database.cachedBookmarkDao()
+      bookmarkDao.upsert(CachedBookmarkEntity("dl-book:10", "Keep Synced", "dl-book", 1L, 10L, syncState = 1))
+      bookmarkDao.upsert(CachedBookmarkEntity("dl-book:20", "Drop Pending", "dl-book", 2L, 20L, syncState = 2))
+      bookmarkDao.upsert(CachedBookmarkEntity("remote-book:10", "Drop Remote Synced", "remote-book", 3L, 10L, syncState = 1))
+
+      bookmarkDao.deletePending()
+      bookmarkDao.deleteNonDownloaded()
+
+      assertEquals(listOf("dl-book:10"), bookmarkDao.fetchByLibraryItemId("dl-book").map { it.id })
+      assertTrue(bookmarkDao.fetchByLibraryItemId("remote-book").isEmpty())
     }
 }

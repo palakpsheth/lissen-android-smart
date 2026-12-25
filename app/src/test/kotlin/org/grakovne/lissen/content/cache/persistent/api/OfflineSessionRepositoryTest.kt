@@ -21,12 +21,18 @@ class OfflineSessionRepositoryTest {
   private val repository = OfflineSessionRepository(pendingActions)
 
   @Test
-  fun `fetch returns decoded offline sessions ordered by startedAt`() =
+  fun `fetch returns only pending decoded offline sessions ordered by startedAt and ignores blocked rows`() =
     runTest {
-      coEvery { pendingActions.fetchAll() } returns
+      coEvery { pendingActions.fetchPending() } returns
         listOf(
           offlineAction(session(id = "s2", startedAt = 2_000L)),
           PendingAction("progress:b1", PendingActionType.PROGRESS_UPDATE, "{}", 1L, 1L, 0, null, PendingActionState.PENDING),
+          offlineAction(session(id = "s1", startedAt = 1_000L)),
+        )
+      coEvery { pendingActions.fetchAll() } returns
+        listOf(
+          offlineAction(session(id = "s-blocked", startedAt = 500L)).copy(state = PendingActionState.BLOCKED),
+          offlineAction(session(id = "s2", startedAt = 2_000L)),
           offlineAction(session(id = "s1", startedAt = 1_000L)),
         )
 
@@ -34,6 +40,8 @@ class OfflineSessionRepositoryTest {
 
       assertEquals(listOf("s1", "s2"), result.map { it.id })
       assertEquals(listOf(LibraryType.LIBRARY, LibraryType.LIBRARY), result.map { it.libraryType })
+      coVerify(exactly = 1) { pendingActions.fetchPending() }
+      coVerify(exactly = 0) { pendingActions.fetchAll() }
     }
 
   @Test

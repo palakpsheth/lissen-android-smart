@@ -223,6 +223,29 @@ class CachedBookRepositoryTest {
     }
 
   @Test
+  fun `fetchSeriesItems matches secondary series in seriesJson and post-filters substring false positives`() =
+    runBlocking {
+      // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — Night Fall (aaf3c755-4065-42ea-8538-32c7e97754c4)
+      // belongs to Secret Histories (Eddie Drood) #12 (primary seriesId) and Nightside #13 (2nd entry in seriesJson).
+      val nightFallJson =
+        """[{"title":"Secret Histories (Eddie Drood)","sequence":"12","id":"ser-sh"},{"title":"Nightside","sequence":"13","id":"ser-ns"}]"""
+      val falsePositiveJson =
+        """[{"title":"Nightside Extended","sequence":"1","id":"ser-ns-extra"}]"""
+      val querySlot = slot<SupportSQLiteQuery>()
+      coEvery { bookDao.fetchCachedBooks(capture(querySlot)) } returns
+        listOf(
+          entity("nf", author = "Simon R. Green", seriesId = "ser-sh", seriesJson = nightFallJson),
+          entity("other", author = "Simon R. Green", seriesId = "ser-ns-extra", seriesJson = falsePositiveJson),
+        )
+
+      val books = repository.fetchSeriesItems(LIBRARY_ID, "ser-ns", libraryType = LibraryType.LIBRARY)
+
+      assertTrue(querySlot.captured.sql.contains("seriesJson LIKE ?"))
+      assertEquals(listOf("nf"), books.map { it.id })
+      assertEquals("Secret Histories (Eddie Drood) #12, Nightside #13", books.single().series)
+    }
+
+  @Test
   fun `series carries all cover ids and leaves capping to the view`() =
     runBlocking {
       stubGrouped(
@@ -901,15 +924,50 @@ class CachedBookRepositoryTest {
     }
 
   @Test
-  fun `fetchBookProgressMap maps local media progress to BookProgress`() =
+  fun `fetchBookProgressMap maps local media progress including progressId to BookProgress`() =
     runBlocking {
-      coEvery { bookDao.fetchMediaProgress(listOf("b1")) } returns
-        listOf(MediaProgressEntity("b1", 30.0, false, 500L))
+      coEvery { bookDao.fetchMediaProgress(listOf("b1", "b2")) } returns
+        listOf(
+          MediaProgressEntity("b1", 30.0, false, 500L, progressId = "mp-b1"),
+          MediaProgressEntity("b2", 0.0, true, 900L, progressId = null),
+        )
 
       assertEquals(
-        mapOf("b1" to BookProgress("b1", 30.0, 0.0, false, 500L)),
-        repository.fetchBookProgressMap(listOf("b1")),
+        mapOf(
+          "b1" to BookProgress("b1", 30.0, 0.0, false, 500L, progressId = "mp-b1"),
+          "b2" to BookProgress("b2", 0.0, 0.0, true, 900L, progressId = null),
+        ),
+        repository.fetchBookProgressMap(listOf("b1", "b2")),
       )
+    }
+
+  @Test
+  fun `applyMediaProgress preserves existing progressId when marking finished and clears on mark new`() =
+    runBlocking {
+      coEvery { bookDao.fetchMediaProgress(listOf("b1")) } returns
+        listOf(MediaProgressEntity("b1", 25.0, false, 100L, progressId = "mp-b1"))
+      val chunks = mutableListOf<List<MediaProgressEntity>>()
+      coEvery { bookDao.upsertMediaProgress(capture(chunks)) } returns Unit
+
+      repository.applyMediaProgress(listOf("b1"), currentTime = 0.0, isFinished = true, lastUpdate = 200L)
+      assertEquals(MediaProgressEntity("b1", 0.0, true, 200L, progressId = "mp-b1"), chunks[0].single())
+
+      repository.applyMediaProgress(listOf("b1"), currentTime = 0.0, isFinished = false, lastUpdate = 300L)
+      assertEquals(MediaProgressEntity("b1", 0.0, false, 300L, progressId = null), chunks[1].single())
+    }
+
+  @Test
+  fun `syncProgress preserves existing progressId when writing playback progress`() =
+    runBlocking {
+      val item = orderedItem(listOf(orderedChapter("c0", index = 0, publishedAt = 1L)), currentTime = null)
+      coEvery { bookDao.fetchMediaProgress("b1") } returns
+        MediaProgressEntity("b1", 2.0, false, 10L, progressId = "mp-b1")
+      val slot = slot<MediaProgressEntity>()
+      coEvery { bookDao.upsertMediaProgress(capture(slot)) } returns Unit
+
+      repository.syncProgress(item, PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0))
+
+      assertEquals("mp-b1", slot.captured.progressId)
     }
 
   @Test

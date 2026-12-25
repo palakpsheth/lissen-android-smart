@@ -112,6 +112,9 @@ class CatalogBookEntityConverterTest {
 
   @Test
   fun `maps a detailed item with file duration fallback and multi-series links`() {
+    // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — Night Fall (aaf3c755-4065-42ea-8538-32c7e97754c4)
+    // is the dual-series crossover book in Secret Histories (Eddie Drood) #12 and Nightside #13;
+    // 291/1,943 books in the collection have 0 chapters with valid audioFiles duration.
     val detailed =
       DetailedItem(
         id = "nf",
@@ -169,5 +172,42 @@ class CatalogBookEntityConverterTest {
 
     val malformed = converter.toSeries(entity.copy(coverItemIds = "not-json"))
     assertEquals(emptyList<String>(), malformed.coverItemIds)
+  }
+
+  @Test
+  fun `maps a zero-chapter library item with valid audio duration and comma-in-name series`() {
+    // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — 291/1,943 books have numChapters = 0
+    // with positive media.duration, and 3 series (19 books) contain ", " in the series name
+    // including "Fred, the Vampire Accountant" (9 books).
+    val zeroChapterFred =
+      LibraryItem(
+        id = "fred-1",
+        libraryId = "lib-1",
+        media =
+          Media(
+            numChapters = 0,
+            metadata =
+              LibraryMetadata(
+                title = "The Utterly Uninteresting and Unadventurous Tales of Fred, the Vampire Accountant",
+                subtitle = null,
+                seriesName = "Fred, the Vampire Accountant #01",
+                authorName = "Drew Hayes",
+                narratorName = "Kirby Heyborne",
+                genres = listOf("Urban Fantasy"),
+              ),
+            duration = 36_420.5,
+          ),
+        addedAt = 100L,
+        updatedAt = 200L,
+      )
+
+    val entity = converter.fromLibraryItem(zeroChapterFred, seriesId = "ser-fred", now = 1000L)!!
+    val decodedSeries = converter.decodeSeriesDtos(entity.seriesJson)
+
+    assertEquals(36_420.5, entity.duration)
+    assertEquals("Fred, the Vampire Accountant #01", entity.seriesNames)
+    assertEquals(1, decodedSeries.size)
+    assertEquals("Fred, the Vampire Accountant", decodedSeries.single().title)
+    assertEquals("01", decodedSeries.single().sequence)
   }
 }

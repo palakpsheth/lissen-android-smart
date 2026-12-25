@@ -691,9 +691,16 @@ class LocalCacheStorageMigrationTest {
       assertEquals(1, cursor.getInt(0))
     }
 
-    db.query("SELECT currentTime FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+    db.query("SELECT currentTime, progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
       assertTrue(cursor.moveToFirst())
       assertEquals(42.0, cursor.getDouble(0), 0.0)
+      assertTrue(cursor.isNull(1))
+    }
+
+    db.execSQL("UPDATE media_progress SET progressId = 'mp-server-1' WHERE bookId = 'book-1'")
+    db.query("SELECT progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals("mp-server-1", cursor.getString(0))
     }
   }
 
@@ -708,9 +715,10 @@ class LocalCacheStorageMigrationTest {
 
     val db = helper.runMigrationsAndValidate(TEST_DB, 27, true, MIGRATION_25_26, MIGRATION_26_27)
 
-    db.query("SELECT currentTime FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+    db.query("SELECT currentTime, progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
       assertTrue(cursor.moveToFirst())
       assertEquals(15.0, cursor.getDouble(0), 0.0)
+      assertTrue(cursor.isNull(1))
     }
   }
 

@@ -16,10 +16,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
 import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.ContentCachingNotificationService
 import org.grakovne.lissen.content.cache.persistent.ContentCachingService
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
@@ -58,6 +60,7 @@ class AccountDataResetterImpl
     private val conditionalCache: ConditionalCache,
     private val apiHttpCache: ApiHttpCache,
     private val contentCachingManager: ContentCachingManager,
+    private val contentCachingNotificationService: ContentCachingNotificationService,
     private val progressChangeNotifier: ProgressChangeNotifier,
     @param:ApplicationContext private val context: Context,
   ) : AccountDataResetter {
@@ -79,7 +82,9 @@ class AccountDataResetterImpl
       resetMutex.withLock {
         outboxGate.nextGeneration()
 
-        playbackSynchronizationService.cancelSynchronization()
+        withContext(Dispatchers.Main.immediate) {
+          playbackSynchronizationService.cancelSynchronization()
+        }
         pendingActionProcessor.cancelDrain()
         catalogSyncServiceProvider.get().cancelAndJoin()
         downloadCoordinator.stopAllAndJoin(suppressPersist = true)
@@ -88,11 +93,14 @@ class AccountDataResetterImpl
 
         outboxGate.withDbLock {
           database.withTransaction {
-            downloadQueue.clearAll()
-            catalogRepository.clearAll()
-            pendingActions.dropAll()
-            bookmarks.dropPending()
-            localCache.dropAllMediaProgress()
+            outboxGate.withHeldLockInCurrentJob {
+              downloadQueue.clearAll()
+              catalogRepository.clearAll()
+              pendingActions.dropAll()
+              bookmarks.dropPending()
+              bookmarks.dropNonDownloaded()
+              localCache.dropAllMediaProgress()
+            }
           }
         }
 
@@ -102,6 +110,7 @@ class AccountDataResetterImpl
         } catch (ex: Exception) {
           Timber.w(ex, "Unable to stop caching service during account reset")
         }
+        contentCachingNotificationService.cancel()
         conditionalCache.invalidateAll()
         apiHttpCache.evictAll()
         progressChangeNotifier.clear()

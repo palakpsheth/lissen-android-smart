@@ -504,6 +504,8 @@ val MIGRATION_25_26 =
 val MIGRATION_26_27 =
   object : Migration(26, 27) {
     override fun migrate(db: SupportSQLiteDatabase) {
+      db.execSQL("ALTER TABLE media_progress ADD COLUMN progressId TEXT DEFAULT NULL")
+
       db.execSQL(
         """
         CREATE TABLE IF NOT EXISTS pending_actions (

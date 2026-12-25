@@ -398,8 +398,8 @@ class PendingActionProcessor
       generation: Long,
     ) {
       if (succeededIds.isEmpty() || outboxGate.generation() != generation) return
-      progressChangeNotifier.notify(succeededIds.toSet())
       mediaProvider.invalidateProgressCache()
+      progressChangeNotifier.notify(succeededIds.toSet())
     }
 
     private suspend fun processBookmarkCreate(
@@ -419,9 +419,10 @@ class PendingActionProcessor
       val existingDuplicate = findExistingSyncedBookmark(channel, payload)
       if (existingDuplicate != null) {
         outboxGate.withDbLockIfGeneration(generation) {
-          localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
-          localCacheRepository.upsertBookmark(existingDuplicate.copy(syncState = BookmarkSyncState.SYNCED))
-          pendingActions.deleteIfUnchanged(action.id, action.updatedAt)
+          if (pendingActions.deleteIfUnchanged(action.id, action.updatedAt)) {
+            localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
+            localCacheRepository.upsertBookmark(existingDuplicate.copy(syncState = BookmarkSyncState.SYNCED))
+          }
         }
         return null
       }
@@ -440,9 +441,10 @@ class PendingActionProcessor
       return when (result) {
         is OperationResult.Success -> {
           outboxGate.withDbLockIfGeneration(generation) {
-            localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
-            localCacheRepository.upsertBookmark(result.data.copy(syncState = BookmarkSyncState.SYNCED))
-            pendingActions.deleteIfUnchanged(action.id, action.updatedAt)
+            if (pendingActions.deleteIfUnchanged(action.id, action.updatedAt)) {
+              localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
+              localCacheRepository.upsertBookmark(result.data.copy(syncState = BookmarkSyncState.SYNCED))
+            }
           }
           null
         }
@@ -458,9 +460,10 @@ class PendingActionProcessor
                 syncState = BookmarkSyncState.SYNCED,
               )
             outboxGate.withDbLockIfGeneration(generation) {
-              localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
-              localCacheRepository.upsertBookmark(synthesized)
-              pendingActions.deleteIfUnchanged(action.id, action.updatedAt)
+              if (pendingActions.deleteIfUnchanged(action.id, action.updatedAt)) {
+                localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
+                localCacheRepository.upsertBookmark(synthesized)
+              }
             }
             null
           } else {
@@ -526,8 +529,9 @@ class PendingActionProcessor
       val result = mediaProvider.providePreferredChannel().dropBookmark(target)
       return if (result.isDeleteSuccess()) {
         outboxGate.withDbLockIfGeneration(generation) {
-          localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
-          pendingActions.deleteIfUnchanged(action.id, action.updatedAt)
+          if (pendingActions.deleteIfUnchanged(action.id, action.updatedAt)) {
+            localCacheRepository.deleteBookmark(payload.libraryItemId, payload.totalPosition)
+          }
         }
         null
       } else if (result is OperationResult.Error) {

@@ -13,12 +13,21 @@ import io.mockk.slot
 import io.mockk.unmockkConstructor
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
 import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.ContentCachingNotificationService
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
@@ -35,6 +44,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AccountDataResetterTest {
   private val outboxGate = OutboxGate()
   private val syncService = mockk<PlaybackSynchronizationService>(relaxed = true)
@@ -50,6 +60,7 @@ class AccountDataResetterTest {
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
   private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
+  private val notificationService = mockk<ContentCachingNotificationService>(relaxed = true)
   private val notifier = mockk<ProgressChangeNotifier>(relaxed = true)
   private val context = mockk<Context>(relaxed = true)
 
@@ -57,6 +68,7 @@ class AccountDataResetterTest {
 
   @BeforeEach
   fun setup() {
+    Dispatchers.setMain(UnconfinedTestDispatcher())
     mockkConstructor(Intent::class)
     mockkStatic("androidx.room.RoomDatabaseKt")
     val txSlot = slot<suspend () -> Any?>()
@@ -78,6 +90,7 @@ class AccountDataResetterTest {
         conditionalCache = conditionalCache,
         apiHttpCache = apiHttpCache,
         contentCachingManager = contentCachingManager,
+        contentCachingNotificationService = notificationService,
         progressChangeNotifier = notifier,
         context = context,
       )
@@ -87,6 +100,7 @@ class AccountDataResetterTest {
   fun teardown() {
     unmockkStatic("androidx.room.RoomDatabaseKt")
     unmockkConstructor(Intent::class)
+    Dispatchers.resetMain()
   }
 
   @Test
@@ -129,9 +143,11 @@ class AccountDataResetterTest {
         catalog.clearAll()
         pendingActions.dropAll()
         bookmarks.dropPending()
+        bookmarks.dropNonDownloaded()
         localCache.dropAllMediaProgress()
         coordinator.clear()
         context.stopService(any())
+        notificationService.cancel()
         conditionalCache.invalidateAll()
         apiHttpCache.evictAll()
         notifier.clear()
@@ -172,5 +188,44 @@ class AccountDataResetterTest {
       assertEquals(2L, outboxGate.generation())
       coVerify(exactly = 2) { downloadQueue.clearAll() }
       coVerify(exactly = 2) { apiHttpCache.evictAll() }
+    }
+
+  @Test
+  fun `reset runs cancelSynchronization on Main and does not deadlock when withTransaction switches Job`() =
+    runTest {
+      val mainSingleThread =
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+          Thread(runnable, "test-main-thread")
+        }
+      try {
+        val mainDispatcher = mainSingleThread.asCoroutineDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+
+        var syncCancelledThreadName: String? = null
+        io.mockk.every { syncService.cancelSynchronization() } answers {
+          syncCancelledThreadName = Thread.currentThread().name
+        }
+
+        val txSlot = slot<suspend () -> Any?>()
+        coEvery { database.withTransaction(capture(txSlot)) } coAnswers {
+          withContext(Job()) {
+            txSlot.captured.invoke()
+          }
+        }
+        coEvery { pendingActions.dropAll() } coAnswers {
+          outboxGate.withDbLock { }
+        }
+
+        withContext(Dispatchers.Default) {
+          resetter.reset()
+        }
+
+        assertEquals("test-main-thread", syncCancelledThreadName)
+        coVerify(exactly = 1) { bookmarks.dropPending() }
+        coVerify(exactly = 1) { bookmarks.dropNonDownloaded() }
+        coVerify(exactly = 1) { notificationService.cancel() }
+      } finally {
+        mainSingleThread.shutdownNow()
+      }
     }
 }

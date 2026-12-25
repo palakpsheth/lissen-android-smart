@@ -14,6 +14,8 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.channel.common.OperationError
@@ -22,6 +24,7 @@ import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PagedItems
@@ -92,8 +95,8 @@ class CatalogSyncServiceTest {
         mediaProvider.fetchMediaProgress()
         catalogRepository.replaceCatalog("lib-1", any(), any(), any())
         catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book"))
-        catalogRepository.markSynced("lib-1", any())
       }
+      coVerify(exactly = 0) { catalogRepository.markSynced(any(), any()) }
     }
 
   @Test
@@ -211,7 +214,7 @@ class CatalogSyncServiceTest {
     }
 
   @Test
-  fun `concurrent requestSync triggers are single-flight`() =
+  fun `concurrent non-forced requestSync triggers are single-flight`() =
     runTest {
       service =
         CatalogSyncService(
@@ -235,12 +238,109 @@ class CatalogSyncServiceTest {
         OperationResult.Success(PagedItems(emptyList(), 0, 0))
       coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
 
-      service.requestSync(force = true)
+      service.requestSync(force = false)
       started.await()
-      service.requestSync(force = true)
+      service.requestSync(force = false)
       gate.complete(OperationResult.Success(PagedItems(emptyList(), 0, 0)))
       service.cancelAndJoin()
 
       assertEquals(1, calls)
+    }
+
+  @Test
+  fun `forced requestSync cancels an in-flight sync and launches a forced revalidating sync`() =
+    runTest {
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+      val firstGate = CompletableDeferred<OperationResult<PagedItems<LibraryItem>>>()
+      val firstStarted = CompletableDeferred<Unit>()
+      val secondFinished = CompletableDeferred<Unit>()
+      val observedRevalidating = mutableListOf<Boolean>()
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } coAnswers {
+        val isRevalidating = refreshScope.isActive
+        observedRevalidating += isRevalidating
+        if (!firstStarted.isCompleted) {
+          firstStarted.complete(Unit)
+          firstGate.await()
+        } else {
+          OperationResult.Success(PagedItems(emptyList(), 0, 0))
+        }
+      }
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } coAnswers {
+        secondFinished.complete(Unit)
+        OperationResult.Success(emptyList())
+      }
+
+      service.requestSync(force = false)
+      firstStarted.await()
+      service.requestSync(force = true)
+      withContext(Dispatchers.Default) {
+        withTimeoutOrNull(5_000L) { secondFinished.await() }
+      }
+      firstGate.complete(OperationResult.Success(PagedItems(emptyList(), 0, 0)))
+      service.cancelAndJoin()
+
+      assertEquals(listOf(false, true), observedRevalidating)
+    }
+
+  @Test
+  fun `syncOnce reads pendingBookIds and applies remote progress inside the same outboxGate dbMutex lock and aborts on generation bump`() =
+    runTest {
+      val outboxGate = OutboxGate()
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+          outboxGate = outboxGate,
+        )
+      var lockedDuringPendingRead = false
+      var lockedDuringReplace = false
+      var lockedDuringApplyProgress = false
+
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+      coEvery { pendingActionRepository.pendingBookIds() } answers {
+        lockedDuringPendingRead = outboxGate.dbMutex.isLocked
+        setOf("pending-book")
+      }
+      coEvery { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) } answers {
+        lockedDuringReplace = outboxGate.dbMutex.isLocked
+      }
+      coEvery { catalogRepository.applyRemoteProgress("lib-1", any(), any()) } answers {
+        lockedDuringApplyProgress = outboxGate.dbMutex.isLocked
+      }
+
+      assertTrue(service.syncOnce(force = true))
+      assertTrue(lockedDuringPendingRead)
+      assertTrue(lockedDuringReplace)
+      assertTrue(lockedDuringApplyProgress)
+      assertFalse(outboxGate.dbMutex.isLocked)
+
+      coEvery { mediaProvider.fetchMediaProgress() } answers {
+        outboxGate.nextGeneration()
+        OperationResult.Success(emptyList())
+      }
+
+      assertFalse(service.syncOnce(force = true))
+      coVerify(exactly = 1) { catalogRepository.replaceCatalog(any(), any(), any(), any()) }
+      coVerify(exactly = 1) { catalogRepository.applyRemoteProgress(any(), any(), any()) }
     }
 }

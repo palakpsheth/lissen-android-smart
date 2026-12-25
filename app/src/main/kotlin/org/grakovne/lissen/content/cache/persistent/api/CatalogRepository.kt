@@ -604,8 +604,9 @@ class CatalogRepository
     ): List<Book> {
       val trimmed = query.trim()
       if (trimmed.isEmpty() || limit <= 0) return emptyList()
+      val escaped = escapeLikeQuery(trimmed)
       return dao
-        .searchBooks(libraryId = libraryId, pattern = "%$trimmed%", limit = limit)
+        .searchBooks(libraryId = libraryId, pattern = "%$escaped%", limit = limit)
         .map(converter::toBook)
     }
 
@@ -758,6 +759,7 @@ class CatalogRepository
                 currentTime = remote.currentTime,
                 isFinished = remote.isFinished,
                 lastUpdate = remote.lastUpdate,
+                progressId = remote.progressId ?: existing?.progressId,
               )
             } else {
               null
@@ -824,4 +826,14 @@ class CatalogRepository
       seriesName: String,
       sequence: String?,
     ): String = if (sequence.isNullOrBlank()) seriesName else "$seriesName #$sequence"
+
+    private fun escapeLikeQuery(raw: String): String =
+      buildString(raw.length) {
+        for (ch in raw) {
+          if (ch == '\\' || ch == '%' || ch == '_') {
+            append('\\')
+          }
+          append(ch)
+        }
+      }
   }

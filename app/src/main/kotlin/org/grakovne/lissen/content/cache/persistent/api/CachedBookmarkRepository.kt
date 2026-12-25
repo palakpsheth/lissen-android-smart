@@ -61,4 +61,8 @@ class CachedBookmarkRepository
     suspend fun dropPending() {
       dao.deletePending()
     }
+
+    suspend fun dropNonDownloaded() {
+      dao.deleteNonDownloaded()
+    }
   }

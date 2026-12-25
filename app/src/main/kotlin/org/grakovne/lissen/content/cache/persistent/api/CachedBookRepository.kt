@@ -256,16 +256,19 @@ class CachedBookRepository
           false -> hideCompletedClauses(libraryType)
         }
 
+      val escapedSeriesId = escapeLikePattern(seriesId)
       val sql =
         """
         SELECT detailed_books.* FROM detailed_books
         $join
-        WHERE seriesId = ? $filter
+        WHERE (seriesId = ? OR seriesJson LIKE ? ESCAPE '\') $filter
         """.trimIndent()
 
       return bookDao
-        .fetchCachedBooks(SimpleSQLiteQuery(sql, arrayOf<Any>(seriesId)))
-        .map { cachedBookEntityConverter.apply(it) }
+        .fetchCachedBooks(SimpleSQLiteQuery(sql, arrayOf<Any>(seriesId, "%$escapedSeriesId%")))
+        .filter { entity ->
+          entity.seriesId == seriesId || entity.decodedSeries().any { it.id == seriesId }
+        }.map { cachedBookEntityConverter.apply(it) }
     }
 
     private fun buildGroupedPageQuery(
@@ -792,6 +795,7 @@ class CachedBookRepository
               progress = 0.0,
               isFinished = entity.isFinished,
               lastUpdate = entity.lastUpdate,
+              progressId = entity.progressId,
             )
         }
     }
@@ -803,14 +807,25 @@ class CachedBookRepository
       lastUpdate: Long,
     ) {
       if (bookIds.isEmpty()) return
-      bookIds
-        .distinct()
+      val distinctIds = bookIds.distinct()
+      val existingProgressIdByBookId =
+        if (!isFinished && currentTime <= 0.0) {
+          emptyMap()
+        } else {
+          distinctIds
+            .chunked(SQLITE_VARIABLES_LIMIT)
+            .flatMap { chunk -> bookDao.fetchMediaProgress(chunk) }
+            .associate { it.bookId to it.progressId?.takeIf(String::isNotBlank) }
+        }
+
+      distinctIds
         .map { bookId ->
           MediaProgressEntity(
             bookId = bookId,
             currentTime = currentTime,
             isFinished = isFinished,
             lastUpdate = lastUpdate,
+            progressId = existingProgressIdByBookId[bookId],
           )
         }.chunked(BULK_UPSERT_CHUNK_SIZE)
         .forEach { chunk -> bookDao.upsertMediaProgress(chunk) }
@@ -830,6 +845,11 @@ class CachedBookRepository
     ) {
       val totalDuration = playingItem.chapters.sumOf { it.duration }
       val canonicalTime = ChapterOrdering.toCanonicalPosition(playingItem, progress.currentTotalTime)
+      val existingProgressId =
+        bookDao
+          .fetchMediaProgress(playingItem.id)
+          ?.progressId
+          ?.takeIf(String::isNotBlank)
 
       val entity =
         MediaProgressEntity(
@@ -837,10 +857,21 @@ class CachedBookRepository
           currentTime = canonicalTime,
           isFinished = progress.currentTotalTime >= totalDuration - FINISHED_POSITION_EPSILON,
           lastUpdate = Instant.now().toEpochMilli(),
+          progressId = existingProgressId,
         )
 
       bookDao.upsertMediaProgress(entity)
     }
+
+    private fun escapeLikePattern(raw: String): String =
+      buildString(raw.length) {
+        for (ch in raw) {
+          if (ch == '\\' || ch == '%' || ch == '_') {
+            append('\\')
+          }
+          append(ch)
+        }
+      }
 
     private fun buildOrdering(): Pair<String, String> {
       val option =

@@ -146,7 +146,11 @@ interface CatalogDao {
     SELECT *
     FROM catalog_books
     WHERE libraryId = :libraryId
-      AND (title LIKE :pattern OR author LIKE :pattern OR seriesNames LIKE :pattern)
+      AND (
+        title LIKE :pattern ESCAPE '\'
+        OR author LIKE :pattern ESCAPE '\'
+        OR seriesNames LIKE :pattern ESCAPE '\'
+      )
     ORDER BY title COLLATE NOCASE ASC
     LIMIT :limit
     """,

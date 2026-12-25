@@ -1,5 +1,6 @@
 package org.grakovne.lissen.content.outbox
 
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -29,6 +30,7 @@ class OutboxGate
     @PublishedApi
     internal class HeldDbLock(
       val gate: OutboxGate,
+      @Volatile var ownerJob: Job? = null,
     ) : AbstractCoroutineContextElement(Key) {
       companion object Key : CoroutineContext.Key<HeldDbLock>
     }
@@ -44,16 +46,35 @@ class OutboxGate
     }
 
     suspend inline fun <T> withDbLock(crossinline block: suspend () -> T): T {
-      if (currentCoroutineContext()[HeldDbLock]?.gate === this) {
+      val currentJob = currentCoroutineContext()[Job]
+      val held = currentCoroutineContext()[HeldDbLock]
+      if (held != null && held.gate === this && held.ownerJob === currentJob) {
         return block()
       }
       lockDb()
       return try {
-        withContext(HeldDbLock(this)) {
+        val lockElement = HeldDbLock(this)
+        withContext(lockElement) {
+          lockElement.ownerJob = currentCoroutineContext()[Job]
           block()
         }
       } finally {
         unlockDb()
+      }
+    }
+
+    internal suspend inline fun <T> withHeldLockInCurrentJob(crossinline block: suspend () -> T): T {
+      val held = currentCoroutineContext()[HeldDbLock]
+      check(held != null && held.gate === this && dbMutex.isLocked) {
+        "withHeldLockInCurrentJob requires this OutboxGate lock to be held"
+      }
+      if (held.ownerJob === currentCoroutineContext()[Job]) {
+        return block()
+      }
+      val txLock = HeldDbLock(this)
+      return withContext(txLock) {
+        txLock.ownerJob = currentCoroutineContext()[Job]
+        block()
       }
     }
 

@@ -2,6 +2,7 @@ package org.grakovne.lissen.content.outbox
 
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
@@ -63,6 +64,7 @@ class PendingActionProcessorTest {
     every { sessionPreferences.authenticatedFlow } returns flowOf(true)
     coEvery { localCacheRepository.fetchBookmarks(any()) } returns emptyList()
     coEvery { mediaChannel.fetchBookmarks(any()) } returns OperationResult.Success(emptyList())
+    coEvery { pendingActions.deleteIfUnchanged(any(), any()) } returns true
 
     processor =
       PendingActionProcessor(
@@ -144,8 +146,10 @@ class PendingActionProcessorTest {
       coVerify { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
       coVerify { pendingActions.deleteIfUnchanged("progress:b2", 1L) }
       coVerify { pendingActions.deleteIfUnchanged("progress:b3", 1L) }
-      coVerify { progressChangeNotifier.notify(setOf("b1", "b2", "b3")) }
-      coVerify { mediaProvider.invalidateProgressCache() }
+      coVerifyOrder {
+        mediaProvider.invalidateProgressCache()
+        progressChangeNotifier.notify(setOf("b1", "b2", "b3"))
+      }
     }
 
   @Test
@@ -169,8 +173,10 @@ class PendingActionProcessorTest {
       coVerify { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
       coVerify { pendingActions.deleteIfUnchanged("progress:b2", 1L) }
       coVerify { pendingActions.deleteIfUnchanged("progress:b3", 1L) }
-      coVerify { progressChangeNotifier.notify(setOf("b1", "b2", "b3")) }
-      coVerify { mediaProvider.invalidateProgressCache() }
+      coVerifyOrder {
+        mediaProvider.invalidateProgressCache()
+        progressChangeNotifier.notify(setOf("b1", "b2", "b3"))
+      }
     }
 
   @Test
@@ -357,6 +363,68 @@ class PendingActionProcessorTest {
 
       coVerify { localCacheRepository.deleteBookmark("b1", 42.0) }
       coVerify { pendingActions.deleteIfUnchanged("bookmark:delete:b1:42", 1L) }
+    }
+
+  @Test
+  fun `bookmark create does not write local bookmark when outbox row changed mid-flight`() =
+    runTest {
+      val action = bookmarkAction(PendingActionType.BOOKMARK_CREATE, totalPosition = 42.0, updatedAt = 1L)
+      val remoteCreated =
+        Bookmark(
+          libraryItemId = "b1",
+          title = "Mark",
+          totalPosition = 42.0,
+          createdAt = 100L,
+          syncState = BookmarkSyncState.SYNCED,
+        )
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery { mediaChannel.createBookmark(any()) } returns OperationResult.Success(remoteCreated)
+      coEvery { pendingActions.deleteIfUnchanged("bookmark:create:b1:42", 1L) } returns false
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) { pendingActions.deleteIfUnchanged("bookmark:create:b1:42", 1L) }
+      coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
+      coVerify(exactly = 0) { localCacheRepository.upsertBookmark(any()) }
+    }
+
+  @Test
+  fun `bookmark delete does not delete local bookmark when outbox row changed mid-flight`() =
+    runTest {
+      val action = bookmarkAction(PendingActionType.BOOKMARK_DELETE, totalPosition = 42.0, updatedAt = 1L)
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery { mediaChannel.dropBookmark(any()) } returns OperationResult.Success(Unit)
+      coEvery { pendingActions.deleteIfUnchanged("bookmark:delete:b1:42", 1L) } returns false
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) { pendingActions.deleteIfUnchanged("bookmark:delete:b1:42", 1L) }
+      coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
+    }
+
+  @Test
+  fun `bookmark create 409 conflict and duplicate shortcut also skip local writes when outbox row changed`() =
+    runTest {
+      val conflictAction = bookmarkAction(PendingActionType.BOOKMARK_CREATE, totalPosition = 42.0, updatedAt = 1L)
+      coEvery { pendingActions.fetchPending() } returns listOf(conflictAction)
+      coEvery { mediaChannel.createBookmark(any()) } returns OperationResult.Error(OperationError.HttpError(409))
+      coEvery { pendingActions.deleteIfUnchanged("bookmark:create:b1:42", 1L) } returns false
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
+      coVerify(exactly = 0) { localCacheRepository.upsertBookmark(any()) }
+
+      val duplicateAction = bookmarkAction(PendingActionType.BOOKMARK_CREATE, totalPosition = 50.0, updatedAt = 2L)
+      val existingRemote = Bookmark("b1", "Mark", 50.0, 99L, BookmarkSyncState.SYNCED)
+      coEvery { pendingActions.fetchPending() } returns listOf(duplicateAction)
+      coEvery { mediaChannel.fetchBookmarks("b1") } returns OperationResult.Success(listOf(existingRemote))
+      coEvery { pendingActions.deleteIfUnchanged("bookmark:create:b1:50", 2L) } returns false
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 0) { localCacheRepository.deleteBookmark(any(), any()) }
+      coVerify(exactly = 0) { localCacheRepository.upsertBookmark(any()) }
     }
 
   @Test

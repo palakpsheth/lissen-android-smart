@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 27,
-    "identityHash": "9bc1c3c05915e9b3bd5ad593a78509f6",
+    "identityHash": "8f54d8b73e1e04d0884f6a0667382db2",
     "entities": [
       {
         "tableName": "detailed_books",
@@ -446,7 +446,7 @@
       },
       {
         "tableName": "media_progress",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`bookId` TEXT NOT NULL, `currentTime` REAL NOT NULL, `isFinished` INTEGER NOT NULL, `lastUpdate` INTEGER NOT NULL, PRIMARY KEY(`bookId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`bookId` TEXT NOT NULL, `currentTime` REAL NOT NULL, `isFinished` INTEGER NOT NULL, `lastUpdate` INTEGER NOT NULL, `progressId` TEXT DEFAULT NULL, PRIMARY KEY(`bookId`))",
         "fields": [
           {
             "fieldPath": "bookId",
@@ -471,6 +471,12 @@
             "columnName": "lastUpdate",
             "affinity": "INTEGER",
             "notNull": true
+          },
+          {
+            "fieldPath": "progressId",
+            "columnName": "progressId",
+            "affinity": "TEXT",
+            "defaultValue": "NULL"
           }
         ],
         "primaryKey": {
@@ -1066,7 +1072,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '9bc1c3c05915e9b3bd5ad593a78509f6')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '8f54d8b73e1e04d0884f6a0667382db2')"
     ]
   }
 }

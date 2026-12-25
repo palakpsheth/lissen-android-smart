@@ -20,10 +20,12 @@ import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.withFileAvailability
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.ordering.ChapterOrdering
 import org.grakovne.lissen.content.outbox.AccountDataResetter
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
@@ -40,6 +42,7 @@ import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.PlaybackSessionSource
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.domain.normalize
@@ -66,6 +69,8 @@ class LissenMediaProvider
     private val refreshScope: RefreshScope,
     private val apiHttpCache: ApiHttpCache,
     private val accountDataResetter: Provider<AccountDataResetter>,
+    private val outboxGate: OutboxGate,
+    private val pendingActionRepository: PendingActionRepository,
   ) {
     suspend fun dropBookmark(bookmark: Bookmark) {
       Timber.d("Dropping bookmark for ${bookmark.libraryItemId} at position=${bookmark.totalPosition.toInt()}s")
@@ -185,10 +190,11 @@ class LissenMediaProvider
       return cacheOrChannel(
         local = { localCacheRepository.searchBooks(libraryId = libraryId, query = query, limit = limit) },
         remote = {
+          val gen = outboxGate.generation()
           when (val result = providePreferredChannel().searchBooks(libraryId = libraryId, query = query, limit = limit)) {
             is OperationResult.Success -> {
               if (isAudiobookLibrary(libraryId, null) && result.data.isNotEmpty()) {
-                runCatalogWrite("searchBooks") {
+                runCatalogWrite("searchBooks", gen) {
                   catalogRepository.upsertBooks(result.data, libraryId, System.currentTimeMillis())
                 }
               }
@@ -290,6 +296,7 @@ class LissenMediaProvider
           )
         },
         remote = {
+          val gen = outboxGate.generation()
           when (
             val result =
               provideChannelFor(libraryType).fetchLibrary(
@@ -301,7 +308,7 @@ class LissenMediaProvider
           ) {
             is OperationResult.Success -> {
               if (isAudiobookLibrary(libraryId, libraryType) && result.data.items.isNotEmpty()) {
-                runCatalogWrite("fetchLibrary") {
+                runCatalogWrite("fetchLibrary", gen) {
                   catalogRepository.upsertLibraryEntries(result.data.items, libraryId, System.currentTimeMillis())
                 }
               }
@@ -348,10 +355,11 @@ class LissenMediaProvider
           localCacheRepository.fetchSeriesItems(libraryId = libraryId, seriesId = seriesId, includeFinished = includeFinished)
         },
         remote = {
+          val gen = outboxGate.generation()
           when (val result = provideChannelFor(libraryType).fetchSeriesItems(libraryId = libraryId, seriesId = seriesId)) {
             is OperationResult.Success -> {
               if (isAudiobookLibrary(libraryId, libraryType) && result.data.isNotEmpty()) {
-                runCatalogWrite("fetchSeriesItems") {
+                runCatalogWrite("fetchSeriesItems", gen) {
                   catalogRepository.upsertBooks(result.data, libraryId, System.currentTimeMillis(), seriesId)
                 }
               }
@@ -420,11 +428,16 @@ class LissenMediaProvider
       return cacheOrChannel(
         local = { localCacheRepository.fetchLibraries() },
         remote = {
+          val gen = outboxGate.generation()
           providePreferredChannel()
             .fetchLibraries()
             .also {
               it.foldAsync(
-                onSuccess = { libraries -> localCacheRepository.updateLibraries(libraries) },
+                onSuccess = { libraries ->
+                  outboxGate.withDbLockIfGeneration(gen) {
+                    localCacheRepository.updateLibraries(libraries)
+                  }
+                },
                 onFailure = {},
               )
             }
@@ -482,16 +495,37 @@ class LissenMediaProvider
       return cacheOrChannel(
         local = { localCacheRepository.fetchContinueListening(libraryId, forceCache = true) },
         remote = {
+          val gen = outboxGate.generation()
           when (val result = providePreferredChannel().fetchContinueListening(libraryId)) {
             is OperationResult.Success -> {
               val feed = result.data
-              if (isAudiobookLibrary(libraryId, null) && (feed.books.isNotEmpty() || feed.series.isNotEmpty())) {
-                runCatalogWrite("fetchContinueListening") {
-                  catalogRepository.upsertContinueListening(feed, libraryId, System.currentTimeMillis())
+              if (isAudiobookLibrary(libraryId, null)) {
+                if (feed.books.isNotEmpty() || feed.series.isNotEmpty()) {
+                  runCatalogWrite("fetchContinueListening", gen) {
+                    catalogRepository.upsertContinueListening(feed, libraryId, System.currentTimeMillis())
+                  }
+                }
+                val remoteProgressResult =
+                  try {
+                    providePreferredChannel().fetchMediaProgress()
+                  } catch (cancelled: CancellationException) {
+                    throw cancelled
+                  } catch (ex: Exception) {
+                    Timber.w(ex, "Opportunistic remote progress fetch failed: fetchContinueListening")
+                    null
+                  }
+                if (remoteProgressResult is OperationResult.Success && remoteProgressResult.data.isNotEmpty()) {
+                  runCatalogWrite("fetchContinueListeningProgress", gen) {
+                    val pendingIds = pendingActionRepository.pendingBookIds()
+                    catalogRepository.applyRemoteProgress(
+                      libraryId = libraryId,
+                      progress = remoteProgressResult.data,
+                      pendingBookIds = pendingIds,
+                    )
+                  }
                 }
               }
-              val mergedBooks = mergeLocalRecentProgress(libraryId = libraryId, recentBooks = feed.books)
-              OperationResult.Success(feed.copy(books = mergedBooks))
+              OperationResult.Success(mergeLocalContinueListeningProgress(libraryId = libraryId, feed = feed))
             }
 
             is OperationResult.Error -> {
@@ -558,12 +592,13 @@ class LissenMediaProvider
         cacheOrChannel(
           local = { fetchCachedBook(bookId) ?: OperationResult.Error(OperationError.InternalError) },
           remote = {
+            val gen = outboxGate.generation()
             provideChannelFor(libraryType)
               .fetchBook(bookId)
               .map { ChapterOrdering.canonical(it) }
               .also { result ->
                 if (result is OperationResult.Success) {
-                  upsertDetailedItemOpportunistically(result.data, libraryType, "fetchBook")
+                  upsertDetailedItemOpportunistically(result.data, libraryType, "fetchBook", gen)
                 }
               }.map { mergeLocalItemProgress(it) }
               .foldAsync(
@@ -580,18 +615,20 @@ class LissenMediaProvider
     suspend fun fetchBookFromServer(
       bookId: String,
       libraryType: LibraryType? = null,
-    ): OperationResult<DetailedItem> =
-      refreshScope
+    ): OperationResult<DetailedItem> {
+      val gen = outboxGate.generation()
+      return refreshScope
         .revalidating {
           provideChannelFor(libraryType)
             .fetchBook(bookId)
         }.map { ChapterOrdering.canonical(it) }
         .also { result ->
           if (result is OperationResult.Success) {
-            upsertDetailedItemOpportunistically(result.data, libraryType, "fetchBookFromServer")
+            upsertDetailedItemOpportunistically(result.data, libraryType, "fetchBookFromServer", gen)
           }
         }.map { mergeLocalItemProgress(it) }
         .flatMap { prepareForPlayback(it, preserveFinishedProgress = true) }
+    }
 
     private suspend fun fetchCachedBook(bookId: String): OperationResult<DetailedItem>? =
       localCacheRepository.fetchBook(bookId)?.let { OperationResult.Success(it) }
@@ -761,6 +798,36 @@ class LissenMediaProvider
         )
     }
 
+    private suspend fun mergeLocalContinueListeningProgress(
+      libraryId: String,
+      feed: ContinueListening,
+    ): ContinueListening {
+      if (feed.books.isEmpty() && feed.series.isEmpty()) return feed
+
+      val localRecentBooks =
+        localCacheRepository
+          .fetchRecentListenedBooks(libraryId)
+          .fold(
+            onSuccess = { it },
+            onFailure = { emptyList() },
+          )
+      if (localRecentBooks.isEmpty()) return feed
+
+      val mergedBooks = mergeRecentBooksWithLocal(feed.books, localRecentBooks)
+      val mergedSeriesBooks = mergeRecentBooksWithLocal(feed.series.map { it.book }, localRecentBooks)
+      val mergedSeries =
+        feed.series.zip(mergedSeriesBooks) { entry, mergedBook ->
+          val resolvedKind =
+            if (entry.kind == SeriesInProgressKind.NEXT && (mergedBook.listenedPercentage ?: 0) > 0) {
+              SeriesInProgressKind.CURRENT
+            } else {
+              entry.kind
+            }
+          entry.copy(book = mergedBook, kind = resolvedKind)
+        }
+      return feed.copy(books = mergedBooks, series = mergedSeries)
+    }
+
     private suspend fun mergeLocalRecentProgress(
       libraryId: String,
       recentBooks: List<RecentBook>,
@@ -772,29 +839,29 @@ class LissenMediaProvider
           .fetchRecentListenedBooks(libraryId)
           .fold(
             onSuccess = { it },
-            onFailure = { return@fold recentBooks },
+            onFailure = { return@fold emptyList() },
           )
 
-      val syncedRecentBooks =
-        recentBooks
-          .mapNotNull { item -> localRecentBooks.find { it.id == item.id }?.let { item to it } }
-          .map { (remote, local) ->
-            val localTimestamp = local.listenedLastUpdate ?: return@map remote
-            val remoteTimestamp = remote.listenedLastUpdate ?: return@map remote
+      return mergeRecentBooksWithLocal(recentBooks, localRecentBooks)
+    }
 
-            when (remoteTimestamp > localTimestamp) {
-              true -> remote
-              false -> local
-            }
-          }
+    private fun mergeRecentBooksWithLocal(
+      recentBooks: List<RecentBook>,
+      localRecentBooks: List<RecentBook>,
+    ): List<RecentBook> {
+      if (recentBooks.isEmpty() || localRecentBooks.isEmpty()) return recentBooks
+      val localById = localRecentBooks.associateBy { it.id }
 
-      return recentBooks
-        .map { item ->
-          syncedRecentBooks
-            .find { item.id == it.id }
-            ?.let { local -> item.copy(listenedPercentage = local.listenedPercentage) }
-            ?: item
+      return recentBooks.map { remote ->
+        val local = localById[remote.id] ?: return@map remote
+        val localTimestamp = local.listenedLastUpdate ?: return@map remote
+        val remoteTimestamp = remote.listenedLastUpdate
+        if (remoteTimestamp != null && remoteTimestamp > localTimestamp) {
+          remote
+        } else {
+          remote.copy(listenedPercentage = local.listenedPercentage)
         }
+      }
     }
 
     private fun trimProgress(
@@ -885,9 +952,10 @@ class LissenMediaProvider
       item: DetailedItem,
       requestedLibraryType: LibraryType?,
       operation: String,
+      expectedGeneration: Long,
     ) {
       if (isAudiobookLibrary(item.libraryId, item.libraryType ?: requestedLibraryType)) {
-        runCatalogWrite(operation) {
+        runCatalogWrite(operation, expectedGeneration) {
           catalogRepository.upsertDetailedItem(item, System.currentTimeMillis())
         }
       }
@@ -895,10 +963,13 @@ class LissenMediaProvider
 
     private suspend inline fun runCatalogWrite(
       operation: String,
+      expectedGeneration: Long,
       crossinline block: suspend () -> Unit,
     ) {
       try {
-        block()
+        outboxGate.withDbLockIfGeneration(expectedGeneration) {
+          block()
+        }
       } catch (ex: CancellationException) {
         throw ex
       } catch (ex: Exception) {

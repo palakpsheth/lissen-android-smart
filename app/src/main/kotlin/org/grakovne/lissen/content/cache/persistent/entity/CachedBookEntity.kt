@@ -1,6 +1,7 @@
 package org.grakovne.lissen.content.cache.persistent.entity
 
 import androidx.annotation.Keep
+import androidx.room.ColumnInfo
 import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ForeignKey
@@ -176,6 +177,8 @@ data class MediaProgressEntity(
   val currentTime: Double,
   val isFinished: Boolean,
   val lastUpdate: Long,
+  @ColumnInfo(defaultValue = "NULL")
+  val progressId: String? = null,
 ) : Serializable
 
 @Keep

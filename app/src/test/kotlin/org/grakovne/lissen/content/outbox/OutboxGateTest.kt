@@ -2,6 +2,8 @@ package org.grakovne.lissen.content.outbox
 
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
@@ -111,5 +113,38 @@ class OutboxGateTest {
       }
 
       assertTrue(executed)
+    }
+
+  @Test
+  fun `withDbLock does not allow spawned child job to bypass mutex reentrantly`() =
+    runTest {
+      val gate = OutboxGate()
+      val childEntered = CompletableDeferred<Unit>()
+      val releaseParent = CompletableDeferred<Unit>()
+      var childCompletedWhileParentLocked = false
+
+      val parent =
+        async {
+          gate.withDbLock {
+            val detachedChild =
+              CoroutineScope(kotlin.coroutines.coroutineContext + SupervisorJob()).async {
+                childEntered.complete(Unit)
+                gate.withDbLock {
+                  "child"
+                }
+              }
+            childEntered.await()
+            yield()
+            childCompletedWhileParentLocked = detachedChild.isCompleted
+            releaseParent.complete(Unit)
+            detachedChild
+          }
+        }
+
+      releaseParent.await()
+      val detachedChild = parent.await()
+      assertFalse(childCompletedWhileParentLocked)
+      assertEquals("child", detachedChild.await())
+      assertFalse(gate.dbMutex.isLocked)
     }
 }

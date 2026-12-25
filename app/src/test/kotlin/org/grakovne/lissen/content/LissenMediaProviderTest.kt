@@ -24,9 +24,11 @@ import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.outbox.AccountDataResetter
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.BookProgress
@@ -72,6 +74,8 @@ class LissenMediaProviderTest {
   private val refreshScope = RefreshScope()
   private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
   private val accountDataResetter = mockk<AccountDataResetter>(relaxed = true)
+  private val outboxGate = OutboxGate()
+  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
   private val mediaChannel = mockk<MediaChannel>(relaxed = true)
 
   private lateinit var provider: LissenMediaProvider
@@ -80,6 +84,7 @@ class LissenMediaProviderTest {
   fun setup() {
     every { channelProvider.provideMediaChannel() } returns mediaChannel
     every { channelProvider.provideMediaChannel(any()) } returns mediaChannel
+    coEvery { pendingActionRepository.pendingBookIds() } returns emptySet()
     provider =
       LissenMediaProvider(
         preferences,
@@ -92,6 +97,8 @@ class LissenMediaProviderTest {
         refreshScope,
         apiHttpCache,
         Provider { accountDataResetter },
+        outboxGate,
+        pendingActionRepository,
       )
   }
 
@@ -1505,16 +1512,26 @@ class LissenMediaProviderTest {
       }
 
     @Test
-    fun `remote success merges newer local recent progress into continue listening books`() =
+    fun `remote success merges newer local recent progress into continue listening books and series`() =
       runBlocking {
         every { preferences.isForceCache() } returns false
         every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
         val remoteBook = recent("b1", listenedPercentage = 20, lastUpdate = 1000L)
+        val remoteSeriesBook = recent("b2", listenedPercentage = 10, lastUpdate = 1000L)
         val localBook = recent("b1", listenedPercentage = 75, lastUpdate = 2000L)
+        val localSeriesBook = recent("b2", listenedPercentage = 60, lastUpdate = 2500L)
+        val remoteProgress = listOf(BookProgress("b1", 20.0, 0.2, false, 1000L, "mp-1"))
         coEvery { mediaChannel.fetchContinueListening("l1") } returns
-          OperationResult.Success(ContinueListening(books = listOf(remoteBook)))
+          OperationResult.Success(
+            ContinueListening(
+              books = listOf(remoteBook),
+              series = listOf(SeriesInProgress("s1", "Dune", "2", remoteSeriesBook, SeriesInProgressKind.CURRENT)),
+            ),
+          )
+        coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(remoteProgress)
+        coEvery { pendingActionRepository.pendingBookIds() } returns setOf("pending-1")
         coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns
-          OperationResult.Success(listOf(localBook))
+          OperationResult.Success(listOf(localBook, localSeriesBook))
 
         val result = provider.fetchContinueListening("l1") as OperationResult.Success
 
@@ -1524,6 +1541,13 @@ class LissenMediaProviderTest {
             .single()
             .listenedPercentage,
         )
+        assertEquals(
+          60,
+          result.data.series
+            .single()
+            .book.listenedPercentage,
+        )
+        coVerify(exactly = 1) { catalogRepository.applyRemoteProgress("l1", remoteProgress, setOf("pending-1")) }
       }
 
     @Test
@@ -1693,6 +1717,23 @@ class LissenMediaProviderTest {
         provider.searchBooks("l1", "pod", 20)
 
         coVerify(exactly = 0) { catalogRepository.upsertBooks(any(), any(), any(), any()) }
+      }
+
+    @Test
+    fun `generation advance mid-fetch prevents stale opportunistic catalog writes`() =
+      runBlocking {
+        val entry: LibraryEntry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
+        val paged = PagedItems(listOf(entry), 0, 1)
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE) } answers {
+          outboxGate.nextGeneration()
+          OperationResult.Success(paged)
+        }
+
+        val result = provider.fetchLibrary("l1", 20, 0, LibraryGrouping.NONE, LibraryType.LIBRARY)
+
+        assertEquals(OperationResult.Success(paged), result)
+        coVerify(exactly = 0) { catalogRepository.upsertLibraryEntries(any(), any(), any()) }
       }
   }
 

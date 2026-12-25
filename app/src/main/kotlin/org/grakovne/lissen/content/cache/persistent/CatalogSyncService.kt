@@ -6,7 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -22,6 +24,7 @@ import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
@@ -42,7 +45,27 @@ class CatalogSyncService
     private val sessionPreferences: SessionPreferences,
     private val pendingActionRepository: PendingActionRepository,
     private val refreshScope: RefreshScope,
+    private val outboxGate: OutboxGate,
   ) : RunningComponent {
+    constructor(
+      mediaProvider: LissenMediaProvider,
+      catalogRepository: CatalogRepository,
+      libraryPreferences: LibraryPreferences,
+      networkService: NetworkService,
+      sessionPreferences: SessionPreferences,
+      pendingActionRepository: PendingActionRepository,
+      refreshScope: RefreshScope,
+    ) : this(
+      mediaProvider = mediaProvider,
+      catalogRepository = catalogRepository,
+      libraryPreferences = libraryPreferences,
+      networkService = networkService,
+      sessionPreferences = sessionPreferences,
+      pendingActionRepository = pendingActionRepository,
+      refreshScope = refreshScope,
+      outboxGate = OutboxGate(),
+    )
+
     private val syncMutex = Mutex()
     private val commitMutex = Mutex()
     private val jobLock = Any()
@@ -81,10 +104,13 @@ class CatalogSyncService
 
     fun requestSync(force: Boolean = false) {
       synchronized(jobLock) {
-        if (currentJob?.isActive == true) return
+        val existingJob = currentJob?.takeIf { it.isActive }
+        if (existingJob != null && !force) return
+        existingJob?.cancel()
         val launched =
           scope.launch {
             try {
+              existingJob?.join()
               syncOnce(force = force)
             } finally {
               synchronized(jobLock) {
@@ -119,18 +145,23 @@ class CatalogSyncService
           }
         }
 
-        val generation = sessionGeneration.get()
+        val syncGeneration = sessionGeneration.get()
+        val outboxGeneration = outboxGate.generation()
 
         val fetched =
           if (force) {
-            refreshScope.revalidating { fetchCatalogSnapshot(library.id, generation) }
+            refreshScope.revalidating { fetchCatalogSnapshot(library.id, syncGeneration, outboxGeneration) }
           } else {
-            fetchCatalogSnapshot(library.id, generation)
+            fetchCatalogSnapshot(library.id, syncGeneration, outboxGeneration)
           } ?: return@withLock false
 
+        currentCoroutineContext().ensureActive()
+
         commitMutex.withLock {
+          currentCoroutineContext().ensureActive()
           if (
-            sessionGeneration.get() != generation ||
+            sessionGeneration.get() != syncGeneration ||
+            outboxGate.generation() != outboxGeneration ||
             !isAuthenticated() ||
             libraryPreferences.isForceCache()
           ) {
@@ -142,21 +173,27 @@ class CatalogSyncService
             return@withLock false
           }
 
-          val commitNow = nowProvider()
-          val pendingIds = pendingActionRepository.pendingBookIds()
-          catalogRepository.replaceCatalog(
-            libraryId = library.id,
-            items = fetched.items,
-            collapsedSeriesItems = fetched.collapsedSeries,
-            now = commitNow,
-          )
-          catalogRepository.applyRemoteProgress(
-            libraryId = library.id,
-            progress = fetched.progress,
-            pendingBookIds = pendingIds,
-          )
-          catalogRepository.markSynced(library.id, commitNow)
-          true
+          val committed =
+            outboxGate.withDbLockIfGeneration(outboxGeneration) {
+              if (sessionGeneration.get() != syncGeneration) {
+                return@withDbLockIfGeneration false
+              }
+              val commitNow = nowProvider()
+              val pendingIds = pendingActionRepository.pendingBookIds()
+              catalogRepository.replaceCatalog(
+                libraryId = library.id,
+                items = fetched.items,
+                collapsedSeriesItems = fetched.collapsedSeries,
+                now = commitNow,
+              )
+              catalogRepository.applyRemoteProgress(
+                libraryId = library.id,
+                progress = fetched.progress,
+                pendingBookIds = pendingIds,
+              )
+              true
+            }
+          committed == true
         }
       }
 
@@ -176,19 +213,20 @@ class CatalogSyncService
 
     private suspend fun fetchCatalogSnapshot(
       libraryId: String,
-      generation: Long,
+      syncGeneration: Long,
+      outboxGeneration: Long,
     ): FetchedCatalogSnapshot? {
       val collapsedResult = mediaProvider.fetchAllLibrarySeriesCollapsed(libraryId)
       if (collapsedResult !is OperationResult.Success) return null
-      if (sessionGeneration.get() != generation) return null
+      if (sessionGeneration.get() != syncGeneration || outboxGate.generation() != outboxGeneration) return null
 
       val itemsResult = mediaProvider.fetchAllLibraryItems(libraryId)
       if (itemsResult !is OperationResult.Success) return null
-      if (sessionGeneration.get() != generation) return null
+      if (sessionGeneration.get() != syncGeneration || outboxGate.generation() != outboxGeneration) return null
 
       val progressResult = mediaProvider.fetchMediaProgress()
       if (progressResult !is OperationResult.Success) return null
-      if (sessionGeneration.get() != generation) return null
+      if (sessionGeneration.get() != syncGeneration || outboxGate.generation() != outboxGeneration) return null
 
       return FetchedCatalogSnapshot(
         collapsedSeries = collapsedResult.data.items,

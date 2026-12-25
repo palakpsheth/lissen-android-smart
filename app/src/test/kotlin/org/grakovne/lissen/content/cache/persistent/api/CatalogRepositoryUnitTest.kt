@@ -59,6 +59,8 @@ class CatalogRepositoryUnitTest {
   @Test
   fun `replaceCatalog builds multi-series join rows with series-specific sequences`() =
     runBlocking {
+      // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — Night Fall (aaf3c755-4065-42ea-8538-32c7e97754c4)
+      // appears in both Secret Histories (Eddie Drood) #12 and Nightside #13 collapsedSeries.libraryItemIds.
       val bookSeriesSlot = slot<List<CatalogBookSeriesEntity>>()
       coEvery { catalogDao.replaceLibrary("lib-1", any(), capture(bookSeriesSlot), any(), 10L) } returns Unit
 
@@ -180,8 +182,8 @@ class CatalogRepositoryUnitTest {
     runBlocking {
       coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns
         listOf(
-          MediaProgressEntity("b1", 50.0, false, 2000L),
-          MediaProgressEntity("b2", 10.0, false, 500L),
+          MediaProgressEntity("b1", 50.0, false, 2000L, progressId = "mp-b1"),
+          MediaProgressEntity("b2", 10.0, false, 500L, progressId = "mp-b2-existing"),
         )
       val upsertSlot = slot<List<MediaProgressEntity>>()
       coEvery { cachedBookDao.upsertMediaProgress(capture(upsertSlot)) } returns Unit
@@ -190,18 +192,18 @@ class CatalogRepositoryUnitTest {
         libraryId = "lib-1",
         progress =
           listOf(
-            BookProgress("b1", 20.0, 0.2, false, 1000L),
-            BookProgress("b2", 60.0, 0.6, false, 1500L),
-            BookProgress("b3", 100.0, 1.0, true, 3000L),
-            BookProgress("b4", 80.0, 0.8, false, 4000L),
+            BookProgress("b1", 20.0, 0.2, false, 1000L, progressId = "mp-b1-old"),
+            BookProgress("b2", 60.0, 0.6, false, 1500L, progressId = null),
+            BookProgress("b3", 100.0, 1.0, true, 3000L, progressId = "mp-b3"),
+            BookProgress("b4", 80.0, 0.8, false, 4000L, progressId = "mp-b4"),
           ),
         pendingBookIds = setOf("b3"),
       )
 
       assertEquals(
         listOf(
-          MediaProgressEntity("b2", 60.0, false, 1500L),
-          MediaProgressEntity("b4", 80.0, false, 4000L),
+          MediaProgressEntity("b2", 60.0, false, 1500L, progressId = "mp-b2-existing"),
+          MediaProgressEntity("b4", 80.0, false, 4000L, progressId = "mp-b4"),
         ),
         upsertSlot.captured,
       )
@@ -303,5 +305,82 @@ class CatalogRepositoryUnitTest {
       val capped = repository.fetchSeriesInProgress("lib-1", limit = 1)
       assertEquals(1, capped.size)
       coVerify(atLeast = 1) { catalogDao.fetchProgressForLibrary("lib-1") }
+    }
+
+  @Test
+  fun `searchBooks escapes sqlite LIKE metacharacters before querying dao`() =
+    runBlocking {
+      coEvery { catalogDao.searchBooks(any(), any(), any()) } returns emptyList()
+
+      repository.searchBooks("lib-1", """  100%_test\book  """, limit = 15)
+
+      coVerify(exactly = 1) {
+        catalogDao.searchBooks(
+          libraryId = "lib-1",
+          pattern = """%100\%\_test\\book%""",
+          limit = 15,
+        )
+      }
+    }
+
+  @Test
+  fun `fetchSeriesBooks orders real-collection float-collision pairs and comma-series deterministically`() =
+    runBlocking {
+      // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — 3 float-collision series
+      // (Star Wars: The New Jedi Order '01'/'1-19', Descendants of War '4'/'04',
+      // Star Wars: Rise of the Empire Era (Legends) '01'/'01') and comma-series Fred, the Vampire Accountant.
+      val njoSingle =
+        CatalogBookEntity(
+          "njo-1",
+          "Vector Prime",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "s-njo",
+          seriesNames = "Star Wars: The New Jedi Order #01",
+        )
+      val njoRange =
+        CatalogBookEntity(
+          "njo-all",
+          "A Complete Omnibus",
+          duration = 900.0,
+          libraryId = "lib-1",
+          seriesId = "s-njo",
+          seriesNames = "Star Wars: The New Jedi Order #1-19",
+        )
+      coEvery { catalogDao.fetchBooksBySeries("s-njo") } returns listOf(njoRange, njoSingle)
+      coEvery { catalogDao.fetchBookSeriesLinks("s-njo") } returns
+        listOf(
+          CatalogBookSeriesEntity("njo-all", "s-njo", "1-19"),
+          CatalogBookSeriesEntity("njo-1", "s-njo", "01"),
+        )
+      coEvery { catalogDao.fetchSeriesById("s-njo") } returns
+        CatalogSeriesEntity("s-njo", "lib-1", "Star Wars: The New Jedi Order", "Author", 2, "[]", null, 0L, 0L)
+
+      assertEquals(listOf("njo-1", "njo-all"), repository.fetchSeriesBooks("s-njo").map { it.id })
+
+      val fred2 =
+        CatalogBookEntity(
+          "fred-2",
+          "Deadly Assessments",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "s-fred",
+          seriesNames = "Fred, the Vampire Accountant #02",
+        )
+      val fred1 =
+        CatalogBookEntity(
+          "fred-1",
+          "The Utterly Uninteresting and Unadventurous Tales of Fred, the Vampire Accountant",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "s-fred",
+          seriesNames = "Fred, the Vampire Accountant #01",
+        )
+      coEvery { catalogDao.fetchBooksBySeries("s-fred") } returns listOf(fred2, fred1)
+      coEvery { catalogDao.fetchBookSeriesLinks("s-fred") } returns emptyList()
+      coEvery { catalogDao.fetchSeriesById("s-fred") } returns
+        CatalogSeriesEntity("s-fred", "lib-1", "Fred, the Vampire Accountant", "Drew Hayes", 2, "[]", null, 0L, 0L)
+
+      assertEquals(listOf("fred-1", "fred-2"), repository.fetchSeriesBooks("s-fred").map { it.id })
     }
 }
