@@ -1,0 +1,450 @@
+package org.grakovne.lissen.content.outbox
+
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import org.grakovne.lissen.channel.common.MediaChannel
+import org.grakovne.lissen.channel.common.OperationError
+import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.NetworkService
+import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.domain.Bookmark
+import org.grakovne.lissen.domain.BookmarkPayload
+import org.grakovne.lissen.domain.BookmarkSyncState
+import org.grakovne.lissen.domain.CreateBookmarkRequest
+import org.grakovne.lissen.domain.PendingAction
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
+import org.grakovne.lissen.domain.PlaybackSession
+import org.grakovne.lissen.domain.PlaybackSessionSource
+import org.grakovne.lissen.domain.ProgressUpdatePayload
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
+import org.grakovne.lissen.persistence.preferences.SessionPreferences
+import org.grakovne.lissen.playback.service.OfflineSessionSyncService
+import org.grakovne.lissen.playback.service.OfflineSessionUploadResult
+import org.grakovne.lissen.playback.service.SyncStateStore
+import org.grakovne.lissen.playback.service.retryDelayMillis
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PendingActionProcessorTest {
+  private val pendingActions = mockk<PendingActionRepository>(relaxed = true)
+  private val mediaChannel = mockk<MediaChannel>(relaxed = true)
+  private val mediaProvider = mockk<LissenMediaProvider>(relaxed = true)
+  private val offlineSessionSyncService = mockk<OfflineSessionSyncService>(relaxed = true)
+  private val localCacheRepository = mockk<LocalCacheRepository>(relaxed = true)
+  private val networkAvailable = MutableStateFlow(true)
+  private val networkService = mockk<NetworkService>(relaxed = true)
+  private val sessionPreferences = mockk<SessionPreferences>(relaxed = true)
+  private val progressChangeNotifier = mockk<ProgressChangeNotifier>(relaxed = true)
+  private val syncState = SyncStateStore()
+  private val outboxGate = OutboxGate()
+
+  private lateinit var processor: PendingActionProcessor
+
+  @BeforeEach
+  fun setUp() {
+    every { mediaProvider.providePreferredChannel() } returns mediaChannel
+    every { networkService.networkAvailable } returns networkAvailable
+    every { networkService.isNetworkAvailable() } answers { networkAvailable.value }
+    every { sessionPreferences.authenticatedFlow } returns flowOf(true)
+    coEvery { localCacheRepository.fetchBookmarks(any()) } returns emptyList()
+    coEvery { mediaChannel.fetchBookmarks(any()) } returns OperationResult.Success(emptyList())
+
+    processor =
+      PendingActionProcessor(
+        pendingActions = pendingActions,
+        mediaProvider = mediaProvider,
+        offlineSessionSyncService = offlineSessionSyncService,
+        localCacheRepository = localCacheRepository,
+        networkService = networkService,
+        sessionPreferences = sessionPreferences,
+        progressChangeNotifier = progressChangeNotifier,
+        syncState = syncState,
+        outboxGate = outboxGate,
+      )
+  }
+
+  private fun progressAction(
+    payload: ProgressUpdatePayload,
+    updatedAt: Long = 1L,
+    attempts: Int = 0,
+  ) = PendingAction(
+    id = "progress:${payload.libraryItemId}",
+    type = PendingActionType.PROGRESS_UPDATE,
+    payload = moshi.adapter(ProgressUpdatePayload::class.java).toJson(payload),
+    createdAt = updatedAt,
+    updatedAt = updatedAt,
+    attempts = attempts,
+    lastError = null,
+    state = PendingActionState.PENDING,
+  )
+
+  private fun bookmarkAction(
+    type: PendingActionType,
+    libraryItemId: String = "b1",
+    title: String = "Mark",
+    totalPosition: Double = 42.0,
+    createdAt: Long = 1L,
+    updatedAt: Long = 1L,
+    attempts: Int = 0,
+  ): PendingAction {
+    val kind = if (type == PendingActionType.BOOKMARK_CREATE) "create" else "delete"
+    val json =
+      moshi
+        .adapter(BookmarkPayload::class.java)
+        .toJson(BookmarkPayload(libraryItemId, title, totalPosition, createdAt))
+    return PendingAction(
+      id = "bookmark:$kind:$libraryItemId:${totalPosition.toLong()}",
+      type = type,
+      payload = json,
+      createdAt = createdAt,
+      updatedAt = updatedAt,
+      attempts = attempts,
+      lastError = null,
+      state = PendingActionState.PENDING,
+    )
+  }
+
+  @Test
+  fun `batches consecutive progress updates and deletes them on success`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(
+          progressAction(ProgressUpdatePayload("b1", isFinished = true)),
+          progressAction(ProgressUpdatePayload("b2", currentTime = 0.0, progress = 0.0)),
+          progressAction(ProgressUpdatePayload("b3", isFinished = false)),
+        )
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns OperationResult.Success(Unit)
+
+      assertNull(processor.drainOnce())
+
+      coVerify {
+        mediaProvider.batchUpdateMediaProgress(
+          listOf(
+            UpdateMediaProgressRequest(libraryItemId = "b1", isFinished = true),
+            UpdateMediaProgressRequest(libraryItemId = "b2", currentTime = 0.0, progress = 0.0),
+            UpdateMediaProgressRequest(libraryItemId = "b3", isFinished = false),
+          ),
+        )
+      }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b2", 1L) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b3", 1L) }
+      coVerify { progressChangeNotifier.notify(setOf("b1", "b2", "b3")) }
+      coVerify { mediaProvider.invalidateProgressCache() }
+    }
+
+  @Test
+  fun `dispatches deleteProgressId rows via deleteMediaProgress and treats 404 as success`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(
+          progressAction(ProgressUpdatePayload("b1", deleteProgressId = "prog-1")),
+          progressAction(ProgressUpdatePayload("b2", deleteProgressId = "prog-2")),
+          progressAction(ProgressUpdatePayload("b3", isFinished = true)),
+        )
+      coEvery { mediaProvider.deleteMediaProgress("prog-1") } returns OperationResult.Success(Unit)
+      coEvery { mediaProvider.deleteMediaProgress("prog-2") } returns OperationResult.Error(OperationError.NotFoundError)
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns OperationResult.Success(Unit)
+
+      assertNull(processor.drainOnce())
+
+      coVerify { mediaProvider.deleteMediaProgress("prog-1") }
+      coVerify { mediaProvider.deleteMediaProgress("prog-2") }
+      coVerify { mediaProvider.batchUpdateMediaProgress(listOf(UpdateMediaProgressRequest(libraryItemId = "b3", isFinished = true))) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b2", 1L) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b3", 1L) }
+      coVerify { progressChangeNotifier.notify(setOf("b1", "b2", "b3")) }
+      coVerify { mediaProvider.invalidateProgressCache() }
+    }
+
+  @Test
+  fun `transient failure records an attempt and returns the retry delay`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(progressAction(ProgressUpdatePayload("b1", isFinished = true), updatedAt = 5L))
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns
+        OperationResult.Error(OperationError.HttpError(503))
+
+      assertEquals(retryDelayMillis(0), processor.drainOnce())
+
+      coVerify {
+        pendingActions.markFailure(
+          "progress:b1",
+          5L,
+          "HttpError(code=503, message=null)",
+          PendingActionState.PENDING,
+          any(),
+        )
+      }
+      coVerify(exactly = 0) { pendingActions.deleteIfUnchanged(any(), any()) }
+    }
+
+  @Test
+  fun `permanent failure blocks the action and returns no retry`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(progressAction(ProgressUpdatePayload("b1", isFinished = true), updatedAt = 5L))
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns
+        OperationResult.Error(OperationError.HttpError(400))
+
+      assertNull(processor.drainOnce())
+
+      coVerify { pendingActions.markFailure("progress:b1", 5L, any(), PendingActionState.BLOCKED, any()) }
+    }
+
+  @Test
+  fun `batch not supported falls back to single progress calls`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(
+          progressAction(ProgressUpdatePayload("b1", isFinished = true)),
+          progressAction(ProgressUpdatePayload("b2", isFinished = true)),
+        )
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns
+        OperationResult.Error(OperationError.NotFoundError)
+      coEvery { mediaProvider.updateMediaProgress("b1", any()) } returns OperationResult.Success(Unit)
+      coEvery { mediaProvider.updateMediaProgress("b2", any()) } returns OperationResult.Success(Unit)
+
+      assertNull(processor.drainOnce())
+
+      coVerify { mediaProvider.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true)) }
+      coVerify { mediaProvider.updateMediaProgress("b2", UpdateMediaProgressRequest(isFinished = true)) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
+      coVerify { pendingActions.deleteIfUnchanged("progress:b2", 1L) }
+    }
+
+  @Test
+  fun `offline session handler excludes the active local session`() =
+    runTest {
+      val action =
+        PendingAction(
+          id = "offline_session:s1",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 1L,
+          updatedAt = 1L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      syncState.update { state ->
+        state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
+      }
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = "active-session") } returns
+        OfflineSessionUploadResult.Acknowledged
+
+      assertNull(processor.drainOnce())
+
+      coVerify { offlineSessionSyncService.uploadOnce(excluding = "active-session") }
+    }
+
+  @Test
+  fun `offline session permanent failure marks non-active rows blocked`() =
+    runTest {
+      val activeAction =
+        PendingAction(
+          id = "offline_session:active-session",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 1L,
+          updatedAt = 1L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      val staleAction =
+        PendingAction(
+          id = "offline_session:s1",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 2L,
+          updatedAt = 2L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      syncState.update { state ->
+        state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
+      }
+      coEvery { pendingActions.fetchPending() } returns listOf(activeAction, staleAction)
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = "active-session") } returns
+        OfflineSessionUploadResult.PermanentError(OperationError.HttpError(400))
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 0) {
+        pendingActions.markFailure("offline_session:active-session", any(), any(), any(), any())
+      }
+      coVerify {
+        pendingActions.markFailure("offline_session:s1", 2L, any(), PendingActionState.BLOCKED, any())
+      }
+    }
+
+  @Test
+  fun `bookmark create uploads and stores synced bookmark`() =
+    runTest {
+      val action = bookmarkAction(PendingActionType.BOOKMARK_CREATE, totalPosition = 42.7)
+      val remoteCreated =
+        Bookmark(
+          libraryItemId = "b1",
+          title = "Mark",
+          totalPosition = 42.0,
+          createdAt = 100L,
+          syncState = BookmarkSyncState.SYNCED,
+        )
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery {
+        mediaChannel.createBookmark(
+          CreateBookmarkRequest(libraryItemId = "b1", title = "Mark", time = 42),
+        )
+      } returns OperationResult.Success(remoteCreated)
+
+      assertNull(processor.drainOnce())
+
+      coVerify { localCacheRepository.deleteBookmark("b1", 42.7) }
+      coVerify { localCacheRepository.upsertBookmark(remoteCreated.copy(syncState = BookmarkSyncState.SYNCED)) }
+      coVerify { pendingActions.deleteIfUnchanged("bookmark:create:b1:42", 1L) }
+    }
+
+  @Test
+  fun `bookmark create skips remote create when duplicate already exists on server`() =
+    runTest {
+      val action = bookmarkAction(PendingActionType.BOOKMARK_CREATE, totalPosition = 42.0, attempts = 1)
+      val existingRemote =
+        Bookmark(
+          libraryItemId = "b1",
+          title = "Mark",
+          totalPosition = 42.0,
+          createdAt = 99L,
+          syncState = BookmarkSyncState.SYNCED,
+        )
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery { mediaChannel.fetchBookmarks("b1") } returns OperationResult.Success(listOf(existingRemote))
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 0) { mediaChannel.createBookmark(any()) }
+      coVerify { localCacheRepository.deleteBookmark("b1", 42.0) }
+      coVerify { localCacheRepository.upsertBookmark(existingRemote.copy(syncState = BookmarkSyncState.SYNCED)) }
+      coVerify { pendingActions.deleteIfUnchanged("bookmark:create:b1:42", 1L) }
+    }
+
+  @Test
+  fun `bookmark delete 404 counts as success and removes local and outbox rows`() =
+    runTest {
+      val action = bookmarkAction(PendingActionType.BOOKMARK_DELETE, totalPosition = 42.0)
+      coEvery { pendingActions.fetchPending() } returns listOf(action)
+      coEvery { mediaChannel.dropBookmark(any()) } returns OperationResult.Error(OperationError.NotFoundError)
+
+      assertNull(processor.drainOnce())
+
+      coVerify { localCacheRepository.deleteBookmark("b1", 42.0) }
+      coVerify { pendingActions.deleteIfUnchanged("bookmark:delete:b1:42", 1L) }
+    }
+
+  @Test
+  fun `session generation change mid-request aborts post-reset writebacks`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(progressAction(ProgressUpdatePayload("b1", isFinished = true)))
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } coAnswers {
+        outboxGate.nextGeneration()
+        assertFalse(outboxGate.dbMutex.isLocked)
+        OperationResult.Success(Unit)
+      }
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 0) { pendingActions.deleteIfUnchanged(any(), any()) }
+      coVerify(exactly = 0) { progressChangeNotifier.notify(any()) }
+      coVerify(exactly = 0) { mediaProvider.invalidateProgressCache() }
+    }
+
+  @Test
+  fun `cancelDrain cancels an active drain job`() =
+    runTest {
+      val gate = CompletableDeferred<OperationResult<Unit>>()
+      val started = CompletableDeferred<Unit>()
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(progressAction(ProgressUpdatePayload("b1", isFinished = true)))
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } coAnswers {
+        started.complete(Unit)
+        gate.await()
+      }
+
+      processor.requestDrain()
+      started.await()
+      processor.cancelDrain()
+
+      coVerify(exactly = 0) { pendingActions.deleteIfUnchanged(any(), any()) }
+    }
+
+  @Test
+  fun `splits consecutive progress updates larger than 50 into capped batches`() =
+    runTest {
+      val actions = (1..55).map { progressAction(ProgressUpdatePayload("b$it", isFinished = true)) }
+      val batches = mutableListOf<List<UpdateMediaProgressRequest>>()
+      coEvery { pendingActions.fetchPending() } returns actions
+      coEvery { mediaProvider.batchUpdateMediaProgress(capture(batches)) } returns OperationResult.Success(Unit)
+
+      assertNull(processor.drainOnce())
+
+      assertEquals(listOf(50, 5), batches.map { it.size })
+    }
+
+  @Test
+  fun `onCreate resets blocked actions and drains when online and authenticated`() =
+    runTest {
+      val drained = CompletableDeferred<Unit>()
+      coEvery { pendingActions.fetchPending() } answers {
+        drained.complete(Unit)
+        emptyList()
+      }
+
+      processor.onCreate()
+      drained.await()
+      processor.cancelDrain()
+
+      coVerify { pendingActions.setOnEnqueued(any()) }
+      coVerify { pendingActions.resetBlocked() }
+    }
+
+  @Test
+  fun `backoff wait aborts immediately when network becomes unavailable`() =
+    runTest {
+      var attempts = 0
+      val firstAttemptFailed = CompletableDeferred<Unit>()
+      processor.retryDelayProvider = { 60_000L }
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(progressAction(ProgressUpdatePayload("b1", isFinished = true)))
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } coAnswers {
+        attempts++
+        firstAttemptFailed.complete(Unit)
+        OperationResult.Error(OperationError.NetworkError)
+      }
+
+      processor.requestDrain()
+      firstAttemptFailed.await()
+      networkAvailable.value = false
+      processor.cancelDrain()
+
+      assertEquals(1, attempts)
+    }
+}

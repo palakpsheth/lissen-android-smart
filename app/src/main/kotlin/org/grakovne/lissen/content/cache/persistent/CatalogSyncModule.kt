@@ -1,4 +1,4 @@
-package org.grakovne.lissen.playback.service
+package org.grakovne.lissen.content.cache.persistent
 
 import dagger.Binds
 import dagger.Module
@@ -9,8 +9,8 @@ import org.grakovne.lissen.common.RunningComponent
 
 @Module
 @InstallIn(SingletonComponent::class)
-interface OfflineSessionSyncModule {
+interface CatalogSyncModule {
   @Binds
   @IntoSet
-  fun bindOfflineSessionSyncService(service: OfflineSessionSyncService): RunningComponent
+  fun bindCatalogSyncService(service: CatalogSyncService): RunningComponent
 }

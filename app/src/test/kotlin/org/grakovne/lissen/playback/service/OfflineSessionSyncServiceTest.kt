@@ -9,10 +9,10 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.OfflineSessionSyncResult
-import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test
 class OfflineSessionSyncServiceTest {
   private val offlineSessions = mockk<OfflineSessionRepository>(relaxUnitFun = true)
   private val mediaProvider = mockk<LissenMediaProvider>()
+  private val outboxGate = OutboxGate()
   private val sessionPreferences =
     mockk<SessionPreferences>(relaxed = true) {
       every { getDeviceId() } returns "device"
@@ -30,10 +31,8 @@ class OfflineSessionSyncServiceTest {
     OfflineSessionSyncService(
       offlineSessions = offlineSessions,
       mediaProvider = mediaProvider,
-      networkService = mockk(relaxed = true),
       sessionPreferences = sessionPreferences,
-      libraryPreferences = mockk<LibraryPreferences>(relaxed = true),
-      syncState = SyncStateStore(),
+      outboxGate = outboxGate,
     )
 
   @Test
@@ -49,7 +48,7 @@ class OfflineSessionSyncServiceTest {
           ),
         )
 
-      assertFalse(service.uploadOnce(excluding = null))
+      assertEquals(OfflineSessionUploadResult.Acknowledged, service.uploadOnce(excluding = null))
 
       coVerify(exactly = 1) { offlineSessions.drop(setOf("a", "b")) }
     }
@@ -59,7 +58,7 @@ class OfflineSessionSyncServiceTest {
     runTest {
       coEvery { offlineSessions.fetch() } returns emptyList()
 
-      assertFalse(service.uploadOnce(excluding = null))
+      assertEquals(OfflineSessionUploadResult.Acknowledged, service.uploadOnce(excluding = null))
 
       coVerify(exactly = 0) { mediaProvider.syncOfflineSessions(any(), any()) }
     }
@@ -73,7 +72,7 @@ class OfflineSessionSyncServiceTest {
       coEvery { mediaProvider.syncOfflineSessions(listOf(completed), "device") } returns
         OperationResult.Success(listOf(OfflineSessionSyncResult("completed", success = true, error = null)))
 
-      assertFalse(service.uploadOnce(excluding = active.id))
+      assertEquals(OfflineSessionUploadResult.Acknowledged, service.uploadOnce(excluding = active.id))
 
       coVerify(exactly = 0) { mediaProvider.syncOfflineSessions(match { active in it }, any()) }
     }
@@ -97,10 +96,14 @@ class OfflineSessionSyncServiceTest {
       val batches = mutableListOf<List<OfflineSession>>()
       coEvery { offlineSessions.fetch() } returns sessions
       coEvery { mediaProvider.syncOfflineSessions(capture(batches), "device") } answers {
-        OperationResult.Success(firstArg<List<OfflineSession>>().map { OfflineSessionSyncResult(it.id, success = true, error = null) })
+        OperationResult.Success(
+          firstArg<List<OfflineSession>>().map {
+            OfflineSessionSyncResult(it.id, success = true, error = null)
+          },
+        )
       }
 
-      assertFalse(service.uploadOnce(excluding = null))
+      assertEquals(OfflineSessionUploadResult.Acknowledged, service.uploadOnce(excluding = null))
 
       assertEquals(listOf(20, 20, 5), batches.map { it.size })
       assertEquals(sessions, batches.flatten())
@@ -110,9 +113,13 @@ class OfflineSessionSyncServiceTest {
   fun `transient failure ends the pass and asks for a retry`() =
     runTest {
       coEvery { offlineSessions.fetch() } returns (1..25).map { session("s$it") }
-      coEvery { mediaProvider.syncOfflineSessions(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { mediaProvider.syncOfflineSessions(any(), any()) } returns
+        OperationResult.Error(OperationError.NetworkError)
 
-      assertTrue(service.uploadOnce(excluding = null))
+      assertEquals(
+        OfflineSessionUploadResult.TransientError(OperationError.NetworkError),
+        service.uploadOnce(excluding = null),
+      )
 
       coVerify(exactly = 1) { mediaProvider.syncOfflineSessions(any(), any()) }
     }
@@ -121,9 +128,13 @@ class OfflineSessionSyncServiceTest {
   fun `permanent failure moves on to the next batch and does not retry`() =
     runTest {
       coEvery { offlineSessions.fetch() } returns (1..25).map { session("s$it") }
-      coEvery { mediaProvider.syncOfflineSessions(any(), any()) } returns OperationResult.Error(OperationError.Unauthorized)
+      coEvery { mediaProvider.syncOfflineSessions(any(), any()) } returns
+        OperationResult.Error(OperationError.Unauthorized)
 
-      assertFalse(service.uploadOnce(excluding = null))
+      assertEquals(
+        OfflineSessionUploadResult.PermanentError(OperationError.Unauthorized),
+        service.uploadOnce(excluding = null),
+      )
 
       coVerify(exactly = 2) { mediaProvider.syncOfflineSessions(any(), any()) }
     }
@@ -136,9 +147,24 @@ class OfflineSessionSyncServiceTest {
       coEvery { mediaProvider.syncOfflineSessions(sessions, "device") } returns
         OperationResult.Success(listOf(OfflineSessionSyncResult("a", success = true, error = null)))
 
-      assertTrue(service.uploadOnce(excluding = null))
+      assertTrue(service.uploadOnce(excluding = null) is OfflineSessionUploadResult.TransientError)
 
       coVerify(exactly = 1) { offlineSessions.drop(setOf("a")) }
+    }
+
+  @Test
+  fun `session generation bump skips stale drop after reset`() =
+    runTest {
+      val sessions = listOf(session("a"))
+      coEvery { offlineSessions.fetch() } returns sessions
+      coEvery { mediaProvider.syncOfflineSessions(sessions, "device") } coAnswers {
+        outboxGate.nextGeneration()
+        OperationResult.Success(listOf(OfflineSessionSyncResult("a", success = true, error = null)))
+      }
+
+      assertEquals(OfflineSessionUploadResult.Acknowledged, service.uploadOnce(excluding = null))
+
+      coVerify(exactly = 0) { offlineSessions.drop(any()) }
     }
 
   @Test
