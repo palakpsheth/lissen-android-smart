@@ -4,7 +4,7 @@
 
 **Goal:** Add a Series book-list screen linked from Listening now, split Continue listening into Books in progress and Series in progress, add long-press book/series actions backed by a general offline outbox, rebuild the download queue with pause/resume/delete/retries plus a rich notification, and add a disk HTTP cache plus a full Room catalogue mirror for fast and offline metadata.
 
-**Architecture:** New Room tables (`pending_actions`, `download_queue`, `catalog_books`, `catalog_series`, `catalog_state`) plus a new `SeriesScreen`/`SeriesViewModel`; `LissenMediaProvider` gains offline catalogue fallbacks; downloads move from an in-memory registry to a persisted queue that drives the existing `ContentCachingService`; API clients gain an OkHttp disk cache with a network-header TTL interceptor and an offline fallback interceptor.
+**Architecture (v2 — hardened for Swarm SDD/TDD & live ABS 2.37.1):** Six new Room v27 tables (`pending_actions`, `download_queue`, `catalog_books`, `catalog_book_series`, `catalog_series`, `catalog_state`), atomic drop of `offline_playback_session`, `OutboxGate` (`AtomicLong` generation + DB-only `Mutex`), collapsed 3-component downloads (`DownloadQueueRepository` + `@Singleton DownloadCoordinator` + `ContentCachingService`/`ContentCachingManager` + non-exported `DownloadActionReceiver`), 2-file OkHttp disk cache (`ApiHttpCache.kt` + `ApiCacheInterceptors.kt`), `SeriesScreen`/`SeriesViewModel`, R8 `minifiedTest/.../SeriesExperienceE2ETest`, and Stage 7 `SeriesExperienceUxVisualAndroidTest`.
 
 **Tech Stack:** Kotlin 2.5.0, Jetpack Compose (BOM 2026.12.00), Hilt 2.61, Room 2.8.5, OkHttp 5.5.1, Moshi 1.15.2 (KSP codegen only), Coroutines, JUnit Jupiter 6.1.3 + MockK 1.14.13 + MockWebServer 5.5.1, Android minSdk 28 / targetSdk 37 / compileSdk 37.1.
 
@@ -13,16 +13,16 @@
 ## Global Constraints
 
 - Work only in the worktree `/mnt/media_backups/lissen-android-smart/.worktrees/series-experience`, branch `feat/series-experience`; never commit to `main`; never push to `main`.
-- Use Azul Zulu JDK 25 and the hermetic toolchain: `source /home/palak/Documents/.android-worktrees/env/activate-env.sh && init_wt_gradle_home "$PWD/.gradle-user-home"` before every Gradle command; always pass `$GRADLE_OFFLINE_FLAGS`.
+- Use Azul Zulu JDK 25 and the hermetic toolchain (note `$ROOT_DIR/../env/activate-env.sh` does NOT exist in `.worktrees/` or `workspace:"share"`): `export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh && source "$LISSEN_ENV_ACTIVATE" && init_wt_gradle_home "$PWD/.gradle-user-home"` before every Gradle or `pr_check.sh` command; always pass `$GRADLE_OFFLINE_FLAGS`.
 - No new third-party dependencies; use existing OkHttp, Room, Coil, Moshi (generated adapters only — `common/Moshi.kt` has no `KotlinJsonAdapterFactory`), Hilt and Compose.
 - No Robolectric in JVM unit tests (`:app:testDebugUnitTest` is pure JUnit 5 + MockK); keep engine logic pure Kotlin. Android/Room/Compose behavior goes to `app/src/androidTest`.
-- Kotlinter 5.7.1 strict: 2-space indent, trailing commas, zero lint warnings. Never add `@Suppress` to hide warnings.
+- Kotlinter 6.0.0 strict (`app/build.gradle.kts:9`): 2-space indent, trailing commas, zero lint warnings. Never add `@Suppress` to hide warnings.
 - Default English copy goes in `app/src/main/res/values/strings.xml`; do not edit other locale files (Weblate owns them).
 - Do not modify `oAuth` scheme, packaging/applicationId, signing, or Play configuration. Keep `BuildConfig.ACRA_URI = ""`.
 - Real ABS server: `http://127.0.0.1:13378` (Audiobookshelf 2.37.1). Tester account: username `tester`; password is supplied at run time only and must never be written to repo, docs, logs, or committed tests. Never mutate the primary user's progress.
-- Final gate for the PR is `bash scripts/pr_check.sh` (7/7 stages) plus visual audit of `build/ui-audit/screenshots/*.png`; before that, run focused tests per task.
+- Final gate for the **single unified PR** (after waiting for PR #45 `chore/sync-upstream-03839204` to merge and rebasing) is `LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh` (7/7 stages), visual audit of `build/ui-audit/screenshots/*.png`, and **4 scoped `/adversarial-review` slices (`<= 2,000` LOC/slice) + cross-slice integration pass**.
 - Conventional commits without `Co-Authored-By` trailers.
-- **New English strings (add to `app/src/main/res/values/strings.xml` in the task that introduces the UI):**
+- **New English strings (ALL added once in Wave 0 to `app/src/main/res/values/strings.xml` — never edited by parallel workers):**
   - `library_screen_books_in_progress_title` = "Books in progress"
   - `library_screen_series_in_progress_title` = "Series in progress"
   - `series_screen_title` = "Series"
@@ -31,8 +31,6 @@
   - `series_book_state_not_started` = "Not started"
   - `series_empty` = "No books found in this series"
   - `series_loading_error` = "Unable to load this series"
-  - `series_action_open` = "Open series"
-  - `player_series_open` = "Open series"
   - `action_mark_completed` = "Mark as completed"
   - `action_mark_new` = "Mark as new"
   - `action_download_book` = "Download book"
@@ -88,7 +86,8 @@ The five input classes / failure modes most likely to bite a real user, each pin
 
 ```bash
 cd /mnt/media_backups/lissen-android-smart/.worktrees/series-experience
-source /home/palak/Documents/.android-worktrees/env/activate-env.sh
+export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh
+source "$LISSEN_ENV_ACTIVATE"
 init_wt_gradle_home "$PWD/.gradle-user-home"
 ```
 
@@ -104,19 +103,39 @@ Lint + format:
 ./gradlew $GRADLE_OFFLINE_FLAGS formatKotlin lintKotlin 2>&1 | tail -c 4000
 ```
 
-Compose/instrumentation test (after `:app:assembleDebug :app:assembleDebugAndroidTest` with `-Pksp.incremental=false` if new Hilt tests were added):
+Focused Compose/instrumentation test (**Coordinator ONLY — never inside parallel author workers; requires `UI_MIN_COMPOSE_PNGS=0`**):
 
 ```bash
-UI_SHARD=compose COMPOSE_CLASSES="<fully.qualified.TestClass>" UI_MIN_TESTS=1 \
+UI_SHARD=compose COMPOSE_CLASSES="<fully.qualified.TestClass>" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 \
   bash scripts/ui_emulator_check.sh --skip-build
 ```
+
+## Swarm SDD & Red-Green TDD Execution Architecture (Wave 0 → Wave 6)
+
+- **Branch Base:** Wait for open PR #45 (`chore/sync-upstream-03839204`) to merge to `main`, then rebase `feat/series-experience` onto `origin/main` (preserving PR #44 `app/.snyk`, `OAuthCallbackUrl`, `mock_abs_server.py` `secrets` tokens, and PR #45 6-chapter `book-1` & `ChaptersTimerOption`).
+- **Host RAM & Gradle Cap:** Host has 17 GiB available RAM (10 GiB swap already used). Up to 4–5 workers may read/edit concurrently, but **MAX 2 concurrent `./gradlew` builds** (`MAX 1` while KVM emulator is running). Pass `-Dorg.gradle.jvmargs=-Xmx3g` (keep `-Dorg.gradle.workers.max=4` per `AGENTS.md §5`). Pre-warm Gradle `9.9.4` transforms once in Wave 0.
+- **Emulator Serialization:** `scripts/ui_emulator_check.sh` hardcodes `EMU_PORT=5584`, `AVD=lissen-smart-ui-34-5584`, and `pkill -f "avd ..."`. Author workers NEVER invoke `ui_emulator_check.sh` or touch `adb`; they run pure JVM Red-Green (`:app:testDebugUnitTest`) + `:app:compileDebugAndroidTestKotlin` + `formatKotlin lintKotlin`. The **Coordinator runs 1 serial emulator gate per merged wave** (passing `UI_MIN_COMPOSE_PNGS=0` for focused shards, clearing `app/build/kspCaches/debugAndroidTest` + `-Pksp.incremental=false` when any `@HiltAndroidTest` is added).
+- **Worker Hygiene:** `<= 2` tasks / `<= 40` target turns per worker; verify `git status --ignored` excludes `.gradle-user-home/`, `.gradle-wt/`, `build/`, `.superpowers/`; `swarm(action="kill")` immediately after each worker merges.
+- **Strictly Disjoint Wave DAG (0 shared files per parallel wave):**
+  - **Wave 0 (Coordinator sequential):** Rebase onto `origin/main` (post-PR-#45) → warm Gradle `9.9.4` → commit ALL new `strings.xml` keys once + `backup_rules.xml` & `data_extraction_rules.xml` (all 4 SQLite files: `lissen_local_cache_storage`, `-wal`, `-shm`, `-journal`) + `BackupRulesTest`.
+  - **Wave 1 (4 parallel workers):** `1A` (Tasks 1+3+`LibraryItemsResponse`), `1B` (Atomic Room v27: Tasks 4+7+10+OfflineSession half of 12 + `CatalogBookSeriesEntity` + `27.json` + `OutboxGate`), `1C` (Tasks 2+23+24-pure), `1D` (Tasks 6+29). *Gate:* `lintKotlin` + `:app:testDebugUnitTest` + `--selftest` + 1 emulator run (`UI_MIN_COMPOSE_PNGS=0`, `LocalCacheStorageMigrationTest`).
+  - **Wave 2 (3 parallel workers):** `2A` (Tasks 5+19-ch+25-ch+28-ch: raw `PagedItems<LibraryItem>`, 2-file HTTP cache, `NetworkService` in `AudioBookShelfApiService`), `2B` (Tasks 8+9+19-local+27-dao+31-local), `2C` (Task 22 `MediaRepository.restartFromBeginning(isFinished)` + `PlaybackSynchronizationService.resetForManualMark`). *Gate:* `lintKotlin` + `:app:testDebugUnitTest` + 1 emulator run (`UI_MIN_COMPOSE_PNGS=0`, `CatalogRepositoryTest`).
+  - **Wave 3 (`3.0` Coordinator `LissenMediaProvider` hub → 3 parallel workers → `3.5` Coordinator integration):**
+    - `3.0`: `AccountDataResetter` interface, `ContentActionTargets`, `LissenMediaProvider.kt` (`Provider<AccountDataResetter>`, progress/catalog pass-throughs).
+    - `3A`: Tasks 11+bookmark half of 12+30-service (delete `OfflineSessionSyncModule.kt`).
+    - `3B`: Collapsed `@Singleton DownloadCoordinator` + Tasks 25+26+27-autocache + `StorageSpaceProvider` + `DownloadActionReceiver` + `DownloadQueueRecoveryComponent`.
+    - `3C`: Tasks 14-nav+16-sheets+18-links+20-carousel.
+    - `3.5`: `AccountDataResetterImpl`, `DisconnectServerComposable`, `ConnectionSettingsViewModel`, `ContentActionsViewModel` (single Room `@Transaction`).
+    - *Gate:* `lintKotlin` + `:app:testDebugUnitTest` + 1 emulator run (`UI_MIN_COMPOSE_PNGS=0`, `ContentCachingRollbackIntegrationTest`, `ContentCachingNotificationServiceTest`, `SeriesRouteTest`, `BookActionSheetTest`, `SeriesActionSheetTest`, `BookCoverCarouselTest`).
+  - **Wave 4 (4 parallel workers → `4.5` Coordinator `AppNavHost.kt`):** `4A` (Tasks 15+17+31-vm), `4B` (Tasks 19-vm+20+21+28/30-lib), `4C` (Task 18), `4D` (Task 27-ui). *4.5:* `AppNavHost.kt` route registration. *Gate:* `lintKotlin` + `:app:testDebugUnitTest` + debug/`androidTest` assemble + 1 emulator run (`UI_MIN_COMPOSE_PNGS=0`, Wave 4 Compose tests).
+  - **Wave 5 (2 parallel workers):** `5A` (`SeriesE2ETest`, `ContinueListeningE2ETest`, `DownloadControlE2ETest`, `SeriesExperienceUxVisualAndroidTest` `18_`–`25_`), `5B` (`minifiedTest/.../SeriesExperienceE2ETest.kt`, `scripts/ui_emulator_check.sh`, `.github/workflows/instrumented_smoke.yml`, `docs/e2e-test-plan.md`, `docs/minified-e2e-business-cases.md`, `docs/minified-e2e-coverage-map.md`). *Gate:* Full 7/7 `LISSEN_ENV_ACTIVATE=... bash scripts/pr_check.sh`.
+  - **Wave 6 (Coordinator):** Real ABS `tester` smoke (`http://10.0.2.2:13378`) → **4 scoped `/adversarial-review` slices (`<= 2,000` LOC/slice) + cross-slice integration pass** + `/ponytail-review` + `/caveman-review` + Independent Visual Screenshot Auditor → single unified PR via `lissen-smart-pr` (`scripts/check_pr_template.py`).
 
 ## File Map
 
 **New source files**
 - `app/src/main/kotlin/org/grakovne/lissen/common/SeriesLabels.kt` — parse ABS `seriesName` into labels.
-- `app/src/main/kotlin/org/grakovne/lissen/domain/BookProgress.kt` — `BookProgress`, `mergeBookProgress`.
-- `app/src/main/kotlin/org/grakovne/lissen/domain/BookProgressState.kt` — derived UI state.
+- `app/src/main/kotlin/org/grakovne/lissen/domain/BookProgress.kt` — `BookProgress` (incl. `progressId`), `BookProgressState`, `mergeBookProgress` (merged).
 - `app/src/main/kotlin/org/grakovne/lissen/domain/ContinueListening.kt` — `ContinueListening`, `SeriesInProgress`, `SeriesInProgressKind`.
 - `app/src/main/kotlin/org/grakovne/lissen/domain/UpdateMediaProgressRequest.kt` — ABS PATCH payload.
 - `app/src/main/kotlin/org/grakovne/lissen/domain/PendingAction.kt` — outbox types and payloads.
@@ -130,18 +149,21 @@ UI_SHARD=compose COMPOSE_CLASSES="<fully.qualified.TestClass>" UI_MIN_TESTS=1 \
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/dao/CatalogDao.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/PendingActionRepository.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/DownloadQueueRepository.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadQueueController.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadQueueRunner.kt`
+- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadCoordinator.kt` (collapsed controller + runner + session registry + status store + progress)
+- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadActionReceiver.kt` (non-exported `BroadcastReceiver` using `goAsync()`)
+- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadQueueRecoveryComponent.kt` (`ProcessLifecycleOwner ON_START` recovery)
+- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/StorageSpaceProvider.kt` (pure-Kotlin interface + `StatFs` Android impl)
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepository.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/outbox/PendingActionProcessor.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/outbox/ContentOutboxModule.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/outbox/ProgressChangeNotifier.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/content/outbox/AccountDataResetter.kt`
+- `app/src/main/kotlin/org/grakovne/lissen/content/outbox/OutboxGate.kt` (`AtomicLong sessionGeneration` + short DB-only `Mutex`)
+- `app/src/main/kotlin/org/grakovne/lissen/content/outbox/AccountDataResetter.kt` (interface + `@Singleton AccountDataResetterImpl`)
 - `app/src/main/kotlin/org/grakovne/lissen/channel/common/OperationErrorExt.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/converter/MediaProgressResponseConverter.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/domain/CatalogSeries.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/ui/screens/player/composable/SeriesLinksComposable.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/RefreshInterceptor.kt`
+- `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/CatalogSyncModule.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/CatalogSyncService.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/CatalogBookEntityConverter.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadSpeedMeter.kt`
@@ -149,11 +171,10 @@ UI_SHARD=compose COMPOSE_CLASSES="<fully.qualified.TestClass>" UI_MIN_TESTS=1 \
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadNotificationContent.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/content/cache/temporary/CoverCachePruner.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/model/user/PersonalizedFeedSeriesAdapter.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/ApiHttpCache.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/ApiCachePolicy.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/ResponseCacheInterceptor.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/OfflineFallbackInterceptor.kt`
-- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/RefreshScope.kt`
+- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/ApiHttpCache.kt` (64 MB `Cache`, `RefreshScope`, locked `urls()` `MutableIterator.remove()` eviction)
+- `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/api/ApiCacheInterceptors.kt` (`ApiCachePolicy`, `ResponseCacheInterceptor`, `OfflineFallbackInterceptor`, `RefreshInterceptor`)
+- `app/src/androidTest/kotlin/org/grakovne/lissen/ui/screens/visual/SeriesExperienceUxVisualAndroidTest.kt` (`18_`–`25_` screenshots)
+- `minifiedTest/src/main/kotlin/org/grakovne/lissen/minifiedtest/SeriesExperienceE2ETest.kt` (R8 E2E for all 5 features)
 - `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesScreen.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt`
 - `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/composables/SeriesHeaderComposable.kt`
@@ -179,7 +200,7 @@ UI_SHARD=compose COMPOSE_CLASSES="<fully.qualified.TestClass>" UI_MIN_TESTS=1 \
 - `channel/audiobookshelf/library/model/LibraryItemsResponse.kt`
 - `content/LissenMediaProvider.kt`
 - `content/cache/persistent/CacheState.kt`, `LocalCacheStorage.kt`, `LocalCacheModule.kt`, `Migrations.kt`, `LocalCacheRepository.kt`
-- `content/cache/persistent/dao/CachedBookDao.kt`, `entity/CachedBookEntity.kt` (only if needed)
+- `content/cache/persistent/dao/CachedBookDao.kt` (adds `isInCatalog(bookId)`), delete `OfflineSessionEntity.kt`, `OfflineSessionDao.kt`, `OfflineSessionEntityMapping.kt`, `OfflineSessionSyncModule.kt`, `ContentCachingExecutor.kt`
 - `content/cache/persistent/api/CachedBookRepository.kt`, `OfflineSessionRepository.kt`
 - `content/cache/temporary/CachedBookmarkProvider.kt`, `ShortTermCacheStorageProperties.kt`, `CachedCoverProvider.kt`, `GroupCoverProvider.kt`
 - `content/cache/persistent/CachingSessionRegistry.kt`, `ContentCachingManager.kt`, `ContentCachingService.kt`, `ContentCachingNotificationService.kt`, `ContentCachingProgress.kt`, `ContentAutoCachingService.kt`
@@ -252,11 +273,27 @@ class SeriesLabelsTest {
   }
 
   @Test
-  fun `a series name containing a comma is split as a documented limitation`() {
-    // shortcut: ABS seriesName is an unescaped ", "-joined string; multi-comma names can split.
+  fun `real-collection series names with commas and multiple series parse intact`() {
+    // Real-data provenance: ABS 2.37.1 live DB (2026-12-24) — 3 comma-series (19 books) + Night Fall 2-series book.
     assertEquals(
-      listOf(SeriesLabel("Star Wars: Thrawn", "3"), SeriesLabel("Book #1", "9")),
-      parseSeriesLabels("Star Wars: Thrawn #3, Book #1 #9"),
+      listOf(SeriesLabel("Fred, the Vampire Accountant", "01")),
+      parseSeriesLabels("Fred, the Vampire Accountant #01"),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Fred, the Vampire Accountant (GraphicAudio)", "01")),
+      parseSeriesLabels("Fred, the Vampire Accountant (GraphicAudio) #01"),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Have Sword, Will Travel", "01")),
+      parseSeriesLabels("Have Sword, Will Travel #01"),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Secret Histories (Eddie Drood)", "12"), SeriesLabel("Nightside", "13")),
+      parseSeriesLabels("Secret Histories (Eddie Drood) #12, Nightside #13"),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Series A", "1"), SeriesLabel("Series B", null)),
+      parseSeriesLabels("Series A #1, Series B"),
     )
   }
 }
@@ -287,7 +324,7 @@ Append to `SeriesOrderingTest.kt`:
         book("first", series = "Dune #1.0"),
       ).sortedBySeriesPosition()
 
-    assertEquals(listOf("one", "first", "range", "decimal"), ordered.map { it.id })
+    assertEquals(listOf("one", "first", "range", "decimal"), ordered.map { it.id }) // single sequences sort before ranges; tiebreak by title then id
   }
 
   @Test
@@ -318,32 +355,32 @@ package org.grakovne.lissen.common
 
 data class SeriesLabel(val name: String, val sequence: String?)
 
-private val SEQUENCE_SUFFIX = Regex("""\s*#\s*([^#]+)$""")
+private val LABELED_SEGMENT = Regex("""(.+?)\s+#([^\s,]+)(?:,\s+|$)""")
 
-fun parseSeriesLabels(raw: String?): List<SeriesLabel> =
-  raw
-    ?.split(", ")
-    ?.map { part -> part.trim() }
-    ?.filter { it.isNotEmpty() }
-    ?.map { part ->
-      val match = SEQUENCE_SUFFIX.find(part)
-      when (match) {
-        null -> SeriesLabel(part, null)
-        else -> SeriesLabel(part.substring(0, match.range.first).trim(), match.groupValues[1].trim())
-      }
-    }
-    ?: emptyList()
+fun parseSeriesLabels(raw: String?): List<SeriesLabel> {
+  val trimmed = raw?.trim().orEmpty()
+  if (trimmed.isEmpty()) return emptyList()
+  val matches = LABELED_SEGMENT.findAll(trimmed).toList()
+  if (matches.isEmpty()) return listOf(SeriesLabel(trimmed, null))
+  val labels = matches.map { SeriesLabel(it.groupValues[1].trim(), it.groupValues[2].trim()) }.toMutableList()
+  val tail = trimmed.substring(matches.last().range.last + 1).trim().removePrefix(",").trim()
+  if (tail.isNotEmpty()) labels += SeriesLabel(tail, null)
+  return labels
+}
 ```
 
 `SeriesOrdering.kt`:
 - Add `private val SEQUENCE_VALUE = Regex("""^(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?$""")`.
 - Add `fun seriesSequenceValue(sequence: String?): Double?` that trims, matches, returns group 1 `toDoubleOrNull()?.takeIf { it.isFinite() }`.
-- In `sortedBySeriesPosition`, build the per-series `Regex` once when `seriesName != null`, compute each book's sequence value once, then `sortedWith(compareBy(nullsLast()) { it.second })` preserving input order for equal/null values:
+- In `sortedBySeriesPosition`, build the per-series `Regex` once when `seriesName != null`, compute each book's sequence key once, and sort deterministically by `(numericValue nullsLast, isRangeSequence [single before range], title.lowercase(), id)` so all 3 real ABS float-collision series (`Star Wars: The New Jedi Order` `'01'`/`'1-19'`, `Descendants of War` `'4'`/`'04'`, `Star Wars: Rise of the Empire Era (Legends)` `'01'`/`'01'`) never jump order (also pin these 3 pairs in `SeriesOrderingTest` and delegate `LibraryAudiobookshelfChannel.sortedSearchResults()` to `seriesSequenceValue`):
   ```kotlin
   fun List<Book>.sortedBySeriesPosition(seriesName: String? = null): List<Book> {
     val matcher = seriesName?.trim()?.takeIf { it.isNotEmpty() }?.let { Regex("(?:^|, )${Regex.escape(it)} #([^,]+)") }
-    return map { book -> book to seriesSequenceValue(sequenceOf(book, matcher)) }
-      .sortedWith(compareBy(nullsLast()) { it.second })
+    return map { book ->
+      val rawSeq = sequenceOf(book, matcher)?.trim()
+      Triple(book, seriesSequenceValue(rawSeq), rawSeq?.contains('-') == true)
+    }
+      .sortedWith(compareBy(nullsLast<Double>()) { it.second }.thenBy { it.third }.thenBy { it.first.title.lowercase() }.thenBy { it.first.id })
       .map { it.first }
   }
   ```
@@ -462,7 +499,7 @@ Expected: compilation failures for missing `HttpError` / `isTransientFailure`.
 - `CacheStatus.kt`: add `data object Paused : CacheStatus()`.
 - `CacheState.kt`: add the six new fields with the defaults above.
 - `OperationError.kt`: add `data class HttpError(val code: Int, val message: String? = null) : OperationError()` and the `makeText` branch `is OperationError.HttpError -> context.getString(R.string.operation_error_http, code)`.
-- `SafeApiCall.kt`: change `errorForCode` `else ->` to `else -> OperationResult.Error(OperationError.HttpError(code))`; keep 401/403 → `Unauthorized`, 404 → `NotFoundError`.
+- `SafeApiCall.kt`: change `errorForCode` `else ->` to `else -> OperationResult.Error(OperationError.HttpError(code))`; keep 401/403 → `Unauthorized`, 404 → `NotFoundError`. Also update `AudioBookshelfRepositoryIntegrationTest.kt:124` from `OperationError.InternalError` to `OperationError.HttpError(500)`.
 - Add `channel/common/OperationErrorExt.kt` with `fun OperationError.isTransientFailure(): Boolean` (true for `NetworkError`, `InternalError`, `HttpError(code)` with `code == 408 || code == 429 || code in 500..599`; false otherwise) and make `playback/service/OfflineSessionSyncService.kt`'s `OperationError.isTransient()` delegate to it.
 - `strings.xml`: add `<string name="operation_error_http">Server error (%1$d)</string>`.
 
@@ -673,7 +710,7 @@ Expected: compilation failures for missing types/functions.
   - `apply` maps `seriesName = metadata.seriesName?.takeIf { it.isNotBlank() }` into `RecentBook`.
   - Add `applyContinueListening(response, progress)`:
     1. find `LabelContinueListening`, map entities to `RecentBook` (same as `apply`, with progress).
-    2. group those books with non-blank `seriesName` by normalized series name (`trim().lowercase()`); for each group pick the book with greatest `listenedLastUpdate` (null last) and parse the first `SeriesLabel` from its `seriesName`; create `SeriesInProgress(seriesId = null, seriesName = label.name, sequence = label.sequence, book = chosen, kind = CURRENT)`.
+    2. for each book with non-blank `seriesName`, parse `parseSeriesLabels(seriesName).firstOrNull()` **first**, then group by `label.name.trim().lowercase()` (so `"Fred, the Vampire Accountant #01"` and `"#02"` merge into 1 card while `"(GraphicAudio)"` stays separate); pick the book with greatest `listenedLastUpdate` (null last) and create `SeriesInProgress(seriesId = null, seriesName = label.name, sequence = label.sequence, book = chosen, kind = CURRENT)`. Also add `LabelRecentSeries` / `LabelNewestAuthors` (media-less entity) resilience tests to `PersonalizedFeedSeriesAdapterTest`.
     3. find `LabelContinueSeries`, map entities to `RecentBook`; take `metadata.series` for `id/name/sequence` (fallback to `parseSeriesLabels(metadata.seriesName).firstOrNull()`); skip if normalized name is already present; create `SeriesInProgress(seriesId, seriesName, sequence, book, NEXT)`.
     4. order: `CURRENT` sorted by `book.listenedLastUpdate ?: 0L` descending (stable for ties), then `NEXT` in server order.
 - Add tests to the same converter file for unknown shelves/missing media/null metadata continuing to work.
@@ -736,13 +773,14 @@ Add to `LocalCacheStorageMigrationTest.kt`:
         rows += Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))
       }
 
+      // Verify (id, type) separately from raw JSON payload (decoded immediately below via Moshi DTOs)
       assertEquals(
         listOf(
-          Triple("bookmark:create:book-1:42", "BOOKMARK_CREATE", "Mark"),
-          Triple("bookmark:delete:book-1:43", "BOOKMARK_DELETE", "Gone"),
-          Triple("offline_session:session-1", "OFFLINE_SESSION", "Dune"),
+          "bookmark:create:book-1:42" to "BOOKMARK_CREATE",
+          "bookmark:delete:book-1:43" to "BOOKMARK_DELETE",
+          "offline_session:session-1" to "OFFLINE_SESSION",
         ),
-        rows.map { Triple(it.first, it.second, it.third) },
+        rows.map { it.first to it.second },
       )
 
       val offline = offlineAdapter.fromJson(rows[2].third)
@@ -779,7 +817,7 @@ Expected: compilation failure for missing `MIGRATION_26_27` / `BookmarkPayload`.
 
 - `PendingActionEntity(id, type, payload, createdAt, updatedAt, attempts, lastError, state)` with indices on `type` and `state`.
 - `DownloadQueueEntity(itemId, title, seriesId, seriesTitle, optionId, currentPosition, libraryId, libraryType, state, sequential, bytesDone, bytesTotal, attempts, lastError, enqueuedAt, updatedAt)` with index on `seriesId`.
-- `CatalogBookEntity`, `CatalogSeriesEntity`, `CatalogStateEntity` with the columns/indices from design §6.3 (composite indices `index_catalog_books_libraryId_title`, `index_catalog_books_libraryId_author`; `index_catalog_books_seriesId`; `index_catalog_books_libraryId`; `index_catalog_series_libraryId`; `index_download_queue_seriesId`; `index_pending_actions_type`; `index_pending_actions_state`).
+- **Atomic Wave 1B Room v27:** create all **6** tables — `PendingActionEntity`, `DownloadQueueEntity`, `CatalogBookEntity`, `CatalogBookSeriesEntity(bookId, seriesId, sequence)` (primary key `(bookId, seriesId)`, index `index_catalog_book_series_seriesId`), `CatalogSeriesEntity`, `CatalogStateEntity` (composite indices `index_catalog_books_libraryId_title`, `index_catalog_books_libraryId_author`) — and in the **same commit** remove `OfflineSessionEntity`, `OfflineSessionDao`, `OfflineSessionEntityMapping.kt` (cut `OfflineSessionRepository` over to `PendingActionRepository`) before exporting `27.json` once. Annotate `ProgressUpdatePayload` (nullable `isFinished`, `currentTime`, `progress`, `deleteProgressId`) and `BookmarkPayload` with `@Keep @JsonClass(generateAdapter = true)`. Coordinator runs migration test with `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.content.cache.persistent.LocalCacheStorageMigrationTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build`.
 - `LocalCacheStorage`: `version = 27`, add the 5 entities to `entities`, add `pendingActionDao()`, `downloadQueueDao()`, `catalogDao()`.
 - `LocalCacheModule`: register `MIGRATION_26_27` and provide the 3 new DAOs.
 - `MIGRATION_26_27`: create the 5 tables/indices; read `offline_playback_session` rows in a cursor, serialize each as `OfflineSession` JSON with `moshi.adapter(OfflineSession::class.java)` and insert into `pending_actions` (`id = "offline_session:" + id`, `type = "OFFLINE_SESSION"`, `state = "PENDING"`, timestamps from `startedAt`/`updatedAt`); read `cached_bookmark` rows with `syncState IN (2, 3)`, serialize `BookmarkPayload(libraryItemId, title, totalPosition.toDouble(), createdAt)`, insert with `id = "bookmark:create:" + libraryItemId + ":" + totalPosition` (syncState 2) or `"bookmark:delete:" + ...` (syncState 3), `type = "BOOKMARK_CREATE"` / `"BOOKMARK_DELETE"`, `createdAt = createdAt`, `updatedAt = createdAt`, `attempts = 0`, `state = "PENDING"`; `DROP TABLE offline_playback_session`. Use bound args in every `INSERT`.
@@ -831,13 +869,14 @@ Add to `AudioBookshelfRepositoryIntegrationTest.kt`:
     runBlocking {
       server.enqueue(MockResponse.Builder().code(200).build())
 
-      val result = repository.updateMediaProgress("book-1", UpdateMediaProgressRequest(isFinished = true, currentTime = 0.0))
+      val result = repository.updateMediaProgress("book-1", UpdateMediaProgressRequest(isFinished = true))
 
       assertTrue(result is OperationResult.Success)
       val request = server.takeRequest()
       assertEquals("PATCH", request.method)
       assertEquals("/api/me/progress/book-1", request.url.encodedPath)
-      assertTrue(request.body!!.readUtf8().contains("\"isFinished\":true"))
+      assertTrue(request.body!!.utf8().contains("\"isFinished\":true"))
+      assertFalse(request.body!!.utf8().contains("currentTime")) // ABS 2.37.1 MediaProgress.js:245 reverts isFinished if currentTime changes
     }
 
   @Test
@@ -849,7 +888,7 @@ Add to `AudioBookshelfRepositoryIntegrationTest.kt`:
         repository.batchUpdateMediaProgress(
           listOf(
             UpdateMediaProgressRequest(libraryItemId = "book-1", isFinished = true),
-            UpdateMediaProgressRequest(libraryItemId = "book-2", isFinished = false, currentTime = 0.0),
+            UpdateMediaProgressRequest(libraryItemId = "book-2", currentTime = 0.0, progress = 0.0),
           ),
         )
 
@@ -857,7 +896,7 @@ Add to `AudioBookshelfRepositoryIntegrationTest.kt`:
       val request = server.takeRequest()
       assertEquals("PATCH", request.method)
       assertEquals("/api/me/progress/batch/update", request.url.encodedPath)
-      assertTrue(request.body!!.readUtf8().contains("book-2"))
+      assertTrue(request.body!!.utf8().contains("book-2"))
     }
 ```
 
@@ -937,10 +976,10 @@ Expected: compilation failures for missing methods/models.
 
 - [ ] **Step 3: Implement**
 
-- `UpdateMediaProgressRequest.kt`: `@Keep @JsonClass(generateAdapter = true) data class UpdateMediaProgressRequest(val libraryItemId: String? = null, val isFinished: Boolean, val currentTime: Double = 0.0)`.
+- `UpdateMediaProgressRequest.kt`: `@Keep @JsonClass(generateAdapter = true) data class UpdateMediaProgressRequest(val libraryItemId: String? = null, val isFinished: Boolean? = null, val currentTime: Double? = null, val progress: Double? = null)` (mark completed sends `isFinished = true` omitting `currentTime`; mark new prefers `DELETE /api/me/progress/{id}`, else `isFinished = false` on finished books or `currentTime = 0.0, progress = 0.0` on in-progress books). Make `MediaProgressResponse.id: String? = null` and `libraryItemId: String? = null` (ABS `MediaProgress.js:161`). Expect `200 text/plain "OK"` (`Response<ResponseBody>` or `Response<Unit>`).
 - `UpdateMediaProgressRequest.toBatchItem()`? Not needed: batch caller sets `libraryItemId`.
 - `MediaProgressResponseConverter.kt`: `fun apply(response: MediaProgressResponse): BookProgress` mapping `libraryItemId`, `currentTime`, `progress`, `isFinished`, `lastUpdate`.
-- `MediaChannel.kt`: add methods as listed; `fetchMediaProgress` default returns `OperationResult.Error(OperationError.InternalError)`; write methods abstract; `fetchContinueListening` default maps `fetchRecentListenedBooks`; `fetchAllLibraryItems` default `fetchBooks(libraryId, 0, 0)`; `fetchAllLibrarySeriesCollapsed` default `fetchLibrary(libraryId, 0, 0, LibraryGrouping.SERIES)`.
+- `MediaChannel.kt` + **`LissenMediaProvider.kt` (Wave 3.0 pass-throughs, NOT gated on `isForceCache()`)**: add `fetchMediaProgress()`, `updateMediaProgress()`, `batchUpdateMediaProgress()`, `deleteMediaProgress(progressId)` on `MediaChannel`, `AudiobookshelfChannel`, AND `LissenMediaProvider`. `fetchAllLibraryItems` and `fetchAllLibrarySeriesCollapsed` return raw **`OperationResult<PagedItems<LibraryItem>>`** (NOT converted `Book`/`LibraryEntry`, preserving `description`, `genres`, `duration`, `collapsedSeries.libraryItemIds`, timestamps). Also pass `progressResponseConverter = MediaProgressResponseConverter()` in `ContentCachingIntegrationTest.kt:174`.
 - `AudiobookshelfApiClient.kt`: add the two `@PATCH` methods (`import retrofit2.http.PATCH`).
 - `AudioBookshelfRepository.kt`: add `updateMediaProgress(libraryItemId, request)` and `batchUpdateMediaProgress(requests)` using `audioBookShelfApiService.makeRequest`.
 - `AudiobookshelfChannel.kt`:
@@ -966,7 +1005,7 @@ git commit -m "feat(api): support progress updates, full catalog and series fetc
 
 **Files:**
 - Modify: `scripts/mock_abs_server.py`
-- Test: `scripts/mock_abs_server.py --selftest` (extend selftest), `docs/e2e-test-plan.md` (later in Task 34)
+- Test: `scripts/mock_abs_server.py --selftest` (extend selftest), `docs/e2e-test-plan.md` (later in Task 35). **Rebase after PR #45** to preserve `secrets` tokens, atomic `--port-file`, and 6-chapter `book-1`.
 
 **Interfaces:**
 - Produces mock endpoints:
@@ -1033,7 +1072,7 @@ Expected: assertion failure (items length/limit=0/series filter/continue-series)
 - `/personalized`: `continue-listening` entity metadata gets `seriesName` from `book_to_library_item`; append a `LabelContinueSeries` shelf containing `BOOKS[3]` (series-2) with `metadata.series = {"id": "series-2", "name": "Midnight Tales II", "sequence": "1"}` and `metadata.seriesName = ""`.
 - `PATCH /api/me/progress/{id}`: when `isFinished` is false and the previous entry was finished (or `currentTime` is not sent), set `currentTime = 0.0` and `progress = 0.0` like ABS; keep `lastUpdate` bumped.
 - Add `PATCH /api/me/progress/batch/update` handler iterating the array through `state.update_progress`.
-- Download hooks: env var `MOCK_ABS_DOWNLOAD_CHUNK_DELAY_MS` (sleep between 64 KB chunks) and `MOCK_ABS_DOWNLOAD_FAIL_ONCE` (first file GET returns 500 once) read in `_serve_audio_with_range`.
+- Download hooks: **per-test `/__download_config` endpoint** (reset in `/__reset` — replaces global `MOCK_ABS_DOWNLOAD_CHUNK_DELAY_MS`, which would add ~11 s to unrelated tests); return `200 text/plain "OK"` on progress PATCHes (`400` on empty batch), replicate ABS 2.37.1 `MediaProgress.js:190-248`, add `DELETE /api/me/progress/{id}`, emit weak `ETag: W/"..."` + `If-None-Match` → `304`, add `COVERS["book-4"]`, `LabelRecentSeries`/`LabelNewestAuthors` (media-less), standalone book, comma-series (`Fred, the Vampire Accountant`), 2-series (`Night Fall`), and multi-file book; prime `book-2` with `currentTime = 50.0` before asserting `isFinished: false` reset in selftest. Original chunk hook note: `_serve_audio_with_range`.
 
 - [ ] **Step 4: Run selftest and watch it pass**
 
@@ -1200,7 +1239,7 @@ Expected: compilation failure for missing `DownloadQueueRepository`/`DownloadQue
   - `enqueueBook`: upsert `QUEUED` with `attempts = 0`, `lastError = null`, timestamps `System.currentTimeMillis()`; emit nothing else.
   - `enqueueSeries`: upsert one row per pair with `sequential = true`, `seriesId`, `seriesTitle`; return domain items.
   - `pause*`: only rows whose state is `ACTIVE` or `QUEUED`; `resume*`: rows `PAUSED`; `stop*`: delete rows (`delete`/`deleteBySeries`); `retry`: set `QUEUED`, `attempts = 0`, `lastError = null`; `complete`: delete row; `clearAll`: `dao.deleteAll()`.
-  - `recoverOnStart`: fetch all; for every `ACTIVE` call `updateState(itemId, "QUEUED", bytesDone, bytesTotal, attempts, lastError)`; return rows that are now `QUEUED` (previously `ACTIVE` or already `QUEUED`).
+  - `updateState(itemId, state, bytesDone = 0, bytesTotal = 0, attempts = 0, lastError = null, updatedAt = System.currentTimeMillis())`; add missing `DownloadQueueDao` and `toDomain()` imports in `DownloadQueueRepositoryTest`; include `DownloadQueueEntity.kt` in `git add`. `recoverOnStart` is invoked by `DownloadQueueRecoveryComponent` (Wave 3B, `ProcessLifecycleOwner ON_START` + `networkAvailable` + `authenticated`).
   - `observeAll`/`observeById` map Room flows.
 
 - [ ] **Step 4: Run test and watch it pass**
@@ -1219,7 +1258,7 @@ git commit -m "feat(downloads): persist the download queue in Room"
 ### Task 8: Progress-change notifier, progress state and bulk cache helpers
 
 **Files:**
-- Create: `app/src/main/kotlin/org/grakovne/lissen/content/outbox/ProgressChangeNotifier.kt`, `app/src/main/kotlin/org/grakovne/lissen/domain/BookProgressState.kt`
+- Create: `app/src/main/kotlin/org/grakovne/lissen/content/outbox/ProgressChangeNotifier.kt` (`@Inject constructor()`), extend `app/src/main/kotlin/org/grakovne/lissen/domain/BookProgress.kt` with `BookProgressState` (add real zero-duration `BookProgress(duration=0.0, currentTime=145.2, progress=0.0035)` provenance test; add `CachedBookDao.isInCatalog(bookId)` and declare `CachedBookRepository.fetchDownloadedSeriesProgress(libraryId)`)
 - Modify: `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/dao/CachedBookDao.kt` (add `fetchBookIds`), `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CachedBookRepository.kt` (add bulk helpers), `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt` (expose them)
 - Test: `app/src/test/kotlin/org/grakovne/lissen/domain/BookProgressStateTest.kt` (new), `app/src/test/kotlin/org/grakovne/lissen/content/outbox/ProgressChangeNotifierTest.kt` (new), `app/src/test/kotlin/org/grakovne/lissen/content/cache/persistent/api/CachedBookRepositoryTest.kt` (extend)
 
@@ -1565,7 +1604,7 @@ Expected: compilation failure for missing `CatalogBookEntityConverter`.
   - `fromCollapsedSeries`: null if `collapsedSeries == null`; `coverItemIds = moshi JSON of libraryItemIds.orEmpty()`; `description = item.media.metadata.description`; `author = item.media.metadata.authorName`; `bookCount = collapsedSeries.numBooks ?: 0`; `addedAt/updatedAt` from item.
   - `toBook`: `Book(id, subtitle, series = seriesNames, title, author)`.
   - `toSeries`: decode `coverItemIds`.
-- `CatalogDao`: add raw-query hooks used by `CatalogRepository`:
+- `CatalogDao`: add raw-query hooks used by `CatalogRepository` (plus `upsertBooks` 4-arg, `upsertDetailedItem`, `markSynced`, `upsertBookSeries`, `fetchBooksBySeries` joining `catalog_book_series`, non-recursive `SERIES` branch querying `seriesId IS NULL` directly, and `CatalogProgressRow` projecting `title, subtitle, author, duration, seriesNames`; sort `fetchSeriesBooks` by the join row's `sequence` so `Night Fall` stays `#12` in `Secret Histories (Eddie Drood)` and `#13` in `Nightside`; add `LocalCacheModule.kt` to `git add` and pass `UI_MIN_COMPOSE_PNGS=0` on emulator runs):
   ```kotlin
   @RawQuery
   suspend fun fetchBooksRaw(query: SupportSQLiteQuery): List<CatalogBookEntity>
@@ -1643,7 +1682,7 @@ git commit -m "feat(catalog): mirror library metadata in Room"
     - `suspend fun fetchAll(): List<PendingAction>`, `fetchPending(): List<PendingAction>`, `fetchById(id: String): PendingAction?`
     - `suspend fun deleteIfUnchanged(id: String, updatedAt: Long): Boolean`
     - `suspend fun markFailure(id: String, expectedUpdatedAt: Long, lastError: String?, state: PendingActionState, now: Long = System.currentTimeMillis()): Boolean`
-    - `suspend fun resetBlocked()`, `dropAll()`, `dropOfflineSessions()`
+    - `suspend fun resetBlocked()`, `deleteByIds(ids)`, `pendingBookIds()`, `dropAll()`, `dropOfflineSessions()` (add `OutboxGate` with `AtomicLong sessionGeneration` + short DB-only `dbMutex`; fix `observeCount` mapping `observeById(id).map { if (it == null) 0 else 1 }`; add `@Keep @JsonClass(generateAdapter = true)` + nullable `isFinished`/`currentTime`/`progress`/`deleteProgressId` on `ProgressUpdatePayload`)
     - `fun setOnEnqueued(listener: (() -> Unit)?)` — called after every enqueue/upsert so `PendingActionProcessor` can trigger a drain; `fun observeCount(id: String): Flow<Int>`
   - ID scheme: `progress:<libraryItemId>`, `bookmark:create:<libraryItemId>:<positionSeconds>`, `bookmark:delete:<libraryItemId>:<positionSeconds>`, `offline_session:<sessionId>` (seconds = `totalPosition.toLong()`).
 
@@ -1666,7 +1705,7 @@ class PendingActionPayloadSerializationTest {
   @Test
   fun `progress payload round-trips through common moshi`() {
     val adapter = moshi.adapter(ProgressUpdatePayload::class.java)
-    val payload = ProgressUpdatePayload("b1", isFinished = true, currentTime = 0.0)
+    val payload = ProgressUpdatePayload("b1", isFinished = true)
     assertEquals(payload, adapter.fromJson(adapter.toJson(payload)))
   }
 
@@ -1921,8 +1960,8 @@ class PendingActionProcessorTest {
 
       assertNull(processor.drainOnce())
 
-      coVerify { mediaProvider.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true, currentTime = 0.0)) }
-      coVerify { mediaProvider.updateMediaProgress("b2", UpdateMediaProgressRequest(isFinished = true, currentTime = 0.0)) }
+      coVerify { mediaProvider.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true)) }
+      coVerify { mediaProvider.updateMediaProgress("b2", UpdateMediaProgressRequest(isFinished = true)) }
     }
 
   @Test
@@ -1962,7 +2001,10 @@ Expected: compilation failure for missing `PendingActionProcessor` / `invalidate
 
 - [ ] **Step 3: Implement**
 
-- `LissenMediaProvider.invalidateProgressCache()`: `conditionalCache.invalidateAll()` (Task 26 extends it to remove `/personalized`, `/api/me`, `/api/me/progress/*` from the OkHttp disk cache instead of evicting everything).
+- `OutboxGate` (`AtomicLong sessionGeneration` + short **DB-only** `dbMutex`): HTTP calls run lock-free; DB commit checks `gen == outboxGate.generation()`; `onEnqueued` fires outside lock.
+- `BOOKMARK_CREATE` uses named args `CreateBookmarkRequest(libraryItemId = ..., title = ..., time = ...)` and checks remote/local bookmarks before creating (add create/duplicate tests).
+- `OfflineSessionSyncService.uploadOnce` returns a sealed result (`Acknowledged` / `TransientError` / `PermanentError`) so permanent failures mark rows `BLOCKED`; cancel backoff delay when `networkAvailable` goes false; call `resetBlocked()` in `onCreate()` and `onPostLogin()`.
+- `LissenMediaProvider.invalidateProgressCache()`: `conditionalCache.invalidateAll()` (Task 28 extends it to call `apiHttpCache.evictProgressPaths()`).
 - `PendingActionProcessor`:
   - `onCreate`: call `pendingActions.setOnEnqueued { requestDrain() }`, then `scope.launch { combine(networkService.networkAvailable, sessionPreferences.authenticatedFlow) { online, authed -> online && authed }.distinctUntilChanged().collect { ready -> if (ready) requestDrain() } }`.
   - `requestDrain()`: ignore if a drain job is active; otherwise launch loop:
@@ -1986,7 +2028,7 @@ Expected: compilation failure for missing `PendingActionProcessor` / `invalidate
     5. For `OFFLINE_SESSION`: call `offlineSessionSyncService.uploadOnce(excluding = syncState.value.localSession?.sessionId)`; if true (transient) → `pendingActions.markFailure(action.id, action.updatedAt, "offline session upload pending", PendingActionState.PENDING, now)` and return `retryDelayMillis(action.attempts)`; if false → continue (rows were dropped by uploader).
     6. `handleFailure(action, error)`: `val permanent = !error.isTransientFailure()`; `pendingActions.markFailure(action.id, action.updatedAt, error.toString(), if (permanent) PendingActionState.BLOCKED else PendingActionState.PENDING, now)`; return if permanent `null` else `retryDelayMillis(action.attempts)`.
   - `dropAll()`: cancel drain, `pendingActions.dropAll()`.
-  - `ContentOutboxModule` binds `PendingActionProcessor` into `Set<RunningComponent>` with `@Binds @IntoSet` (same pattern as `OfflineSessionSyncModule`).
+  - `ContentOutboxModule` binds `PendingActionProcessor` into `Set<RunningComponent>` with `@Binds @IntoSet`; **delete `OfflineSessionSyncModule.kt`** and remove `: RunningComponent` from `OfflineSessionSyncService`.
   - `OfflineSessionSyncService`: remove `onCreate`/`uploadOnEverySessionChange`/`retryUntilSettled`/`attemptUpload`; keep `internal suspend fun uploadOnce(excluding: String?): Boolean` and `fun dropAllSessions(): Job` for the processor and tests.
 
 - [ ] **Step 4: Run tests and watch them pass**
@@ -2003,6 +2045,8 @@ git commit -m "feat(outbox): process pending actions with retries and blocking"
 ---
 
 ### Task 12: Absorb the offline-session and bookmark queues into the outbox
+
+> **v2 note (F8/F23):** OfflineSession DB table/entity/DAO/mapping drop moved into **atomic Task 4 (Wave 1B)** so `27.json` is generated once cleanly. Keep bookmark absorption here; fix `OfflineSessionRepositoryTest` to verify `deleteByIds(...)` with defined helpers.
 
 **Files:**
 - Modify: `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/OfflineSessionRepository.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/temporary/CachedBookmarkProvider.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt` (offline session methods now delegate to the outbox-backed repository), `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheStorage.kt` (remove `OfflineSessionEntity`), `LocalCacheModule.kt` (remove `OfflineSessionDao` provider), `playback/service/OfflineSessionSyncService.kt` (use the new repository)
@@ -2173,11 +2217,11 @@ Expected: compilation failure for missing `AccountDataResetter`.
 
 - [ ] **Step 3: Implement**
 
-- `AccountDataResetter.reset()`:
-  1. `pendingActionProcessor.cancelDrain()` (cancels and joins the drain job).
-  2. Stop active downloads: inject `@ApplicationContext context: Context` and call `context.stopService(Intent(context, ContentCachingService::class.java))`; call `contentCachingManager.removeAllPartialFiles()` (add this method to `ContentCachingManager` in this task: walk the active media cache root and delete files ending with `.part`); `downloadQueueRepository.clearAll()`.
-  3. `catalogRepository.clearAll()`, `pendingActions.dropAll()`, `bookmarks.dropPending()`, `localCache.dropAllMediaProgress()`, `conditionalCache.invalidateAll()`, `progressChangeNotifier.clear()`.
-  4. Call `accountDataResetter.reset()` in `ConnectionSettingsViewModel.logout()` (replacing the old `offlineSessionSyncService.dropAllSessions()` line; keep `preferencesReset.clearAll()`), and at the start of `LissenMediaProvider.onPostLogin` (before persisting new credentials/fetching libraries).
+- `AccountDataResetter` interface + `@Singleton AccountDataResetterImpl` (injected as `Provider<AccountDataResetter>` in `LissenMediaProvider` to break Hilt cycle; injects `Provider<CatalogSyncService>`, `@ApplicationContext context: Context`, `ApiHttpCache`, `PlaybackSynchronizationService`, and `DownloadCoordinator`):
+  1. Owns singleton `CoroutineScope(SupervisorJob() + Dispatchers.IO)` + `resetMutex` exposing `fun resetAsync(): Job` and `suspend fun reset()`. **`DisconnectServerComposable`** calls `viewModel.logout()` *before* `navController.showLogin()`; `onPostLogin()` awaits `reset()`.
+  2. Outside `dbMutex`: increment `outboxGate.sessionGeneration`, call `playbackSynchronizationService.cancelSynchronization()`, `pendingActionProcessor.cancelDrain()`, `catalogSyncService.get().cancel()`, and `downloadCoordinator.stopAllAndJoin(suppressPersist = true)`.
+  3. Under `dbMutex` in one Room `withTransaction`: clear `pending_actions`, `download_queue`, `catalog_books`, `catalog_book_series`, `catalog_series`, `catalog_state`, `media_progress`, and pending `cached_bookmark` rows.
+  4. Clear `downloadCoordinator.clear()`, `progressChangeNotifier.clear()`, `conditionalCache.invalidateAll()`, `apiHttpCache.evictAll()`, `removeAllPartialFiles()`, and `context.stopService(...)`. Update `AccountDataResetterTest` constructor args + `mockkConstructor(Intent::class)` and update `LissenMediaProviderTest.kt:1173-1190`.
 - `ConnectionSettingsViewModelTest`: update `logout drops the offline rows after the account is cleared` to expect `accountDataResetter.reset()` (verify order with `logExportScheduler`, `mediaRepository`, `preferencesReset`). `LissenMediaProviderTest`: add a test that `onPostLogin` calls `accountDataResetter.reset()` before persisting credentials.
 
 - [ ] **Step 4: Run tests and watch them pass**
@@ -2239,13 +2283,13 @@ class SeriesRouteTest {
 
 - [ ] **Step 2: Run test and watch it fail**
 
-Run: assemble debug androidTest and run with `COMPOSE_CLASSES="org.grakovne.lissen.ui.navigation.SeriesRouteTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build`
+Run: assemble debug androidTest and run with `COMPOSE_CLASSES="org.grakovne.lissen.ui.navigation.SeriesRouteTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build`
 Expected: compilation failure for missing `seriesRoute`.
 
 - [ ] **Step 3: Implement**
 
 - `Route.kt`: add constants and `seriesRoute`; import `org.grakovne.lissen.domain.LibraryType`; `Uri.encode` each argument (`libraryId ?: ""`, `libraryType?.name ?: ""`).
-- `AppNavigationService`: add `showSeries` (no-op on blank `seriesId`, navigate with `launchSingleTop = true`); add `replacePlayer: Boolean = false` to `showPlayer`; when true, add `popUpTo(ROUTE_PLAYER) { inclusive = true }` to the navigate options.
+- `AppNavigationService`: add `showSeries` (no-op on blank `seriesId`, navigate with `launchSingleTop = true`) and `showPlayerFromSeries(seriesRoute, bookId, title, subtitle)`: check `runCatching { host.getBackStackEntry(ROUTE_PLAYER_PATTERN) }.isSuccess`; when true, navigate `seriesRoute` with `popUpTo(ROUTE_PLAYER_PATTERN) { inclusive = true }; launchSingleTop = true` then `playerRoute(...)`; `SeriesScreen` back falls back to `showLibrary(clearHistory = true)` when `previousBackStackEntry == null`. Move `AppNavHost.kt` route registration to Wave 4.5 (after Task 17); add `NavHost` back-stack test + special-char/Unicode route round-trip tests (`Portal to Xibalbá`, `Carter & Lovecraft`, `Fred, the Vampire Accountant (GraphicAudio)`).
 - `AppNavHost`: register the `ROUTE_SERIES_PATTERN` composable with `navArgument` entries (`ARG_SERIES_ID` `NavType.StringType` required; others nullable `StringType`), parse `libraryType` with `runCatching { LibraryType.valueOf(it) }.getOrNull()`, and render `SeriesScreen(...)` (Task 17).
 
 - [ ] **Step 4: Run test and watch it pass**
@@ -2265,7 +2309,7 @@ git commit -m "feat(series): add the series route and navigation service"
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt`
-- Test: `app/src/test/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModelTest.kt` (new)
+- Test: `app/src/test/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModelTest.kt` (new; `@OptIn(ExperimentalCoroutinesApi::class)`, `seriesId` in `SeriesUiState`, `forceCache` loads local progress + durations, `refresh()` for `ON_RESUME`)
 
 **Interfaces:**
 - Consumes: `LissenMediaProvider` (`fetchSeriesItems`, `fetchMediaProgress`), `LocalCacheRepository` (`fetchSeriesItems`, `fetchDownloadedIds`, `fetchBookProgressMap`), `CatalogRepository` (`fetchSeries`, `fetchSeriesBooks`, `fetchDurations`), `DownloadQueueRepository` (`observeAll`), `LibraryPreferences`, `ProgressChangeNotifier`.
@@ -2445,7 +2489,7 @@ Run the same command as Step 2; Expected: `BUILD SUCCESSFUL`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt app/src/test/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModelTest.kt
+git add app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt app/src/test/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModelTest.kt
 git commit -m "feat(series): load and merge series screen state"
 ```
 
@@ -2697,10 +2741,10 @@ Expected: compilation failure for missing `ContentActionsViewModel` / `DownloadQ
   - Constructor deps as above, **plus** `downloadQueueRepository: DownloadQueueRepository` (used for `observeAll()`).
   - `observeBookProgressState`: internal load from `localCacheRepository.fetchBookProgressMap(listOf(bookId))` + `catalogRepository.fetchDurations(listOf(bookId))`; expose `suspend fun bookActionState(bookId: String): BookActionState` and `fun observeBookState(bookId): Flow<BookActionState>` = `merge(flowOf(Unit), progressChangeNotifier.changes.map { Unit }, downloadQueueRepository.observeAll().map { Unit }).map { bookActionState(bookId) }`. Include `pendingSync` from `pendingActionRepository.observeCount("progress:$bookId").first() > 0` (or `fetchAll`). Tests only assert actions.
   - `applyProgressMark(bookIds, isFinished)`:
-    1. `localCacheRepository.applyMediaProgress(bookIds, currentTime = 0.0, isFinished = isFinished, lastUpdate = System.currentTimeMillis())`.
-    2. if `mediaRepository.playingBook.value?.id in bookIds`: `playbackSynchronizationService.suspendSyncForExpirySeek()`, `mediaRepository.restartFromBeginning()`, update `syncState`? (PlaybackSynchronizationService syncState not directly injected; `restartFromBeginning` updates MediaRepository state; the sync service's `syncState.item` original item is used only if refresh; `suspendSyncForExpirySeek` prevents writes until play. Good.)
-    3. `pendingActionRepository.enqueueProgressUpdates(bookIds.map { ProgressUpdatePayload(it, isFinished, 0.0) })`.
-    4. `progressChangeNotifier.notify(bookIds.toSet())`.
+    1. *(Requires Wave 2C / Task 22 first.)* If `mediaRepository.playingBook.value?.id in bookIds`, call `playbackSynchronizationService.resetForManualMark(bookId)` **before** Room write.
+    2. In **one** Room `withTransaction`: upsert `media_progress` (`currentTime = 0.0`, `isFinished = isFinished`, `lastUpdate = now`) + `PROGRESS_UPDATE` outbox rows (omitting `currentTime` when `isFinished = true`; mark new prefers `DELETE /api/me/progress/{id}`, else `isFinished = false` or `currentTime = 0.0, progress = 0.0`) + delete pending `OFFLINE_SESSION` rows for `bookIds`; call `requestDrain()` outside lock.
+    3. Call `mediaRepository.restartFromBeginning(isFinished)` if the playing book is marked.
+    4. Emit `progressChangeNotifier.notify(bookIds.toSet())`. Use collapsed `DownloadCoordinator` (not `DownloadQueueController`); add defaults on `BookActionTarget`, `pause/resume/stop/retry` + `retrySync` + `isForceCache` + finished/downloaded/queued filter in `downloadSeries`, `Modifier.testTag("bookActionSheet")` / `testTag("seriesActionSheet")`, complete `SeriesActionSheetTest`, `flowOf`/`detailedItem` helpers, and `@OptIn(ExperimentalCoroutinesApi::class)`.
   - `markBookCompleted`/`markBookNew` → `viewModelScope.launch { applyProgressMark(listOf(target.bookId), true/false) }`.
   - `markSeriesCompleted`/`markSeriesNew` → resolve books (`target.bookIds.ifEmpty { seriesBooks(target).map { it.id } }`), then `applyProgressMark(ids, ...)`.
   - `seriesBooks(target)`: `mediaChannel.fetchSeriesItems(libraryId, seriesId, libraryType, includeFinished = true)` or `catalogRepository.fetchSeriesBooks(seriesId)` fallback; default library from preferences.
@@ -2712,7 +2756,7 @@ Expected: compilation failure for missing `ContentActionsViewModel` / `DownloadQ
 
 Run: `./gradlew $GRADLE_OFFLINE_FLAGS :app:testDebugUnitTest --tests "org.grakovne.lissen.viewmodel.ContentActionsViewModelTest" 2>&1 | tail -c 4000` → `BUILD SUCCESSFUL`.
 Then assemble androidTest APKs (`./gradlew $GRADLE_OFFLINE_FLAGS -Pksp.incremental=false :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tail -c 4000`), clear KSP caches if needed (`rm -rf app/build/kspCaches/debugAndroidTest app/build/generated/ksp/debugAndroidTest`), and run:
-`UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.common.BookActionSheetTest,org.grakovne.lissen.ui.screens.common.SeriesActionSheetTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build` → all tests pass.
+`UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.common.BookActionSheetTest,org.grakovne.lissen.ui.screens.common.SeriesActionSheetTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build` → all tests pass.
 
 - [ ] **Step 5: Commit**
 
@@ -2724,6 +2768,8 @@ git commit -m "feat(actions): add book and series action sheets"
 ---
 
 ### Task 17: Series screen UI
+
+> **v2 note (F10/F23):** Pass `seriesId` into `SeriesScreenContent`/`SeriesHeaderComposable`, add distinct header title test tag (fixing duplicate match with `TopAppBar`), add `ON_RESUME` `LifecycleEventObserver`, back fallback to `showLibrary(clearHistory = true)`, pass `isForceCache` to sheets, reuse `internal SeriesSequenceLabel`, add missing `SeriesScreenTest` assertions (loading, author/summary, sequence ordering, download badge, retry, catalogue-on-network-failure), and register `ROUTE_SERIES_PATTERN` in `AppNavHost.kt` in **Wave 4.5**.
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesScreen.kt`, `ui/screens/series/composables/SeriesHeaderComposable.kt`, `ui/screens/series/composables/SeriesBookRowComposable.kt`
@@ -2868,7 +2914,7 @@ class SeriesScreenTest {
 
 - [ ] **Step 2: Run test and watch it fail**
 
-Run: assemble debug + androidTest APKs and run `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.series.SeriesScreenTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build`
+Run: assemble debug + androidTest APKs and run `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.series.SeriesScreenTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build`
 Expected: compilation failure for missing `SeriesScreenContent`.
 
 - [ ] **Step 3: Implement**
@@ -2901,6 +2947,8 @@ git commit -m "feat(series): add the series book list screen"
 ---
 
 ### Task 18: Series links on Listening now, Info sheet and finished suggestion
+
+> **v2 note (F23):** Wrap `SeriesLinksComposable` in `if (libraryType == LibraryType.LIBRARY)` in both `TrackDetailsComposable` and `PlayerArtworkAndControlsWide` + add podcast assertion.
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/ui/screens/player/composable/SeriesLinksComposable.kt`
@@ -3062,6 +3110,8 @@ git commit -m "feat(player): link to the series book list from Listening now and
 
 ### Task 19: Continue-listening provider, local derivation and LibraryViewModel state
 
+> **v2 note (F23):** Pass `forceCache` into `LocalCacheRepository.fetchContinueListening(libraryId, forceCache)` so `forceCache = true` uses ONLY downloaded books; collect `ProgressChangeNotifier` in `LibraryViewModel`; stub `localCacheRepository.fetchRecentListenedBooks` in `LissenMediaProviderTest`.
+
 **Files:**
 - Modify: `app/src/main/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/AudiobookshelfChannel.kt` (implement `fetchContinueListening`), `app/src/main/kotlin/org/grakovne/lissen/content/LissenMediaProvider.kt` (`fetchContinueListening`, `fetchRecentListenedBooks` unchanged), `app/src/main/kotlin/org/grakovne/lissen/viewmodel/LibraryViewModel.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt` (`fetchContinueListening`), `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/dao/CachedBookDao.kt` (filter recent in-progress query), `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CachedBookRepository.kt` (`fetchRecentBooks` filter)
 - Test: `app/src/test/kotlin/org/grakovne/lissen/viewmodel/LibraryViewModelTest.kt` (update), `app/src/test/kotlin/org/grakovne/lissen/content/LissenMediaProviderTest.kt` (extend), `app/src/test/kotlin/org/grakovne/lissen/channel/audiobookshelf/common/AudiobookshelfChannelContinueListeningTest.kt` (new), `app/src/androidTest/kotlin/org/grakovne/lissen/ui/screens/library/LibraryGridScreenTest.kt` (update stub)
@@ -3199,6 +3249,8 @@ git commit -m "feat(continue-listening): fetch books and series in progress"
 ---
 
 ### Task 20: Two-section Continue listening UI and long-press carousel support
+
+> **v2 note (F23):** Add `import org.junit.Assert.assertEquals` to `ContinueListeningComposableTest`, align `RecentBooksComposable.kt` vs `ContinueListeningComposable.kt` in `git add`, and assert book long-press, NEXT label, and progress-only-for-current.
 
 **Files:**
 - Modify: `app/src/main/kotlin/org/grakovne/lissen/ui/components/BookCoverCarousel.kt`, `app/src/main/kotlin/org/grakovne/lissen/ui/screens/library/composables/RecentBooksComposable.kt`, `app/src/main/kotlin/org/grakovne/lissen/ui/screens/library/LibraryScreen.kt`
@@ -3362,7 +3414,7 @@ class ContinueListeningComposableTest {
 
 - [ ] **Step 2: Run tests and watch them fail**
 
-Run: assemble APKs and `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.components.BookCoverCarouselTest,org.grakovne.lissen.ui.screens.library.composables.ContinueListeningComposableTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build`
+Run: assemble APKs and `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.components.BookCoverCarouselTest,org.grakovne.lissen.ui.screens.library.composables.ContinueListeningComposableTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build`
 Expected: compilation failure for missing `onLongClick`/`ContinueListeningComposable`.
 
 - [ ] **Step 3: Implement**
@@ -3404,6 +3456,8 @@ git commit -m "feat(continue-listening): split books and series in progress"
 ---
 
 ### Task 21: Long-press wiring on library list pages
+
+> **v2 note (F22):** Thread `onBookLongClick` through `SeriesComposable -> SeriesBooks`, `LibraryGroupComposable -> GroupBooks`, and `LibraryGridGroupComposable -> ExpandedGroupRow`; resolve nullable `entry.seriesId ?: actionsViewModel.resolveSeriesId(entry.seriesName)` before constructing `SeriesActionTarget` (falling back to book sheet if unresolved); pass `isForceCache` to sheets; add recent-book long-press test.
 
 **Files:**
 - Modify: `app/src/main/kotlin/org/grakovne/lissen/ui/screens/library/composables/BookComposable.kt`, `LibraryGroupComposable.kt`, `LibraryGridGroupComposable.kt`, `SeriesComposable.kt`, `app/src/main/kotlin/org/grakovne/lissen/ui/screens/library/LibraryScreen.kt`
@@ -3469,7 +3523,7 @@ Add to `LibraryGridScreenTest` a test that long-presses the book row in the list
 
 - [ ] **Step 2: Run tests and watch them fail**
 
-Run: assemble APKs and `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.library.composables.SeriesComposableTest,org.grakovne.lissen.ui.screens.library.LibraryGridScreenTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build`
+Run: assemble APKs and `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.library.composables.SeriesComposableTest,org.grakovne.lissen.ui.screens.library.LibraryGridScreenTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build`
 Expected: compilation failure for missing `onLongClick` parameters.
 
 - [ ] **Step 3: Implement**
@@ -3565,7 +3619,11 @@ Expected: compilation failure for missing `restartFromBeginning`.
 
 - `MediaRepository.restartFromBeginning()`:
   ```kotlin
-  fun restartFromBeginning() {
+  fun restartFromBeginning(isFinished: Boolean) {
+    // Wave 2C (runs before Wave 3.5 ContentActionsViewModel): stop active ambient tail,
+    // clear PR #45 ChaptersTimerOption / timerTargetChapterId state, fall back _currentChapterDuration
+    // to book.files.firstOrNull()?.duration ?: 0.0 (291/1,943 real zero-chapter books),
+    // and set _playingBook progress = MediaProgress(0.0, isFinished, now) — never copy old isFinished.
     val book = _playingBook.value ?: return
     Timber.d("Restarting ${book.id} from the beginning")
     mainThread.run {
@@ -3828,11 +3886,11 @@ Expected: compilation failure for missing classes.
 
 - [ ] **Step 3: Implement**
 
-- `DownloadSpeedMeter`: `ArrayDeque<Pair<Long, Long>>`; on each sample drop entries older than `nowMillis - windowMillis` while size > 2; speed `(last.second - first.second) * 1000 / max(1, last.first - first.first)` only when `size >= 2 && elapsed > 0 && deltaBytes > 0`; eta `remaining <= 0 -> 0`, speed `<= 0 -> null`, else `remaining / speed`.
+- `DownloadSpeedMeter`: `ArrayDeque<Pair<Long, Long>>`; on each sample drop **every** entry strictly older than `nowMillis - windowMillis` while `size > 1 && first.first < nowMillis - windowMillis` (yielding `0L` when stale); speed `(last.second - first.second) * 1000 / max(1, last.first - first.first)` only when `size >= 2 && elapsed > 0 && deltaBytes > 0`; eta `remaining <= 0 -> 0`, speed `<= 0 -> null`, else `remaining / speed`.
 - `DownloadRetryPolicy`: `delayForRetry(index) = delaysMillis.getOrNull(index)`; `isTransient(error) = error.isTransientFailure()` (Task 2).
 - `DownloadNotificationFormatter`:
   - `format(items)`: partition into active (`Caching`), paused (`Paused`), errors (`Error`); `active` non-empty → action `PAUSE`; else `paused` non-empty → `RESUME`; else `RETRY`.
-  - `title` = active.firstOrNull()?.first?.title; `titleCount` = active.size + paused.size + errors.size; `bytesDone = active.sumOf { it.second.bytesDone }`, `bytesTotal = active.sumOf { it.second.bytesTotal }`; if `bytesTotal > 0` → `percent = (bytesDone * 100.0 / bytesTotal).roundToInt().coerceIn(0, 100)` else `percent = active.firstOrNull()?.second?.progress?.takeIf { active.size == 1 }?.let { (it * 100).roundToInt().coerceIn(0, 100) }`; `indeterminate = percent == null`.
+  - `title` = `(active + paused + errors).firstOrNull()?.first?.title`; `titleCount` = `active.size + paused.size + errors.size`; expose `activeIndex`/`totalCount` (no hard-coded `1`) and an error title/message branch; when `active` is empty, derive `percent` from the single paused/error item; in the active fallback require `progress > 0.0` so zero-progress unknown totals stay indeterminate.
   - `bytesPerSecond = active.sumOf { it.second.bytesPerSecond }`; `speedText = bytesPerSecond.takeIf { it > 0 }?.let(::formatSpeed)`; `etaText = active.mapNotNull { it.second.etaSeconds }.maxOrNull()?.takeIf { bytesPerSecond > 0 }?.let(::formatEta)`.
   - `paused` = active.isEmpty() && paused.isNotEmpty(); `error` = active.isEmpty() && paused.isEmpty() && errors.isNotEmpty().
   - `formatSpeed` as tested; `formatEta` as tested; use `Locale.US` and `String.format`.
@@ -3989,7 +4047,7 @@ Add to `ContentCachingIntegrationTest.kt` (also expose `private lateinit var reg
     override fun dispatch(request: RecordedRequest): MockResponse =
       when (request.url.encodedPath) {
         "/api/items/book/file/f0" -> {
-          rangeHeaders += request.header("Range")
+          rangeHeaders += request.headers["Range"]
           respond(request)
         }
         "/api/items/book/cover" -> notFound()
@@ -4058,7 +4116,7 @@ Add to `ContentCachingIntegrationTest.kt` (also expose `private lateinit var reg
       partialFile(dest).writeText("byte")
       val rangeHeaders = mutableListOf<String?>()
       server.dispatcher = audioDispatcher(rangeHeaders) { request ->
-        when (request.header("Range")) {
+        when (request.headers["Range"]) {
           null -> MockResponse.Builder().code(200).body("bytes-f0").build()
           else -> MockResponse.Builder().code(416).addHeader("Content-Range", "bytes */8").build()
         }
@@ -4161,7 +4219,7 @@ Add to `ContentCachingIntegrationTest.kt` (also expose `private lateinit var reg
     }
 ```
 
-`pauseAfterBytes(content: String, threshold: Int, onThreshold: () -> Unit): ResponseBody` returns a
+`pauseAfterBytes(content: String, threshold: Int, onThreshold: () -> Unit): mockwebserver3.MockResponseBody` (not `okhttp3.ResponseBody` — MockWebServer3 5.5.1) caps the first read at `threshold` bytes, invokes `onThreshold`, and returns a
 custom `ResponseBody` whose `source()` wraps a `Buffer` and calls `onThreshold()` once when read bytes
 pass the threshold; `registry` is the `CachingSessionRegistry` instance passed to
 `ContentCachingManager` in `setUp`.
@@ -4189,7 +4247,8 @@ Expected: compilation failure for missing `partialFile` and new behavior; existi
     - `CacheStatus.Error` → existing rollback path (never delete `.part` files) + emit Error with message.
   - `cacheBookMedia`:
     - check pause flag via `registry` (inject a callback `isPaused: (String) -> Boolean` parameter? It already has `registry: CachingSessionRegistry`; call `registry.isPaused(bookId)`).
-    - free-space check before copying: `availableBytes` via `properties.provideBookCache(bookId)`'s root `UsableSpace`; required = `pendingFiles.sumOf { it.size ?: 0L } + 100L * 1024 * 1024`; on failure return `CacheState(CacheStatus.Error, message = "Not enough free space")` (no retry).
+    - free-space check via injected pure-Kotlin `@Singleton StorageSpaceProvider` (Android impl calls `properties.provideActiveStorage().apply { mkdirs() }` then `StatFs(root.absolutePath).availableBytes`; stubbed in JVM tests so no unmocked `StatFs` error); required = `pendingFiles.sumOf { ((it.size ?: 0L) - partialFile(it).length()).coerceAtLeast(0L) } + 100L * 1024 * 1024` (resuming `Wind and Truth` 5.75 GB with 3 GB `.part` passes); on failure return `CacheState(CacheStatus.Error, message = "Not enough free space")` (no retry).
+    - validate `Content-Range` on `206` against `bytes <offset>-<end>/<expectedTotal>` (discard `.part` & restart from 0 on mismatch); cancel active OkHttp `Call` via `invokeOnCancellation { call.cancel() }` + pre-`fetchBook`/pre-`execute`/pre-`renameTo` pause checks; expose `AudioBookshelfRepository.refreshAccessToken()`; update `ContentCachingIntegrationTest.kt:300-315,356-375` and `ContentCachingManagerTest` (`size` param, 4-byte `"byte"` body).
     - per file: use `partialFile(dest)`; resume with Range; handle 206/200/416; retry transient with `DownloadRetryPolicy`; `retryDelay(delay)`; `401` → `channel.refreshAccessToken()` then retry once; on pause → throw `DownloadPausedException`; on cancellation rethrow.
     - emit at most every 500 ms with `CacheState(CacheStatus.Caching, progress, bytesDone, bytesTotal, bytesPerSecond, etaSeconds)`; `DownSpeedMeter` per book task; `allSizesKnown` check for indeterminate fallback.
     - rename `.part` to `dest` only if not paused/cancelled.
@@ -4217,7 +4276,9 @@ git commit -m "feat(downloads): resume partial files, retry transient failures a
 
 ---
 
-### Task 26: DownloadQueueRunner, service actions, persisted queue execution and rich notification
+### Task 26: DownloadCoordinator (collapsed), DownloadActionReceiver, Android 15/16 FGS lifecycle & rich notification
+
+> **v2 note (F6/F16/F17):** Collapse `DownloadQueueController`, `DownloadQueueRunner`, `CachingSessionRegistry`, `ContentCachingProgress`, `DownloadStatusStore`, and dead `ContentCachingExecutor.kt` into `@Singleton DownloadCoordinator` (`runnerMutex`, `StateFlow<Map<String, CacheState>>`, `stopAllAndJoin(suppressPersist = true)`, `clear()`, `clearAllAndDropCache()`, distinct `pause(itemId)`/`pauseSeries(seriesId)`/`pauseAll()`, late-emission guard). Detach FGS (`STOP_FOREGROUND_DETACH` + non-ongoing notification + `stopSelf()`) whenever `!isTransferring()`; `onTimeout` detaches immediately and persists `PAUSED` on `DownloadCoordinator`'s singleton scope (`NonCancellable`). Route Pause/Delete via non-exported `DownloadActionReceiver : BroadcastReceiver` (`goAsync()`); `CACHE_ITEM_ACTION` drains DB queue directly (remove `CACHING_TASK_EXTRA`). Trigger `DownloadQueueRecoveryComponent` on `ProcessLifecycleOwner ON_START` + `networkAvailable` + `authenticated`. Use single test name `ContentCachingNotificationServiceTest.kt` with `GrantPermissionRule.grant(POST_NOTIFICATIONS)` and polling; stateful fake queue in `DownloadCoordinatorTest` (`@OptIn(ExperimentalCoroutinesApi::class)`).
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/DownloadQueueRunner.kt`
@@ -4447,9 +4508,9 @@ Expected: compilation failure for new constructor/methods.
   - `cacheSeries(seriesId, seriesTitle, libraryId, libraryType)`: fetch `mediaProvider.fetchSeriesItems(libraryId, seriesId, libraryType, includeFinished = true)`, filter out `fetchFinishedBookIds(ordered)` and already queued; call `downloadQueueController.enqueueSeries(SeriesActionTarget(seriesId, seriesTitle, libraryId, libraryType), books)` (or repository + service start); on empty result emit Error as today.
   - `pause`/`resume`/`stop`/`remove` and series variants delegate to `DownloadQueueController`.
   - `getProgress(bookId)` seeds from `ContentCachingProgress` latest state if present, else `CacheState(Idle)`; expose `observeStatus(bookId): StateFlow<CacheState>` backed by `_bookCachingProgress`.
-  - clear `_bookCachingProgress` when the queue is empty after account reset (add `fun clearStatuses()` called by `AccountDataResetter`).
+  - observe singleton `DownloadCoordinator.statuses` directly (remove `_bookCachingProgress` and impossible `@HiltViewModel` call from `AccountDataResetter`; rewrite `CachingModelViewTest.kt:306-397` and fix title assertions `"book-1" to "book-1"`; route `dropAllCache()` through `DownloadCoordinator.clearAllAndDropCache()`; preserve `"Download book"`, `"Entire book"`, and `testTag("downloadOptionEntireSeries")` for R8 `PlayerTabsFlowE2ETest`).
 - `ContentCachingManager.removeAllPartialFiles()`: walk the active storage root and delete files ending with `.part`.
-- `CachedBookRepository.removeBook`: inject `CatalogDao` (or call `bookDao.isInCatalog(bookId)` query) and skip `deleteMediaProgress` when a catalogue row exists. `CachedBookDao.dropCache()`: replace `dropMediaProgress()` with `DELETE FROM media_progress WHERE bookId NOT IN (SELECT id FROM catalog_books)`.
+- `CachedBookRepository.removeBook`: call `bookDao.isInCatalog(bookId)` (`SELECT EXISTS(SELECT 1 FROM catalog_books WHERE id = :bookId)`) — do NOT inject `CatalogDao` (avoids churn across `CachedBookRepositoryTest`/`CachedBookGroupingTest`/`ContentCachingRollbackIntegrationTest`). `CachedBookDao.dropCache()`: replace `dropMediaProgress()` with `DELETE FROM media_progress WHERE bookId NOT IN (SELECT id FROM catalog_books)`.
 - `CachedItemsSettingsScreen`: per-item row shows `Paused`/error message/speed when present; `dropCache` item action routes through `cachingModelView.remove(item.id)`; add pause/resume controls when a queue row exists.
 - `DownloadsComposable`: add optional params `downloadState: CacheState = CacheState(CacheStatus.Idle)`, `onRequestedPause: () -> Unit = {}`, `onRequestedResume: () -> Unit = {}`; show a progress/status row with percent (and speed/ETA when present) with `testTag("downloadProgressText")`; show Pause (`testTag("downloadPauseButton")`) while `Caching`, Resume (`testTag("downloadResumeButton")`) while `Paused`, Retry (`testTag("downloadRetryButton")`) on `Error`, and Delete (`testTag("downloadDeleteButton")`) on `Paused`/`Error`/`Completed`; `NavigationBarComposable` passes `cacheProgress` and the new callbacks.
 - `ContentAutoCachingService`: replace the raw `ContentCachingService` intent with `downloadQueueController.enqueueBook(...)` (with the chosen auto-download option and current position) so auto-cache is persisted and controllable.
@@ -4458,7 +4519,7 @@ Expected: compilation failure for new constructor/methods.
 - [ ] **Step 4: Run tests and watch them pass**
 
 Run: `./gradlew $GRADLE_OFFLINE_FLAGS :app:testDebugUnitTest --tests "org.grakovne.lissen.viewmodel.CachingModelViewTest" 2>&1 | tail -c 4000` → `BUILD SUCCESSFUL`.
-Assemble APKs and run `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.player.composable.DownloadsComposableTest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build` → all pass.
+Assemble APKs and run `UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.screens.player.composable.DownloadsComposableTest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build` → all pass.
 
 - [ ] **Step 5: Commit**
 
@@ -4609,7 +4670,7 @@ class HttpCacheIntegrationTest {
       server.enqueue(ok())
 
       val response = client.newCall(request()).execute()
-      response.use { assertEquals("private, max-age=3600", it.header("Cache-Control")) }
+      response.use { assertEquals("private, max-age=3600", it.headers["Cache-Control"]) }
     }
 
   @Test
@@ -4618,7 +4679,7 @@ class HttpCacheIntegrationTest {
       server.enqueue(ok())
 
       val response = client.newCall(request("/api/libraries/lib-1/personalized")).execute()
-      response.use { assertEquals("private, max-age=60", it.header("Cache-Control")) }
+      response.use { assertEquals("private, max-age=60", it.headers["Cache-Control"]) }
     }
 
   @Test
@@ -4631,8 +4692,8 @@ class HttpCacheIntegrationTest {
       val second = client.newCall(request()).execute().use { it.body.string() }
 
       assertEquals("body", second)
-      assertEquals(null, server.takeRequest().header("If-None-Match"))
-      assertEquals("\"v1\"", server.takeRequest().header("If-None-Match"))
+      assertEquals(null, server.takeRequest().headers["If-None-Match"])
+      assertEquals("W/\"v1\"", server.takeRequest().headers["If-None-Match"])
     }
 
   @Test
@@ -4713,7 +4774,7 @@ Expected: compilation failure for missing classes.
 
 - [ ] **Step 3: Implement**
 
-- `ApiHttpCache`: Hilt constructor creates `Cache(File(context.cacheDir, "http_cache"), 64 MB)`; `internal constructor(cache: Cache)` for tests; `evictProgressPaths()` iterates `cache.urls()`, filters `ApiCachePolicy.isProgressPath(URL(url).path)` and calls `cache.remove(url)`; `evictAll()` calls `cache.evictAll()`.
+- **2-file HTTP cache (`ApiHttpCache.kt` + `ApiCacheInterceptors.kt`):** Hilt constructor creates `Cache(File(context.cacheDir, "http_cache"), 64 MB)`; `evictProgressPaths()` runs under a lock on `Dispatchers.IO` inside `runCatching` and removes matching entries via `cache.urls()` **`MutableIterator.remove()`** (OkHttp 5.5.1 has no public `remove(String)`), parsing `encodedPath` with `toHttpUrlOrNull()` and matching subpath-safe `endsWith("/api/me") || contains("/api/me/progress/") || endsWith("/personalized")`; bypass `ConditionalCache.put` on the disk-cached client; guard `OfflineFallbackInterceptor` with `!hostProvider.hasAlternateHost()` so dead LAN URLs still fail over; inject `NetworkService` into `AudioBookShelfApiService` (update all 4 test constructors + `git add ContentCachingIntegrationTest.kt`); set `.cache(null).readTimeout(30, SECONDS).connectTimeout(20, SECONDS)` on `downloadHttp` + real `createClients` cache-isolation test; test weak `ETag: W/"..."` + `Authorization: Bearer ...`.
 - `ApiCachePolicy`: TTL rules above; `MCachePolicy.isProgressPath`.
 - `ResponseCacheInterceptor`: network interceptor; only for requests tagged `Cacheable` and successful responses without a `Cache-Control` header; rewrites with `private, max-age=<ttl>`.
 - `OfflineFallbackInterceptor`: as in design §11.1; on `only-if-cached` 504 response close it and throw `IOException("Offline cache miss")` (or rethrow the original `IOException` on the retry path).
@@ -4744,6 +4805,8 @@ git commit -m "feat(cache): add a disk-backed conditional HTTP cache with offlin
 ---
 
 ### Task 29: Persistent cover cache and pruning
+
+> **v2 note (F23/F25):** Annotate `@Singleton class CoverCachePruner @Inject constructor(...)` (update `GroupCoverProviderTest`), pass `@TempDir` to debounce test, and keep full-res cover keys unchanged (or key resized thumbnails by `"${itemId}_w$width"`).
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/content/cache/temporary/CoverCachePruner.kt`
@@ -4837,6 +4900,8 @@ git commit -m "feat(cache): keep covers in app storage with a size-capped pruner
 ---
 
 ### Task 30: CatalogSyncService and opportunistic catalogue upserts
+
+> **v2 note (F20/F23):** Inject `RefreshScope` (wrap forced sync in `revalidating`), use `AtomicLong` for `sessionGeneration` re-checked inside `mutex.withLock` before commit, call `catalogRepository.markSynced(libraryId, now)`, fix `CatalogSyncServiceTest` (`flowOf(true)` for `authenticatedFlow`, `getPreferredLibrary()` returning `PODCAST`, `testScheduler.runCurrent()` before `cancel()`, `resetMain` import, `@OptIn(ExperimentalCoroutinesApi::class)`), guard opportunistic upserts against podcasts and merge non-destructively (plus `fetchContinueListening` upsert), update `LibraryGridScreenTest.kt:113`, and include `LibraryViewModel.kt`, `LibraryScreen.kt`, `LibraryViewModelTest.kt`, `LibraryGridScreenTest.kt` in `git add`.
 
 **Files:**
 - Create: `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/CatalogSyncService.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/CatalogSyncModule.kt`
@@ -5019,8 +5084,8 @@ git commit -m "feat(catalog): sync the full library catalogue in the background"
 ### Task 31: Offline fallbacks and catalogue-first series/continue listening
 
 **Files:**
-- Modify: `app/src/main/kotlin/org/grakovne/lissen/content/LissenMediaProvider.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt`, `app/src/main/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModel.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepository.kt` (`fetchContinueListening`)
-- Test: `app/src/test/kotlin/org/grakovne/lissen/content/LissenMediaProviderTest.kt` (extend), `app/src/test/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModelTest.kt` (extend), `app/src/test/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepositoryTest` (instrumented, extend)
+- Modify: `app/src/main/kotlin/org/grakovne/lissen/content/LissenMediaProvider.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt`, `app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt`, `app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepository.kt` (`fetchContinueListening`)
+- Test: `app/src/test/kotlin/org/grakovne/lissen/content/LissenMediaProviderTest.kt` (extend — use 2-arg `mediaChannel.fetchSeriesItems("l1", "s1")` + `forceCache = true` populated-catalogue test), `app/src/test/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModelTest.kt` (extend), `app/src/androidTest/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepositoryTest.kt` (instrumented, extend)
 
 **Interfaces:**
 - Produces:
@@ -5153,7 +5218,7 @@ Run the command from Step 2 plus the Room invariant test via the emulator script
 - [ ] **Step 5: Commit**
 
 ```bash
-git add app/src/main/kotlin/org/grakovne/lissen/content/LissenMediaProvider.kt app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt app/src/main/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModel.kt app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepository.kt app/src/test/kotlin/org/grakovne/lissen/content/LissenMediaProviderTest.kt app/src/test/kotlin/org/grakovne/lissen/viewmodel/SeriesViewModelTest.kt app/src/androidTest/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepositoryTest.kt
+git add app/src/main/kotlin/org/grakovne/lissen/content/LissenMediaProvider.kt app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/LocalCacheRepository.kt app/src/main/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModel.kt app/src/main/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepository.kt app/src/test/kotlin/org/grakovne/lissen/content/LissenMediaProviderTest.kt app/src/test/kotlin/org/grakovne/lissen/ui/screens/series/SeriesViewModelTest.kt app/src/androidTest/kotlin/org/grakovne/lissen/content/cache/persistent/api/CatalogRepositoryTest.kt
 git commit -m "feat(cache): serve catalogue fallbacks and offline continue listening"
 ```
 
@@ -5202,6 +5267,7 @@ Expected: assertion failure (database not excluded).
   <exclude domain="database" path="lissen_local_cache_storage" />
   <exclude domain="database" path="lissen_local_cache_storage-wal" />
   <exclude domain="database" path="lissen_local_cache_storage-shm" />
+  <exclude domain="database" path="lissen_local_cache_storage-journal" />
   ```
 - `AccountDataResetter.reset()` final order: `processor.cancelDrain()`, `contentCachingManager.removeAllPartialFiles()`, `downloadQueue.clearAll()`, `catalogRepository.clearAll()`, `pendingActions.dropAll()`, `bookmarks.dropPending()`, `localCache.dropAllMediaProgress()`, `conditionalCache.invalidateAll()`, `apiHttpCache.evictAll()`, `progressChangeNotifier.clear()`.
 
@@ -5313,8 +5379,8 @@ fun continueListeningShowsBooksAndSeriesSections() {
 @Test
 fun tappingASeriesCardOpensItsBookDirectly() {
   composeRule.loginToLibrary()
-  composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesInProgress_series-1"), TIMEOUT_MS)
-  composeRule.onNodeWithTag("seriesInProgress_series-1").performClick()
+  composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesInProgress_midnight_tales"), TIMEOUT_MS)
+  composeRule.onNodeWithTag("seriesInProgress_midnight_tales").performClick()
   composeRule.waitUntilAtLeastOneExists(hasTestTag("playerScreen"), TIMEOUT_MS)
   composeRule.waitUntilAtLeastOneExists(hasTestTag("trackControls"), TIMEOUT_MS)
 }
@@ -5356,7 +5422,7 @@ class DownloadControlE2ETest {
 }
 ```
 
-The test uses the mock server's `MOCK_ABS_DOWNLOAD_CHUNK_DELAY_MS` (set by `scripts/ui_emulator_check.sh` when starting the mock server) to keep the 300 s WAV download active long enough to pause/resume; if the file completes too quickly, set `MOCK_ABS_DOWNLOAD_CHUNK_DELAY_MS=50` in the script's mock-server invocation.
+*(Wave-Exit E2E verification — not fake Red-first TDD.)* Call `pendingActionProcessor.onCreate()` in `@Before` and `cancelDrain()` in `@After` (since `HiltTestApplication` skips `initRunningComponents()`). Configure slow downloads per-test via **`/__download_config`** (reset in `/__reset`), reopen the Downloads sheet after clicking `"Entire book"`, and click Delete while paused. Also add **`SeriesExperienceUxVisualAndroidTest.kt`** (`18_`–`25_` across Light/Dark/OLED, Portrait/Landscape, OS `1.3x` font scale via `UiAuditScreenshotHelper`) and **`minifiedTest/.../SeriesExperienceE2ETest.kt`** (all 5 features under R8).
 
 - [ ] **Step 2: Run E2E tests and watch them fail**
 
@@ -5365,13 +5431,13 @@ Run:
 ./gradlew $GRADLE_OFFLINE_FLAGS -Pksp.incremental=false :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tail -c 4000
 rm -rf app/build/kspCaches/debugAndroidTest app/build/generated/ksp/debugAndroidTest
 ./gradlew $GRADLE_OFFLINE_FLAGS -Pksp.incremental=false :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tail -c 4000
-UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.SeriesE2ETest,org.grakovne.lissen.ui.ContinueListeningE2ETest,org.grakovne.lissen.ui.DownloadControlE2ETest" UI_MIN_TESTS=1 bash scripts/ui_emulator_check.sh --skip-build
+UI_SHARD=compose COMPOSE_CLASSES="org.grakovne.lissen.ui.SeriesE2ETest,org.grakovne.lissen.ui.ContinueListeningE2ETest,org.grakovne.lissen.ui.DownloadControlE2ETest" UI_MIN_TESTS=1 UI_MIN_COMPOSE_PNGS=0 bash scripts/ui_emulator_check.sh --skip-build
 ```
 Expected: failures because `seriesScreen`, two-section headers and action sheets don't appear until all tasks are done. (Run this after Tasks 1–32.)
 
 - [ ] **Step 3: Update `scripts/ui_emulator_check.sh`**
 
-Add the three new classes to `COMPOSE_CLASSES` and raise the default `UI_MIN_TESTS` by the number of new tests. Keep existing classes and the R8 core set unchanged.
+Register ALL new/extended `androidTest` classes (including `SeriesExperienceUxVisualAndroidTest`) in `COMPOSE_CLASSES`, register `SeriesExperienceE2ETest` in `MINIFIED_CORE_CLASSES`, and sync `min_tests` / `min_compose_pngs` floors in **both** `scripts/ui_emulator_check.sh` and `.github/workflows/instrumented_smoke.yml`.
 
 - [ ] **Step 4: Run all Compose E2E classes and watch them pass**
 
@@ -5387,6 +5453,8 @@ git commit -m "test(e2e): cover series links, continue listening and download co
 ---
 
 ### Task 34: Real ABS server emulator verification
+
+> **v2 note (F1/F2/F19):** Verify `Fred, the Vampire Accountant` (comma-series vs `(GraphicAudio)`), `Night Fall` (`#12` in `Secret Histories (Eddie Drood)` and `#13` in `Nightside`), float-collision series (`Star Wars: The New Jedi Order`), mark-completed keeping `isFinished = true` on `/api/me` (not reverted by `MediaProgress.js:245`), and mark-new clearing `progress = 0.0` on `/api/me` (`tester` account only).
 
 **Prerequisite:** the `tester` account on `http://127.0.0.1:13378` (username `tester`; password supplied at run time, never stored). The emulator `emulator-5584` (Android 14) must be running; `http://10.0.2.2:13378/status` must return 200.
 
@@ -5432,7 +5500,7 @@ Save screenshots + logcat under `build/real-server-audit/` (gitignored build out
 
 - [ ] **Step 1: Update the E2E docs**
 
-Add the Series screen, Continue listening two-row, action sheets/outbox, download pause/resume/delete/retries, disk/catalogue cache and offline flows to `docs/e2e-test-plan.md` and the business-case list in `docs/minified-e2e-business-cases.md`, following their existing table format.
+Add the Series screen, Continue listening two-row, action sheets/outbox, download pause/resume/delete/retries, disk/catalogue cache and offline flows to `docs/e2e-test-plan.md`, `docs/minified-e2e-business-cases.md`, and `docs/minified-e2e-coverage-map.md` (separating debug `androidTest` from R8 `minifiedTest` coverage). Run **4 scoped `/adversarial-review` slices (`<= 2,000` LOC/slice) + cross-slice integration pass**, `/ponytail-review`, `/caveman-review`, and Independent Visual Screenshot Auditor before opening the single unified PR (`scripts/check_pr_template.py`).
 
 - [ ] **Step 2: Format and run the full unit test suite**
 
@@ -5445,7 +5513,7 @@ Expected: `BUILD SUCCESSFUL`, zero lint issues.
 - [ ] **Step 3: Run the mandatory 7-stage gate**
 
 ```bash
-bash scripts/pr_check.sh
+LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh
 ```
 Expected: `=== [pr_check] ALL 7/7 STAGES PASSED ===` and all `build/ui-audit/screenshots/*.png` visually audited (Light/Dark/OLED Black, portrait/landscape, 1.3x font scale) with no clipping/overlap/contrast defects.
 
@@ -5466,12 +5534,12 @@ Expected: clean tree on `feat/series-experience`, ahead of `origin/main`, no sec
 | --- | --- |
 | §6.1 domain models, labels, ordering, payload DTOs | 1, 2, 3, 10 |
 | §6.2 `CacheState` / `CacheStatus.Paused` | 2 |
-| §6.3 Room v27 five tables + migration + index | 4 |
+| §6.3 Room v27 six tables (incl. `catalog_book_series`) + atomic migration + backup XML | Wave 0, 4 (Wave 1B) |
 | §7.1 navigation & back-stack semantics | 14 |
 | §7.2 Listening now series link | 18 |
 | §7.3 Info sheet series link | 18 |
 | §7.4 Series screen + catalogue-first + force-cache + progress | 9, 15, 17, 31 |
-| §7.5 strings | 16, 17, 18, 26 |
+| §7.5 strings (single `action_open_series`) | Wave 0 |
 | §8.1–8.3 feed models, converter, channel/provider | 3, 5, 19 |
 | §8.4 local derivation | 19, 31 |
 | §8.5 LibraryViewModel + two-section UI | 19, 20 |
@@ -5480,11 +5548,10 @@ Expected: clean tree on `feat/series-experience`, ahead of `origin/main`, no sec
 | §9.3 outbox + bookmarks/offline absorption + account reset | 10, 11, 12, 13 |
 | §9.4 optimistic local mark + playing-book restart | 16, 22 |
 | §10.1 persisted download queue | 7, 26 |
-| §10.2 registry pause/resume/keep-alive | 24 |
-| §10.3 Range resume, retries, speed/ETA, pause/stop | 23, 25 |
-| §10.4 service actions + foreground lifecycle | 26 |
-| §10.5 notification content | 23, 26 |
-| §10.6 in-app download UI + removal paths | 27 |
+| §10.1–10.4 collapsed `DownloadCoordinator`, `DownloadActionReceiver`, `DownloadQueueRecoveryComponent`, Android 15/16 FGS detach | 7, 24, 26 (Wave 3B) |
+| §10.3 Range resume, `Content-Range` check, `StorageSpaceProvider`, retries, speed/ETA, `Call.cancel()` | 23, 25 (Wave 1C/3B) |
+| §10.5 notification content (`activeIndex/totalCount`, error branch) | 23, 26 |
+| §10.6 in-app download UI + R8 selectors + `CachedBookDao.isInCatalog` | 27 (Wave 4D) |
 | §11.1 disk HTTP cache + invalidation | 28 |
 | §11.2 persistent cover cache + pruner | 29 |
 | §11.3 catalogue mirror + sync + offline fallbacks | 9, 30, 31 |

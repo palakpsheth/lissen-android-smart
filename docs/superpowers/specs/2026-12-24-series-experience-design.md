@@ -3,7 +3,7 @@
 - **Repository:** `palakpsheth/lissen-android-smart` (MIT fork of `GrakovNe/lissen-android`)
 - **Branch:** `feat/series-experience` (one unified plan, one PR)
 - **Date:** 2026-12-24
-- **Status:** revised after adversarial review (v2) — awaiting human approval
+- **Status:** revised after 4-lens plan & live-ABS provenance audit (v3) — ready for post-PR-#45 rebase & Swarm SDD
 
 ## 1. Intent and why
 
@@ -28,10 +28,25 @@ Checked read-only on 2026-12-24 against
 `/mnt/media_nvme/app_configs/audiobookshelf/config/absdatabase.sqlite`:
 
 - 1 library (`Audiobooks`, `mediaType = book`), 1943 books, 265 series, 1881 `bookSeries` rows.
-- 63 books are not in any series; 1 book is in two series.
-- 265 series have between 1 and 77 books (e.g. 77, 65, 41, 41, 35, 35, 31, 30, 29, 26, 25 ...).
-- Sequences are stored as free text: `"1"`, `"01"`, `"08"`, `"5.6"`, `"39.5"`, and 14 rows are ranges
-  like `"1-4"` or `"15-16"`.
+- 63 books are not in any series; 1 book (`Night Fall`, `aaf3c755-4065-42ea-8538-32c7e97754c4`) is
+  in two series (`Secret Histories (Eddie Drood) #12` and `Nightside #13`) and appears in **both**
+  collapsed series' `libraryItemIds`.
+- 3 series (19 books total) contain `", "` in their name: `Fred, the Vampire Accountant` (9),
+  `Fred, the Vampire Accountant (GraphicAudio)` (8), and `Have Sword, Will Travel` (2).
+- 3 series have `CAST(sequence AS FLOAT)` collisions (`Star Wars: The New Jedi Order` `'01'`/`'1-19'`,
+  `Descendants of War` `'4'`/`'04'`, `Star Wars: Rise of the Empire Era (Legends)` `'01'`/`'01'`).
+- 265 series have between 1 and 77 books (e.g. `Adventures in Odyssey` 77 books / 19.76 GB,
+  `Rogue Angel (GraphicAudio)` 65 / 20.99 GB, `Discworld` 41 / 24.07 GB); largest series by bytes is
+  `The Wandering Inn` (19 books / 29.51 GB); largest single book is `Wind and Truth` (5.75 GB).
+- 291/1,943 books have 0 chapters (valid `audioFiles`); 75 books are multi-file (max 26 files);
+  2,807/2,807 `audioFiles` carry positive `metadata.size`; 157/157 distinct sequences match
+  `^(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?$` (`"1"`, `"01"`, `"08"`, `"5.6"`, `"39.5"`, and 14 ranges
+  like `"1-4"`, `"1-19"`, `"15-16"`).
+- Special characters across the 265 series names: 3 `,`, 3 `&` (`Carter & Lovecraft`,
+  `Hawthorne & Horowitz`, `Monk & Robot`), 15 `'`, 44 `(...)`, 41 `:`, 1 non-ASCII (`Portal to Xibalbá`),
+  0 `#`/`/`/`?`/`%`.
+- Real `mediaProgresses` includes a zero-duration anomaly row (`duration = 0.0, currentTime = 145.2,
+  isFinished = 0, extraData.progress = 0.0035`).
 - The library has 141 collections (author / series collections built outside the app); the app has no
   collections UI today.
 
@@ -62,16 +77,24 @@ token read from the local DB; nothing was written.
 - `GET /api/libraries/{id}/series?limit=N` returns full books per series (800 KB for 50 series); not
   needed because `collapseseries=1` is cheaper.
 - All responses carry `ETag` (Express default); none carries `Cache-Control` or `Last-Modified`.
-- Mutations supported by stock ABS 2.37.1:
-  - `PATCH /api/me/progress/{libraryItemId}` with `{ "isFinished": true | false, "currentTime": ... }`.
-    Un-finishing a finished book resets `currentTime = 0` and clears `finishedAt`; resetting an
-    in-progress book needs `{ "isFinished": false, "currentTime": 0 }`. The server clears its own
-    personalized cache slice when progress changes.
-  - `PATCH /api/me/progress/batch/update` with an array of progress payloads (each with
-    `libraryItemId`).
+- Mutations verified against live ABS 2.37.1 (`/app/server/controllers/MeController.js:268-320` and
+  `/app/server/models/MediaProgress.js:155-268`):
+  - Both `PATCH /api/me/progress/{libraryItemId}` and `PATCH /api/me/progress/batch/update` return
+    **`200 OK` with `text/plain` body `"OK"`** (empty batch array returns `400`). Note `batch/update`
+    skips per-item errors and still returns `200`.
+  - **Mark as completed:** MUST send `{ "isFinished": true }` and **omit `currentTime`**. Sending
+    `currentTime: 0.0` alongside `isFinished: true` triggers `MediaProgress.js:245`
+    (`this.isFinished && this.changed('currentTime') && !shouldMarkAsFinished`), which silently
+    reverts `isFinished` back to `false` and clears `finishedAt` on every existing in-progress book
+    while returning `200 OK`.
+  - **Mark as new:** Add `val id: String? = null` (and nullable `val libraryItemId: String? = null`)
+    to `MediaProgressResponse` and prefer `DELETE /api/me/progress/{mediaProgressId}` (matching the
+    ABS web client `clearProgress`; 404 counts as success). Fallback when the progress row id is
+    unknown: send `{ "isFinished": false }` for a finished book, or `{ "currentTime": 0.0,
+    "progress": 0.0 }` (omitting `isFinished`) for an in-progress book — sending `{ "isFinished":
+    false, "currentTime": 0.0 }` on an already-unfinished book skips `MediaProgress.js:206` and
+    leaves `extraData.progress` stale on `GET /api/me`.
   - `POST /api/session/{itemId}/sync` and `POST /api/session/local-all` as already used.
-  - `DELETE /api/me/progress/{mediaProgressId}` exists, but the app's `MediaProgressResponse` does not
-    carry the progress row id; the PATCH reset is used instead.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -262,11 +285,16 @@ These were explicitly chosen in the interview and are binding:
 
 - `domain/RecentBook.kt`: append `val seriesName: String? = null` **as the last field** (a positional
   constructor call exists in `LocalCacheRepositoryTest.kt:523`).
-- `domain/BookProgress.kt` (new): `data class BookProgress(val libraryItemId: String, val
-currentTime: Double, val progress: Double, val isFinished: Boolean, val lastUpdate: Long)` —
-used by `/api/me` and local progress merges (the existing domain `MediaProgress` has no book id).
+- `domain/BookProgress.kt` (new, also hosts `BookProgressState` and `mergeBookProgress`):
+  `data class BookProgress(val libraryItemId: String, val currentTime: Double, val progress: Double,
+  val isFinished: Boolean, val lastUpdate: Long, val progressId: String? = null)` — used by `/api/me`
+  and local progress merges (the existing domain `MediaProgress` has no book id or progress row id).
 - Outbox payload DTOs (new, each `@Keep @JsonClass(generateAdapter = true)`):
-  - `ProgressUpdatePayload(libraryItemId: String, isFinished: Boolean, currentTime: Double)`
+  - `ProgressUpdatePayload(libraryItemId: String, isFinished: Boolean? = null, currentTime: Double? = null, progress: Double? = null, deleteProgressId: String? = null)`
+    (Mark completed sends `isFinished = true` with `currentTime = null`; Mark new prefers
+    `deleteProgressId` via `DELETE /api/me/progress/{id}`, else `isFinished = false` when un-finishing
+    a finished book or `currentTime = 0.0, progress = 0.0` with `isFinished = null` when resetting an
+    in-progress book — matching ABS 2.37.1 `MediaProgress.js:190-248`).
   - `BookmarkPayload(libraryItemId: String, title: String, totalPosition: Double, createdAt: Long)`
   - `OfflineSessionPayload(...)` (or annotate `domain/OfflineSession.kt` with
     `@JsonClass(generateAdapter = true)`, but dedicated payload DTOs are preferred so the domain
@@ -292,20 +320,22 @@ used by `/api/me` and local progress merges (the existing domain `MediaProgress`
   ```
 - `common/SeriesLabels.kt` (new):
   - `data class SeriesLabel(val name: String, val sequence: String?)`
-  - `fun parseSeriesLabels(raw: String?): List<SeriesLabel>`: splits on `", "` and strips a trailing
-    ` #<sequence>` from each part using `\\s*#\\s*([^#]+)$`. When the raw string has no ` #`,
-    returns one label with `sequence = null`. Empty/blank → empty list.
-  - Known limit (documented with a `shortcut:` comment): a series name itself containing `", "` can
-    split into two labels; `DetailedItem.series` (with ids) is preferred whenever available. The
-    library has exactly 1 book in 2 series, so this is acceptable for the list-row strings.
+  - `fun parseSeriesLabels(raw: String?): List<SeriesLabel>`: matches comma-safe segments
+    `(.+?)\s+#([^\s,]+)(?:,\s+|$)` iteratively so series names containing `", "` (e.g.
+    `"Fred, the Vampire Accountant #01"`, `"Have Sword, Will Travel #01"`) stay intact, and preserves
+    any non-blank unmatched trailing text after the last match as `SeriesLabel(tail.trim(), null)`.
+    When the raw string has no ` #`, returns one label with `sequence = null`. Empty/blank → empty list.
+    Verified 0/1,880 mismatches against the live ABS database.
 - `common/SeriesOrdering.kt`:
   - `fun seriesSequenceValue(sequence: String?): Double?` parses `"1"`, `"01"`, `"5.6"`, `"39.5"`,
     `"1-4"` (first number before `-`), and returns `null` for blank, negative, non-finite
     (`"1e309"`), or malformed (`"abc"`, `"1.2.3"`) input.
-  - `sortedBySeriesPosition(seriesName)` precomputes each book's sequence value once (no `Regex`
-    compile inside the comparator) so leading zeros and decimals order numerically and ranges order
-    by their start; books with no parseable sequence stay last, preserving input order.
-- `domain/BookProgressState.kt` (new):
+  - `sortedBySeriesPosition(seriesName)` precomputes each book's sequence key once (no `Regex`
+    compile inside the comparator) and sorts deterministically by
+    `(numericValue nullsLast, isRangeSequence [single before range], title.lowercase(), id)` so
+    float collisions (`'01'`/`'1-19'`, `'4'`/`'04'`, `'01'`/`'01'`) never jump between catalogue-first
+    and live ABS network renders.
+- `BookProgressState` (co-located inside `domain/BookProgress.kt`):
   ```kotlin
   sealed interface BookProgressState {
     data object NotStarted : BookProgressState
@@ -422,10 +452,26 @@ used by `/api/me` and local progress merges (the existing domain `MediaProgress`
 5. **`catalog_state`** (`CatalogStateEntity`): `libraryId TEXT NOT NULL PRIMARY KEY,
 lastSyncedAt INTEGER NOT NULL`. Records the 6-hour staleness window and is cleared with the
    catalogue.
+6. **`catalog_book_series`** (`CatalogBookSeriesEntity`):
+   ```sql
+   CREATE TABLE IF NOT EXISTS catalog_book_series (
+     bookId TEXT NOT NULL,
+     seriesId TEXT NOT NULL,
+     sequence TEXT,
+     PRIMARY KEY(bookId, seriesId)
+   )
+   ```
+   Index on `seriesId` (`index_catalog_book_series_seriesId`). Stores every `(bookId, seriesId)`
+   membership from `collapsedSeries.libraryItemIds` plus the series-specific `sequence` matched via
+   `parseSeriesLabels(item.media.metadata.seriesName)`, so multi-series books (`Night Fall`:
+   `Secret Histories (Eddie Drood) #12` and `Nightside #13`) appear in every series offline in the
+   right reading order.
 
-Migration `MIGRATION_26_27` does, in one transaction:
+Migration `MIGRATION_26_27` lands atomically in Wave 1B (dropping `offline_playback_session` and
+removing `OfflineSessionEntity`, `OfflineSessionDao`, and `OfflineSessionEntityMapping*` in the same
+step so `27.json` is generated once cleanly and passes `MigrationTestHelper.runMigrationsAndValidate`):
 
-- create the five tables and indices above;
+- create the six tables and indices above;
 - copy every row of `offline_playback_session` into `pending_actions` with
   `id = "offline_session:" || id`, `type = "OFFLINE_SESSION"`, `payload` = JSON of
   `OfflineSessionPayload` (a `@JsonClass(generateAdapter = true)` DTO), `createdAt = startedAt`,
@@ -445,11 +491,18 @@ catalogued books (it has no foreign key to `detailed_books`).
 DELETE operations on downloaded books (`CachedBookRepository.removeBook`) keep deleting the
 `media_progress` row as today, but the catalogue row and its progress stay usable offline until the
 next sync: `removeBook` deletes the `detailed_books` row (and its child rows) and only clears the
-`media_progress` row if the book is not present in `catalog_books`; `CachedBookDao.dropCache()` does
-not delete `media_progress` rows for books present in `catalog_books`. Catalogue rows are kept.
+`media_progress` row if `CachedBookDao.isInCatalog(bookId)` (`SELECT EXISTS(SELECT 1 FROM
+catalog_books WHERE id = :bookId)`) is false — avoiding injecting `CatalogDao` into
+`CachedBookRepository`. `CachedBookDao.dropCache()` does not delete `media_progress` rows for books
+present in `catalog_books`. Catalogue rows are kept.
 
-Account reset (§9.3, §11.3) clears all five tables plus `download_queue` and pending bookmarks on
-logout and login.
+Both `backup_rules.xml` and `data_extraction_rules.xml` exclude all four Room SQLite files in Wave 0:
+`lissen_local_cache_storage`, `lissen_local_cache_storage-wal`, `lissen_local_cache_storage-shm`,
+and `lissen_local_cache_storage-journal`.
+
+Account reset (§9.3, §11.3) clears all six tables (`pending_actions`, `download_queue`,
+`catalog_books`, `catalog_book_series`, `catalog_series`, `catalog_state`) plus `media_progress` and
+pending bookmarks on logout and login.
 
 ## 7. Feature 1 — Series link on Listening now and the Series screen
 
@@ -468,12 +521,16 @@ logout and login.
   positional/named arguments explicitly; `libraryId` defaults to
   `preferences.getPreferredLibrary()?.id` inside `SeriesViewModel.open`, and `libraryType` is parsed
   defensively (`runCatching { LibraryType.valueOf(...) }.getOrNull()`).
-- `AppNavigationService.showPlayer(...)` gains `replacePlayer: Boolean = false`. When `true`
-  (used when opening a book from the Series screen), navigation pops any existing player entry first
-  (`popUpTo(ROUTE_PLAYER) { inclusive = true }`), so the back stack becomes
-  `[Library, Series, Player(newBook)]`: back from the new player returns to the Series screen and
-  back from there returns to the library, never to the previous book's Player entry (whose
-  `LaunchedEffect(Unit)` would otherwise call `openBook(oldBookId)` and switch playback back).
+- Add `AppNavigationService.showPlayerFromSeries(seriesRoute: String, bookId: String, title: String, subtitle: String?)`:
+  in Navigation 2.10.2, `popUpTo(ROUTE_PLAYER)` silently no-ops (registered route is
+  `ROUTE_PLAYER_PATTERN`), and `popUpTo(ROUTE_PLAYER_PATTERN) { inclusive = true }` from
+  `[Library, Player(A), Series(S)]` would destroy `Series(S)` too. Instead, check
+  `runCatching { host.getBackStackEntry(ROUTE_PLAYER_PATTERN) }.isSuccess`; when true, navigate to
+  `seriesRoute` with `popUpTo(ROUTE_PLAYER_PATTERN) { inclusive = true }; launchSingleTop = true`
+  then navigate to `playerRoute(...)` with `launchSingleTop = true` (producing exact back stack
+  `[Library, Series(S), Player(B)]`); `SeriesScreen`'s back action falls back to
+  `showLibrary(clearHistory = true)` when `host.previousBackStackEntry == null` (e.g.
+  `CONTINUE_PLAYBACK` launches where `Player(A)` was the start destination).
 - `AppNavHost.kt` registers the `ROUTE_SERIES_PATTERN` composable (args: seriesId required string,
   others nullable strings) and passes them to `SeriesScreen`.
 - Navigating from the player to the series screen and back must leave playback state intact (the
@@ -615,10 +672,9 @@ New files:
 - `series_book_state_not_started` = "Not started"
 - `series_empty` = "No books found in this series"
 - `series_loading_error` = "Unable to load this series"
-- `series_action_open` = "Open series"
+- `action_open_series` = "Open series" (single shared key — replaces duplicate `series_action_open` / `player_series_open` keys)
 - `series_books_count` already exists as a `<plurals>` ("%d book" / "%d books"); use
   `pluralStringResource`.
-- `player_series_open` = "Open series"
 
 ## 8. Feature 2 — Continue listening split
 
@@ -873,9 +929,13 @@ state)` where `state` is `PENDING` or `BLOCKED`.
 **Action types** (`domain/PendingActionType` strings):
 
 - `PROGRESS_UPDATE` — id `progress:<libraryItemId>`, payload
-  `ProgressUpdatePayload(libraryItemId, isFinished, currentTime)` where `currentTime = 0.0` for both
-  completed and new. Coalescing: a second action for the same book overwrites the row (last intent
-  wins), resets `attempts = 0` and `state = PENDING`.
+  `ProgressUpdatePayload(libraryItemId, isFinished, currentTime, progress, deleteProgressId)`:
+  Mark completed sets `isFinished = true, currentTime = null` (never sends `currentTime = 0.0` with
+  `isFinished = true`, avoiding ABS 2.37.1 `MediaProgress.js:245`); Mark new sets `deleteProgressId`
+  when known (`DELETE /api/me/progress/{id}`), else `isFinished = false` (finished book) or
+  `currentTime = 0.0, progress = 0.0, isFinished = null` (in-progress book). Coalescing: a second
+  action for the same book overwrites the row (last intent wins), resets `attempts = 0` and
+  `state = PENDING`.
 - `BOOKMARK_CREATE` — id `bookmark:create:<libraryItemId>:<positionSeconds>`, payload
   `BookmarkPayload(libraryItemId, title, totalPosition, createdAt)`.
 - `BOOKMARK_DELETE` — id `bookmark:delete:<libraryItemId>:<positionSeconds>`, payload
@@ -904,48 +964,60 @@ lastError, state, updatedAt)`, `dropAll()`, `dropOfflineSessions()`.
     offline, so it is not part of the trigger);
   - every `enqueue*` calls `requestDrain()` so actions attempt immediately when online;
   - after successful login (`onPostLogin`) and on app foreground.
-- Drain loop (serialized with a `Mutex`; enqueue, drain and account reset share the same lock):
-  1. Fetch all `PENDING` actions ordered by `createdAt ASC` (`BLOCKED` rows are skipped).
-  2. Group consecutive `PROGRESS_UPDATE` rows into batches of up to 50 and call
-     `mediaProvider.batchUpdateMediaProgress(...)` (falling back to single `updateMediaProgress`
-     calls when the batch call fails with a permanent client error). For each row remember the
-     `updatedAt` sent and delete on success with `deleteIfUnchanged(id, updatedAt)`; a newer intent
-     written while the request was in flight survives and is processed next.
-  3. For each `BOOKMARK_CREATE` / `BOOKMARK_DELETE`: call existing channel methods; on success
-     update `cached_bookmark` (delete pending row, upsert remote as `SYNCED`, or delete for delete)
-     and `deleteIfUnchanged(id, updatedAt)`. `BOOKMARK_DELETE` returning 404 counts as success;
-     `BOOKMARK_CREATE` checks the remote/local list by item+position+title before creating so a
-     retry after a timeout does not duplicate a bookmark.
+- Concurrency & locking (**`OutboxGate`** — prevents non-reentrant Kotlin `Mutex` deadlocks):
+  - Pair an `AtomicLong sessionGeneration` with a short **DB-only** `dbMutex` strictly wrapping leaf
+    Room read-modify-write ops (NEVER held across HTTP calls, `cancelAndJoin()`, nested repository
+    calls, or `onEnqueued` callbacks).
+  - `drainOnce()` snapshots `gen = outboxGate.generation()` and fetches `PENDING` rows under
+    `dbMutex`, runs HTTP I/O lock-free, then re-acquires `dbMutex` to commit `deleteIfUnchanged` /
+    `updateFailure` only if `gen == outboxGate.generation()`.
+  - `enqueue*` runs under `dbMutex` and invokes `onEnqueued` **after** releasing `dbMutex`.
+- Drain loop:
+  1. Reset `BLOCKED` rows on `onCreate()` and `onPostLogin()` via `pendingActionRepository.resetBlocked()`.
+     Fetch all `PENDING` actions ordered by `createdAt ASC` (`BLOCKED` rows skipped).
+  2. Partition `PROGRESS_UPDATE` rows: `DELETE /api/me/progress/{id}` rows run individually (404 =
+     success); PATCH rows (`{isFinished: true}` or `{isFinished: false}` or `{currentTime: 0.0,
+     progress: 0.0}`) batch up to 50 via `mediaProvider.batchUpdateMediaProgress(...)` (falling back
+     to single `updateMediaProgress` calls on permanent client error). Delete on success with
+     `deleteIfUnchanged(id, updatedAt)`.
+  3. For each `BOOKMARK_CREATE` / `BOOKMARK_DELETE`: check remote/local bookmark list by
+     item+position+title before `BOOKMARK_CREATE` so timeout retries never duplicate; treat
+     `BOOKMARK_DELETE` 404 as success; update `cached_bookmark` and `deleteIfUnchanged(id, updatedAt)`.
   4. For `OFFLINE_SESSION` rows: pass every row **except the active local session**
-     (`syncState.value.localSession?.sessionId`) to the existing uploader logic
-     (`POST /api/session/local-all` with device id, batches of 20); drop rows whose ids the server
-     responded to via `deleteIfUnchanged`; keep the rest. The active session stays in the table and
-     keeps accumulating until playback moves on, matching `OfflineSessionSyncServiceTest`'s
-     `the session still being written is excluded from an upload`.
-  5. On a transient error (`NetworkError`, HTTP 408/429/5xx, IO/timeout):
-     - increment `attempts` and store `lastError`, keep `state = PENDING`; stop the current pass;
-       schedule retry with exponential backoff (first retry 5 s via `retryDelayMillis(attempts)`,
-       doubling, capped at 5 min); `networkAvailable` going false cancels the wait.
-  6. On a permanent client error (HTTP 400/401/403/404/405/422, `NotFoundError`,
-     `Unauthorized`): set `state = BLOCKED` and store `lastError`; do not auto-retry in a loop. An
-     explicit Retry from the action sheet, a new login, or an app restart resets `BLOCKED` to
-     `PENDING`.
-  7. Success emits on `ProgressChangeNotifier` and removes only cache URLs for `/personalized`,
-     `/api/me` and `/api/me/progress/*` from the HTTP cache plus `conditionalCache.invalidateAll()`.
+     (`syncState.value.localSession?.sessionId`) to `OfflineSessionSyncService.uploadOnce(...)`,
+     which returns a sealed result (`Acknowledged` / `TransientError` / `PermanentError`); drop
+     acknowledged ids via `deleteIfUnchanged`, backoff transient errors, and mark permanent failures
+     `BLOCKED` with `lastError` (never retrying forever). Delete `OfflineSessionSyncModule.kt` when
+     `PendingActionProcessor` absorbs the `RunningComponent` binding.
+  5. On a transient error (`NetworkError`, HTTP 408/429/5xx, IO/timeout): increment `attempts` and
+     store `lastError`, keep `state = PENDING`, stop the current pass, and wait with exponential
+     backoff (5 s doubling, capped at 5 min); cancel the wait immediately when `networkAvailable`
+     goes false.
+  6. On a permanent client error (HTTP 400/401/403/404/405/422, `NotFoundError`, `Unauthorized`):
+     set `state = BLOCKED` and store `lastError`. Surface a Retry Sync row in `BookActionSheet`
+     calling `resetBlocked()` + `requestDrain()`.
+  7. Success emits on `ProgressChangeNotifier` and calls `apiHttpCache.evictProgressPaths()`
+     (locked `cache.urls()` `MutableIterator.remove()` on `Dispatchers.IO`, preserving items/series
+     ETags) plus `conditionalCache.invalidateAll()`.
 
-**Account reset** (`AccountDataResetter`, new or added to `PreferencesReset`) runs synchronously on
-logout (`ConnectionSettingsViewModel.logout()`) and on login (`LissenMediaProvider.onPostLogin`)
-before any new drain or sync:
+**Account reset** (`AccountDataResetter` interface + `@Singleton AccountDataResetterImpl`, injected
+as `Provider<AccountDataResetter>` into `LissenMediaProvider` to break the Hilt cycle):
 
-- cancels and joins the outbox drain and `CatalogSyncService`;
-- stops `ContentCachingService`, cancels its jobs and deletes `.part` files;
-- clears `pending_actions`, `download_queue`, `catalog_books`, `catalog_series`, `catalog_state`,
-  `media_progress` and pending (`PENDING_CREATE`/`PENDING_DELETE`) `cached_bookmark` rows in one
-  Room transaction;
-- clears `CachingModelView._bookCachingProgress`, `ProgressChangeNotifier` state,
-  `conditionalCache.invalidateAll()` and `httpCache.evictAll()`;
-- leaves already downloaded audio files in place (existing behavior; their progress rows are
-  cleared and refetched for the next account).
+- Owns a singleton `CoroutineScope(SupervisorJob() + Dispatchers.IO)` and `resetMutex`, exposing
+  `fun resetAsync(): Job` and `suspend fun reset()` (so `ConnectionSettingsViewModel.logout()`
+  never loses its reset when `viewModelScope` is cancelled; `DisconnectServerComposable` also calls
+  `viewModel.logout()` **before** `navController.showLogin()`). `onPostLogin()` awaits any in-flight
+  logout reset via `reset()`.
+- Runs outside `dbMutex` first: increments `outboxGate.sessionGeneration`, cancels
+  `playbackSynchronizationService.cancelSynchronization()` (preventing in-flight sync from
+  resurrecting old-account rows), cancels/joins `PendingActionProcessor.cancelDrain()`, cancels/joins
+  `catalogSyncService.get().cancel()`, and calls `downloadCoordinator.stopAllAndJoin(suppressPersist = true)`.
+- Then under `dbMutex` in one Room `withTransaction`: clears `pending_actions`, `download_queue`,
+  `catalog_books`, `catalog_book_series`, `catalog_series`, `catalog_state`, `media_progress`, and
+  pending (`PENDING_CREATE`/`PENDING_DELETE`) `cached_bookmark` rows.
+- Clears `downloadCoordinator.clear()`, `ProgressChangeNotifier` state,
+  `conditionalCache.invalidateAll()`, `apiHttpCache.evictAll()`, deletes `.part` files, and calls
+  `context.stopService(...)`. Leaves already downloaded audio files in place.
 
 **Absorbing the bookmark queue:**
 
@@ -986,17 +1058,19 @@ before any new drain or sync:
 
 `ContentActionsViewModel.applyProgressMark(bookIds, isFinished)` (called by all mark actions):
 
-1. In one Room transaction: upsert `media_progress` rows for all book ids (`upsertMediaProgress(List<MediaProgressEntity>)`,
-   new DAO method) with `currentTime = 0.0`, `isFinished = isFinished`, `lastUpdate = now`, and
-   upsert the `PROGRESS_UPDATE` outbox rows (`upsertPendingActions(List<PendingActionEntity>)`), then
-   call `requestDrain()` once for the whole operation.
-2. If `mediaRepository.playingBook.value?.id` is one of the book ids:
-   - call `playbackSynchronizationService.suspendSyncForExpirySeek()` (or a renamed alias
-     `suspendSyncForSeek()`) so no in-flight sync writes the old position after the mark;
-   - call new `mediaRepository.restartFromBeginning()`: pause, seek to chapter 0 / position 0,
-     update `_totalPosition = 0.0`, `_currentChapterIndex = 0`, `_currentChapterPosition = 0.0`,
-     update `_playingBook` progress to `MediaProgress(0.0, isFinished, now)`, clear `_finishedBook`;
-   - update `syncState` item progress so the player UI shows the start.
+1. If `mediaRepository.playingBook.value?.id` is one of the book ids, call
+   `playbackSynchronizationService.resetForManualMark(bookId)` **before** writing Room (suspending
+   sync and clearing `syncState.localSession` so a mid-book offline session cannot later upload and
+   revert the mark).
+2. In **one** Room `withTransaction`: upsert `media_progress` rows for all book ids
+   (`currentTime = 0.0`, `isFinished = isFinished`, `lastUpdate = now`), upsert `PROGRESS_UPDATE`
+   outbox rows (omitting `currentTime` when `isFinished = true` per §1), and delete pending
+   `OFFLINE_SESSION` rows for `bookIds`; then call `requestDrain()` once outside the lock.
+3. If the currently playing book is marked, call `mediaRepository.restartFromBeginning(isFinished)`:
+   stop any active ambient tail, clear PR #45 `ChaptersTimerOption`/`timerTargetChapterId` state,
+   pause, seek to chapter 0 / position 0, fall back `_currentChapterDuration` to
+   `book.files.firstOrNull()?.duration ?: 0.0` (for the 291/1,943 zero-chapter books), update
+   `_playingBook` progress to `MediaProgress(0.0, isFinished, now)`, and clear `_finishedBook`.
 3. Emit `ProgressChangeNotifier.notify(bookIds)` so `LibraryViewModel`, `SeriesViewModel` and any
    `ContinueListening` collectors refresh.
 4. `ProgressChangeNotifier` is a singleton `MutableSharedFlow<Set<String>>(extraBufferCapacity = 64,
@@ -1007,7 +1081,21 @@ Download actions are applied through `DownloadQueueRepository` / `ContentCaching
 
 ## 10. Feature 4 — Download queue, pause/resume/delete, retries and notification
 
-### 10.1 Persisted download queue
+### 10.1 Collapsed 3-component download architecture & persisted queue
+
+To eliminate overlapping state holders and divergent UI read paths, downloads collapse into **three**
+components (replacing `DownloadQueueController`, `DownloadQueueRunner`, `CachingSessionRegistry`,
+`ContentCachingProgress`, `DownloadStatusStore`, `CachingModelView._bookCachingProgress`, and dead
+`ContentCachingExecutor.kt`):
+
+1. **`DownloadQueueRepository`** — Room persistence (`download_queue`).
+2. **`@Singleton DownloadCoordinator`** — single in-memory authority exposing
+   `StateFlow<Map<String, CacheState>>` (seeded from Room on start, cleared on account reset),
+   single-flight `runnerMutex`, active OkHttp `Call` cancellation map, `suppressPersist` flag,
+   `stopAllAndJoin(suppressPersist)`, `clearAllAndDropCache()`, and distinct `pause(itemId)` /
+   `pauseSeries(seriesId)` / `pauseAll()` (plus resume/stop/remove/retry).
+3. **`ContentCachingService` + `ContentCachingManager` + non-exported `DownloadActionReceiver`** —
+   streaming, `.part` Range resume, retry policy, and Android 15/16-safe notification actions.
 
 - `domain/DownloadQueueState`: `QUEUED`, `ACTIVE`, `PAUSED`, `ERROR`. A completed item is removed
   from `download_queue` (no `COMPLETED` state), so the table holds unfinished work only.
@@ -1129,10 +1217,16 @@ etaSeconds = meter.etaSeconds(remainingBytes))`.
 - On HTTP 401/403, call a small public refresh hook on `AudioBookShelfApiService` (reusing its
   private `refreshToken`) once before classifying the error as permanent, so an expired access token
   does not stop the queue until another API call refreshes it.
-- Before starting a book, check free space with `StatFs` (same pattern as
-  `AudioBookshelfRepository.writeBounded`): required free space = pending bytes + 100 MB margin;
-  if insufficient, fail permanently with an "out of space" message (no retries) and keep already
-  downloaded files.
+- Before starting a book, check free space via injected pure-Kotlin `@Singleton StorageSpaceProvider`
+  (production impl calls `properties.provideActiveStorage().apply { mkdirs() }` then
+  `StatFs(root.absolutePath).availableBytes`; stubbed in JVM unit tests so tests never hit unmocked
+  `android.os.StatFs`). Required free space = `pendingFiles.sumOf { (it.size - partialFile(it).length()).coerceAtLeast(0L) } + 100 MB`
+  so resuming a large book like `Wind and Truth` (5.75 GB) with 3 GB already in `.part` never falsely
+  fails. If insufficient, fail permanently with `"Not enough free space"` (no retries) and keep
+  already downloaded files.
+- Validate `Content-Range` on `206 Partial Content` against `bytes <offset>-<end>/<expectedTotal>`
+  (if mismatched, discard `.part` and restart from 0 like `416`); optionally pass stored `ETag` via
+  `If-Range`. Expose `AudioBookshelfRepository.refreshAccessToken()` for single 401 refresh.
 - On a transient failure: close the stream/response, keep `.part`, wait the backoff delay (emitting
   `CacheState(CacheStatus.Caching, ..., message = ...)` or keeping last progress so the sheet shows
   "Retrying…"), and retry the same file with Range resume. The service stays foreground. A `fetchBook`
@@ -1164,31 +1258,27 @@ etaSeconds = meter.etaSeconds(remainingBytes))`.
   - for "remove download" additionally call `ContentCachingManager.dropCache(itemId)` after the job
     has stopped.
 
-### 10.4 Service, actions and foreground lifecycle
+### 10.4 Service, actions and Android 15/16 foreground lifecycle
 
-`ContentCachingService`:
-
-- `onStartCommand` handles:
-  - `CACHE_ITEM_ACTION` (existing) — enqueue/start a task;
-  - `ACTION_PAUSE_DOWNLOADS` (extra `EXTRA_ITEM_ID` optional) — pause one book or the whole queue
-    (`download_queue` holds only unfinished items);
-  - `ACTION_RESUME_DOWNLOADS` (extra `EXTRA_ITEM_ID` optional) — resume one book or the whole queue;
-  - `ACTION_DELETE_DOWNLOADS` (extra `EXTRA_ITEM_ID` optional) — stop one book or the whole queue,
-    delete partial files; completed downloads (no longer in the table) are untouched;
-  - `ACTION_RETRY_DOWNLOADS` — reset attempts for errored items and requeue.
-- Every action first ensures the service is foreground (`startForegroundWithProgress()`), as the
-  service already does, then executes the action, updates the queue DB and refreshes the
-  notification.
-- Notification `PendingIntent`s use `PendingIntent.getForegroundService(context, requestCode, Intent(
-context, ContentCachingService::class.java).setAction(...), PendingIntent.FLAG_UPDATE_CURRENT or
-PendingIntent.FLAG_IMMUTABLE)` so a paused/stopped service can be restarted from the notification; if
-the system denies the start, rows stay persisted and the next app open resumes them.
-- The foreground service stays alive while `registry.hasLiveWork()` is true (active, queued or
-  paused) so Resume/Delete work from the notification. `onTimeout` and `onDestroy` persist all
-  unfinished rows as `PAUSED` (or `QUEUED`) before stopping instead of calling `drainAll()` and
-  marking Error. `rejectStart`/`abortCaching` (`ContentCachingService.kt:82-99`) is changed so a
-  denied foreground start only rejects the new request/keeps rows `QUEUED`/`PAUSED`; it must not
-  cancel every running item and emit `Error` for them.
+- `CACHE_ITEM_ACTION` drains DB-queued items directly via `DownloadCoordinator` (remove the old
+  `CACHING_TASK_EXTRA` payload dependency). Startup/foreground recovery runs from
+  `DownloadQueueRecoveryComponent` observing `ProcessLifecycleOwner` `ON_START` + `networkAvailable`
+  + `authenticated` (not solely `LissenApplication.onCreate()`, which may launch in background).
+- **Android 15/16 `dataSync` 6-hour FGS quota safety:** Detach and stop the foreground service
+  (`stopForeground(STOP_FOREGROUND_DETACH)` + non-ongoing Paused/Error notification + `stopSelf()`)
+  whenever `!downloadCoordinator.isTransferring()` (never hold a `dataSync` FGS alive while idle in
+  `PAUSED`).
+- **`onTimeout(startId, fgsType)`:** Immediately call `stopForeground(STOP_FOREGROUND_DETACH)` +
+  `stopSelf()` and delegate persisting unfinished rows as `PAUSED` to `DownloadCoordinator`'s
+  singleton scope (`NonCancellable`), avoiding both `lifecycleScope` cancellation and ANR.
+- **Notification actions (`DownloadActionReceiver`):** Route Pause/Delete (and fallback actions)
+  through a non-exported `DownloadActionReceiver : BroadcastReceiver` (`goAsync()`,
+  `PendingIntent.getBroadcast`), invoking `ContentCachingService.requestStart()` only on Resume/Retry
+  so Pause/Delete never throw `ForegroundServiceDidNotStartInTimeException` or
+  `ForegroundServiceStartNotAllowedException` on a detached/quota-exhausted service.
+- `onDestroy` skips persisting when `stoppingReason` is `TIMEOUT`, `IDLE`, or `ACCOUNT_RESET`
+  (`suppressPersist = true`). A denied foreground start keeps rows `QUEUED`/`PAUSED` without
+  cancelling already running items or emitting `Error`.
 - When all tasks are completed/cancelled: `stopForeground(STOP_FOREGROUND_REMOVE)`,
   `notificationService.cancel()`, `stopSelf()` (existing `finish`).
 - If foreground start is denied (`ForegroundServiceStartNotAllowedException`, existing
@@ -1252,20 +1342,21 @@ Rules:
     `removeSeries(seriesId)`, `retry(itemId)`;
   - `getProgress(bookId)` seeded from the queue DB when the process restarts so paused/downloading
     states survive.
-- `ContentCachingProgress` remains a `MutableSharedFlow` but gains
-  `extraBufferCapacity = 64` with `BufferOverflow.DROP_OLDEST` so a slow collector cannot suspend
-  the download copy loop (`ContentCachingManager.kt:96` calls `emit` through
-  `withContext(context)`); `CachingModelView` also keeps a map of latest states (`statuses:
-Map<String, CacheState>`), seeded from the queue DB on every creation and exposed via
-`observeStatus(bookId): StateFlow<CacheState>`. Both maps are cleared on login/logout.
+- `CachingModelView` observes `DownloadCoordinator.statuses` (`StateFlow<Map<String, CacheState>>`,
+  seeded from `download_queue` on start and cleared by `AccountDataResetter` via the singleton
+  `DownloadCoordinator.clear()` — never injecting `@HiltViewModel CachingModelView` into a
+  `@Singleton`). Preserve `"Download book"`, `"Entire book"`, and `testTag("downloadOptionEntireSeries")`
+  selectors in `DownloadsComposable` for R8 `PlayerTabsFlowE2ETest`.
 
 ## 11. Feature 5 — Client-side caching and offline mode
 
 ### 11.1 Part A — Disk-backed conditional HTTP cache
 
-- Add an OkHttp `Cache` for API clients: directory `File(context.cacheDir, "http_cache")`, max
-  size 64 MB, created once in a Hilt provider (`channel/audiobookshelf/common/api/ApiHttpCache.kt`)
-  and passed to `OkHttpClient` construction in `AudioBookShelfApiService.createClients`.
+- Collapse HTTP cache code into **2 cohesive files**: `ApiHttpCache.kt` (OkHttp 64 MB `Cache` under
+  `File(context.cacheDir, "http_cache")`, `RefreshScope`, and locked `evictProgressPaths()` /
+  `evictAll()`) and `ApiCacheInterceptors.kt` (`ApiCachePolicy`, `ResponseCacheInterceptor`,
+  `OfflineFallbackInterceptor`, `RefreshInterceptor`). Inject `NetworkService` into
+  `AudioBookShelfApiService` (updating all 4 test constructors).
 - **The download client must not use this cache.** `provideDownloadClient()` currently returns the
   same `client.httpClient` instance as the API client (`AudioBookShelfApiService.kt:166`,
   `AudiobookshelfChannel.kt:57`); derive the download client with
@@ -1282,10 +1373,11 @@ Map<String, CacheState>`), seeded from the queue DB on every creation and expose
   - The interceptor must be added via `addNetworkInterceptor` because OkHttp's `CacheInterceptor`
     sits between application and network interceptors: only network-interceptor header changes are
     written into the cache.
-- `Cacheable` stays a marker; the TTL policy is a function of the request path in one policy object
-  (`ApiCachePolicy`, with KDoc and unit tests):
-  `path.endsWith("/personalized") || path == "/api/me" || path.startsWith("/api/me/progress/")` →
-  60 s, otherwise 3600 s. Only GET responses are cached by OkHttp; mutations are never cached.
+- `Cacheable` stays a marker; the TTL policy is a function of `encodedPath` (`url.toHttpUrlOrNull()?.encodedPath`)
+  in `ApiCachePolicy` using subpath-safe matching (supports reverse-proxied hosts like `/abs/api/me`):
+  `path.endsWith("/personalized") || path.endsWith("/api/me") || path.contains("/api/me/progress/")`
+  → 60 s, otherwise 3600 s. Bypass `ConditionalCache.put` on the disk-cached client so 3.1 MB item
+  graphs are not duplicated into the unused in-memory `LruCache(32)`. Only GET responses are cached.
 - **Do not add `ConditionalCacheInterceptor` to the disk-cached client.** In OkHttp 5.5.1
   `CacheStrategy$Factory.computeCandidate()` returns `CacheStrategy(request, null)` whenever the
   request already carries `If-Modified-Since`/`If-None-Match` (`hasConditions`), so the in-memory
@@ -1301,8 +1393,9 @@ Map<String, CacheState>`), seeded from the queue DB on every creation and expose
     `Cache-Control: only-if-cached, max-stale=31536000` so OkHttp returns any stored response
     immediately;
   - else call `chain.proceed(request)`; on `IOException`, retry once with
-    `Cache-Control: only-if-cached, max-stale=31536000` (application interceptors may call
-    `proceed` more than once).
+    `Cache-Control: only-if-cached, max-stale=31536000` **only when `!hostProvider.hasAlternateHost()`**
+    (so a dead LAN internal URL still fails with `NetworkError` and triggers
+    `hostProvider.invalidateInternalHost()` failover to the external URL).
   - An `only-if-cached` miss is an HTTP **504 `Response`**, not an `IOException`
     (`CacheInterceptor` builds `504 Unsatisfiable Request (only-if-cached)`).
     `SafeApiCall.errorForCode` currently maps it to `InternalError`, and the catalogue/local
@@ -1324,11 +1417,13 @@ Map<String, CacheState>`), seeded from the queue DB on every creation and expose
     `RefreshScope.revalidating`.
   - On logout (`ConnectionSettingsViewModel.logout()`) and after login (`LissenMediaProvider.onPostLogin`)
     run the `AccountDataResetter` (§9.3): `httpCache.evictAll()` and `conditionalCache.invalidateAll()`.
-  - After any outbox action succeeds (progress marks): `httpCache.urls()` filtered to URLs whose path
-    is `/api/me`, starts with `/api/me/progress/`, or ends with `/personalized` are removed with
-    `httpCache.remove(url)`; `conditionalCache.invalidateAll()` is also called. Do **not** call
-    `evictAll()` here — it discards all ETags and forces full re-downloads of the 3.1 MB items
-    body and 668 KB series body instead of 304s.
+  - After any outbox action succeeds (progress marks): OkHttp 5.5.1 `Cache` has no public
+    `remove(String)` (`remove$okhttp` is internal), so `ApiHttpCache.evictProgressPaths()` runs
+    under a lock on `Dispatchers.IO` inside `runCatching` and removes matching entries via
+    `cache.urls()` **`MutableIterator.remove()`** (verified via `javap` on `okhttp3.Cache$urls$1`),
+    matching subpath-safe `encodedPath` (`endsWith("/api/me") || contains("/api/me/progress/") ||
+    endsWith("/personalized")`), plus `conditionalCache.invalidateAll()`. This preserves the 3.1 MB
+    items and 668 KB series ETags instead of calling `evictAll()`.
   - The cache directory is in `cacheDir` (excluded from backups by the OS; not in `filesDir`), so no
     HTTP metadata leaks to backups. (The Room catalogue tables themselves live in
     `databases/lissen_local_cache_storage`; see §11.3 and the backup rules note.)
@@ -1354,8 +1449,9 @@ Map<String, CacheState>`), seeded from the queue DB on every creation and expose
 - Optional bandwidth improvement: `CachedCoverProvider.provideCover` currently calls
   `channel.fetchBookCover(itemId)` with no width, which resolves to `getItemCover(itemId)` =
   `?raw=1` (`AudiobookshelfApiClient.kt:221-225`) and decodes the full bitmap in `withBlur`
-  (`ImageBlur.kt:41-49`); for list/series rows pass a thumbnail width (e.g. 128–256) instead, so a
-  77-book series downloads 77 thumbnails.
+  (`ImageBlur.kt:41-49`); for list/series rows pass a thumbnail width (e.g. 128–256) keyed under `"${itemId}_w$width"`
+  (never overwriting the full-resolution player cover key `itemId.toFileKey()`), or skip width
+  caching to keep one cache key.
 - Update `ShortTermCacheStoragePropertiesTest` (it currently mocks `externalCacheDir`); add pruning
   tests.
 
@@ -1374,8 +1470,8 @@ publishedYear, publishedDate, publisher, description, isbn, asin, language, expl
   `collapsedSeries = {id, name, nameIgnorePrefix, sequence, numBooks, libraryItemIds}`;
   `LibraryItem` top-level still has `addedAt`, `updatedAt`, `libraryId`.
 - Detail `GET /api/items/{id}` has `media.metadata.series: [{id, name, sequence}]`,
-  `media.audioFiles[i].metadata.size` (real bytes), `addedAt`, `updatedAt`, `libraryId`; note
-  `media.duration` is **not** present on the detail response (only on list items).
+  `media.audioFiles[i].metadata.size` (real bytes), `addedAt`, `updatedAt`, `libraryId`; note default `GET /api/items/{id}` omits `media.duration` (only list items and `?expanded=1`
+  detail responses include it per ABS 2.37.1 `Book.js:680`).
 
 **Mapping (`content/cache/persistent/api/CatalogRepository.kt` + `CatalogBookEntityConverter.kt`):**
 
@@ -1586,7 +1682,9 @@ UiAutomator E2E in `minifiedTest`, and `bash scripts/pr_check.sh` for the 7-stag
 | `ui/screens/library/LibraryGridScreenTest.kt` (extend) | long-press book row/tile opens book sheet; long-press series entry opens series sheet; long-press recent book opens book sheet |
 | `ui/screens/player/composable/MediaDetailComposableTest.kt` (new) | series link calls `showSeries` (MockK verify); missing id falls back to `showLinkedSearch`; no series link for podcast |
 | `ui/screens/library/composables/SeriesComposableTest.kt` (extend) | long-press on series header callback |
-| `content/cache/persistent/LocalCacheStorageMigrationTest.kt` (extend) | v26 → v27 migration: creates 5 tables/indices (including `catalog_state`); copies offline sessions and pending bookmarks into `pending_actions`; migrated payloads decode with the generated Moshi DTOs; migrated bookmark ids use the runtime scheme; drops `offline_playback_session`; downloaded books and media_progress preserved; migration from v25 → v27 chain also works |
+| `content/cache/persistent/LocalCacheStorageMigrationTest.kt` (extend) | v26 → v27 migration: creates 6 tables/indices (including `catalog_state` and `catalog_book_series`); copies offline sessions and pending bookmarks into `pending_actions`; migrated payloads decode with generated Moshi DTOs (checked separately from `(id, type, state)`); migrated bookmark ids use runtime scheme; drops `offline_playback_session`; downloaded books and `media_progress` preserved; v25 → v27 chain works |
+| `ui/screens/visual/SeriesExperienceUxVisualAndroidTest.kt` (new) | Stage 7 visual audit captures `18_`–`25_` across Light/Dark/OLED Black, Portrait/Landscape, and OS `1.3x` font scale (set before `ActivityScenario`) for `SeriesScreen`, 2-row `ContinueListeningComposable`, `BookActionSheet`, `SeriesActionSheet` + confirm dialog, `SeriesLinksComposable`, and redesigned `DownloadsComposable` |
+| `minifiedTest/.../SeriesExperienceE2ETest.kt` (new) | R8 minified UiAutomator E2E covering all 5 features (Series link/screen, Continue listening split, long-press outbox mark across force-stop, download start/pause/resume/delete, offline metadata render) registered in `MINIFIED_CORE_CLASSES` |
 | `content/cache/persistent/api/CatalogRepositoryPageSourceTest.kt` (new) | Room in-memory: catalogue paging NONE/SERIES/AUTHOR, standalone books in SERIES, hide-completed, search, series fetch, series-in-progress |
 | `content/cache/persistent/api/DownloadQueueRepositoryTest.kt` (new) | Room in-memory: enqueue/pause/resume/stop/remove, series grouping, sequential flag persisted, completion deletes row, recovery ACTIVE→QUEUED and PAUSED stays paused |
 
@@ -1620,6 +1718,18 @@ end:
   `GroupCoverProviderTest.kt:24` — cover cache base folder and pruning collaborator.
 - `content/cache/persistent/LocalCacheRepositoryTest.kt:523` — positional `RecentBook(...)`
   constructor requires `seriesName` to be the last field.
+- `channel/audiobookshelf/common/api/AudioBookshelfRepositoryIntegrationTest.kt:124` — HTTP 500
+  expectation changes from `OperationError.InternalError` to `OperationError.HttpError(500)`.
+- `content/cache/persistent/ContentCachingIntegrationTest.kt:174,300-315,356-375` —
+  `MediaProgressResponseConverter` constructor arg on `LibraryAudiobookshelfChannel` and
+  `CacheState.Error(message)` assertions.
+- `androidTest/.../content/cache/persistent/api/CachedBookGroupingTest.kt:57` — unchanged when
+  using `CachedBookDao.isInCatalog(bookId)` instead of injecting `CatalogDao` into
+  `CachedBookRepository`.
+- `androidTest/.../ui/screens/library/LibraryGridScreenTest.kt:113` — `CatalogSyncService`
+  constructor arg on `LibraryViewModel`.
+- `viewmodel/CachingModelViewTest.kt:306-397` — existing `CacheSeries` tests migrated from
+  `mockkConstructor(Intent::class)` / `CACHING_TASK_EXTRA` to `DownloadCoordinator`.
 - Constructor additions in tests: `AudioBookshelfRepositoryIntegrationTest.kt:65`,
   `AudioBookShelfApiServiceClientCacheTest.kt:55`, `ConditionalCacheIntegrationTest.kt:79`,
   `ContentCachingIntegrationTest.kt:148`, `LissenMediaProviderTest.kt:68`,
@@ -1647,15 +1757,18 @@ libraryItemIds}` for series and normal items for standalone books.
   - add a `LabelContinueSeries` shelf with one entity whose `metadata.series = {id, name, sequence}`
     and `metadata.seriesName = ""`, so both `CURRENT` and `NEXT` series cards appear;
   - keep the existing shelf ids/behaviour for old tests.
-- `PATCH /api/me/progress/batch/update` (the mock's existing regex only matches single
-  `/api/me/progress/{id}`), handling an array of payloads.
-- `PATCH /api/me/progress/{itemId}`: ensure `isFinished = false` resets `currentTime = 0` like real
-  ABS (currently sets only given fields).
-- Download behaviour hooks for tests: optional query/env or `/__download` control to throttle bytes
-  or inject failures (e.g. env var `MOCK_ABS_DOWNLOAD_DELAY_MS`, `MOCK_ABS_DOWNLOAD_FAIL_ONCE`) so
-  pause/resume/retry can be exercised on the emulator; the mock already serves Range requests and
-  `Accept-Ranges: bytes`.
-- `/__reset` resets queue/progress state.
+- `PATCH /api/me/progress/batch/update` and `PATCH /api/me/progress/{itemId}`: return **`200
+  text/plain "OK"`** (`400` on empty batch array), replicate ABS 2.37.1 `MediaProgress.js:190-248`
+  (so sending `currentTime: 0` with `isFinished: true` flips `isFinished` back to `false` and
+  sending `{isFinished: false, currentTime: 0}` leaves `progress` stale), and add
+  `DELETE /api/me/progress/{progressId}`.
+- Emit weak `ETag: W/"..."` on JSON GETs and honor `If-None-Match` → `304`; add `LabelRecentSeries`
+  and `LabelNewestAuthors` (media-less entities), `COVERS["book-4"]`, standalone book, comma-series,
+  2-series book (`Night Fall`), and multi-file book fixtures (preserving PR #44 `secrets` tokens,
+  atomic `--port-file`, and PR #45 6-chapter `book-1`).
+- Per-test download throttling/failure control via **`/__download_config`** (reset in `/__reset`)
+  instead of a global `MOCK_ABS_DOWNLOAD_CHUNK_DELAY_MS` env var (which would add ~11 s to every
+  unrelated test).
 - `scripts/mock_abs_server.py --selftest` must keep passing (Stage 5 of `pr_check.sh`).
 
 ### 12.4 Emulator E2E against the mock ABS server
@@ -1665,13 +1778,14 @@ libraryItemIds}` for series and normal items for standalone books.
   - `ui/ContinueListeningE2ETest` (new): with mock personalized feed containing in-progress series book + continue-series next book + standalone book, library top shows "Books in progress" and "Series in progress" sections; tapping a series card opens the in-progress/next book; long-press opens the correct sheet.
   - `ui/DownloadNotificationE2ETest` (new, instrumentation/service test or UiAutomator): start a download, verify notification text contains percent/speed/ETA via `NotificationManager` / UiAutomator; pause from notification and verify progress stops; resume and verify completion; delete from notification removes files.
 - Update `minifiedTest` `LibraryFlowE2ETest` as needed; the existing `library_groupingBySeries_appliedAndReverted` flow must keep passing.
-- Add the new classes to `COMPOSE_CLASSES` / `MINIFIED_CORE_CLASSES` in `scripts/ui_emulator_check.sh` and the expected minimum test count (`UI_MIN_TESTS`) if needed.
+- Register ALL new/extended `androidTest` classes (including `SeriesExperienceUxVisualAndroidTest`) in `COMPOSE_CLASSES` and `SeriesExperienceE2ETest` in `MINIFIED_CORE_CLASSES` in `scripts/ui_emulator_check.sh`, and sync `min_tests` / `min_compose_pngs` floors in both `scripts/ui_emulator_check.sh` and `.github/workflows/instrumented_smoke.yml`.
+- Under `HiltTestApplication` (skips `initRunningComponents()`), E2E tests that assert server-side outbox drain must call `pendingActionProcessor.onCreate()` in `@Before` and `cancelDrain()` in `@After`.
 
 ### 12.5 Real ABS server emulator verification
 
 Because the user asked for real emulator connections to the real ABS server where needed:
 
-1. Boot an AVD with the hermetic toolchain (`source env/activate-env.sh`, `AVD lissen-smart-ui-34-5584`), headless KVM.
+1. Boot an AVD with the hermetic toolchain (`export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh && source "$LISSEN_ENV_ACTIVATE"`, `AVD lissen-smart-ui-34-5584`), headless KVM.
 2. Install the debug APK. Note: the emulator's existing debug install has a saved session for the
    local mock ABS server (`http://10.0.2.2:46791`, user `demo`); clear app data / reinstall before
    logging into the real server.
@@ -1690,7 +1804,8 @@ Because the user asked for real emulator connections to the real ABS server wher
    - Open a series book (e.g. from the real library) → Listening now shows the series link → Series screen lists all books in order (including decimals/leading zeros/ranges) with progress, using a real series with 20+ books.
    - Info sheet series link also opens the Series screen.
    - Continue listening shows Books in progress and Series in progress; in-progress series with real progress appears; a series with finished book and next unread appears.
-   - Long-press a book/series → mark completed/new → confirm both app and ABS server progress changed (tester account only).
+   - Verify real-data edge cases: `Fred, the Vampire Accountant` (comma-series vs `(GraphicAudio)`), `Night Fall` (`#12` in `Secret Histories (Eddie Drood)` and `#13` in `Nightside`), and a float-collision series (`Star Wars: The New Jedi Order`).
+   - Long-press an in-progress book/series → mark completed → confirm `/api/me` keeps `isFinished = true` (not reverted by `MediaProgress.js:245`); mark new → confirm `/api/me` resets `progress = 0.0` (tester account only).
    - Download a book/series → pause/resume/delete; verify notification speed/ETA/%.
    - Kill app, disable airplane/network, reopen: cached library/series metadata still renders (catalogue + HTTP cache), downloaded books playable.
    - Capture logcat + screenshots as evidence.
@@ -1698,7 +1813,7 @@ Because the user asked for real emulator connections to the real ABS server wher
 ### 12.6 Gates and commands
 
 - Fast loop: `./gradlew lintKotlin :app:testDebugUnitTest --tests "org.grakovne.lissen.<area>.*"`
-- Full gate on final code: `bash scripts/pr_check.sh` (all 7 stages) + visual audit of
+- Full gate on final code: `LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh` (all 7 stages) + visual audit of
   `build/ui-audit/screenshots/*.png`.
 - `docs/e2e-test-plan.md` and `docs/minified-e2e-business-cases.md` updated with the new flows.
 
@@ -1806,3 +1921,24 @@ original v1 document where relevant.
 | P8 | Regex compiled in comparator | Precompute sequence keys once (§6.1). |
 | P9 | `CachingModelView`/`PlayerViewModel` injected as HiltViewModels into other ViewModels | Inject lower-level singletons (§9.2). |
 | Misc | Retry off-by-one, speed `/s/s`, plurals, podcast Info-sheet guard, `showSeries` signature, `ConfirmationBottomSheetComposable` cancel, `RecentBook` field order, `LocalCacheModule` migration registration, backup rules, 401 refresh, free-space check, notification permission, bookmark retry/404 | Fixed inline in §7–§12 and §12.2b. |
+
+
+### v3 — 4-Lens Plan, Live ABS 2.37.1 Provenance & Swarm SDD/TDD Review Resolutions (2026-12-24)
+
+| IDs | Summary of Defect | Resolution in Spec v3 / Plan v2 |
+| --- | --- | --- |
+| F1, F2 | ABS 2.37.1 `MediaProgress.js:190-248` silently reverts `isFinished: true` when sent with `currentTime: 0.0` and leaves `extraData.progress` stale on `{isFinished: false, currentTime: 0.0}` | Omit `currentTime` for mark completed; prefer `DELETE /api/me/progress/{id}` (fallback `{currentTime: 0.0, progress: 0.0}` or `{isFinished: false}`) |
+| F3 | `mock_abs_server.py` drifted behind PR #44/#45, wrong PATCH content-type, missing weak ETag/304 & real provenance fixtures | Rebase after PR #45; emit `200 text/plain "OK"`, `400` empty batch, weak `ETag`/`304`, `MediaProgress.js` parity, `/__download_config`, real-collection fixtures |
+| F4 | Non-reentrant `OutboxGate` `Mutex` deadlocks on drain/reset and blocks playback sync across HTTP | `OutboxGate` uses `AtomicLong sessionGeneration` + short DB-only `Mutex`; HTTP & `cancelAndJoin()` run lock-free |
+| F5 | `DisconnectServerComposable` cancels `viewModelScope` before `logout()`; `PlaybackSynchronizationService` resurrects old rows | Singleton `AccountDataResetterImpl` scope + `resetMutex` + `resetAsync()`; call `logout()` before `showLogin()`; cancel playback sync first |
+| F6 | Android 15/16 `dataSync` 6h quota burn while `PAUSED`; `onTimeout` race; `getForegroundService` Delete crash; `@HiltViewModel` injected into `@Singleton` | Detach FGS when `!isTransferring()`; `DownloadActionReceiver` (`goAsync()`) for Pause/Delete; `NonCancellable` timeout persist on `DownloadCoordinator`; `stopAllAndJoin(suppressPersist = true)` |
+| F7 | `popUpTo(ROUTE_PLAYER)` no-ops; `popUpTo(ROUTE_PLAYER_PATTERN)` destroys `Series` | `showPlayerFromSeries` replaces via `getBackStackEntry(ROUTE_PLAYER_PATTERN)` then pushes `playerRoute`; back fallback to `showLibrary(clearHistory = true)` |
+| F8 | Non-atomic Room v27 drop vs `OfflineSessionEntity`; broken migration test; missing `catalog_book_series` | Atomic Wave 1B Room v27 (6 tables incl. `catalog_book_series`, drops `OfflineSessionEntity`/`Dao`/`Mapping*`, generates `27.json` once) |
+| F9 | Missing `UI_MIN_COMPOSE_PNGS=0`, Swarm `emulator-5584` collisions, 17 GiB free-RAM OOM risk, missing `../env/activate-env.sh` | Ban emulator inside workers; 1 serial Coordinator emulator gate/wave; MAX 2 concurrent `./gradlew` (`-Xmx3g`, `workers.max=4`); warm Gradle `9.9.4`; export `LISSEN_ENV_ACTIVATE` |
+| F10 | Forward cross-task compile breaks (`LissenMediaProvider`, raw `LibraryItem`, `restartFromBeginning`, `AppNavHost`, `strings.xml`, `NetworkService`) | Wave 0 strings; raw `PagedItems<LibraryItem>` + `LissenMediaProvider` delegates; `restartFromBeginning` in Wave 2C; `AppNavHost` in Wave 4.5; inject `NetworkService` |
+| F11 | Direct `StatFs` crashes pure JVM tests and misses uncreated dirs / `.part` subtraction | Pure-Kotlin `StorageSpaceProvider` (`mkdirs()` + `StatFs`, subtracts `partialFile.length()`) |
+| F12 | OkHttp 5.5.1 `Cache` lacks public `remove(String)`; subpath URLs break `path == "/api/me"` | Locked `cache.urls()` `MutableIterator.remove()` on `Dispatchers.IO` (`runCatching`); subpath-safe `encodedPath` matching |
+| F13 | MockWebServer3 `5.5.1` API mismatches (`header()`, `readUtf8()`, `okhttp3.ResponseBody`) | Use `headers["..."]`, `body.utf8()`, `okio.Buffer` / `mockwebserver3.MockResponseBody` |
+| F14, F15 | Zero R8 `minifiedTest` and zero Stage 7 visual audit screenshots for new features | Add `minifiedTest/.../SeriesExperienceE2ETest.kt` and `SeriesExperienceUxVisualAndroidTest.kt` (`18_`–`25_`) + CI floors |
+| F16, F17 | Unused `recoverOnStart()`, `CACHING_TASK_EXTRA` mismatch, 6 overlapping download holders | Collapse to 3 components (`DownloadQueueRepository`, `DownloadCoordinator`, `ContentCachingService`/`ContentCachingManager`); `ProcessLifecycleOwner ON_START` recovery |
+| F18–F25 | Playing-book mark order & `OFFLINE_SESSION` purge, `Night Fall` sequence & float-collision tiebreakers, LAN failover guard, 2-file HTTP cache, `HiltTestApplication` processor start, `OfflineSessionSyncModule`, `onBookLongClick` threading, `backup_rules.xml` `-journal`, 4-slice pre-PR review, Kotlinter `6.0.0`, resized cover keys, `MediaProgressResponse.libraryItemId` | All folded inline into Spec v3 and Plan v2 (single unified PR with 4 scoped pre-PR `/adversarial-review` slices) |
