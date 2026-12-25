@@ -489,6 +489,8 @@
     <string name="smart_sleep_telemetry_cancel_button">Cancel</string>
     <string name="library_screen_books_in_progress_title">Books in progress</string>
     <string name="library_screen_series_in_progress_title">Series in progress</string>
+    <string name="series_in_progress_book_number">Book %1$s</string>
+    <string name="series_in_progress_next_book">Next: %1$s</string>
     <string name="series_screen_title">Series</string>
     <string name="series_progress_summary">%1$d of %2$d listened</string>
     <string name="series_book_state_finished">Finished</string>

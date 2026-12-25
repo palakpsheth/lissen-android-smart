@@ -31,4 +31,5 @@ data class BookActionState(
   val isDownloaded: Boolean = false,
   val queueState: DownloadQueueState? = null,
   val pendingSync: Boolean = false,
+  val syncFailed: Boolean = false,
 )

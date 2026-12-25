@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.common.NetworkTypeAutoCache
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.LibraryType
@@ -33,6 +34,7 @@ class DownloadSettingsViewModel
     private val download: DownloadPreferences,
     private val offlineBookStorageProperties: OfflineBookStorageProperties,
     private val contentCachingManager: ContentCachingManager,
+    private val downloadCoordinator: DownloadCoordinator,
     private val mediaRepository: MediaRepository,
   ) : ViewModel() {
     private val _preferredAutoDownloadNetworkType = MutableStateFlow(download.getAutoDownloadNetworkType())
@@ -127,7 +129,7 @@ class DownloadSettingsViewModel
 
       if (actualSwitch) {
         clearPlayingBookIfCached()
-        contentCachingManager.dropAllCache()
+        downloadCoordinator.clearAllAndDropCache()
       }
 
       download.saveDownloadStoragePath(storagePath)

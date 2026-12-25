@@ -78,6 +78,15 @@ class ContinueListeningComposableTest {
     composeRule.onNodeWithText("Books in progress").assertExists()
     composeRule.onNodeWithText("Series in progress").assertExists()
     composeRule.onNodeWithText("Expeditionary Force").assertExists()
+    composeRule.onNodeWithText("Book 4").assertExists()
+    composeRule.onNodeWithText("Book 4 · 35%").assertDoesNotExist()
+  }
+
+  @Test
+  fun showsPercentageInSeriesSubtitleWhenProgressBarIsHidden() {
+    every { libraryViewModel.fetchPreferredLibraryType() } returns LibraryType.PODCAST
+    show(ContinueListening(series = listOf(currentSeries)))
+
     composeRule.onNodeWithText("Book 4 · 35%").assertExists()
   }
 

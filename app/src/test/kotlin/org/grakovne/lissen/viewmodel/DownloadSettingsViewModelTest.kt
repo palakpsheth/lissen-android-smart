@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.common.NetworkTypeAutoCache
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.domain.CurrentItemDownloadOption
 import org.grakovne.lissen.domain.DetailedItem
@@ -37,10 +38,18 @@ class DownloadSettingsViewModelTest {
   private val download = mockk<DownloadPreferences>(relaxed = true)
   private val offlineBookStorageProperties = mockk<OfflineBookStorageProperties>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
+  private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
   private val mediaRepository = mockk<MediaRepository>(relaxed = true)
   private lateinit var viewModel: DownloadSettingsViewModel
 
-  private fun buildViewModel() = DownloadSettingsViewModel(download, offlineBookStorageProperties, contentCachingManager, mediaRepository)
+  private fun buildViewModel() =
+    DownloadSettingsViewModel(
+      download,
+      offlineBookStorageProperties,
+      contentCachingManager,
+      downloadCoordinator,
+      mediaRepository,
+    )
 
   @BeforeEach
   fun setup() {
@@ -84,9 +93,10 @@ class DownloadSettingsViewModelTest {
 
         assertTrue(result)
         coVerifyOrder {
-          contentCachingManager.dropAllCache()
+          downloadCoordinator.clearAllAndDropCache()
           download.saveDownloadStoragePath(card)
         }
+        coVerify(exactly = 0) { contentCachingManager.dropAllCache() }
         assertEquals(card, viewModel.downloadStorage.value)
         assertEquals(card, viewModel.downloadStoragePath.value)
         assertFalse(viewModel.downloadStorageClearing.value)
@@ -102,6 +112,7 @@ class DownloadSettingsViewModelTest {
         val result = viewModel.preferDownloadStorage(internal)
 
         assertTrue(result)
+        coVerify(exactly = 0) { downloadCoordinator.clearAllAndDropCache() }
         coVerify(exactly = 0) { contentCachingManager.dropAllCache() }
         verify { download.saveDownloadStoragePath(internal) }
       }
@@ -116,6 +127,7 @@ class DownloadSettingsViewModelTest {
         val result = viewModel.preferDownloadStorage(card)
 
         assertFalse(result)
+        coVerify(exactly = 0) { downloadCoordinator.clearAllAndDropCache() }
         coVerify(exactly = 0) { contentCachingManager.dropAllCache() }
         verify(exactly = 0) { download.saveDownloadStoragePath(any()) }
       }
@@ -134,7 +146,7 @@ class DownloadSettingsViewModelTest {
 
         coVerifyOrder {
           mediaRepository.clearPlayingBook()
-          contentCachingManager.dropAllCache()
+          downloadCoordinator.clearAllAndDropCache()
         }
       }
 
@@ -143,7 +155,7 @@ class DownloadSettingsViewModelTest {
       runTest {
         every { offlineBookStorageProperties.provideAvailableStorages() } returns listOf(internal, card)
         every { offlineBookStorageProperties.provideActiveStorage() } returns File(internal.path)
-        coEvery { contentCachingManager.dropAllCache() } throws IllegalStateException("db error")
+        coEvery { downloadCoordinator.clearAllAndDropCache() } throws IllegalStateException("db error")
         val viewModel = buildViewModel()
 
         val result = viewModel.preferDownloadStorage(card)

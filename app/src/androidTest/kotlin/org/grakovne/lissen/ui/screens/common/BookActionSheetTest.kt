@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.screens.common
 
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import org.grakovne.lissen.content.cache.persistent.CacheState
 import org.grakovne.lissen.domain.BookActionState
@@ -109,5 +110,21 @@ class BookActionSheetTest {
     composeRule.onNodeWithTag("actionMarkCompleted").performClick()
 
     assertEquals(1, callbacks["completed"])
+  }
+
+  @Test
+  fun blockedSyncDisplaysSyncFailedLabel() {
+    show(BookActionState(pendingSync = true, syncFailed = true))
+
+    composeRule.onNodeWithText("Sync failed").assertExists()
+    composeRule.onNodeWithText("Waiting to sync").assertDoesNotExist()
+  }
+
+  @Test
+  fun pendingSyncWithoutFailureDisplaysWaitingToSyncLabel() {
+    show(BookActionState(pendingSync = true, syncFailed = false))
+
+    composeRule.onNodeWithText("Waiting to sync").assertExists()
+    composeRule.onNodeWithText("Sync failed").assertDoesNotExist()
   }
 }

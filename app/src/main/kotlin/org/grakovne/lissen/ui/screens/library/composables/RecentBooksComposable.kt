@@ -115,17 +115,19 @@ fun ContinueListeningComposable(
       BookCoverCarousel(
         books =
           continueListening.series.map { entry ->
+            val progress =
+              entry.book.listenedPercentage
+                ?.div(100.0f)
+                ?.coerceIn(0.0f, 1.0f)
+                ?.takeIf { showProgress && entry.kind == SeriesInProgressKind.CURRENT }
+
             CarouselBook(
               id = seriesCarouselId(entry),
               coverModel = BookCoverKey(entry.book.id),
               title = entry.seriesName,
-              subtitle = seriesSubtitle(entry),
+              subtitle = seriesSubtitle(entry, showProgress = progress != null),
               author = entry.book.author,
-              progress =
-                entry.book.listenedPercentage
-                  ?.div(100.0f)
-                  ?.coerceIn(0.0f, 1.0f)
-                  ?.takeIf { showProgress && entry.kind == SeriesInProgressKind.CURRENT },
+              progress = progress,
             )
           },
         imageLoader = imageLoader,
@@ -158,18 +160,26 @@ private fun seriesEntryKey(entry: SeriesInProgress): String =
 
 private fun seriesCarouselId(entry: SeriesInProgress): String = "${seriesEntryKey(entry)}::${entry.book.id}"
 
-private fun seriesSubtitle(entry: SeriesInProgress): String? =
+@Composable
+private fun seriesSubtitle(
+  entry: SeriesInProgress,
+  showProgress: Boolean,
+): String? =
   when (entry.kind) {
     SeriesInProgressKind.CURRENT -> {
       listOfNotNull(
-        entry.sequence?.takeIf { it.isNotBlank() }?.let { "Book $it" },
-        entry.book.listenedPercentage?.let { "$it%" },
+        entry.sequence?.takeIf { it.isNotBlank() }?.let {
+          stringResource(R.string.series_in_progress_book_number, it)
+        },
+        entry.book.listenedPercentage
+          ?.takeUnless { showProgress }
+          ?.let { "$it%" },
       ).joinToString(" · ")
         .takeIf { it.isNotBlank() }
     }
 
     SeriesInProgressKind.NEXT -> {
-      "Next: ${entry.book.title}"
+      stringResource(R.string.series_in_progress_next_book, entry.book.title)
     }
   }
 

@@ -9,7 +9,9 @@ import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -22,14 +24,18 @@ import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
 import org.grakovne.lissen.content.cache.persistent.ContentCachingProgress
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.GroupCoverProvider
+import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookChapterState
 import org.grakovne.lissen.domain.BookSeries
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.CurrentItemDownloadOption
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.DownloadQueueItem
+import org.grakovne.lissen.domain.DownloadQueueState
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.persistence.preferences.DownloadPreferences
@@ -49,6 +55,7 @@ class CachingModelViewTest {
   private val contentCachingProgress = mockk<ContentCachingProgress>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
   private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
+  private val downloadQueueRepository = mockk<DownloadQueueRepository>(relaxed = true)
   private val libraryPreferences = mockk<LibraryPreferences>(relaxed = true)
   private val downloadPreferences = mockk<DownloadPreferences>(relaxed = true)
   private val cachedCoverProvider = mockk<CachedCoverProvider>(relaxed = true)
@@ -56,6 +63,7 @@ class CachingModelViewTest {
   private val mediaProvider = mockk<LissenMediaProvider>(relaxed = true)
 
   private val statusesFlow = MutableStateFlow<Map<String, CacheState>>(emptyMap())
+  private val queueFlow = MutableStateFlow<List<DownloadQueueItem>>(emptyList())
 
   private lateinit var viewModel: CachingModelView
 
@@ -63,6 +71,7 @@ class CachingModelViewTest {
   fun setup() {
     Dispatchers.setMain(testDispatcher)
     every { downloadCoordinator.statuses } returns statusesFlow
+    every { downloadQueueRepository.observeAll() } returns queueFlow
     every { libraryPreferences.forceCacheFlow } returns flowOf(false)
 
     viewModel =
@@ -71,6 +80,7 @@ class CachingModelViewTest {
         contentCachingProgress = contentCachingProgress,
         contentCachingManager = contentCachingManager,
         downloadCoordinator = downloadCoordinator,
+        downloadQueueRepository = downloadQueueRepository,
         libraryPreferences = libraryPreferences,
         downloadPreferences = downloadPreferences,
         cachedCoverProvider = cachedCoverProvider,
@@ -91,6 +101,37 @@ class CachingModelViewTest {
     fun `totalCount is initially 0`() {
       assertEquals(0, viewModel.totalCount.value)
     }
+
+    @Test
+    fun `downloadQueue exposes downloadQueueRepository observeAll`() =
+      runTest(testDispatcher) {
+        val collector = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.downloadQueue.collect {} }
+        assertEquals(emptyList<DownloadQueueItem>(), viewModel.downloadQueue.first())
+
+        val queuedItem =
+          DownloadQueueItem(
+            itemId = "book-1",
+            title = "Test Book",
+            seriesId = "ser-1",
+            seriesTitle = "Saga",
+            option = AllItemsDownloadOption,
+            currentPosition = 0.0,
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            state = DownloadQueueState.PAUSED,
+            sequential = true,
+            bytesDone = 50L,
+            bytesTotal = 100L,
+            attempts = 0,
+            lastError = null,
+            enqueuedAt = 1L,
+            updatedAt = 2L,
+          )
+        queueFlow.value = listOf(queuedItem)
+
+        assertEquals(listOf(queuedItem), viewModel.downloadQueue.value)
+        collector.cancel()
+      }
   }
 
   @Nested
@@ -395,6 +436,26 @@ class CachingModelViewTest {
           libraryId = "lib-1",
           libraryType = LibraryType.LIBRARY,
         )
+
+        coVerify {
+          downloadCoordinator.enqueueSeries(
+            seriesId = "series-1",
+            seriesTitle = "Saga",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            books = listOf("book-2" to "book-2"),
+          )
+        }
+      }
+
+    @Test
+    fun `skips already downloaded books when caching a series`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems("lib-1", "series-1", LibraryType.LIBRARY, includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2")))
+        coEvery { localCacheRepository.fetchDownloadedIds(listOf("book-1", "book-2")) } returns setOf("book-1")
+
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
         coVerify {
           downloadCoordinator.enqueueSeries(

@@ -87,7 +87,7 @@ internal fun resolveBookActionVisibility(
     showRemoveDownload = !isForceCache && isDownloaded,
     showRetryDownload = !isForceCache && isError,
     showOpenSeries = hasOpenSeriesHandler && hasSeriesReference,
-    showRetrySync = hasRetrySyncHandler && state.pendingSync,
+    showRetrySync = hasRetrySyncHandler && (state.pendingSync || state.syncFailed),
   )
 }
 
@@ -286,8 +286,9 @@ private fun BookActionSheetHeader(
         }
       }
 
-      if (state.pendingSync) {
-        add(stringResource(R.string.action_pending_sync))
+      when {
+        state.syncFailed -> add(stringResource(R.string.action_sync_failed))
+        state.pendingSync -> add(stringResource(R.string.action_pending_sync))
       }
     }
 

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,11 +35,11 @@ import androidx.compose.material3.MaterialTheme.colorScheme
 import androidx.compose.material3.MaterialTheme.typography
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -57,7 +58,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +73,8 @@ import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.content.cache.persistent.CacheState
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.DownloadQueueItem
+import org.grakovne.lissen.domain.DownloadQueueState
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.ui.components.AsyncShimmeringImage
 import org.grakovne.lissen.ui.components.BookCoverKey
@@ -97,6 +99,16 @@ fun CachedItemsSettingsScreen(
 
   var pullRefreshing by remember { mutableStateOf(false) }
   val cachedItems = viewModel.libraryPager.collectAsLazyPagingItems()
+  val downloadQueue by viewModel.downloadQueue.collectAsState()
+
+  var previousQueueIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  LaunchedEffect(downloadQueue) {
+    val currentIds = downloadQueue.mapTo(mutableSetOf()) { it.itemId }
+    if (previousQueueIds.any { it !in currentIds }) {
+      cachedItems.refresh()
+    }
+    previousQueueIds = currentIds
+  }
 
   fun refreshContent(showPullRefreshing: Boolean) {
     scope.launch {
@@ -139,13 +151,14 @@ fun CachedItemsSettingsScreen(
             onRefresh = { withHaptic(view) { refreshContent(showPullRefreshing = true) } },
           ).fillMaxSize(),
     ) {
-      when (cachedItems.itemCount == 0) {
+      when (cachedItems.itemCount == 0 && downloadQueue.isEmpty()) {
         true -> {
           CachedItemsFallbackComposable()
         }
 
         false -> {
           CachedItemsComposable(
+            downloadQueue = downloadQueue,
             cachedItems = cachedItems,
             imageLoader = imageLoader,
             viewModel = viewModel,
@@ -168,6 +181,7 @@ fun CachedItemsSettingsScreen(
 
 @Composable
 private fun CachedItemsComposable(
+  downloadQueue: List<DownloadQueueItem>,
   cachedItems: LazyPagingItems<DetailedItem>,
   imageLoader: ImageLoader,
   viewModel: CachingModelView,
@@ -178,6 +192,7 @@ private fun CachedItemsComposable(
   val itemsCount by viewModel.totalCount.collectAsState()
   val downloadStatuses by viewModel.downloadStatuses.collectAsState()
   val isForceCache by viewModel.forceCache.collectAsState(initial = viewModel.localCacheUsing())
+  val queuedItemIds = remember(downloadQueue) { downloadQueue.map { it.itemId }.toSet() }
 
   val showScrollbar by remember {
     derivedStateOf {
@@ -198,11 +213,43 @@ private fun CachedItemsComposable(
         .withScrollbar(
           state = state,
           color = colorScheme.onBackground.copy(alpha = scrollbarAlpha),
-          totalItems = itemsCount,
+          totalItems = itemsCount + downloadQueue.size,
         ).fillMaxSize(),
   ) {
+    items(items = downloadQueue, key = { item -> "queued_item_${item.itemId}" }) { queueItem ->
+      val coordinatorState = downloadStatuses[queueItem.itemId]
+      val effectiveState =
+        when {
+          coordinatorState != null && coordinatorState.status !is CacheStatus.Idle -> coordinatorState
+          else -> queueItem.toCacheState()
+        }
+
+      QueuedDownloadItemComposable(
+        item = queueItem,
+        downloadState = effectiveState,
+        isForceCache = isForceCache,
+        imageLoader = imageLoader,
+        viewModel = viewModel,
+      )
+    }
+
+    val hasVisibleCachedItems =
+      (0 until cachedItems.itemCount).any { index ->
+        val cachedId = cachedItems.peek(index)?.id
+        cachedId == null || cachedId !in queuedItemIds
+      }
+    if (downloadQueue.isNotEmpty() && hasVisibleCachedItems) {
+      item(key = "queued_cached_divider") {
+        HorizontalDivider(
+          color = colorScheme.outlineVariant.copy(alpha = 0.5f),
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+      }
+    }
+
     items(count = cachedItems.itemCount, key = { index -> cachedItems[index]?.id ?: "cached_library_item_$index" }) {
       val item = cachedItems[it] ?: return@items
+      if (item.id in queuedItemIds) return@items
       CachedItemComposable(
         book = item,
         downloadState = downloadStatuses[item.id] ?: CacheState(CacheStatus.Idle),
@@ -215,6 +262,186 @@ private fun CachedItemsComposable(
     }
   }
 }
+
+@Composable
+private fun QueuedDownloadItemComposable(
+  item: DownloadQueueItem,
+  downloadState: CacheState,
+  isForceCache: Boolean,
+  imageLoader: ImageLoader,
+  viewModel: CachingModelView,
+) {
+  val context = LocalContext.current
+  val imageRequest =
+    remember(item.itemId) {
+      ImageRequest
+        .Builder(context)
+        .data(BookCoverKey(item.itemId))
+        .build()
+    }
+
+  val isActivelyTransferring =
+    downloadState.status is CacheStatus.Caching && item.state == DownloadQueueState.ACTIVE
+
+  Row(
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .testTag("queuedItem_${item.itemId}")
+        .padding(horizontal = 16.dp, vertical = 8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    AsyncShimmeringImage(
+      imageRequest = imageRequest,
+      imageLoader = imageLoader,
+      contentDescription = null,
+      contentScale = ContentScale.FillBounds,
+      modifier =
+        Modifier
+          .size(thumbnailSize)
+          .aspectRatio(1f)
+          .clip(RoundedCornerShape(4.dp)),
+      error = painterResource(R.drawable.cover_fallback),
+    )
+
+    Spacer(Modifier.width(spacing))
+
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = item.title,
+        style =
+          typography.bodyMedium.copy(
+            fontWeight = FontWeight.SemiBold,
+            color = colorScheme.onBackground,
+          ),
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+
+      item.seriesTitle
+        ?.takeIf { it.isNotBlank() }
+        ?.let { seriesTitle ->
+          Text(
+            modifier = Modifier.padding(vertical = 2.dp),
+            text = seriesTitle,
+            style =
+              typography.bodyMedium.copy(
+                color = colorScheme.onBackground.copy(alpha = 0.6f),
+              ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+
+      Text(
+        text = formatDownloadStatusText(downloadState),
+        style =
+          typography.bodySmall.copy(
+            color =
+              when (downloadState.status) {
+                is CacheStatus.Error -> colorScheme.error
+                is CacheStatus.Caching -> colorScheme.primary
+                else -> colorScheme.onBackground.copy(alpha = 0.7f)
+              },
+          ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.testTag("queuedItemStatus_${item.itemId}"),
+      )
+    }
+
+    Spacer(Modifier.width(8.dp))
+
+    when (downloadState.status) {
+      is CacheStatus.Caching -> {
+        if (isActivelyTransferring) {
+          IconButton(
+            onClick = { viewModel.pause(item.itemId) },
+            modifier = Modifier.testTag("queuedItemPause_${item.itemId}"),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Pause,
+              contentDescription = stringResource(R.string.action_pause_download),
+              tint = colorScheme.onSurface,
+            )
+          }
+        }
+      }
+
+      is CacheStatus.Paused -> {
+        IconButton(
+          onClick = { viewModel.resume(item.itemId) },
+          enabled = isForceCache.not(),
+          modifier = Modifier.testTag("queuedItemResume_${item.itemId}"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.PlayArrow,
+            contentDescription = stringResource(R.string.action_resume_download),
+          )
+        }
+      }
+
+      is CacheStatus.Error -> {
+        IconButton(
+          onClick = { viewModel.retry(item.itemId) },
+          enabled = isForceCache.not(),
+          modifier = Modifier.testTag("queuedItemRetry_${item.itemId}"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Refresh,
+            contentDescription = stringResource(R.string.action_retry_download),
+          )
+        }
+      }
+
+      is CacheStatus.Completed, is CacheStatus.Idle -> {}
+    }
+
+    IconButton(
+      onClick = { viewModel.stop(item.itemId) },
+      modifier = Modifier.testTag("queuedItemStop_${item.itemId}"),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.Delete,
+        contentDescription = stringResource(R.string.action_stop_download),
+        tint = colorScheme.onSurface,
+      )
+    }
+  }
+}
+
+private fun DownloadQueueItem.toCacheState(): CacheState =
+  when (state) {
+    DownloadQueueState.QUEUED,
+    DownloadQueueState.ACTIVE,
+    -> {
+      CacheState(
+        status = CacheStatus.Caching,
+        progress = progress,
+        bytesDone = bytesDone,
+        bytesTotal = bytesTotal,
+      )
+    }
+
+    DownloadQueueState.PAUSED -> {
+      CacheState(
+        status = CacheStatus.Paused,
+        progress = progress,
+        bytesDone = bytesDone,
+        bytesTotal = bytesTotal,
+      )
+    }
+
+    DownloadQueueState.ERROR -> {
+      CacheState(
+        status = CacheStatus.Error,
+        progress = progress,
+        bytesDone = bytesDone,
+        bytesTotal = bytesTotal,
+        message = lastError,
+      )
+    }
+  }
 
 @Composable
 private fun CachedItemComposable(

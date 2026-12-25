@@ -899,6 +899,8 @@ fun LibraryScreen(
               libraryId = target.libraryId,
               libraryType = target.libraryType,
             )
+          } else {
+            target.seriesName?.takeIf { it.isNotBlank() }?.let(navController::showLinkedSearch)
           }
         }
       },

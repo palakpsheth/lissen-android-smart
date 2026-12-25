@@ -9,16 +9,17 @@ class AppNavigationService(
 ) {
   fun showLibrary(clearHistory: Boolean = false) {
     host.navigate(ROUTE_LIBRARY) {
-      val startId = host.graph.findStartDestination().id
-      val popTargetId =
-        if (clearHistory && host.previousBackStackEntry == null) {
-          host.currentBackStackEntry?.destination?.id ?: startId
-        } else {
-          startId
+      if (clearHistory) {
+        popUpTo(host.graph.id) {
+          inclusive = true
+          saveState = false
         }
-      popUpTo(popTargetId) {
-        inclusive = clearHistory
-        saveState = !clearHistory
+      } else {
+        val startId = host.graph.findStartDestination().id
+        popUpTo(startId) {
+          inclusive = false
+          saveState = true
+        }
       }
 
       launchSingleTop = true
@@ -116,8 +117,7 @@ class AppNavigationService(
 
   fun showLogin() {
     host.navigate(ROUTE_LOGIN) {
-      val startId = host.graph.findStartDestination().id
-      popUpTo(startId) { inclusive = true }
+      popUpTo(host.graph.id) { inclusive = true }
 
       launchSingleTop = true
     }

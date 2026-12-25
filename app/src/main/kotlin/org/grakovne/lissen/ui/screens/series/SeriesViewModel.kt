@@ -18,6 +18,7 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookProgress
@@ -63,6 +64,7 @@ class SeriesViewModel
     private val downloadQueueRepository: DownloadQueueRepository,
     private val downloadCoordinator: DownloadCoordinator,
     private val progressChangeNotifier: ProgressChangeNotifier,
+    private val pendingActionRepository: PendingActionRepository,
     private val libraryPreferences: LibraryPreferences,
   ) : ViewModel() {
     private data class OpenRequest(
@@ -86,6 +88,7 @@ class SeriesViewModel
     private var currentDurations: Map<String, Double> = emptyMap()
     private var currentRemoteProgress: List<BookProgress> = emptyList()
     private var currentLocalProgress: Map<String, BookProgress> = emptyMap()
+    private var currentPendingBookIds: Set<String> = emptySet()
     private var currentDownloadedIds: Set<String> = emptySet()
     private var currentQueueById: Map<String, DownloadQueueItem> = emptyMap()
     private var currentCoordinatorStatuses: Map<String, CacheState> = emptyMap()
@@ -95,28 +98,43 @@ class SeriesViewModel
     init {
       viewModelScope.launch {
         downloadQueueRepository.observeAll().collect { items ->
-          currentQueueById = items.associateBy { it.itemId }
+          val previousQueueById = currentQueueById
+          val nextQueueById = items.associateBy { it.itemId }
+          currentQueueById = nextQueueById
           if (currentBooks.isNotEmpty()) {
-            currentDownloadedIds = localCacheRepository.fetchDownloadedIds(currentBooks.map { it.id })
-            publishState()
+            val ids = currentBooks.map { it.id }
+            val seriesQueueChanged = ids.any { id -> previousQueueById[id] != nextQueueById[id] }
+            val seriesBookLeftQueue = ids.any { id -> id in previousQueueById && id !in nextQueueById }
+            if (seriesBookLeftQueue) {
+              currentDownloadedIds = localCacheRepository.fetchDownloadedIds(ids)
+            }
+            if (seriesQueueChanged) {
+              publishState()
+            }
           }
         }
       }
 
       viewModelScope.launch {
         downloadCoordinator.statuses.collect { statuses ->
+          val previousStatuses = currentCoordinatorStatuses
           currentCoordinatorStatuses = statuses
           if (currentBooks.isNotEmpty()) {
-            publishState()
-          }
-        }
-      }
-
-      viewModelScope.launch {
-        downloadCoordinator.stateChanges.collect {
-          if (currentBooks.isNotEmpty()) {
-            currentDownloadedIds = localCacheRepository.fetchDownloadedIds(currentBooks.map { it.id })
-            publishState()
+            val ids = currentBooks.map { it.id }
+            val seriesStatusesChanged = ids.any { id -> previousStatuses[id] != statuses[id] }
+            val shouldRefreshDownloaded =
+              ids.any { id ->
+                val prev = previousStatuses[id]?.status
+                val next = statuses[id]?.status
+                prev != next &&
+                  (next is CacheStatus.Completed || next == null || next is CacheStatus.Idle)
+              }
+            if (shouldRefreshDownloaded) {
+              currentDownloadedIds = localCacheRepository.fetchDownloadedIds(ids)
+            }
+            if (seriesStatusesChanged || shouldRefreshDownloaded) {
+              publishState()
+            }
           }
         }
       }
@@ -125,6 +143,8 @@ class SeriesViewModel
         progressChangeNotifier.changes.collect { changedIds ->
           val ids = currentBooks.map { it.id }
           if (ids.none { it in changedIds }) return@collect
+          currentRemoteProgress = currentRemoteProgress.filterNot { it.libraryItemId in changedIds }
+          currentPendingBookIds = pendingActionRepository.pendingBookIds()
           currentLocalProgress = localCacheRepository.fetchBookProgressMap(ids)
           publishState()
         }
@@ -139,17 +159,18 @@ class SeriesViewModel
     ) {
       val request = OpenRequest(seriesId, seriesName, libraryId, libraryType)
       val sameSeries = currentRequest?.seriesId == seriesId
-      openInternal(request = request, keepExistingBooks = sameSeries)
+      openInternal(request = request, keepExistingBooks = sameSeries, revalidate = false)
     }
 
     fun refresh() {
       val request = currentRequest ?: return
-      openInternal(request = request, keepExistingBooks = true)
+      openInternal(request = request, keepExistingBooks = true, revalidate = true)
     }
 
     private fun openInternal(
       request: OpenRequest,
       keepExistingBooks: Boolean,
+      revalidate: Boolean,
     ) {
       loadJob?.cancel()
       val generation = ++loadGeneration
@@ -162,6 +183,7 @@ class SeriesViewModel
         currentDurations = emptyMap()
         currentRemoteProgress = emptyList()
         currentLocalProgress = emptyMap()
+        currentPendingBookIds = emptySet()
         currentDownloadedIds = emptySet()
       }
 
@@ -209,6 +231,7 @@ class SeriesViewModel
             seriesId = request.seriesId,
             resolvedTitle = resolvedTitle,
             catalogSeries = catalogSeries,
+            revalidate = revalidate,
           )
         }
     }
@@ -268,6 +291,7 @@ class SeriesViewModel
       seriesId: String,
       resolvedTitle: String,
       catalogSeries: CatalogSeries?,
+      revalidate: Boolean,
     ) {
       val catalogBooks = catalogRepository.fetchSeriesBooks(seriesId)
       if (generation != loadGeneration) return
@@ -276,6 +300,7 @@ class SeriesViewModel
         val sortedCatalog = catalogBooks.sortedBySeriesPosition(resolvedTitle)
         val ids = sortedCatalog.map { it.id }
         val localProgress = localCacheRepository.fetchBookProgressMap(ids)
+        val pendingBookIds = pendingActionRepository.pendingBookIds()
         val durations = loadDurations(ids, localProgress)
         val downloadedIds = localCacheRepository.fetchDownloadedIds(ids)
         if (generation != loadGeneration) return
@@ -285,6 +310,7 @@ class SeriesViewModel
         currentAuthor = resolveAuthor(catalogSeries, sortedCatalog)
         currentCoverItemIds = resolveCoverItemIds(catalogSeries, sortedCatalog)
         currentLocalProgress = localProgress
+        currentPendingBookIds = pendingBookIds
         currentDurations = durations
         currentDownloadedIds = downloadedIds
         isLoading = true
@@ -292,15 +318,25 @@ class SeriesViewModel
         publishState()
       }
 
-      when (
-        val networkResult =
-          mediaChannel.fetchSeriesItems(
-            libraryId = libraryId,
-            seriesId = seriesId,
-            libraryType = libraryType,
-            includeFinished = true,
-          )
-      ) {
+      val (networkResult, remoteProgressResult) =
+        maybeRevalidating(revalidate) {
+          val itemsResult =
+            mediaChannel.fetchSeriesItems(
+              libraryId = libraryId,
+              seriesId = seriesId,
+              libraryType = libraryType,
+              includeFinished = true,
+            )
+          val progressResult =
+            if (itemsResult is OperationResult.Success && itemsResult.data.ifEmpty { catalogBooks }.isNotEmpty()) {
+              mediaChannel.fetchMediaProgress()
+            } else {
+              null
+            }
+          itemsResult to progressResult
+        }
+
+      when (networkResult) {
         is OperationResult.Success -> {
           val resolvedBooks = networkResult.data.ifEmpty { catalogBooks }
           if (resolvedBooks.isEmpty()) {
@@ -311,6 +347,7 @@ class SeriesViewModel
             currentCoverItemIds = catalogSeries?.coverItemIds.orEmpty()
             currentRemoteProgress = emptyList()
             currentLocalProgress = emptyMap()
+            currentPendingBookIds = emptySet()
             currentDurations = emptyMap()
             currentDownloadedIds = emptySet()
             isLoading = false
@@ -321,13 +358,29 @@ class SeriesViewModel
 
           val sortedBooks = resolvedBooks.sortedBySeriesPosition(resolvedTitle)
           val ids = sortedBooks.map { it.id }
+          val idSet = ids.toSet()
+          val pendingBookIds = pendingActionRepository.pendingBookIds()
           val remoteProgress =
-            mediaChannel.fetchMediaProgress().fold(
-              onSuccess = { it },
-              onFailure = { emptyList() },
-            )
+            when (remoteProgressResult) {
+              is OperationResult.Success -> {
+                catalogRepository.applyRemoteProgress(
+                  libraryId = libraryId,
+                  progress = remoteProgressResult.data,
+                  pendingBookIds = pendingBookIds,
+                )
+                remoteProgressResult.data.filter { it.libraryItemId in idSet }
+              }
+
+              else -> {
+                emptyList()
+              }
+            }
           val localProgress = localCacheRepository.fetchBookProgressMap(ids)
-          val mergedForDuration = mergeBookProgress(remoteProgress, localProgress.values.toList())
+          val mergedForDuration =
+            mergeBookProgress(
+              remote = remoteProgress.filterNot { it.libraryItemId in pendingBookIds },
+              local = localProgress.values.toList(),
+            )
           val durations = loadDurations(ids, mergedForDuration)
           val downloadedIds = localCacheRepository.fetchDownloadedIds(ids)
           if (generation != loadGeneration) return
@@ -338,6 +391,7 @@ class SeriesViewModel
           currentCoverItemIds = resolveCoverItemIds(catalogSeries, sortedBooks)
           currentRemoteProgress = remoteProgress
           currentLocalProgress = localProgress
+          currentPendingBookIds = pendingBookIds
           currentDurations = durations
           currentDownloadedIds = downloadedIds
           isLoading = false
@@ -349,10 +403,12 @@ class SeriesViewModel
           if (catalogBooks.isEmpty() && currentBooks.isNotEmpty()) {
             val ids = currentBooks.map { it.id }
             val localProgress = localCacheRepository.fetchBookProgressMap(ids)
+            val pendingBookIds = pendingActionRepository.pendingBookIds()
             val durations = loadDurations(ids, localProgress)
             val downloadedIds = localCacheRepository.fetchDownloadedIds(ids)
             if (generation != loadGeneration) return
             currentLocalProgress = localProgress
+            currentPendingBookIds = pendingBookIds
             currentDurations = durations
             currentDownloadedIds = downloadedIds
           } else if (generation != loadGeneration) {
@@ -365,6 +421,11 @@ class SeriesViewModel
         }
       }
     }
+
+    private suspend fun <T> maybeRevalidating(
+      revalidate: Boolean,
+      block: suspend () -> T,
+    ): T = if (revalidate) mediaChannel.revalidating(block) else block()
 
     private suspend fun loadDurations(
       ids: List<String>,
@@ -395,7 +456,9 @@ class SeriesViewModel
 
     private fun publishState() {
       val seriesId = currentRequest?.seriesId.orEmpty()
-      val mergedProgress = mergeBookProgress(currentRemoteProgress, currentLocalProgress.values.toList())
+      val filteredRemoteProgress =
+        currentRemoteProgress.filterNot { it.libraryItemId in currentPendingBookIds }
+      val mergedProgress = mergeBookProgress(filteredRemoteProgress, currentLocalProgress.values.toList())
 
       val mappedBooks =
         currentBooks.mapIndexed { index, book ->
@@ -447,19 +510,12 @@ class SeriesViewModel
 
     private fun DownloadQueueItem.toCacheState(): CacheState =
       when (state) {
-        DownloadQueueState.ACTIVE -> {
+        DownloadQueueState.QUEUED,
+        DownloadQueueState.ACTIVE,
+        -> {
           CacheState(
             status = CacheStatus.Caching,
             progress = progress,
-            bytesDone = bytesDone,
-            bytesTotal = bytesTotal,
-          )
-        }
-
-        DownloadQueueState.QUEUED -> {
-          CacheState(
-            status = CacheStatus.Caching,
-            progress = 0.0,
             bytesDone = bytesDone,
             bytesTotal = bytesTotal,
           )

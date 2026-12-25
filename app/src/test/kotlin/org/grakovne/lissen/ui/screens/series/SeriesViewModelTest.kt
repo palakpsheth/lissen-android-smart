@@ -1,13 +1,14 @@
 package org.grakovne.lissen.ui.screens.series
 
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -22,6 +23,7 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.Book
@@ -50,11 +52,11 @@ class SeriesViewModelTest {
   private val downloadQueueRepository = mockk<DownloadQueueRepository>(relaxed = true)
   private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
   private val progressNotifier = ProgressChangeNotifier()
+  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
   private val libraryPreferences = mockk<LibraryPreferences>(relaxed = true)
 
   private val queueFlow = MutableStateFlow<List<DownloadQueueItem>>(emptyList())
   private val coordinatorStatuses = MutableStateFlow<Map<String, CacheState>>(emptyMap())
-  private val coordinatorStateChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
 
   private lateinit var viewModel: SeriesViewModel
 
@@ -100,7 +102,6 @@ class SeriesViewModelTest {
     Dispatchers.setMain(testDispatcher)
     every { downloadQueueRepository.observeAll() } returns queueFlow
     every { downloadCoordinator.statuses } returns coordinatorStatuses
-    every { downloadCoordinator.stateChanges } returns coordinatorStateChanges
     every { libraryPreferences.isForceCache() } returns false
     every { libraryPreferences.getPreferredLibrary() } returns Library("lib-1", "Books", LibraryType.LIBRARY)
     every { libraryPreferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
@@ -109,7 +110,11 @@ class SeriesViewModelTest {
     coEvery { localCacheRepository.fetchDownloadedIds(any()) } returns emptySet()
     coEvery { localCacheRepository.fetchBookProgressMap(any()) } returns emptyMap()
     coEvery { localCacheRepository.fetchBook(any()) } returns null
+    coEvery { pendingActionRepository.pendingBookIds() } returns emptySet()
     coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+    coEvery { mediaChannel.revalidating(any<suspend () -> Any?>()) } coAnswers {
+      firstArg<suspend () -> Any?>().invoke()
+    }
 
     viewModel =
       SeriesViewModel(
@@ -119,6 +124,7 @@ class SeriesViewModelTest {
         downloadQueueRepository = downloadQueueRepository,
         downloadCoordinator = downloadCoordinator,
         progressChangeNotifier = progressNotifier,
+        pendingActionRepository = pendingActionRepository,
         libraryPreferences = libraryPreferences,
       )
   }
@@ -440,6 +446,136 @@ class SeriesViewModelTest {
       assertTrue(
         viewModel.state.value.books
           .isEmpty(),
+      )
+    }
+
+  @Test
+  fun `queued row preserves partial download progress`() =
+    runTest {
+      coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns emptyList()
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(book("b1", "Saga #1")))
+
+      viewModel.open("ser-1", "Saga", "lib-1", LibraryType.LIBRARY)
+      testScheduler.advanceUntilIdle()
+
+      queueFlow.value = listOf(queueItem("b1", DownloadQueueState.QUEUED, bytesDone = 40L, bytesTotal = 100L))
+      testScheduler.advanceUntilIdle()
+
+      assertEquals(
+        0.4,
+        viewModel.state.value.books[0]
+          .downloadState.progress,
+        0.001,
+      )
+    }
+
+  @Test
+  fun `network load persists remote progress via catalogRepository`() =
+    runTest {
+      val remote =
+        listOf(
+          BookProgress("b1", 50.0, 0.5, false, 1_000L, progressId = "p1"),
+          BookProgress("other-book", 10.0, 0.1, false, 1_000L, progressId = "p2"),
+        )
+      coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns emptyList()
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(book("b1", "Saga #1")))
+      coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(remote)
+
+      viewModel.open("ser-1", "Saga", "lib-1", LibraryType.LIBRARY)
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 1) {
+        catalogRepository.applyRemoteProgress("lib-1", remote, emptySet())
+      }
+    }
+
+  @Test
+  fun `pending outbox book excludes stale remote progress even under lagging local clock`() =
+    runTest {
+      coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns emptyList()
+      coEvery { catalogRepository.fetchDurations(any()) } returns mapOf("b1" to 100.0)
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(book("b1", "Saga #1")))
+      coEvery { mediaChannel.fetchMediaProgress() } returns
+        OperationResult.Success(
+          listOf(BookProgress("b1", currentTime = 50.0, progress = 0.5, isFinished = false, lastUpdate = 9_000L)),
+        )
+      coEvery { pendingActionRepository.pendingBookIds() } returns setOf("b1")
+      coEvery { localCacheRepository.fetchBookProgressMap(any()) } returns
+        mapOf("b1" to BookProgress("b1", currentTime = 0.0, progress = 0.0, isFinished = true, lastUpdate = 1_000L))
+
+      viewModel.open("ser-1", "Saga", "lib-1", LibraryType.LIBRARY)
+      testScheduler.advanceUntilIdle()
+
+      assertEquals(
+        BookProgressState.Finished,
+        viewModel.state.value.books[0]
+          .progressState,
+      )
+      coVerify(exactly = 1) {
+        catalogRepository.applyRemoteProgress("lib-1", any(), setOf("b1"))
+      }
+    }
+
+  @Test
+  fun `refresh wraps network calls in mediaChannel revalidating while open does not`() =
+    runTest {
+      coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns emptyList()
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(book("b1", "Saga #1")))
+
+      viewModel.open("ser-1", "Saga", "lib-1", LibraryType.LIBRARY)
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 0) { mediaChannel.revalidating(any<suspend () -> Any?>()) }
+
+      viewModel.refresh()
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 1) { mediaChannel.revalidating(any<suspend () -> Any?>()) }
+    }
+
+  @Test
+  fun `does not collect stateChanges and refreshes downloaded ids only on series Completed or Idle transitions`() =
+    runTest {
+      coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns emptyList()
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1", LibraryType.LIBRARY, includeFinished = true) } returns
+        OperationResult.Success(listOf(book("b1", "Saga #1")))
+
+      viewModel.open("ser-1", "Saga", "lib-1", LibraryType.LIBRARY)
+      testScheduler.advanceUntilIdle()
+
+      verify(exactly = 0) { downloadCoordinator.stateChanges }
+
+      clearMocks(localCacheRepository, answers = false, recordedCalls = true)
+
+      coordinatorStatuses.value = mapOf("other-book" to CacheState(CacheStatus.Completed, progress = 1.0))
+      coordinatorStatuses.value = mapOf("b1" to CacheState(CacheStatus.Caching, progress = 0.25))
+      coordinatorStatuses.value = mapOf("b1" to CacheState(CacheStatus.Caching, progress = 0.5))
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 0) { localCacheRepository.fetchDownloadedIds(any()) }
+
+      coEvery { localCacheRepository.fetchDownloadedIds(listOf("b1")) } returns setOf("b1")
+      coordinatorStatuses.value = mapOf("b1" to CacheState(CacheStatus.Completed, progress = 1.0))
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 1) { localCacheRepository.fetchDownloadedIds(listOf("b1")) }
+      assertTrue(
+        viewModel.state.value.books[0]
+          .isDownloaded,
+      )
+
+      coEvery { localCacheRepository.fetchDownloadedIds(listOf("b1")) } returns emptySet()
+      coordinatorStatuses.value = emptyMap()
+      testScheduler.advanceUntilIdle()
+
+      coVerify(exactly = 2) { localCacheRepository.fetchDownloadedIds(listOf("b1")) }
+      assertFalse(
+        viewModel.state.value.books[0]
+          .isDownloaded,
       )
     }
 }

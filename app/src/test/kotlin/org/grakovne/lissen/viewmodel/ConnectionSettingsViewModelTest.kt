@@ -24,6 +24,7 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.outbox.AccountDataResetter
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.logging.LogExportScheduler
@@ -44,6 +45,7 @@ class ConnectionSettingsViewModelTest {
   private val connection = mockk<ConnectionPreferences>(relaxed = true)
   private val preferencesReset = mockk<PreferencesReset>(relaxed = true)
   private val accountDataResetter = mockk<AccountDataResetter>(relaxed = true)
+  private val outboxGate = mockk<OutboxGate>(relaxed = true)
   private val mediaRepository = mockk<MediaRepository>(relaxed = true)
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
@@ -60,6 +62,7 @@ class ConnectionSettingsViewModelTest {
       mediaRepository,
       preferencesReset,
       accountDataResetter,
+      outboxGate,
       conditionalCache,
       hostProvider,
       schemeResolver,
@@ -351,6 +354,7 @@ class ConnectionSettingsViewModelTest {
       viewModel.logout()
 
       verifyOrder {
+        outboxGate.nextGeneration()
         logExportScheduler.cancelPendingSync()
         conditionalCache.invalidateAll()
         mediaRepository.clearPlayingBook()

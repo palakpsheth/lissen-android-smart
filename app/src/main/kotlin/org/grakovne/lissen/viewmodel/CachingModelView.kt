@@ -25,11 +25,13 @@ import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
 import org.grakovne.lissen.content.cache.persistent.ContentCachingProgress
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.GroupCoverProvider
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DownloadOption
+import org.grakovne.lissen.domain.DownloadQueueItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.downloadableSeries
@@ -48,6 +50,7 @@ class CachingModelView
     private val contentCachingProgress: ContentCachingProgress,
     private val contentCachingManager: ContentCachingManager,
     private val downloadCoordinator: DownloadCoordinator,
+    private val downloadQueueRepository: DownloadQueueRepository,
     private val libraryPreferences: LibraryPreferences,
     private val downloadPreferences: DownloadPreferences,
     private val cachedCoverProvider: CachedCoverProvider,
@@ -61,6 +64,15 @@ class CachingModelView
 
     val downloadStatuses: StateFlow<Map<String, CacheState>>
       get() = downloadCoordinator.statuses
+
+    val downloadQueue: StateFlow<List<DownloadQueueItem>> =
+      downloadQueueRepository
+        .observeAll()
+        .stateIn(
+          scope = viewModelScope,
+          started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+          initialValue = emptyList(),
+        )
 
     private val bookStatusFlows = ConcurrentHashMap<String, StateFlow<CacheState>>()
 
@@ -166,14 +178,18 @@ class CachingModelView
                 books
                   .sortedBySeriesPosition(seriesTitle)
                   .distinctBy { it.id }
-              val finished = localCacheRepository.fetchFinishedBookIds(ordered.map { it.id })
+              val orderedIds = ordered.map { it.id }
+              val finished = localCacheRepository.fetchFinishedBookIds(orderedIds)
+              val downloaded = localCacheRepository.fetchDownloadedIds(orderedIds)
 
               val toQueue =
                 ordered
-                  .filterNot { it.id in finished }
+                  .filterNot { it.id in finished || it.id in downloaded }
                   .filterNot { downloadCoordinator.isScheduled(it.id) }
 
-              Timber.d("Series $seriesId: caching ${toQueue.size} of ${ordered.size} books, ${finished.size} finished")
+              Timber.d(
+                "Series $seriesId: caching ${toQueue.size} of ${ordered.size} books, ${finished.size} finished, ${downloaded.size} downloaded",
+              )
 
               if (toQueue.isEmpty()) return@foldAsync
 
@@ -318,5 +334,6 @@ class CachingModelView
 
     companion object {
       private const val PAGE_SIZE = 20
+      private const val STOP_TIMEOUT_MILLIS = 5_000L
     }
   }

@@ -23,6 +23,7 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.outbox.AccountDataResetter
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.domain.connection.LocalUrl.Companion.clean
 import org.grakovne.lissen.domain.connection.LocalUrl.Companion.isReachable
@@ -47,6 +48,7 @@ class ConnectionSettingsViewModel
     private val mediaRepository: MediaRepository,
     private val preferencesReset: PreferencesReset,
     private val accountDataResetter: AccountDataResetter,
+    private val outboxGate: OutboxGate,
     private val conditionalCache: ConditionalCache,
     private val hostProvider: AudiobookshelfHostProvider,
     private val schemeResolver: SchemeResolver,
@@ -166,6 +168,7 @@ class ConnectionSettingsViewModel
     fun logout() {
       Timber.d("User action: logout")
 
+      outboxGate.nextGeneration()
       logExportScheduler.cancelPendingSync()
       conditionalCache.invalidateAll()
       mediaRepository.clearPlayingBook()

@@ -1,5 +1,6 @@
 package org.grakovne.lissen.ui.screens.series
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +77,10 @@ fun SeriesScreen(
   viewModel: SeriesViewModel = hiltViewModel(),
   actionsViewModel: ContentActionsViewModel = hiltViewModel(),
 ) {
+  BackHandler {
+    navController.goBackOrShowLibrary()
+  }
+
   LaunchedEffect(seriesId, seriesName, libraryId, libraryType) {
     viewModel.open(seriesId, seriesName, libraryId, libraryType)
   }

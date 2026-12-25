@@ -3,6 +3,7 @@ package org.grakovne.lissen.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.sortedBySeriesPosition
 import org.grakovne.lissen.content.LissenMediaProvider
@@ -28,13 +30,16 @@ import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookActionState
 import org.grakovne.lissen.domain.BookActionTarget
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.DownloadQueueItem
 import org.grakovne.lissen.domain.DownloadQueueState
+import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.SeriesActionTarget
 import org.grakovne.lissen.domain.bookProgressState
+import org.grakovne.lissen.domain.mergeBookProgress
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
@@ -88,8 +93,10 @@ class ContentActionsViewModel
           queueItem != null -> queueItem.toCacheState()
           else -> coordinatorState
         }
-      val pendingSync =
-        pendingActionRepository.fetchById(PendingActionRepository.progressActionId(bookId)) != null
+      val pendingAction =
+        pendingActionRepository.fetchById(PendingActionRepository.progressActionId(bookId))
+      val pendingSync = pendingAction != null
+      val syncFailed = pendingAction?.state == PendingActionState.BLOCKED
 
       return BookActionState(
         progressState = bookProgressState(progress, duration),
@@ -97,6 +104,7 @@ class ContentActionsViewModel
         isDownloaded = isDownloaded,
         queueState = queueItem?.state,
         pendingSync = pendingSync,
+        syncFailed = syncFailed,
       )
     }
 
@@ -104,8 +112,11 @@ class ContentActionsViewModel
       merge(
         flowOf(Unit),
         progressChangeNotifier.changes.filter { bookId in it }.map { Unit },
-        downloadQueueRepository.observeAll().map { Unit },
-        downloadCoordinator.stateChanges,
+        downloadQueueRepository.observeById(bookId).distinctUntilChanged().map { Unit },
+        downloadCoordinator.statuses
+          .map { it[bookId] }
+          .distinctUntilChanged()
+          .map { Unit },
         pendingActionRepository.observeCount(PendingActionRepository.progressActionId(bookId)).map { Unit },
         localCacheRepository.observeMediaProgress(bookId).map { Unit },
       ).map { bookActionState(bookId) }
@@ -122,56 +133,84 @@ class ContentActionsViewModel
           .distinct()
       if (normalizedIds.isEmpty()) return
 
-      val playingId = mediaRepository.playingBook.value?.id
-      val marksPlayingBook = playingId != null && playingId in normalizedIds
-      if (marksPlayingBook) {
-        playbackSynchronizationService.resetForManualMark(playingId)
-      }
-
       val existingProgress =
         if (isFinished) {
           emptyMap()
         } else {
-          localCacheRepository.fetchBookProgressMap(normalizedIds)
+          val normalizedIdSet = normalizedIds.toSet()
+          val localProgress = localCacheRepository.fetchBookProgressMap(normalizedIds)
+          val remoteProgress =
+            if (!libraryPreferences.isForceCache()) {
+              (mediaChannel.fetchMediaProgress() as? OperationResult.Success)
+                ?.data
+                .orEmpty()
+                .filter { it.libraryItemId in normalizedIdSet }
+            } else {
+              emptyList()
+            }
+          mergeBookProgress(remoteProgress, localProgress.values.toList())
         }
 
+      val targetIds =
+        if (isFinished) {
+          normalizedIds
+        } else {
+          normalizedIds.filter { bookId -> existingProgress[bookId].hasRemovableProgress() }
+        }
+      if (targetIds.isEmpty()) return
+
+      val playingId = mediaRepository.playingBook.value?.id
+      val marksPlayingBook = playingId != null && playingId in targetIds
+      if (marksPlayingBook) {
+        withContext(Dispatchers.Main.immediate) {
+          playbackSynchronizationService.resetForManualMark(playingId)
+          mediaRepository.restartFromBeginning(isFinished = isFinished)
+        }
+      }
+
       val payloads =
-        normalizedIds.map { bookId ->
+        targetIds.map { bookId ->
           if (isFinished) {
             ProgressUpdatePayload(
               libraryItemId = bookId,
               isFinished = true,
             )
           } else {
-            val progressId = existingProgress[bookId]?.progressId?.takeIf { it.isNotBlank() }
-            if (progressId != null) {
-              ProgressUpdatePayload(
-                libraryItemId = bookId,
-                deleteProgressId = progressId,
-              )
-            } else {
-              ProgressUpdatePayload(
-                libraryItemId = bookId,
-                isFinished = false,
-                currentTime = 0.0,
-                progress = 0.0,
-              )
+            val existing = existingProgress[bookId]
+            val progressId = existing?.progressId?.takeIf { it.isNotBlank() }
+            when {
+              progressId != null -> {
+                ProgressUpdatePayload(
+                  libraryItemId = bookId,
+                  deleteProgressId = progressId,
+                )
+              }
+
+              existing?.isFinished == true -> {
+                ProgressUpdatePayload(
+                  libraryItemId = bookId,
+                  isFinished = false,
+                )
+              }
+
+              else -> {
+                ProgressUpdatePayload(
+                  libraryItemId = bookId,
+                  currentTime = 0.0,
+                  progress = 0.0,
+                )
+              }
             }
           }
         }
 
       localCacheRepository.applyProgressMark(
-        bookIds = normalizedIds,
+        bookIds = targetIds,
         isFinished = isFinished,
         outboxPayloads = payloads,
       )
       pendingActionProcessor.requestDrain()
-
-      if (marksPlayingBook) {
-        mediaRepository.restartFromBeginning(isFinished = isFinished)
-      }
-
-      progressChangeNotifier.notify(normalizedIds.toSet())
+      progressChangeNotifier.notify(targetIds.toSet())
     }
 
     fun markBookCompleted(target: BookActionTarget) = markBookCompleted(target.bookId)
@@ -380,7 +419,50 @@ class ContentActionsViewModel
         libraryId?.takeIf { it.isNotBlank() }
           ?: libraryPreferences.getPreferredLibrary()?.id
           ?: return null
-      return catalogRepository.findSeriesIdByName(resolvedLibraryId, trimmedName)
+      catalogRepository
+        .findSeriesIdByName(resolvedLibraryId, trimmedName)
+        ?.takeIf { it.isNotBlank() }
+        ?.let { return it }
+
+      return findDownloadedSeriesIdByName(resolvedLibraryId, trimmedName)
+    }
+
+    private suspend fun findDownloadedSeriesIdByName(
+      libraryId: String,
+      seriesName: String,
+    ): String? {
+      var page = 0
+      while (true) {
+        val result =
+          localCacheRepository.fetchDetailedItems(
+            pageSize = DOWNLOADED_SERIES_LOOKUP_PAGE_SIZE,
+            pageNumber = page,
+          )
+        val paged = (result as? OperationResult.Success)?.data ?: return null
+        val match =
+          paged.items
+            .asSequence()
+            .filter { it.libraryId == null || it.libraryId == libraryId }
+            .flatMap { it.series.asSequence() }
+            .firstOrNull { series ->
+              !series.id.isNullOrBlank() &&
+                series.name.trim().equals(seriesName, ignoreCase = true)
+            }?.id
+        if (match != null) return match
+        if (paged.items.isEmpty() || (page + 1) * DOWNLOADED_SERIES_LOOKUP_PAGE_SIZE >= paged.totalItems) {
+          return null
+        }
+        page++
+      }
+    }
+
+    private fun BookProgress?.hasRemovableProgress(): Boolean {
+      if (this == null) return false
+      if (isFinished) return true
+      if (!progressId.isNullOrBlank()) return true
+      if (currentTime.isFinite() && currentTime > 0.0) return true
+      if (progress.isFinite() && progress > 0.0) return true
+      return false
     }
 
     suspend fun seriesBooks(target: SeriesActionTarget): List<Book> {
@@ -450,5 +532,6 @@ class ContentActionsViewModel
 
     private companion object {
       private const val STOP_TIMEOUT_MILLIS = 5_000L
+      private const val DOWNLOADED_SERIES_LOOKUP_PAGE_SIZE = 200
     }
   }

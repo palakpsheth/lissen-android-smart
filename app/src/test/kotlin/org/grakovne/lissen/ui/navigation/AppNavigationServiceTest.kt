@@ -6,14 +6,21 @@ import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph
 import androidx.navigation.NavHostController
 import androidx.navigation.NavOptionsBuilder
+import androidx.navigation.navOptions
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import io.mockk.runs
+import io.mockk.slot
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import io.mockk.verifyOrder
 import org.grakovne.lissen.domain.LibraryType
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
@@ -113,5 +120,71 @@ class AppNavigationServiceTest {
 
     verify(exactly = 0) { host.popBackStack() }
     verify(exactly = 1) { host.navigate(ROUTE_LIBRARY, any<NavOptionsBuilder.() -> Unit>()) }
+  }
+
+  @Test
+  fun `showLogin pops the entire nav graph inclusively`() {
+    val startDestination = mockk<NavDestination>(relaxed = true) { every { id } returns 1 }
+    val graph =
+      mockk<NavGraph>(relaxed = true) {
+        every { id } returns 99
+        every { startDestinationId } returns 1
+        every { findNode(1) } returns startDestination
+      }
+    val optionsSlot = slot<NavOptionsBuilder.() -> Unit>()
+    every { host.graph } returns graph
+    every { host.navigate(ROUTE_LOGIN, capture(optionsSlot)) } just runs
+
+    service.showLogin()
+
+    val options = navOptions(optionsSlot.captured)
+    assertEquals(99, options.popUpToId)
+    assertTrue(options.isPopUpToInclusive())
+    assertTrue(options.shouldLaunchSingleTop())
+  }
+
+  @Test
+  fun `showLibrary with clearHistory pops the entire nav graph inclusively`() {
+    val startDestination = mockk<NavDestination>(relaxed = true) { every { id } returns 1 }
+    val graph =
+      mockk<NavGraph>(relaxed = true) {
+        every { id } returns 77
+        every { startDestinationId } returns 1
+        every { findNode(1) } returns startDestination
+      }
+    val optionsSlot = slot<NavOptionsBuilder.() -> Unit>()
+    every { host.graph } returns graph
+    every { host.previousBackStackEntry } returns mockk<NavBackStackEntry>()
+    every { host.navigate(ROUTE_LIBRARY, capture(optionsSlot)) } just runs
+
+    service.showLibrary(clearHistory = true)
+
+    val options = navOptions(optionsSlot.captured)
+    assertEquals(77, options.popUpToId)
+    assertTrue(options.isPopUpToInclusive())
+    assertFalse(options.shouldRestoreState())
+    assertTrue(options.shouldLaunchSingleTop())
+  }
+
+  @Test
+  fun `showLibrary without clearHistory pops to start destination and preserves state`() {
+    val startDestination = mockk<NavDestination>(relaxed = true) { every { id } returns 1 }
+    val graph =
+      mockk<NavGraph>(relaxed = true) {
+        every { id } returns 77
+        every { startDestinationId } returns 1
+        every { findNode(1) } returns startDestination
+      }
+    val optionsSlot = slot<NavOptionsBuilder.() -> Unit>()
+    every { host.graph } returns graph
+    every { host.navigate(ROUTE_LIBRARY, capture(optionsSlot)) } just runs
+
+    service.showLibrary(clearHistory = false)
+
+    val options = navOptions(optionsSlot.captured)
+    assertEquals(1, options.popUpToId)
+    assertFalse(options.isPopUpToInclusive())
+    assertTrue(options.shouldRestoreState())
+    assertTrue(options.shouldLaunchSingleTop())
   }
 }

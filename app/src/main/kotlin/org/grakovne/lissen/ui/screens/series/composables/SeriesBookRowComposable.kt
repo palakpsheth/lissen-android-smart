@@ -27,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -49,6 +48,7 @@ import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.ui.components.AsyncShimmeringImage
 import org.grakovne.lissen.ui.components.BookCoverKey
 import org.grakovne.lissen.ui.screens.library.composables.LibraryItemCoverSize
+import org.grakovne.lissen.ui.screens.library.composables.SeriesSequenceLabel
 import org.grakovne.lissen.ui.screens.series.SeriesBookUi
 
 @Composable
@@ -258,24 +258,4 @@ private fun SeriesBookDownloadBadge(
         .testTag("seriesBookDownloadBadge_$bookId")
         .size(16.dp),
   )
-}
-
-@Composable
-private fun SeriesSequenceLabel(
-  number: String,
-  widthReserve: String,
-) {
-  val style =
-    typography.bodyMedium.copy(
-      fontWeight = FontWeight.Medium,
-      color = colorScheme.onBackground.copy(alpha = 0.5f),
-    )
-
-  Box(
-    modifier = Modifier.padding(end = 10.dp),
-    contentAlignment = Alignment.CenterEnd,
-  ) {
-    Text(text = widthReserve, style = style, maxLines = 1, modifier = Modifier.alpha(0f))
-    Text(text = number, style = style, maxLines = 1)
-  }
 }
