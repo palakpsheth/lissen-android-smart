@@ -17,6 +17,7 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.content.outbox.PendingActionProcessor
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
@@ -54,6 +55,9 @@ class ContinueListeningE2ETest {
   lateinit var pendingActionProcessor: PendingActionProcessor
 
   @Inject
+  lateinit var downloadCoordinator: DownloadCoordinator
+
+  @Inject
   lateinit var playbackTeardown: PlaybackGraphTeardown
 
   @get:Rule(order = 2)
@@ -61,7 +65,10 @@ class ContinueListeningE2ETest {
     object : ExternalResource() {
       override fun before() {
         hiltRule.inject()
-        runBlocking { accountDataResetter.reset() }
+        runBlocking {
+          downloadCoordinator.clearAllAndDropCache()
+          accountDataResetter.reset()
+        }
         resetMockServer()
         preferencesReset.clearAll()
         E2ESession.restore()
@@ -75,6 +82,7 @@ class ContinueListeningE2ETest {
         resetMockServer()
         runBlocking {
           pendingActionProcessor.cancelDrain()
+          downloadCoordinator.clearAllAndDropCache()
           accountDataResetter.reset()
         }
         playbackTeardown.run()
