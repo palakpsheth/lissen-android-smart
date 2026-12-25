@@ -12,11 +12,13 @@ import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponse
 import org.grakovne.lissen.channel.common.ApiClient
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import retrofit2.Response
 import timber.log.Timber
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -31,6 +33,9 @@ class AudioBookShelfApiService
     private val requestHeadersProvider: RequestHeadersProvider,
     private val loginResponseConverter: LoginResponseConverter,
     private val conditionalCache: ConditionalCache,
+    private val networkService: NetworkService,
+    private val apiHttpCache: ApiHttpCache,
+    private val refreshScope: RefreshScope,
   ) {
     private var cachedConfig: ClientConfig? = null
     private var clientCache: ChannelClients? = null
@@ -42,17 +47,23 @@ class AudioBookShelfApiService
     suspend fun <T> makeRequest(apiCall: suspend (client: AudiobookshelfApiClient) -> Response<T>): OperationResult<T> =
       executeWithRetry(
         networkError = { OperationResult.Error(OperationError.NetworkError) },
-        call = { client -> safeApiCall(connection, conditionalCache) { apiCall.invoke(client) } },
+        call = { clients ->
+          safeApiCall(connection, inMemoryCacheFor(clients)) { apiCall.invoke(clients.api) }
+        },
       )
+
+    suspend fun refreshAccessToken(): Boolean = refreshToken(session.getAccessToken())
+
+    private fun inMemoryCacheFor(clients: ChannelClients): ConditionalCache? = if (clients.http.cache == null) conditionalCache else null
 
     private suspend fun <R> executeWithRetry(
       networkError: () -> R,
-      call: suspend (client: AudiobookshelfApiClient) -> R,
+      call: suspend (clients: ChannelClients) -> R,
     ): R {
       val accessToken = session.getAccessToken()
 
       val result =
-        getClientInstance()
+        getClients()
           ?.let { call.invoke(it) }
           ?: return networkError()
 
@@ -64,7 +75,7 @@ class AudioBookShelfApiService
         Timber.d("Request returned 401, refreshing token and retrying")
         refreshToken(accessToken)
 
-        return getClientInstance()
+        return getClients()
           ?.let { call.invoke(it) }
           ?: networkError()
       }
@@ -78,20 +89,22 @@ class AudioBookShelfApiService
         else -> null
       }
 
-    private suspend fun refreshToken(usedAccessToken: String?) {
+    private suspend fun refreshToken(usedAccessToken: String?): Boolean =
       mutex.withLock {
-        if (session.getAccessToken() != usedAccessToken) {
+        val currentAccess = session.getAccessToken()
+        if (currentAccess != usedAccessToken) {
           Timber.d("Access token already refreshed by a concurrent request, skipping refresh")
-          return@withLock
+          return@withLock !currentAccess.isNullOrBlank()
         }
 
-        val currentToken = session.getRefreshToken() ?: return@withLock
+        val currentToken = session.getRefreshToken() ?: return@withLock false
 
         val refreshResult =
-          getClientInstance()
-            ?.let { safeApiCall(connection, conditionalCache) { it.refreshToken(currentToken) } }
-            ?.map { loginResponseConverter.apply(it) }
-            ?: return
+          getClients()
+            ?.let { clients ->
+              safeApiCall(connection, inMemoryCacheFor(clients)) { clients.api.refreshToken(currentToken) }
+            }?.map { loginResponseConverter.apply(it) }
+            ?: return@withLock false
 
         when (refreshResult) {
           is OperationResult.Error<*> -> {
@@ -99,6 +112,7 @@ class AudioBookShelfApiService
             if (refreshResult.code == OperationError.Unauthorized) {
               session.clearCredentials()
             }
+            false
           }
 
           is OperationResult.Success<UserAccount> -> {
@@ -108,14 +122,12 @@ class AudioBookShelfApiService
 
             refreshResult.data.refreshToken?.let { session.saveRefreshToken(it) }
             refreshResult.data.accessToken?.let { session.saveAccessToken(it) }
+            !session.getAccessToken().isNullOrBlank()
           }
         }
       }
-    }
 
-    suspend fun provideHttpClient(): OkHttpClient? = getClients()?.http
-
-    private suspend fun getClientInstance(): AudiobookshelfApiClient? = getClients()?.api
+    suspend fun provideHttpClient(): OkHttpClient? = getClients()?.downloadHttp
 
     private suspend fun getClients(): ChannelClients? {
       val config =
@@ -154,7 +166,11 @@ class AudioBookShelfApiService
           connection = connection,
           requestHeaders = headers,
           context = context,
-          interceptors = listOf(ConditionalCacheInterceptor(conditionalCache)),
+          cache = apiHttpCache.cache,
+          refreshScope = refreshScope,
+          networkAvailable = { networkService.isNetworkAvailable() },
+          hasAlternateHost = { hostProvider.hasAlternateHost() },
+          cacheResponses = true,
         )
 
       val api =
@@ -176,5 +192,17 @@ class AudioBookShelfApiService
     internal data class ChannelClients(
       val api: AudiobookshelfApiClient,
       val http: OkHttpClient,
+      val downloadHttp: OkHttpClient =
+        http
+          .newBuilder()
+          .cache(null)
+          .connectTimeout(DOWNLOAD_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+          .readTimeout(DOWNLOAD_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+          .build(),
     )
+
+    private companion object {
+      const val DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 20L
+      const val DOWNLOAD_READ_TIMEOUT_SECONDS = 30L
+    }
   }

@@ -16,9 +16,11 @@ import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryListRe
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryPlaylistsResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LocalSessionSyncResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.converter.MediaProgressResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.OfflineSessionRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.PlaybackSessionResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.RecentListeningResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.model.MediaProgressResponse
 import org.grakovne.lissen.channel.audiobookshelf.common.model.playback.DeviceInfo
 import org.grakovne.lissen.channel.audiobookshelf.common.model.playback.LocalSessionSyncRequest
 import org.grakovne.lissen.channel.audiobookshelf.common.model.playback.PlaybackStartRequest
@@ -26,8 +28,10 @@ import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.domain.BookPlaylist
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.CreateBookmarkRequest
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
@@ -36,6 +40,7 @@ import org.grakovne.lissen.domain.OfflineSessionSyncResult
 import org.grakovne.lissen.domain.PagedItems
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import java.io.File
 
@@ -53,8 +58,11 @@ abstract class AudiobookshelfChannel(
   private val offlineSessionRequestConverter: OfflineSessionRequestConverter,
   private val localSessionSyncResponseConverter: LocalSessionSyncResponseConverter,
   private val libraryPlaylistsResponseConverter: LibraryPlaylistsResponseConverter,
+  private val progressResponseConverter: MediaProgressResponseConverter = MediaProgressResponseConverter(),
 ) : MediaChannel {
   override suspend fun provideDownloadClient(): OkHttpClient? = dataRepository.provideHttpClient()
+
+  override suspend fun refreshAccessToken(): OperationResult<Boolean> = dataRepository.refreshAccessToken()
 
   override fun provideFileUri(
     libraryItemId: String,
@@ -144,27 +152,59 @@ abstract class AudiobookshelfChannel(
 
   override suspend fun fetchRecentListenedBooks(libraryId: String): OperationResult<List<RecentBook>> =
     coroutineScope {
-      val progress =
-        async {
-          dataRepository
-            .fetchUserInfoResponse()
-            .fold(
-              onSuccess = {
-                it
-                  .mediaProgress
-                  ?.groupBy { item -> item.libraryItemId }
-                  ?.map { (item, value) -> item to value.maxBy { progress -> progress.lastUpdate } }
-                  ?.associate { (item, progress) -> item to (progress.lastUpdate to progress.progress) }
-                  ?: emptyMap()
-              },
-              onFailure = { emptyMap<String, Pair<Long, Double>>() },
-            )
-        }
+      val progress = async { fetchLatestProgressByItem() }
 
       dataRepository
         .fetchPersonalizedFeed(libraryId)
         .map { recentBookResponseConverter.apply(it, progress.await()) }
     }
+
+  override suspend fun fetchContinueListening(libraryId: String): OperationResult<ContinueListening> =
+    coroutineScope {
+      val progress = async { fetchLatestProgressByItem() }
+
+      dataRepository
+        .fetchPersonalizedFeed(libraryId)
+        .map { recentBookResponseConverter.applyContinueListening(it, progress.await()) }
+    }
+
+  override suspend fun fetchMediaProgress(): OperationResult<List<BookProgress>> =
+    dataRepository
+      .fetchUserInfoResponse()
+      .map { response ->
+        response.mediaProgress
+          .orEmpty()
+          .filter { it.episodeId == null && !it.libraryItemId.isNullOrBlank() }
+          .map(progressResponseConverter::apply)
+      }
+
+  override suspend fun updateMediaProgress(
+    libraryItemId: String,
+    request: UpdateMediaProgressRequest,
+  ): OperationResult<Unit> = dataRepository.updateMediaProgress(libraryItemId, request)
+
+  override suspend fun batchUpdateMediaProgress(requests: List<UpdateMediaProgressRequest>): OperationResult<Unit> =
+    dataRepository.batchUpdateMediaProgress(requests)
+
+  override suspend fun deleteMediaProgress(progressId: String): OperationResult<Unit> = dataRepository.deleteMediaProgress(progressId)
+
+  private suspend fun fetchLatestProgressByItem(): Map<String, Pair<Long, Double>> =
+    dataRepository
+      .fetchUserInfoResponse()
+      .fold(
+        onSuccess = { response ->
+          val entriesByBook = linkedMapOf<String, MutableList<MediaProgressResponse>>()
+          response.mediaProgress.orEmpty().forEach { item ->
+            val bookId = item.libraryItemId?.takeIf { it.isNotBlank() } ?: return@forEach
+            entriesByBook.getOrPut(bookId) { mutableListOf() } += item
+          }
+          entriesByBook.mapValues { (_, values) ->
+            val latest = values.maxBy { it.lastUpdate }
+            latest.lastUpdate to latest.progress
+          }
+        },
+        onFailure = { emptyMap() },
+      )
 
   override suspend fun fetchBookmarks(libraryItemId: String): OperationResult<List<Bookmark>> =
     dataRepository

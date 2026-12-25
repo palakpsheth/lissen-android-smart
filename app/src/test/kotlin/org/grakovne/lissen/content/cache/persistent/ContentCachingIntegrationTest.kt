@@ -17,12 +17,15 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.Cache
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.AudioBookShelfApiService
 import org.grakovne.lissen.channel.audiobookshelf.common.api.AudioBookshelfRepository
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.library.AudioBookshelfLibrarySyncService
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
@@ -37,6 +40,7 @@ import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryRespon
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryStatsResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LocalSessionSyncResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.converter.MediaProgressResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.OfflineSessionRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.PlaybackSessionResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.RecentListeningResponseConverter
@@ -45,6 +49,7 @@ import org.grakovne.lissen.channel.audiobookshelf.library.converter.BookResponse
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryFilteringRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryOrderingRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibrarySearchItemsConverter
+import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.domain.AllItemsDownloadOption
@@ -153,6 +158,9 @@ class ContentCachingIntegrationTest {
         requestHeadersProvider = requestHeadersProvider,
         loginResponseConverter = loginResponseConverter,
         conditionalCache = ConditionalCache(),
+        networkService = mockk<NetworkService>(relaxed = true),
+        apiHttpCache = ApiHttpCache(Cache(File(storageDir, "http_cache"), 10L * 1024 * 1024)),
+        refreshScope = RefreshScope(),
       )
 
     val http = OkHttpClient.Builder().build()
@@ -193,6 +201,7 @@ class ContentCachingIntegrationTest {
         bookResponseConverter = BookResponseConverter(),
         librarySearchItemsConverter = LibrarySearchItemsConverter(),
         libraryPlaylistsResponseConverter = LibraryPlaylistsResponseConverter(),
+        progressResponseConverter = MediaProgressResponseConverter(),
       )
 
     properties = OfflineBookStorageProperties(context, downloadPreferences)

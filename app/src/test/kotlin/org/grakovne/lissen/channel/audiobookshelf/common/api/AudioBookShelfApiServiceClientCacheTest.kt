@@ -11,21 +11,32 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.Cache
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.NetworkService
+import org.grakovne.lissen.domain.UserAccount
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import retrofit2.Response
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class AudioBookShelfApiServiceClientCacheTest {
@@ -35,21 +46,32 @@ class AudioBookShelfApiServiceClientCacheTest {
   private val connection = mockk<ConnectionPreferences>(relaxed = true)
   private val requestHeadersProvider = mockk<RequestHeadersProvider>()
   private val loginResponseConverter = mockk<LoginResponseConverter>(relaxed = true)
+  private val networkService = mockk<NetworkService>(relaxed = true)
+
+  @TempDir
+  lateinit var tempDir: File
 
   private val factoryCalls = AtomicInteger(0)
 
+  private lateinit var conditionalCache: ConditionalCache
+  private lateinit var apiHttpCache: ApiHttpCache
   private lateinit var service: AudioBookShelfApiService
 
   @BeforeEach
   fun setup() {
     coEvery { hostProvider.resolveHost() } returns Host.external("https://example.org")
     every { hostProvider.invalidateInternalHost() } just Runs
+    every { hostProvider.hasAlternateHost() } returns false
     every { session.getAccessToken() } returns "access-token"
     every { connection.getSslBypass() } returns false
     every { connection.getClientCertAlias() } returns null
+    every { networkService.isNetworkAvailable() } returns true
     every { requestHeadersProvider.fetchRequestHeaders() } answers {
       listOf(ServerRequestHeader("User-Agent", "Lissen"))
     }
+
+    conditionalCache = ConditionalCache()
+    apiHttpCache = ApiHttpCache(Cache(File(tempDir, "http_cache"), 10L * 1024 * 1024))
 
     service =
       AudioBookShelfApiService(
@@ -59,14 +81,17 @@ class AudioBookShelfApiServiceClientCacheTest {
         connection = connection,
         requestHeadersProvider = requestHeadersProvider,
         loginResponseConverter = loginResponseConverter,
-        conditionalCache = ConditionalCache(),
+        conditionalCache = conditionalCache,
+        networkService = networkService,
+        apiHttpCache = apiHttpCache,
+        refreshScope = RefreshScope(),
       )
 
     service.clientFactory = { _ ->
       factoryCalls.incrementAndGet()
       AudioBookShelfApiService.ChannelClients(
         api = mockk<AudiobookshelfApiClient>(),
-        http = OkHttpClient(),
+        http = OkHttpClient.Builder().cache(apiHttpCache.cache).build(),
       )
     }
   }
@@ -115,6 +140,122 @@ class AudioBookShelfApiServiceClientCacheTest {
 
       assertSame(downloadClient, service.provideHttpClient())
       assertEquals(1, factoryCalls.get())
+    }
+
+  @Test
+  fun `download client does not use the api http cache and sets 30s read and 20s connect timeouts`() =
+    runTest {
+      makeSuccessfulRequest()
+      val downloadClient = service.provideHttpClient()
+      assertNotNull(downloadClient)
+      assertNull(downloadClient?.cache)
+      assertEquals(30_000, downloadClient?.readTimeoutMillis)
+      assertEquals(20_000, downloadClient?.connectTimeoutMillis)
+    }
+
+  @Test
+  fun `real createClients caches api calls on disk bypasses ConditionalCache and isolates downloadHttp`() =
+    runTest {
+      val server = MockWebServer()
+      server.start()
+      try {
+        coEvery { hostProvider.resolveHost() } returns Host.external(server.url("/").toString())
+        val realService =
+          AudioBookShelfApiService(
+            context = context,
+            hostProvider = hostProvider,
+            session = session,
+            connection = connection,
+            requestHeadersProvider = requestHeadersProvider,
+            loginResponseConverter = loginResponseConverter,
+            conditionalCache = conditionalCache,
+            networkService = networkService,
+            apiHttpCache = apiHttpCache,
+            refreshScope = RefreshScope(),
+          )
+
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("ETag", "W/\"libs-v1\"")
+            .body("""{"libraries":[{"id":"lib-1","name":"Books","mediaType":"book","displayOrder":1}]}""")
+            .build(),
+        )
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("ETag", "W/\"audio-v1\"")
+            .body("audio-bytes")
+            .build(),
+        )
+
+        val first = realService.makeRequest { it.fetchLibraries() }
+        val second = realService.makeRequest { it.fetchLibraries() }
+        assertTrue(first is OperationResult.Success)
+        assertEquals(first, second)
+        assertEquals(1, server.requestCount)
+        assertNull(conditionalCache.value<Any?>("fetchLibraries ${server.url("/api/libraries")}"))
+
+        val downloadClient = realService.provideHttpClient()!!
+        assertNull(downloadClient.cache)
+        assertEquals(30_000, downloadClient.readTimeoutMillis)
+        assertEquals(20_000, downloadClient.connectTimeoutMillis)
+        val audioUrl = server.url("/api/items/book-1/file/f0")
+        val audioBody =
+          withContext(Dispatchers.IO) {
+            downloadClient
+              .newCall(
+                Request
+                  .Builder()
+                  .url(audioUrl)
+                  .tag(Cacheable::class.java, Cacheable())
+                  .build(),
+              ).execute()
+              .use { it.body.string() }
+          }
+        assertEquals("audio-bytes", audioBody)
+        val cachedUrls = mutableListOf<String>()
+        val it = apiHttpCache.cache.urls()
+        while (it.hasNext()) cachedUrls += it.next()
+        assertFalse(cachedUrls.contains(audioUrl.toString()))
+      } finally {
+        runCatching { server.close() }.getOrNull()
+      }
+    }
+
+  @Test
+  fun `refreshAccessToken refreshes via api and returns false when refresh token is missing`() =
+    runTest {
+      val api = mockk<AudiobookshelfApiClient>()
+      service.clientFactory = { _ ->
+        AudioBookShelfApiService.ChannelClients(
+          api = api,
+          http = OkHttpClient.Builder().cache(apiHttpCache.cache).build(),
+        )
+      }
+
+      every { session.getRefreshToken() } returns null
+      assertFalse(service.refreshAccessToken())
+
+      var currentAccess = "expired-access"
+      every { session.getAccessToken() } answers { currentAccess }
+      every { session.getRefreshToken() } returns "refresh-1"
+      every { session.saveAccessToken(any()) } answers { currentAccess = firstArg() }
+      coEvery { api.refreshToken("refresh-1") } returns Response.success(mockk(relaxed = true))
+      every { loginResponseConverter.apply(any()) } returns
+        UserAccount(
+          token = "new-token",
+          accessToken = "new-access",
+          refreshToken = "refresh-2",
+          username = "u1",
+          preferredLibraryId = "lib1",
+        )
+
+      assertTrue(service.refreshAccessToken())
+      assertEquals("new-access", currentAccess)
     }
 
   @Test

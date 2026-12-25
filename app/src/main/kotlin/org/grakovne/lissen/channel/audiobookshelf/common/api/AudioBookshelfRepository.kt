@@ -42,6 +42,7 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.CreateBookmarkRequest
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import timber.log.Timber
 import java.io.File
 import java.io.IOException
@@ -56,6 +57,8 @@ class AudioBookshelfRepository
     private val audioBookShelfApiService: AudioBookShelfApiService,
   ) {
     suspend fun provideHttpClient(): OkHttpClient? = audioBookShelfApiService.provideHttpClient()
+
+    suspend fun refreshAccessToken(): OperationResult<Boolean> = OperationResult.Success(audioBookShelfApiService.refreshAccessToken())
 
     suspend fun fetchLibraries(): OperationResult<LibrariesResponse> =
       audioBookShelfApiService
@@ -274,6 +277,39 @@ class AudioBookshelfRepository
       audioBookShelfApiService
         .makeRequest { it.fetchUserState() }
         .map { UserResponse(it.mediaProgress) }
+
+    suspend fun updateMediaProgress(
+      libraryItemId: String,
+      request: UpdateMediaProgressRequest,
+    ): OperationResult<Unit> =
+      audioBookShelfApiService.makeRequest {
+        it.updateMediaProgress(
+          libraryItemId = libraryItemId,
+          request = request,
+        )
+      }
+
+    suspend fun batchUpdateMediaProgress(requests: List<UpdateMediaProgressRequest>): OperationResult<Unit> {
+      if (requests.isEmpty()) {
+        return OperationResult.Success(Unit)
+      }
+      return audioBookShelfApiService.makeRequest {
+        it.batchUpdateMediaProgress(requests = requests)
+      }
+    }
+
+    suspend fun deleteMediaProgress(progressId: String): OperationResult<Unit> =
+      audioBookShelfApiService
+        .makeRequest { it.deleteMediaProgress(progressId = progressId) }
+        .fold(
+          onSuccess = { OperationResult.Success(Unit) },
+          onFailure = {
+            when (it.code) {
+              OperationError.NotFoundError -> OperationResult.Success(Unit)
+              else -> OperationResult.Error(it.code, it.message)
+            }
+          },
+        )
 
     suspend fun startPlayback(
       itemId: String,

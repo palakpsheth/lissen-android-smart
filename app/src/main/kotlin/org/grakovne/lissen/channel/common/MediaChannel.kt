@@ -3,11 +3,14 @@ package org.grakovne.lissen.channel.common
 import android.net.Uri
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.Host
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookPlaylist
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.CreateBookmarkRequest
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
@@ -19,7 +22,7 @@ import org.grakovne.lissen.domain.PagedItems
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.RecentBook
-import org.grakovne.lissen.domain.asLibraryEntries
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import java.io.File
 
 interface MediaChannel {
@@ -126,6 +129,29 @@ interface MediaChannel {
   suspend fun fetchServerVersion(): OperationResult<String?>
 
   suspend fun fetchRecentListenedBooks(libraryId: String): OperationResult<List<RecentBook>>
+
+  suspend fun fetchContinueListening(libraryId: String): OperationResult<ContinueListening> =
+    fetchRecentListenedBooks(libraryId).map { ContinueListening(books = it) }
+
+  suspend fun fetchMediaProgress(): OperationResult<List<BookProgress>> = OperationResult.Error(OperationError.InternalError)
+
+  suspend fun updateMediaProgress(
+    libraryItemId: String,
+    request: UpdateMediaProgressRequest,
+  ): OperationResult<Unit> = OperationResult.Error(OperationError.InternalError)
+
+  suspend fun batchUpdateMediaProgress(requests: List<UpdateMediaProgressRequest>): OperationResult<Unit> =
+    OperationResult.Error(OperationError.InternalError)
+
+  suspend fun deleteMediaProgress(progressId: String): OperationResult<Unit> = OperationResult.Error(OperationError.InternalError)
+
+  suspend fun fetchAllLibraryItems(libraryId: String): OperationResult<PagedItems<LibraryItem>> =
+    OperationResult.Error(OperationError.InternalError)
+
+  suspend fun fetchAllLibrarySeriesCollapsed(libraryId: String): OperationResult<PagedItems<LibraryItem>> =
+    OperationResult.Error(OperationError.InternalError)
+
+  suspend fun refreshAccessToken(): OperationResult<Boolean> = OperationResult.Error(OperationError.InternalError)
 
   suspend fun fetchBook(bookId: String): OperationResult<DetailedItem>
 

@@ -1,11 +1,16 @@
 package org.grakovne.lissen.channel.common
 
 import android.content.Context
+import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
+import org.grakovne.lissen.channel.audiobookshelf.common.api.OfflineFallbackInterceptor
+import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshInterceptor
+import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ResponseCacheInterceptor
 import org.grakovne.lissen.common.withSslBypass
 import org.grakovne.lissen.common.withTrustedCertificates
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
@@ -20,6 +25,11 @@ fun createOkHttpClient(
   connection: ConnectionPreferences,
   context: Context,
   interceptors: List<Interceptor> = emptyList(),
+  cache: Cache? = null,
+  refreshScope: RefreshScope? = null,
+  networkAvailable: (() -> Boolean)? = null,
+  hasAlternateHost: () -> Boolean = { false },
+  cacheResponses: Boolean = false,
 ): OkHttpClient {
   val clientCertAlias = connection.getClientCertAlias()
 
@@ -31,9 +41,19 @@ fun createOkHttpClient(
       false -> builder.withTrustedCertificates(context, clientCertAlias)
     }
 
+  if (cache != null) {
+    builder.cache(cache)
+  }
+
   return builder
-    .apply { interceptors.forEach { addInterceptor(it) } }
-    .addInterceptor(loggingInterceptor())
+    .apply {
+      interceptors.forEach { addInterceptor(it) }
+      if (cacheResponses) {
+        refreshScope?.let { addInterceptor(RefreshInterceptor(it)) }
+        networkAvailable?.let { addInterceptor(OfflineFallbackInterceptor(it, hasAlternateHost)) }
+        addNetworkInterceptor(ResponseCacheInterceptor())
+      }
+    }.addInterceptor(loggingInterceptor())
     .addInterceptor { chain -> authInterceptor(chain, session, requestHeaders) }
     .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(120, TimeUnit.SECONDS)

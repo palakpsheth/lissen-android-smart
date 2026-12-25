@@ -12,6 +12,7 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import okhttp3.Cache
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
@@ -26,6 +27,7 @@ import org.grakovne.lissen.channel.audiobookshelf.common.model.user.UserStateRes
 import org.grakovne.lissen.channel.audiobookshelf.library.model.BookResponse
 import org.grakovne.lissen.channel.audiobookshelf.podcast.model.PodcastResponse
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
@@ -35,8 +37,10 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import java.io.File
 
 /** The If-None-Match / 304 handshake through the real Retrofit stack against [MockWebServer]. */
 class ConditionalCacheIntegrationTest {
@@ -48,6 +52,10 @@ class ConditionalCacheIntegrationTest {
   private val connection = mockk<ConnectionPreferences>(relaxed = true)
   private val requestHeadersProvider = mockk<RequestHeadersProvider>()
   private val loginResponseConverter = mockk<LoginResponseConverter>(relaxed = true)
+  private val networkService = mockk<NetworkService>(relaxed = true)
+
+  @TempDir
+  lateinit var tempDir: File
 
   private val cache = ConditionalCache()
 
@@ -84,6 +92,9 @@ class ConditionalCacheIntegrationTest {
         requestHeadersProvider = requestHeadersProvider,
         loginResponseConverter = loginResponseConverter,
         conditionalCache = cache,
+        networkService = networkService,
+        apiHttpCache = ApiHttpCache(Cache(File(tempDir, "http_cache"), 10L * 1024 * 1024)),
+        refreshScope = RefreshScope(),
       )
 
     val http =

@@ -20,6 +20,7 @@ import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryPlayli
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryStatsResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LocalSessionSyncResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.converter.MediaProgressResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.OfflineSessionRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.PlaybackSessionResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.RecentListeningResponseConverter
@@ -27,11 +28,14 @@ import org.grakovne.lissen.channel.audiobookshelf.library.converter.BookResponse
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryFilteringRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryOrderingRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibrarySearchItemsConverter
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.channel.common.LibraryFilters
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.channel.common.OperationResult.Success
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.parseSeriesLabels
+import org.grakovne.lissen.common.seriesSequenceValue
 import org.grakovne.lissen.common.supportsHideCompleted
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.DetailedItem
@@ -68,6 +72,7 @@ class LibraryAudiobookshelfChannel
     private val bookResponseConverter: BookResponseConverter,
     private val librarySearchItemsConverter: LibrarySearchItemsConverter,
     libraryPlaylistsResponseConverter: LibraryPlaylistsResponseConverter,
+    progressResponseConverter: MediaProgressResponseConverter = MediaProgressResponseConverter(),
   ) : AudiobookshelfChannel(
       hostProvider = hostProvider,
       dataRepository = repository,
@@ -82,6 +87,7 @@ class LibraryAudiobookshelfChannel
       localSessionSyncResponseConverter = localSessionSyncResponseConverter,
       libraryResponseConverter = libraryResponseConverter,
       libraryPlaylistsResponseConverter = libraryPlaylistsResponseConverter,
+      progressResponseConverter = progressResponseConverter,
     ) {
     private val concurrentFetchSemaphore = Semaphore(MAX_CONCURRENT_FETCH)
 
@@ -167,34 +173,57 @@ class LibraryAudiobookshelfChannel
         }
       }
 
+    override suspend fun fetchAllLibraryItems(libraryId: String): OperationResult<PagedItems<LibraryItem>> =
+      dataRepository
+        .fetchLibraryItems(
+          libraryId = libraryId,
+          pageSize = 0,
+          pageNumber = 0,
+          sort = "title",
+          direction = "0",
+          filter = null,
+          collapseSeries = false,
+        ).map { response ->
+          PagedItems(
+            items = response.results,
+            currentPage = response.page,
+            totalItems = response.total,
+          )
+        }
+
+    override suspend fun fetchAllLibrarySeriesCollapsed(libraryId: String): OperationResult<PagedItems<LibraryItem>> =
+      dataRepository
+        .fetchLibraryItems(
+          libraryId = libraryId,
+          pageSize = 0,
+          pageNumber = 0,
+          sort = "title",
+          direction = "0",
+          filter = null,
+          collapseSeries = true,
+        ).map { response ->
+          PagedItems(
+            items = response.results,
+            currentPage = response.page,
+            totalItems = response.total,
+          )
+        }
+
     override suspend fun fetchSeriesItems(
       libraryId: String,
       seriesId: String,
     ): OperationResult<List<Book>> =
       concurrentFetchSemaphore.withPermit {
-        fetchAllSeriesItems(libraryId = libraryId, seriesId = seriesId)
-      }
-
-    private suspend fun fetchAllSeriesItems(
-      libraryId: String,
-      seriesId: String,
-      page: Int = 0,
-      acc: List<Book> = emptyList(),
-    ): OperationResult<List<Book>> =
-      dataRepository
-        .fetchSeriesItems(
-          libraryId = libraryId,
-          seriesId = seriesId,
-          pageSize = SERIES_PAGE_SIZE,
-          pageNumber = page,
-        ).flatMap { response ->
-          val books = acc + librarySearchItemsConverter.apply(response.results)
-
-          when {
-            response.results.isEmpty() || books.size >= response.total -> Success(books)
-            else -> fetchAllSeriesItems(libraryId, seriesId, page + 1, books)
+        dataRepository
+          .fetchSeriesItems(
+            libraryId = libraryId,
+            seriesId = seriesId,
+            pageSize = 0,
+            pageNumber = 0,
+          ).map { response ->
+            librarySearchItemsConverter.apply(response.results)
           }
-        }
+      }
 
     override suspend fun fetchGenreBooks(
       libraryId: String,
@@ -373,16 +402,33 @@ class LibraryAudiobookshelfChannel
       }
     }
 
+    private data class SearchSortKey(
+      val book: Book,
+      val seriesName: String?,
+      val sequence: Double?,
+      val isRange: Boolean,
+    )
+
     private fun List<Book>.sortedSearchResults(): List<Book> =
       distinctBy { it.id }
-        .sortedWith(
-          compareBy(
-            { it.series?.substringBefore("#") },
-            { it.series?.substringAfterLast("#")?.toIntOrNull() },
-            { it.author },
-            { it.title },
-          ),
-        )
+        .map { book ->
+          val label = parseSeriesLabels(book.series).firstOrNull()
+          val rawSeq = label?.sequence?.trim()
+          val seqVal = seriesSequenceValue(rawSeq)
+          SearchSortKey(
+            book = book,
+            seriesName = label?.name,
+            sequence = seqVal,
+            isRange = seqVal != null && rawSeq?.contains('-') == true,
+          )
+        }.sortedWith(
+          compareBy<SearchSortKey> { it.seriesName }
+            .thenBy(nullsLast()) { it.sequence }
+            .thenBy { it.isRange }
+            .thenBy { it.book.author }
+            .thenBy { it.book.title }
+            .thenBy { it.book.id },
+        ).map { it.book }
 
     override suspend fun startPlayback(
       bookId: String,
@@ -412,7 +458,6 @@ class LibraryAudiobookshelfChannel
       }
 
     companion object {
-      private const val SERIES_PAGE_SIZE = 20
       private const val GROUP_BOOKS_PAGE_SIZE = 20
       private const val MAX_CONCURRENT_FETCH = 3
     }

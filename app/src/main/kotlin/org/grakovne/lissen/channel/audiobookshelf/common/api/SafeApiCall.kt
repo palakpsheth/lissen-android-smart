@@ -18,13 +18,13 @@ private const val HTTP_NOT_MODIFIED = 304
  */
 suspend fun <T> safeApiCall(
   connection: ConnectionPreferences,
-  cache: ConditionalCache,
+  cache: ConditionalCache? = null,
   apiCall: suspend () -> Response<T>,
 ): OperationResult<T> =
   try {
     val first = apiCall.invoke()
     val request = first.raw().request
-    val conditional = request.tag(Cacheable::class.java) != null
+    val conditional = cache != null && request.tag(Cacheable::class.java) != null
     val key = conditionalCacheKey(request)
 
     // evicted between sending the validator and reading it back: retry without a validator
@@ -59,11 +59,11 @@ private fun <T> mapResponse(
   response: Response<T>,
   key: String,
   conditional: Boolean,
-  cache: ConditionalCache,
+  cache: ConditionalCache?,
 ): OperationResult<T> {
   if (response.code() == HTTP_NOT_MODIFIED) {
     return cache
-      .value<T>(key)
+      ?.value<T>(key)
       ?.let { OperationResult.Success(it) }
       ?: OperationResult.Error(OperationError.InternalError)
   }
@@ -75,7 +75,7 @@ private fun <T> mapResponse(
     body != null -> {
       val etag = response.headers()["ETag"]
       // without a validator the entry could never answer a 304
-      if (conditional && etag != null) cache.put(key, body, etag)
+      if (conditional && etag != null) cache?.put(key, body, etag)
       OperationResult.Success(body)
     }
 

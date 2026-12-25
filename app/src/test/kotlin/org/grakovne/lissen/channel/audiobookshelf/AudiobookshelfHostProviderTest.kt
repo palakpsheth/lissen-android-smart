@@ -15,7 +15,9 @@ import org.grakovne.lissen.domain.connection.LocalUrl
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
@@ -220,6 +222,21 @@ class AudiobookshelfHostProviderTest {
 
     assertEquals(Host.external(external), resolveHost())
     assertEquals(Host.external(external), provider.provideHost())
+  }
+
+  @Test
+  fun `hasAlternateHost is true only while an internal route is active alongside an external host`() {
+    assertFalse(provider.hasAlternateHost())
+
+    resolveHost()
+    assertTrue(provider.hasAlternateHost())
+
+    provider.invalidateInternalHost()
+    assertFalse(provider.hasAlternateHost())
+
+    serving(null)
+    resolveHost()
+    assertFalse(provider.hasAlternateHost())
   }
 
   private fun resolveHost(): Host? = runBlocking { provider.resolveHost() }

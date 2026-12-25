@@ -62,6 +62,8 @@ class AudiobookshelfHostProvider
       decision = null
     }
 
+    fun hasAlternateHost(): Boolean = externalHost() != null && decision?.host?.type == HostType.INTERNAL
+
     private fun decidedHost(key: ProbeKey): Host? = decision?.takeIf { it.key == key }?.host
 
     private suspend fun probe(external: Host): Host {

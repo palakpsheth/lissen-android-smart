@@ -13,6 +13,7 @@ import io.mockk.unmockkAll
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.Cache
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
@@ -21,10 +22,13 @@ import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponse
 import org.grakovne.lissen.channel.audiobookshelf.common.model.metadata.LibrariesResponse
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.NetworkService
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -46,6 +50,7 @@ class AudioBookshelfRepositoryIntegrationTest {
   private val connection = mockk<ConnectionPreferences>(relaxed = true)
   private val requestHeadersProvider = mockk<RequestHeadersProvider>()
   private val loginResponseConverter = mockk<LoginResponseConverter>(relaxed = true)
+  private val networkService = mockk<NetworkService>(relaxed = true)
 
   private lateinit var repository: AudioBookshelfRepository
 
@@ -70,6 +75,9 @@ class AudioBookshelfRepositoryIntegrationTest {
         requestHeadersProvider = requestHeadersProvider,
         loginResponseConverter = loginResponseConverter,
         conditionalCache = ConditionalCache(),
+        networkService = networkService,
+        apiHttpCache = ApiHttpCache(Cache(File(cacheDir, "http_cache"), 10L * 1024 * 1024)),
+        refreshScope = RefreshScope(),
       )
 
     val http = OkHttpClient.Builder().build()
@@ -229,6 +237,83 @@ class AudioBookshelfRepositoryIntegrationTest {
       val success = result as OperationResult.Success
       assertEquals("author-bytes", success.data.readText())
       assertTrue(success.data.delete())
+    }
+
+  @Test
+  fun `updateMediaProgress sends a PATCH with the payload`() =
+    runBlocking {
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(200)
+          .addHeader("Content-Type", "text/plain")
+          .body("OK")
+          .build(),
+      )
+
+      val result = repository.updateMediaProgress("book-1", UpdateMediaProgressRequest(isFinished = true))
+
+      assertTrue(result is OperationResult.Success)
+      val request = server.takeRequest()
+      assertEquals("PATCH", request.method)
+      assertEquals("/api/me/progress/book-1", request.url.encodedPath)
+      assertTrue(request.body!!.utf8().contains("\"isFinished\":true"))
+      assertFalse(request.body!!.utf8().contains("currentTime"))
+    }
+
+  @Test
+  fun `batchUpdateMediaProgress PATCHes the batch endpoint and short-circuits empty lists`() =
+    runBlocking {
+      assertEquals(OperationResult.Success(Unit), repository.batchUpdateMediaProgress(emptyList()))
+      assertEquals(0, server.requestCount)
+
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(200)
+          .addHeader("Content-Type", "text/plain")
+          .body("OK")
+          .build(),
+      )
+
+      val result =
+        repository.batchUpdateMediaProgress(
+          listOf(
+            UpdateMediaProgressRequest(libraryItemId = "book-1", isFinished = true),
+            UpdateMediaProgressRequest(libraryItemId = "book-2", currentTime = 0.0, progress = 0.0),
+          ),
+        )
+
+      assertTrue(result is OperationResult.Success)
+      val request = server.takeRequest()
+      assertEquals("PATCH", request.method)
+      assertEquals("/api/me/progress/batch/update", request.url.encodedPath)
+      assertTrue(request.body!!.utf8().contains("book-2"))
+    }
+
+  @Test
+  fun `deleteMediaProgress sends DELETE and treats 404 as success`() =
+    runBlocking {
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(200)
+          .addHeader("Content-Type", "text/plain")
+          .body("OK")
+          .build(),
+      )
+      server.enqueue(MockResponse.Builder().code(404).build())
+      server.enqueue(MockResponse.Builder().code(500).build())
+
+      assertEquals(OperationResult.Success(Unit), repository.deleteMediaProgress("prog-1"))
+      val deleteReq = server.takeRequest()
+      assertEquals("DELETE", deleteReq.method)
+      assertEquals("/api/me/progress/prog-1", deleteReq.url.encodedPath)
+
+      assertEquals(OperationResult.Success(Unit), repository.deleteMediaProgress("prog-missing"))
+      server.takeRequest()
+
+      assertEquals(OperationResult.Error<Unit>(OperationError.HttpError(500)), repository.deleteMediaProgress("prog-err"))
     }
 
   private fun mockDisk(availableBytes: Long) {

@@ -31,12 +31,14 @@ import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryStatsResp
 import org.grakovne.lissen.channel.audiobookshelf.podcast.model.PodcastItemsResponse
 import org.grakovne.lissen.channel.audiobookshelf.podcast.model.PodcastResponse
 import org.grakovne.lissen.channel.audiobookshelf.podcast.model.PodcastSearchResponse
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.Headers
+import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
@@ -67,6 +69,22 @@ interface AudiobookshelfApiClient {
     @Path("itemId") itemId: String,
     @Tag cacheable: Cacheable = Cacheable(),
   ): Response<MediaProgressResponse>
+
+  @PATCH("api/me/progress/{libraryItemId}")
+  suspend fun updateMediaProgress(
+    @Path("libraryItemId") libraryItemId: String,
+    @Body request: UpdateMediaProgressRequest,
+  ): Response<Unit>
+
+  @PATCH("api/me/progress/batch/update")
+  suspend fun batchUpdateMediaProgress(
+    @Body requests: List<UpdateMediaProgressRequest>,
+  ): Response<Unit>
+
+  @DELETE("api/me/progress/{progressId}")
+  suspend fun deleteMediaProgress(
+    @Path("progressId") progressId: String,
+  ): Response<Unit>
 
   @GET("status")
   suspend fun fetchServerStatus(): Response<ServerStatusResponse>

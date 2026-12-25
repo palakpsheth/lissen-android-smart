@@ -9,6 +9,9 @@ import org.grakovne.lissen.channel.audiobookshelf.common.api.AudioBookshelfRepos
 import org.grakovne.lissen.channel.audiobookshelf.common.api.encodeLibraryFilter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryListResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LibraryPageResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.converter.MediaProgressResponseConverter
+import org.grakovne.lissen.channel.audiobookshelf.common.model.MediaProgressResponse
+import org.grakovne.lissen.channel.audiobookshelf.common.model.user.UserResponse
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryFilteringRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibraryOrderingRequestConverter
 import org.grakovne.lissen.channel.audiobookshelf.library.converter.LibrarySearchItemsConverter
@@ -23,6 +26,8 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.domain.BookProgress
+import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertInstanceOf
@@ -58,61 +63,82 @@ class LibraryAudiobookshelfChannelTest {
       librarySearchItemsConverter = LibrarySearchItemsConverter(),
       libraryListResponseConverter = LibraryListResponseConverter(),
       libraryPlaylistsResponseConverter = mockk(relaxed = true),
+      progressResponseConverter = MediaProgressResponseConverter(),
     )
 
   @Test
-  fun `fetchSeriesItems collects books across all pages and stops once total is reached`() =
+  fun `fetchMediaProgress maps book rows and skips podcast episodes`() =
     runBlocking {
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 0) } returns page((1..20).map { "b$it" }, total = 45)
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 1) } returns page((21..40).map { "b$it" }, total = 45)
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 2) } returns page((41..45).map { "b$it" }, total = 45)
+      coEvery { repository.fetchUserInfoResponse() } returns
+        OperationResult.Success(
+          UserResponse(
+            listOf(
+              MediaProgressResponse("book-1", null, 10.0, false, 1000L, 0.5, id = "mp-1"),
+              MediaProgressResponse("pod-1", "ep-1", 20.0, false, 2000L, 0.3, id = "mp-2"),
+            ),
+          ),
+        )
 
-      val result = channel.fetchSeriesItems(LIBRARY, SERIES)
+      val result = channel.fetchMediaProgress() as OperationResult.Success
 
-      assertInstanceOf(OperationResult.Success::class.java, result)
-      assertEquals((1..45).map { "b$it" }, (result as OperationResult.Success).data.map { it.id })
-
-      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 0) }
-      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 1) }
-      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 2) }
-      coVerify(exactly = 0) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 3) }
+      assertEquals(listOf(BookProgress("book-1", 10.0, 0.5, false, 1000L, progressId = "mp-1")), result.data)
     }
 
   @Test
-  fun `fetchSeriesItems fetches a single page when the series fits in one`() =
+  fun `fetchAllLibraryItems requests every item in one page with no filter`() =
     runBlocking {
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 0) } returns page(listOf("b1", "b2", "b3"), total = 3)
+      coEvery { repository.fetchLibraryItems(LIBRARY, 0, 0, "title", "0", null, false) } returns page(listOf("b1", "b2"), total = 2)
+
+      val result = channel.fetchAllLibraryItems(LIBRARY) as OperationResult.Success
+
+      assertEquals(listOf("b1", "b2"), result.data.items.map { it.id })
+    }
+
+  @Test
+  fun `fetchAllLibrarySeriesCollapsed requests collapsed series in one page`() =
+    runBlocking {
+      coEvery { repository.fetchLibraryItems(LIBRARY, 0, 0, "title", "0", null, true) } returns page(emptyList(), total = 0)
+
+      channel.fetchAllLibrarySeriesCollapsed(LIBRARY)
+
+      coVerify(exactly = 1) { repository.fetchLibraryItems(LIBRARY, 0, 0, "title", "0", null, true) }
+    }
+
+  @Test
+  fun `progress mutation methods and refreshAccessToken delegate to repository`() =
+    runBlocking {
+      val req = UpdateMediaProgressRequest(libraryItemId = "b1", isFinished = true)
+      coEvery { repository.updateMediaProgress("b1", req) } returns OperationResult.Success(Unit)
+      coEvery { repository.batchUpdateMediaProgress(listOf(req)) } returns OperationResult.Success(Unit)
+      coEvery { repository.deleteMediaProgress("mp-1") } returns OperationResult.Success(Unit)
+      coEvery { repository.refreshAccessToken() } returns OperationResult.Success(true)
+
+      assertEquals(OperationResult.Success(Unit), channel.updateMediaProgress("b1", req))
+      assertEquals(OperationResult.Success(Unit), channel.batchUpdateMediaProgress(listOf(req)))
+      assertEquals(OperationResult.Success(Unit), channel.deleteMediaProgress("mp-1"))
+      assertEquals(OperationResult.Success(true), channel.refreshAccessToken())
+    }
+
+  @Test
+  fun `fetchSeriesItems requests the whole series in one page`() =
+    runBlocking {
+      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, 0, 0) } returns page((1..45).map { "b$it" }, total = 45)
 
       val result = channel.fetchSeriesItems(LIBRARY, SERIES) as OperationResult.Success
-      assertEquals(listOf("b1", "b2", "b3"), result.data.map { it.id })
 
-      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), any()) }
+      assertEquals((1..45).map { "b$it" }, result.data.map { it.id })
+      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, 0, 0) }
     }
 
   @Test
-  fun `fetchSeriesItems stops when a page comes back empty even if total is larger`() =
+  fun `fetchSeriesItems propagates an error`() =
     runBlocking {
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 0) } returns page((1..20).map { "b$it" }, total = 100)
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 1) } returns page(emptyList(), total = 100)
-
-      val result = channel.fetchSeriesItems(LIBRARY, SERIES) as OperationResult.Success
-      assertEquals((1..20).map { "b$it" }, result.data.map { it.id })
-
-      coVerify(exactly = 1) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 1) }
-      coVerify(exactly = 0) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 2) }
-    }
-
-  @Test
-  fun `fetchSeriesItems propagates an error from a later page`() =
-    runBlocking {
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 0) } returns page((1..20).map { "b$it" }, total = 45)
-      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 1) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { repository.fetchSeriesItems(LIBRARY, SERIES, 0, 0) } returns OperationResult.Error(OperationError.NetworkError)
 
       val result = channel.fetchSeriesItems(LIBRARY, SERIES)
 
       assertInstanceOf(OperationResult.Error::class.java, result)
       assertEquals(OperationError.NetworkError, (result as OperationResult.Error).code)
-      coVerify(exactly = 0) { repository.fetchSeriesItems(LIBRARY, SERIES, any(), 2) }
     }
 
   @Test
@@ -423,6 +449,35 @@ class LibraryAudiobookshelfChannelTest {
       coVerify(exactly = 0) { repository.fetchLibraryPlaylists(any()) }
     }
 
+  @Test
+  fun `searchBooks orders series books by numeric and fractional sequence values`() =
+    runBlocking {
+      coEvery { repository.searchBooks(LIBRARY, "saga", 20) } returns
+        OperationResult.Success(
+          org.grakovne.lissen.channel.audiobookshelf.library.model.LibrarySearchResponse(
+            book =
+              listOf(
+                org.grakovne.lissen.channel.audiobookshelf.library.model
+                  .LibrarySearchItemResponse(itemWithSeries("b10", "Saga #10")),
+                org.grakovne.lissen.channel.audiobookshelf.library.model
+                  .LibrarySearchItemResponse(itemWithSeries("b1-3", "Saga #1-3")),
+                org.grakovne.lissen.channel.audiobookshelf.library.model
+                  .LibrarySearchItemResponse(itemWithSeries("b1.5", "Saga #1.5")),
+                org.grakovne.lissen.channel.audiobookshelf.library.model
+                  .LibrarySearchItemResponse(itemWithSeries("b1", "Saga #01")),
+                org.grakovne.lissen.channel.audiobookshelf.library.model
+                  .LibrarySearchItemResponse(itemWithSeries("b2", "Saga #2")),
+              ),
+            authors = emptyList(),
+            series = emptyList(),
+          ),
+        )
+
+      val result = channel.searchBooks(LIBRARY, "saga", 20) as OperationResult.Success
+
+      assertEquals(listOf("b1", "b1-3", "b1.5", "b2", "b10"), result.data.map { it.id })
+    }
+
   private fun page(
     ids: List<String>,
     total: Int,
@@ -452,7 +507,12 @@ class LibraryAudiobookshelfChannelTest {
         ),
     )
 
-  private fun item(id: String): LibraryItem =
+  private fun item(id: String): LibraryItem = itemWithSeries(id, "Dune")
+
+  private fun itemWithSeries(
+    id: String,
+    seriesName: String?,
+  ): LibraryItem =
     LibraryItem(
       id = id,
       media =
@@ -462,7 +522,7 @@ class LibraryAudiobookshelfChannelTest {
             LibraryMetadata(
               title = "Title $id",
               subtitle = null,
-              seriesName = "Dune",
+              seriesName = seriesName,
               authorName = "Frank Herbert",
             ),
         ),
