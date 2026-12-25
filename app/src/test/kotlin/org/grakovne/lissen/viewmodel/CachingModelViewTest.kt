@@ -1,19 +1,14 @@
 package org.grakovne.lissen.viewmodel
 
-import android.content.Context
-import android.content.Intent
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.mockkConstructor
-import io.mockk.mockkObject
-import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -23,19 +18,16 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CacheState
-import org.grakovne.lissen.content.cache.persistent.CachingSessionRegistry
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
 import org.grakovne.lissen.content.cache.persistent.ContentCachingProgress
-import org.grakovne.lissen.content.cache.persistent.ContentCachingService
+import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.GroupCoverProvider
-import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookChapterState
 import org.grakovne.lissen.domain.BookSeries
 import org.grakovne.lissen.domain.CacheStatus
-import org.grakovne.lissen.domain.ContentCachingTask
 import org.grakovne.lissen.domain.CurrentItemDownloadOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
@@ -49,44 +41,41 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
-import java.io.Serializable
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CachingModelViewTest {
   private val testDispatcher = UnconfinedTestDispatcher()
-  private val context = mockk<Context>(relaxed = true)
   private val localCacheRepository = mockk<LocalCacheRepository>(relaxed = true)
   private val contentCachingProgress = mockk<ContentCachingProgress>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
-  private val cachingSessionRegistry = mockk<CachingSessionRegistry>(relaxed = true)
+  private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
   private val libraryPreferences = mockk<LibraryPreferences>(relaxed = true)
   private val downloadPreferences = mockk<DownloadPreferences>(relaxed = true)
   private val cachedCoverProvider = mockk<CachedCoverProvider>(relaxed = true)
   private val groupCoverProvider = mockk<GroupCoverProvider>(relaxed = true)
   private val mediaProvider = mockk<LissenMediaProvider>(relaxed = true)
 
-  private val statusFlow = MutableSharedFlow<Pair<String, CacheState>>(replay = 1)
+  private val statusesFlow = MutableStateFlow<Map<String, CacheState>>(emptyMap())
 
   private lateinit var viewModel: CachingModelView
 
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(testDispatcher)
-    every { contentCachingProgress.statusFlow } returns statusFlow
+    every { downloadCoordinator.statuses } returns statusesFlow
     every { libraryPreferences.forceCacheFlow } returns flowOf(false)
 
     viewModel =
       CachingModelView(
-        context,
-        localCacheRepository,
-        contentCachingProgress,
-        contentCachingManager,
-        cachingSessionRegistry,
-        libraryPreferences,
-        downloadPreferences,
-        cachedCoverProvider,
-        groupCoverProvider,
-        mediaProvider,
+        localCacheRepository = localCacheRepository,
+        contentCachingProgress = contentCachingProgress,
+        contentCachingManager = contentCachingManager,
+        downloadCoordinator = downloadCoordinator,
+        libraryPreferences = libraryPreferences,
+        downloadPreferences = downloadPreferences,
+        cachedCoverProvider = cachedCoverProvider,
+        groupCoverProvider = groupCoverProvider,
+        mediaProvider = mediaProvider,
       )
   }
 
@@ -120,15 +109,22 @@ class CachingModelViewTest {
     }
 
     @Test
-    fun `progress updates from contentCachingProgress`() =
+    fun `observeStatus shares flow with getProgress and observes DownloadCoordinator statuses`() =
       runTest(testDispatcher) {
-        val state = CacheState(CacheStatus.Caching, 0.5)
+        val observed = viewModel.observeStatus("book-1")
+        assertTrue(observed === viewModel.getProgress("book-1"))
+        assertEquals(CacheStatus.Idle, observed.value.status)
 
-        statusFlow.emit("book-1" to state)
+        val state = CacheState(CacheStatus.Caching, 0.5, bytesPerSecond = 1_500_000L, etaSeconds = 45L)
+        statusesFlow.value = mapOf("book-1" to state)
 
-        val progress = viewModel.getProgress("book-1")
-        assertEquals(CacheStatus.Caching, progress.value.status)
-        assertEquals(0.5, progress.value.progress)
+        assertEquals(CacheStatus.Caching, observed.value.status)
+        assertEquals(0.5, observed.value.progress)
+        assertEquals(1_500_000L, observed.value.bytesPerSecond)
+        assertEquals(45L, observed.value.etaSeconds)
+
+        statusesFlow.value = emptyMap()
+        assertEquals(CacheStatus.Idle, observed.value.status)
       }
   }
 
@@ -138,7 +134,7 @@ class CachingModelViewTest {
     fun `provideCacheState delegates to contentCachingManager`() {
       every { contentCachingManager.hasMetadataCached("book-1") } returns flowOf(true)
 
-      val flow = viewModel.provideCacheState("book-1")
+      viewModel.provideCacheState("book-1")
 
       verify { contentCachingManager.hasMetadataCached("book-1") }
     }
@@ -147,7 +143,7 @@ class CachingModelViewTest {
     fun `provideCacheState with chapter delegates to contentCachingManager`() {
       every { contentCachingManager.hasMetadataCached("book-1", "ch-1") } returns flowOf(false)
 
-      val flow = viewModel.provideCacheState("book-1", "ch-1")
+      viewModel.provideCacheState("book-1", "ch-1")
 
       verify { contentCachingManager.hasMetadataCached("book-1", "ch-1") }
     }
@@ -184,62 +180,112 @@ class CachingModelViewTest {
   }
 
   @Nested
-  inner class StopCaching {
+  inner class DownloadControls {
     @Test
-    fun `stopCaching cancels the caching session in process`() =
+    fun `cache delegates to downloadCoordinator enqueueBook`() =
       runTest(testDispatcher) {
         val item = detailedItem(id = "book-1")
 
-        viewModel.stopCaching(item)
+        viewModel.cache(item, 42.5, CurrentItemDownloadOption)
 
-        verify { cachingSessionRegistry.cancelGroupOf("book-1") }
-      }
-
-    @Test
-    fun `stopCaching emits Idle state for the item`() =
-      runTest(testDispatcher) {
-        val item = detailedItem(id = "book-1")
-        every { cachingSessionRegistry.cancelGroupOf("book-1") } returns listOf("book-1")
-
-        viewModel.stopCaching(item)
-
-        coVerify { contentCachingProgress.emit("book-1", CacheState(CacheStatus.Idle)) }
-      }
-
-    @Test
-    fun `stopCaching emits Idle for every book of the series`() =
-      runTest(testDispatcher) {
-        val item = detailedItem(id = "book-1")
-        every { cachingSessionRegistry.cancelGroupOf("book-1") } returns listOf("book-1", "book-2", "book-3")
-
-        viewModel.stopCaching(item)
-
-        coVerify(exactly = 1) {
-          contentCachingProgress.emit("book-1", CacheState(CacheStatus.Idle))
-          contentCachingProgress.emit("book-2", CacheState(CacheStatus.Idle))
-          contentCachingProgress.emit("book-3", CacheState(CacheStatus.Idle))
+        coVerify {
+          downloadCoordinator.enqueueBook(
+            mediaItem = item,
+            option = CurrentItemDownloadOption,
+            currentPosition = 42.5,
+            libraryType = LibraryType.LIBRARY,
+          )
         }
       }
 
     @Test
-    fun `stopCaching does not start any service`() =
+    fun `pause delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.pause("book-1")
+        coVerify { downloadCoordinator.pause("book-1") }
+      }
+
+    @Test
+    fun `resume delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.resume("book-1")
+        coVerify { downloadCoordinator.resume("book-1") }
+      }
+
+    @Test
+    fun `retry delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.retry("book-1")
+        coVerify { downloadCoordinator.retry("book-1") }
+      }
+
+    @Test
+    fun `stop delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.stop("book-1")
+        coVerify { downloadCoordinator.stop("book-1") }
+      }
+
+    @Test
+    fun `remove delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.remove("book-1")
+        coVerify { downloadCoordinator.remove("book-1") }
+      }
+
+    @Test
+    fun `pauseSeries delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.pauseSeries("series-1")
+        coVerify { downloadCoordinator.pauseSeries("series-1") }
+      }
+
+    @Test
+    fun `resumeSeries delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.resumeSeries("series-1")
+        coVerify { downloadCoordinator.resumeSeries("series-1") }
+      }
+
+    @Test
+    fun `stopSeries delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.stopSeries("series-1")
+        coVerify { downloadCoordinator.stopSeries("series-1") }
+      }
+
+    @Test
+    fun `removeSeries delegates to downloadCoordinator`() =
+      runTest(testDispatcher) {
+        viewModel.removeSeries("series-1")
+        coVerify { downloadCoordinator.removeSeries("series-1") }
+      }
+
+    @Test
+    fun `stopCaching delegates to downloadCoordinator stop`() =
       runTest(testDispatcher) {
         val item = detailedItem(id = "book-1")
 
         viewModel.stopCaching(item)
 
-        verify(exactly = 0) { context.startForegroundService(any()) }
-        verify(exactly = 0) { context.startService(any()) }
+        coVerify { downloadCoordinator.stop("book-1") }
       }
   }
 
   @Nested
   inner class DropCache {
     @Test
-    fun `dropCache by id delegates to contentCachingManager`() =
+    fun `dropCache by id routes through downloadCoordinator remove`() =
       runTest(testDispatcher) {
         viewModel.dropCache("book-1")
-        coVerify { contentCachingManager.dropCache("book-1") }
+        coVerify { downloadCoordinator.remove("book-1") }
+      }
+
+    @Test
+    fun `dropAllCache routes through downloadCoordinator clearAllAndDropCache`() =
+      runTest(testDispatcher) {
+        viewModel.dropAllCache()
+        coVerify { downloadCoordinator.clearAllAndDropCache() }
       }
 
     @Test
@@ -257,10 +303,11 @@ class CachingModelViewTest {
   @Nested
   inner class ClearCache {
     @Test
-    fun `clearShortTermCache delegates to cachedCoverProvider`() =
+    fun `clearShortTermCache delegates to cover providers`() =
       runTest(testDispatcher) {
         viewModel.clearShortTermCache()
         coVerify { cachedCoverProvider.clearCache() }
+        coVerify { groupCoverProvider.clearCache() }
       }
   }
 
@@ -296,105 +343,183 @@ class CachingModelViewTest {
 
   @Nested
   inner class CacheSeries {
-    private val enqueued = mutableListOf<ContentCachingTask>()
+    @Test
+    fun `enqueues every book of the series in series order via downloadCoordinator`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems("lib-1", "series-1", LibraryType.LIBRARY, includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-3", "Saga #3"), book("book-1", "Saga #1"), book("book-2", "Saga #2")))
 
-    @BeforeEach
-    fun stubService() {
-      mockkConstructor(Intent::class)
-      every { anyConstructed<Intent>().setAction(any()) } answers { self as Intent }
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
-      val task = slot<Serializable>()
-      every { anyConstructed<Intent>().putExtra(any<String>(), capture(task)) } answers {
-        enqueued += task.captured as ContentCachingTask
-        self as Intent
+        coVerify {
+          downloadCoordinator.enqueueSeries(
+            seriesId = "series-1",
+            seriesTitle = "Saga",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            books = listOf("book-1" to "book-1", "book-2" to "book-2", "book-3" to "book-3"),
+          )
+        }
       }
 
-      mockkObject(ContentCachingService.Companion)
-      every { ContentCachingService.requestStart(any(), any()) } returns true
-    }
+    @Test
+    fun `enqueues unfinished books of the series and skips finished ones`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems("lib-1", "series-1", LibraryType.LIBRARY, includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2"), book("book-3", "Saga #3")))
+        coEvery { localCacheRepository.fetchFinishedBookIds(listOf("book-1", "book-2", "book-3")) } returns setOf("book-2")
+
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
+
+        coVerify {
+          downloadCoordinator.enqueueSeries(
+            seriesId = "series-1",
+            seriesTitle = "Saga",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            books = listOf("book-1" to "book-1", "book-3" to "book-3"),
+          )
+        }
+      }
 
     @Test
-    fun `enqueues every book of the series in series order, in full and one at a time`() {
-      coEvery { mediaProvider.fetchSeriesItems("lib-1", "series-1", LibraryType.LIBRARY, includeFinished = false) } returns
-        OperationResult.Success(listOf(book("book-3", "Saga #3"), book("book-1", "Saga #1"), book("book-2", "Saga #2")))
+    fun `cacheSeries overload by series metadata enqueues unfinished books`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems("lib-1", "series-1", LibraryType.LIBRARY, includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-2", "Saga #2"), book("book-1", "Saga #1")))
+        coEvery { localCacheRepository.fetchFinishedBookIds(listOf("book-1", "book-2")) } returns setOf("book-1")
 
-      viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
+        viewModel.cacheSeries(
+          seriesId = "series-1",
+          seriesTitle = "Saga",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        )
 
-      assertEquals(listOf("book-1", "book-2", "book-3"), enqueued.map { it.itemId })
-      assertTrue(enqueued.all { it.options == AllItemsDownloadOption })
-      assertTrue(enqueued.all { it.sequential })
-      assertTrue(enqueued.all { it.libraryType == LibraryType.LIBRARY })
-      assertTrue(enqueued.all { it.seriesId == "series-1" })
-    }
+        coVerify {
+          downloadCoordinator.enqueueSeries(
+            seriesId = "series-1",
+            seriesTitle = "Saga",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            books = listOf("book-2" to "book-2"),
+          )
+        }
+      }
 
     @Test
-    fun `skips books the user already finished`() {
-      coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) } returns
-        OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2"), book("book-3", "Saga #3")))
-      coEvery { localCacheRepository.fetchFinishedBookIds(listOf("book-1", "book-2", "book-3")) } returns setOf("book-2")
+    fun `skips books that are already scheduled so a second tap does not restart them`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2")))
+        every { downloadCoordinator.isScheduled("book-1") } returns true
 
-      viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
-      assertEquals(listOf("book-1", "book-3"), enqueued.map { it.itemId })
-    }
+        coVerify {
+          downloadCoordinator.enqueueSeries(
+            seriesId = "series-1",
+            seriesTitle = "Saga",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            books = listOf("book-2" to "book-2"),
+          )
+        }
+      }
 
     @Test
-    fun `skips books that are already scheduled so a second tap does not restart them`() {
-      coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) } returns
-        OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2")))
-      every { cachingSessionRegistry.isScheduled("book-1") } returns true
+    fun `does not enqueue when every book of the series is finished or scheduled`() =
+      runTest(testDispatcher) {
+        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), includeFinished = true) } returns
+          OperationResult.Success(listOf(book("book-1", "Saga #1"), book("book-2", "Saga #2")))
+        coEvery { localCacheRepository.fetchFinishedBookIds(listOf("book-1", "book-2")) } returns setOf("book-1")
+        every { downloadCoordinator.isScheduled("book-2") } returns true
 
-      viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
-      assertEquals(listOf("book-2"), enqueued.map { it.itemId })
-    }
+        coVerify(exactly = 0) {
+          downloadCoordinator.enqueueSeries(
+            seriesId = any(),
+            seriesTitle = any(),
+            libraryId = any(),
+            libraryType = any(),
+            books = any(),
+          )
+        }
+      }
 
     @Test
     fun `reports an error instead of downloading the playing book when the series is empty`() =
       runTest(testDispatcher) {
-        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) } returns OperationResult.Success(emptyList())
+        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), includeFinished = true) } returns OperationResult.Success(emptyList())
 
         viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
-        assertTrue(enqueued.isEmpty())
+        coVerify(exactly = 0) {
+          downloadCoordinator.enqueueSeries(
+            seriesId = any(),
+            seriesTitle = any(),
+            libraryId = any(),
+            libraryType = any(),
+            books = any(),
+          )
+        }
         coVerify { contentCachingProgress.emit("book-1", CacheState(CacheStatus.Error)) }
       }
 
     @Test
-    fun `does nothing for a book outside any series`() {
-      viewModel.cacheSeries(detailedItem(series = emptyList()))
+    fun `does nothing for a book outside any series`() =
+      runTest(testDispatcher) {
+        viewModel.cacheSeries(detailedItem(series = emptyList()))
 
-      coVerify(exactly = 0) { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) }
-      assertTrue(enqueued.isEmpty())
-    }
+        coVerify(exactly = 0) { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+          downloadCoordinator.enqueueSeries(
+            seriesId = any(),
+            seriesTitle = any(),
+            libraryId = any(),
+            libraryType = any(),
+            books = any(),
+          )
+        }
+      }
 
     @Test
-    fun `does nothing when the series has no server id`() {
-      viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", null))))
+    fun `does nothing when the series has no server id`() =
+      runTest(testDispatcher) {
+        viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", null))))
 
-      coVerify(exactly = 0) { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) }
-      assertTrue(enqueued.isEmpty())
-    }
+        coVerify(exactly = 0) { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+          downloadCoordinator.enqueueSeries(
+            seriesId = any(),
+            seriesTitle = any(),
+            libraryId = any(),
+            libraryType = any(),
+            books = any(),
+          )
+        }
+      }
 
     @Test
     fun `reports an error on the playing book when the series cannot be fetched`() =
       runTest(testDispatcher) {
-        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), any()) } returns
+        coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), includeFinished = true) } returns
           OperationResult.Error(OperationError.NetworkError)
 
         viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
-        assertTrue(enqueued.isEmpty())
+        coVerify(exactly = 0) {
+          downloadCoordinator.enqueueSeries(
+            seriesId = any(),
+            seriesTitle = any(),
+            libraryId = any(),
+            libraryType = any(),
+            books = any(),
+          )
+        }
         coVerify { contentCachingProgress.emit("book-1", CacheState(CacheStatus.Error)) }
       }
-
-    @Test
-    fun `single book downloads stay parallel`() {
-      viewModel.cache(detailedItem(), 0.0, CurrentItemDownloadOption)
-
-      assertEquals(1, enqueued.size)
-      assertFalse(enqueued.single().sequential)
-    }
 
     private fun book(
       id: String,

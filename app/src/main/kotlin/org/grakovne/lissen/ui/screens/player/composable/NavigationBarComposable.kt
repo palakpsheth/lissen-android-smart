@@ -263,6 +263,7 @@ fun NavigationBarComposable(
           hasCachedEpisodes = isMetadataCached,
           isForceCache = contentCachingModelView.localCacheUsing(),
           cachingInProgress = cacheProgress.status is CacheStatus.Caching,
+          downloadState = cacheProgress,
           chaptersCount = contentCachingModelView.getDownloadChaptersCount(),
           maxChaptersCount = remainingChapters,
           onChaptersCountChanged = { contentCachingModelView.saveDownloadChaptersCount(it) },
@@ -276,13 +277,22 @@ fun NavigationBarComposable(
                 )
             }
           },
+          onRequestedPause = {
+            playerViewModel.book.value?.let { contentCachingModelView.pause(it.id) }
+          },
+          onRequestedResume = {
+            playerViewModel.book.value?.let { contentCachingModelView.resume(it.id) }
+          },
+          onRequestedRetry = {
+            playerViewModel.book.value?.let { contentCachingModelView.retry(it.id) }
+          },
           onRequestedDrop = {
             playerViewModel
               .book
               .value
               ?.let {
                 scope.launch {
-                  contentCachingModelView.dropCache(it.id)
+                  contentCachingModelView.remove(it.id)
 
                   playerViewModel.clearPlayingBook()
                   navController.showLibrary(true)
@@ -294,9 +304,7 @@ fun NavigationBarComposable(
               .book
               .value
               ?.let {
-                scope.launch {
-                  contentCachingModelView.stopCaching(it)
-                }
+                contentCachingModelView.stop(it.id)
               }
           },
           onDismissRequest = { downloadsExpanded = false },

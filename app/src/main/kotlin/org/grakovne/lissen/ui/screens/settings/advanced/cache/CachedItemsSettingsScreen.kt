@@ -20,10 +20,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +70,8 @@ import coil3.request.ImageRequest
 import kotlinx.coroutines.launch
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.withHaptic
+import org.grakovne.lissen.content.cache.persistent.CacheState
+import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.ui.components.AsyncShimmeringImage
@@ -75,6 +79,7 @@ import org.grakovne.lissen.ui.components.BookCoverKey
 import org.grakovne.lissen.ui.components.ImageFetcher.Companion.LocalOnlyKey
 import org.grakovne.lissen.ui.components.withScrollbar
 import org.grakovne.lissen.ui.extensions.withMinimumTime
+import org.grakovne.lissen.ui.screens.player.composable.formatDownloadStatusText
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsTopAppBar
 import org.grakovne.lissen.viewmodel.CachingModelView
 import org.grakovne.lissen.viewmodel.PlayerViewModel
@@ -171,6 +176,8 @@ private fun CachedItemsComposable(
 ) {
   val state = rememberLazyListState()
   val itemsCount by viewModel.totalCount.collectAsState()
+  val downloadStatuses by viewModel.downloadStatuses.collectAsState()
+  val isForceCache by viewModel.forceCache.collectAsState(initial = viewModel.localCacheUsing())
 
   val showScrollbar by remember {
     derivedStateOf {
@@ -198,6 +205,8 @@ private fun CachedItemsComposable(
       val item = cachedItems[it] ?: return@items
       CachedItemComposable(
         book = item,
+        downloadState = downloadStatuses[item.id] ?: CacheState(CacheStatus.Idle),
+        isForceCache = isForceCache,
         imageLoader = imageLoader,
         viewModel = viewModel,
         playerViewModel = playerViewModel,
@@ -210,6 +219,8 @@ private fun CachedItemsComposable(
 @Composable
 private fun CachedItemComposable(
   book: DetailedItem,
+  downloadState: CacheState,
+  isForceCache: Boolean,
   imageLoader: ImageLoader,
   viewModel: CachingModelView,
   playerViewModel: PlayerViewModel,
@@ -295,9 +306,74 @@ private fun CachedItemComposable(
                 overflow = TextOverflow.Ellipsis,
               )
             }
+
+          if (
+            downloadState.status is CacheStatus.Caching ||
+            downloadState.status is CacheStatus.Paused ||
+            downloadState.status is CacheStatus.Error
+          ) {
+            Text(
+              text = formatDownloadStatusText(downloadState),
+              style =
+                typography.bodySmall.copy(
+                  color =
+                    when (downloadState.status) {
+                      is CacheStatus.Error -> colorScheme.error
+                      is CacheStatus.Caching -> colorScheme.primary
+                      else -> colorScheme.onBackground.copy(alpha = 0.7f)
+                    },
+                ),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("cachedItemStatus_${book.id}"),
+            )
+          }
         }
 
-        Spacer(Modifier.width(spacing))
+        Spacer(Modifier.width(8.dp))
+
+        when (downloadState.status) {
+          is CacheStatus.Caching -> {
+            IconButton(
+              onClick = { viewModel.pause(book.id) },
+              modifier = Modifier.testTag("cachedItemPause_${book.id}"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.Pause,
+                contentDescription = stringResource(R.string.action_pause_download),
+                tint = colorScheme.onSurface,
+              )
+            }
+          }
+
+          is CacheStatus.Paused -> {
+            IconButton(
+              onClick = { viewModel.resume(book.id) },
+              enabled = isForceCache.not(),
+              modifier = Modifier.testTag("cachedItemResume_${book.id}"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.PlayArrow,
+                contentDescription = stringResource(R.string.action_resume_download),
+              )
+            }
+          }
+
+          is CacheStatus.Error -> {
+            IconButton(
+              onClick = { viewModel.retry(book.id) },
+              enabled = isForceCache.not(),
+              modifier = Modifier.testTag("cachedItemRetry_${book.id}"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.Refresh,
+                contentDescription = stringResource(R.string.action_retry_download),
+              )
+            }
+          }
+
+          is CacheStatus.Completed, is CacheStatus.Idle -> {}
+        }
 
         IconButton(onClick = {
           scope
@@ -436,7 +512,7 @@ private suspend fun dropCache(
     }
   }
 
-  cachingModelView.dropCache(item.id)
+  cachingModelView.remove(item.id)
 }
 
 private val thumbnailSize = 64.dp
