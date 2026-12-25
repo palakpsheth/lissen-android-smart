@@ -4,8 +4,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.squareup.moshi.Types
 import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.persistent.entity.BookAuthorDto
+import org.grakovne.lissen.domain.BookmarkPayload
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.OfflineSession
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
 
 val MIGRATION_1_2 =
   object : Migration(1, 2) {
@@ -493,5 +498,225 @@ val MIGRATION_25_26 =
       )
       db.execSQL("CREATE INDEX IF NOT EXISTS index_book_playlists_bookId ON book_playlists (bookId)")
       db.execSQL("CREATE INDEX IF NOT EXISTS index_book_playlists_playlistId ON book_playlists (playlistId)")
+    }
+  }
+
+val MIGRATION_26_27 =
+  object : Migration(26, 27) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS pending_actions (
+            id TEXT NOT NULL PRIMARY KEY,
+            type TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            createdAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,
+            lastError TEXT,
+            state TEXT NOT NULL
+        )
+        """.trimIndent(),
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_actions_type ON pending_actions (type)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_actions_state ON pending_actions (state)")
+
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS download_queue (
+            itemId TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            seriesId TEXT,
+            seriesTitle TEXT,
+            optionId TEXT NOT NULL,
+            currentPosition REAL NOT NULL,
+            libraryId TEXT,
+            libraryType TEXT,
+            state TEXT NOT NULL,
+            sequential INTEGER NOT NULL,
+            bytesDone INTEGER NOT NULL,
+            bytesTotal INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,
+            lastError TEXT,
+            enqueuedAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL
+        )
+        """.trimIndent(),
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_download_queue_seriesId ON download_queue (seriesId)")
+
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS catalog_books (
+            id TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            subtitle TEXT,
+            author TEXT,
+            narrator TEXT,
+            publisher TEXT,
+            year TEXT,
+            description TEXT,
+            duration REAL NOT NULL,
+            libraryId TEXT,
+            seriesJson TEXT,
+            seriesNames TEXT,
+            seriesId TEXT,
+            genresJson TEXT,
+            addedAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL,
+            syncedAt INTEGER NOT NULL
+        )
+        """.trimIndent(),
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_books_libraryId ON catalog_books (libraryId)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_books_seriesId ON catalog_books (seriesId)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_books_libraryId_title ON catalog_books (libraryId, title)")
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_books_libraryId_author ON catalog_books (libraryId, author)")
+
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS catalog_book_series (
+            bookId TEXT NOT NULL,
+            seriesId TEXT NOT NULL,
+            sequence TEXT,
+            PRIMARY KEY(bookId, seriesId)
+        )
+        """.trimIndent(),
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_book_series_seriesId ON catalog_book_series (seriesId)")
+
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS catalog_series (
+            id TEXT NOT NULL PRIMARY KEY,
+            libraryId TEXT,
+            name TEXT NOT NULL,
+            author TEXT,
+            bookCount INTEGER NOT NULL,
+            coverItemIds TEXT,
+            description TEXT,
+            addedAt INTEGER NOT NULL,
+            updatedAt INTEGER NOT NULL
+        )
+        """.trimIndent(),
+      )
+      db.execSQL("CREATE INDEX IF NOT EXISTS index_catalog_series_libraryId ON catalog_series (libraryId)")
+
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS catalog_state (
+            libraryId TEXT NOT NULL PRIMARY KEY,
+            lastSyncedAt INTEGER NOT NULL
+        )
+        """.trimIndent(),
+      )
+
+      val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
+      db
+        .query(
+          """
+          SELECT id, libraryItemId, episodeId, libraryType, displayTitle, displayAuthor,
+                 duration, startTime, currentTime, timeListening, startedAt, updatedAt
+          FROM offline_playback_session
+          """.trimIndent(),
+        ).use { cursor ->
+          while (cursor.moveToNext()) {
+            val sessionId = cursor.getString(0)
+            val startedAt = cursor.getLong(10)
+            val updatedAt = cursor.getLong(11)
+            val session =
+              OfflineSession(
+                id = sessionId,
+                libraryItemId = cursor.getString(1),
+                episodeId = if (cursor.isNull(2)) null else cursor.getString(2),
+                libraryType =
+                  runCatching { LibraryType.valueOf(cursor.getString(3)) }
+                    .getOrDefault(LibraryType.LIBRARY),
+                displayTitle = cursor.getString(4),
+                displayAuthor = if (cursor.isNull(5)) null else cursor.getString(5),
+                duration = cursor.getDouble(6),
+                startTime = cursor.getDouble(7),
+                currentTime = cursor.getDouble(8),
+                timeListening = cursor.getDouble(9),
+                startedAt = startedAt,
+                updatedAt = updatedAt,
+              )
+
+            db.execSQL(
+              """
+              INSERT OR REPLACE INTO pending_actions (id, type, payload, createdAt, updatedAt, attempts, lastError, state)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              """.trimIndent(),
+              arrayOf<Any?>(
+                PendingActionRepository.offlineSessionActionId(sessionId),
+                PendingActionType.OFFLINE_SESSION.name,
+                offlineSessionAdapter.toJson(session),
+                startedAt,
+                updatedAt,
+                0,
+                null,
+                PendingActionState.PENDING.name,
+              ),
+            )
+          }
+        }
+
+      val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
+      db
+        .query(
+          """
+          SELECT title, libraryItemId, createdAt, totalPosition, syncState
+          FROM cached_bookmark
+          WHERE syncState IN (2, 3)
+          """.trimIndent(),
+        ).use { cursor ->
+          while (cursor.moveToNext()) {
+            val title = cursor.getString(0)
+            val libraryItemId = cursor.getString(1)
+            val createdAt = cursor.getLong(2)
+            val totalPosition = cursor.getLong(3)
+            val syncState = cursor.getInt(4)
+
+            val (actionId, actionType) =
+              when (syncState) {
+                2 -> {
+                  PendingActionRepository.bookmarkCreateActionId(libraryItemId, totalPosition) to
+                    PendingActionType.BOOKMARK_CREATE.name
+                }
+
+                else -> {
+                  PendingActionRepository.bookmarkDeleteActionId(libraryItemId, totalPosition) to
+                    PendingActionType.BOOKMARK_DELETE.name
+                }
+              }
+
+            val payload =
+              BookmarkPayload(
+                libraryItemId = libraryItemId,
+                title = title,
+                totalPosition = totalPosition.toDouble(),
+                createdAt = createdAt,
+              )
+
+            db.execSQL(
+              """
+              INSERT OR REPLACE INTO pending_actions (id, type, payload, createdAt, updatedAt, attempts, lastError, state)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              """.trimIndent(),
+              arrayOf<Any?>(
+                actionId,
+                actionType,
+                bookmarkAdapter.toJson(payload),
+                createdAt,
+                createdAt,
+                0,
+                null,
+                PendingActionState.PENDING.name,
+              ),
+            )
+          }
+        }
+
+      db.execSQL("DROP TABLE offline_playback_session")
     }
   }

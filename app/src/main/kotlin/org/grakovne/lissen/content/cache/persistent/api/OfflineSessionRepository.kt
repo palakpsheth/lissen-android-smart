@@ -1,12 +1,10 @@
 package org.grakovne.lissen.content.cache.persistent.api
 
-import org.grakovne.lissen.content.cache.persistent.converter.toDomain
-import org.grakovne.lissen.content.cache.persistent.converter.toEntity
-import org.grakovne.lissen.content.cache.persistent.dao.OfflineSessionDao
-import org.grakovne.lissen.content.cache.persistent.entity.OfflineSessionEntity
+import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
+import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.accumulateOfflineSession
 import timber.log.Timber
@@ -18,8 +16,10 @@ import javax.inject.Singleton
 class OfflineSessionRepository
   @Inject
   constructor(
-    private val dao: OfflineSessionDao,
+    private val pendingActions: PendingActionRepository,
   ) {
+    private val adapter = moshi.adapter(OfflineSession::class.java)
+
     suspend fun record(
       sessionId: String,
       item: DetailedItem,
@@ -28,34 +28,54 @@ class OfflineSessionRepository
       progress: PlaybackProgress,
       timeListened: Double,
     ) {
+      val actionId = PendingActionRepository.offlineSessionActionId(sessionId)
+      val existing =
+        pendingActions
+          .fetchById(actionId)
+          ?.takeIf { it.type == PendingActionType.OFFLINE_SESSION }
+          ?.let { decodeSession(it.payload) }
+      val now = Instant.now().toEpochMilli()
+
       val session =
         accumulateOfflineSession(
-          existing = dao.fetchById(sessionId)?.toDomain(),
+          existing = existing,
           sessionId = sessionId,
           item = item,
           libraryType = libraryType,
           chapterIndex = chapterIndex,
           progress = progress,
           timeListened = timeListened,
-          now = Instant.now().toEpochMilli(),
+          now = now,
         ) ?: return
 
       Timber.d(
         "Recording offline session $sessionId for ${item.id}: position=${session.currentTime.toInt()}s, listened=${session.timeListening.toInt()}s",
       )
-      dao.upsert(session.toEntity())
+      pendingActions.enqueueOfflineSession(session, now = now)
     }
 
-    suspend fun fetch(): List<OfflineSession> = dao.fetchAll().map(OfflineSessionEntity::toDomain)
+    suspend fun fetch(): List<OfflineSession> =
+      pendingActions
+        .fetchAll()
+        .asSequence()
+        .filter { it.type == PendingActionType.OFFLINE_SESSION }
+        .mapNotNull { decodeSession(it.payload) }
+        .sortedBy { it.startedAt }
+        .toList()
 
     suspend fun drop(ids: Collection<String>) {
       if (ids.isEmpty()) return
-      dao.deleteByIds(ids.toList())
+      pendingActions.deleteByIds(ids.map(PendingActionRepository::offlineSessionActionId))
     }
 
     /** The rows belong to one login. Both a logout and a new login drop them. */
     suspend fun dropAll() {
-      val dropped = dao.deleteAll()
-      Timber.d("Dropped $dropped offline session(s)")
+      pendingActions.dropOfflineSessions()
+      Timber.d("Dropped offline session(s)")
     }
+
+    private fun decodeSession(payload: String): OfflineSession? =
+      runCatching { adapter.fromJson(payload) }
+        .onFailure { Timber.w(it, "Unable to decode offline session payload") }
+        .getOrNull()
   }

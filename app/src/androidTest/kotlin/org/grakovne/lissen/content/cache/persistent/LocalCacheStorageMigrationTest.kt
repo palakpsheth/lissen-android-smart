@@ -3,6 +3,10 @@ package org.grakovne.lissen.content.cache.persistent
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.domain.BookmarkPayload
+import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.OfflineSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -606,6 +610,107 @@ class LocalCacheStorageMigrationTest {
       assertTrue(cursor.moveToFirst())
       assertEquals("PODCAST", cursor.getString(cursor.getColumnIndexOrThrow("libraryType")))
       assertEquals(120.0, cursor.getDouble(cursor.getColumnIndexOrThrow("currentTime")), 0.0)
+    }
+  }
+
+  @Test
+  fun migrate26To27_createsOutboxDownloadAndCatalogTables_andMigratesQueues() {
+    helper.createDatabase(TEST_DB, 26).use { db ->
+      db.execSQL(
+        "INSERT INTO detailed_books (id, title, duration, createdAt, updatedAt, libraryId) VALUES ('book-1', 'Dune', 0, 0, 0, 'lib-1')",
+      )
+      db.execSQL("INSERT INTO media_progress (bookId, currentTime, isFinished, lastUpdate) VALUES ('book-1', 42.0, 0, 1000)")
+      db.execSQL(
+        """
+        INSERT INTO offline_playback_session (id, libraryItemId, episodeId, libraryType, displayTitle, displayAuthor, duration, startTime, currentTime, timeListening, startedAt, updatedAt)
+        VALUES ('session-1', 'book-1', NULL, 'LIBRARY', 'Dune', 'Frank Herbert', 300.0, 10.0, 55.0, 45.0, 1000, 46000)
+        """.trimIndent(),
+      )
+      db.execSQL(
+        "INSERT INTO cached_bookmark (id, title, libraryItemId, createdAt, totalPosition, syncState) VALUES ('book-1:42', 'Mark', 'book-1', 2000, 42, 2)",
+      )
+      db.execSQL(
+        "INSERT INTO cached_bookmark (id, title, libraryItemId, createdAt, totalPosition, syncState) VALUES ('book-1:43', 'Gone', 'book-1', 2001, 43, 3)",
+      )
+      db.execSQL(
+        "INSERT INTO cached_bookmark (id, title, libraryItemId, createdAt, totalPosition, syncState) VALUES ('book-1:44', 'Synced', 'book-1', 2002, 44, 1)",
+      )
+    }
+
+    val db = helper.runMigrationsAndValidate(TEST_DB, 27, true, MIGRATION_26_27)
+
+    val offlineAdapter = moshi.adapter(OfflineSession::class.java)
+    val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
+
+    db.query("SELECT id, type, payload, state FROM pending_actions ORDER BY id ASC").use { cursor ->
+      val rows = mutableListOf<Triple<String, String, String>>()
+      val states = mutableListOf<String>()
+      while (cursor.moveToNext()) {
+        rows += Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))
+        states += cursor.getString(3)
+      }
+
+      assertEquals(
+        listOf(
+          "bookmark:create:book-1:42" to "BOOKMARK_CREATE",
+          "bookmark:delete:book-1:43" to "BOOKMARK_DELETE",
+          "offline_session:session-1" to "OFFLINE_SESSION",
+        ),
+        rows.map { it.first to it.second },
+      )
+      assertEquals(listOf("PENDING", "PENDING", "PENDING"), states)
+
+      val offline = offlineAdapter.fromJson(rows[2].third)
+      assertEquals("book-1", offline?.libraryItemId)
+      assertEquals(LibraryType.LIBRARY, offline?.libraryType)
+      assertEquals(55.0, offline?.currentTime)
+
+      val create = bookmarkAdapter.fromJson(rows[0].third)
+      assertEquals("Mark", create?.title)
+      assertEquals(42.0, create?.totalPosition)
+
+      val delete = bookmarkAdapter.fromJson(rows[1].third)
+      assertEquals("Gone", delete?.title)
+      assertEquals(43.0, delete?.totalPosition)
+    }
+
+    db
+      .query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pending_actions','download_queue','catalog_books','catalog_book_series','catalog_series','catalog_state','offline_playback_session') ORDER BY name",
+      ).use { cursor ->
+        val names = mutableListOf<String>()
+        while (cursor.moveToNext()) names += cursor.getString(0)
+        assertEquals(
+          listOf("catalog_book_series", "catalog_books", "catalog_series", "catalog_state", "download_queue", "pending_actions"),
+          names,
+        )
+      }
+
+    db.query("SELECT COUNT(*) FROM detailed_books WHERE id = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+
+    db.query("SELECT currentTime FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(42.0, cursor.getDouble(0), 0.0)
+    }
+  }
+
+  @Test
+  fun migrateFrom25To27_appliesEveryStepInChain() {
+    helper.createDatabase(TEST_DB, 25).use { db ->
+      db.execSQL(
+        "INSERT INTO detailed_books (id, title, duration, createdAt, updatedAt, libraryId) VALUES ('book-1', 'Dune', 120, 0, 0, 'lib-1')",
+      )
+      db.execSQL("INSERT INTO media_progress (bookId, currentTime, isFinished, lastUpdate) VALUES ('book-1', 15.0, 0, 500)")
+    }
+
+    val db = helper.runMigrationsAndValidate(TEST_DB, 27, true, MIGRATION_25_26, MIGRATION_26_27)
+
+    db.query("SELECT currentTime FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(15.0, cursor.getDouble(0), 0.0)
     }
   }
 

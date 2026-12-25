@@ -5,91 +5,108 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.test.runTest
-import org.grakovne.lissen.content.cache.persistent.dao.OfflineSessionDao
-import org.grakovne.lissen.content.cache.persistent.entity.OfflineSessionEntity
+import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.OfflineSession
+import org.grakovne.lissen.domain.PendingAction
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
 class OfflineSessionRepositoryTest {
-  private val dao = mockk<OfflineSessionDao>(relaxed = true)
-  private val repository = OfflineSessionRepository(dao)
+  private val pendingActions = mockk<PendingActionRepository>(relaxed = true)
+  private val repository = OfflineSessionRepository(pendingActions)
 
   @Test
-  fun `fetch converts every stored row`() =
+  fun `fetch returns decoded offline sessions ordered by startedAt`() =
     runTest {
-      coEvery { dao.fetchAll() } returns listOf(entity())
+      coEvery { pendingActions.fetchAll() } returns
+        listOf(
+          offlineAction(session(id = "s2", startedAt = 2_000L)),
+          PendingAction("progress:b1", PendingActionType.PROGRESS_UPDATE, "{}", 1L, 1L, 0, null, PendingActionState.PENDING),
+          offlineAction(session(id = "s1", startedAt = 1_000L)),
+        )
 
       val result = repository.fetch()
 
-      assertEquals(listOf("session"), result.map { it.id })
-      assertEquals(listOf(LibraryType.LIBRARY), result.map { it.libraryType })
+      assertEquals(listOf("s1", "s2"), result.map { it.id })
+      assertEquals(listOf(LibraryType.LIBRARY, LibraryType.LIBRARY), result.map { it.libraryType })
     }
 
   @Test
   fun `a first snapshot with nothing listened opens no row`() =
     runTest {
-      coEvery { dao.fetchById("session") } returns null
+      coEvery { pendingActions.fetchById("offline_session:session") } returns null
 
       repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 0.0)
 
-      coVerify(exactly = 0) { dao.upsert(any()) }
+      coVerify(exactly = 0) { pendingActions.enqueueOfflineSession(any(), any()) }
     }
 
   @Test
-  fun `a first snapshot with listened time opens the row`() =
+  fun `a first snapshot with listened time enqueues an offline session`() =
     runTest {
-      val stored = slot<OfflineSessionEntity>()
-      coEvery { dao.fetchById("session") } returns null
-      coEvery { dao.upsert(capture(stored)) } returns Unit
+      val stored = slot<OfflineSession>()
+      coEvery { pendingActions.fetchById("offline_session:session") } returns null
 
       repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 4.0)
 
+      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any()) }
       assertEquals("session", stored.captured.id)
       assertEquals(4.0, stored.captured.timeListening)
       assertEquals(5.0, stored.captured.startTime)
     }
 
   @Test
-  fun `an existing row is advanced in place`() =
+  fun `record accumulates into the existing offline session action`() =
     runTest {
-      val stored = slot<OfflineSessionEntity>()
-      coEvery { dao.fetchById("session") } returns entity()
-      coEvery { dao.upsert(capture(stored)) } returns Unit
+      val stored = slot<OfflineSession>()
+      coEvery { pendingActions.fetchById("offline_session:s1") } returns
+        offlineAction(session(id = "s1", currentTime = 30.0, timeListening = 20.0))
 
-      repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(30.0, 30.0), timeListened = 5.0)
+      repository.record(
+        sessionId = "s1",
+        item = item(),
+        libraryType = LibraryType.LIBRARY,
+        chapterIndex = 0,
+        progress = PlaybackProgress(currentTotalTime = 45.0, currentChapterTime = 45.0),
+        timeListened = 15.0,
+      )
 
-      assertEquals(30.0, stored.captured.currentTime)
-      assertEquals(15.0, stored.captured.timeListening)
+      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any()) }
+      assertEquals("s1", stored.captured.id)
+      assertEquals(45.0, stored.captured.currentTime)
+      assertEquals(35.0, stored.captured.timeListening)
       assertEquals(10.0, stored.captured.startTime)
     }
 
   @Test
-  fun `drop removes the given rows`() =
+  fun `drop removes the prefixed ids`() =
     runTest {
-      repository.drop(setOf("a", "b"))
+      repository.drop(listOf("s1", "s2"))
 
-      coVerify(exactly = 1) { dao.deleteByIds(match { it.toSet() == setOf("a", "b") }) }
+      coVerify(exactly = 1) {
+        pendingActions.deleteByIds(match { it.toSet() == setOf("offline_session:s1", "offline_session:s2") })
+      }
     }
 
   @Test
-  fun `drop with no ids does not query room`() =
+  fun `drop with no ids does not query outbox`() =
     runTest {
       repository.drop(emptyList())
 
-      coVerify(exactly = 0) { dao.deleteByIds(any()) }
+      coVerify(exactly = 0) { pendingActions.deleteByIds(any()) }
     }
 
   @Test
-  fun `dropAll clears the table`() =
+  fun `dropAll clears offline sessions in outbox`() =
     runTest {
-      coEvery { dao.deleteAll() } returns 3
-
       repository.dropAll()
 
-      coVerify(exactly = 1) { dao.deleteAll() }
+      coVerify(exactly = 1) { pendingActions.dropOfflineSessions() }
     }
 
   private fun item() =
@@ -113,19 +130,35 @@ class OfflineSessionRepositoryTest {
       updatedAt = 0L,
     )
 
-  private fun entity() =
-    OfflineSessionEntity(
-      id = "session",
-      libraryItemId = "item",
-      episodeId = null,
-      libraryType = LibraryType.LIBRARY,
-      displayTitle = "Book",
-      displayAuthor = "Author",
-      duration = 300.0,
-      startTime = 10.0,
-      currentTime = 20.0,
-      timeListening = 10.0,
-      startedAt = 1_000L,
-      updatedAt = 2_000L,
+  private fun session(
+    id: String = "session",
+    currentTime: Double = 20.0,
+    timeListening: Double = 10.0,
+    startedAt: Long = 1_000L,
+  ) = OfflineSession(
+    id = id,
+    libraryItemId = "item",
+    episodeId = null,
+    libraryType = LibraryType.LIBRARY,
+    displayTitle = "Book",
+    displayAuthor = "Author",
+    duration = 300.0,
+    startTime = 10.0,
+    currentTime = currentTime,
+    timeListening = timeListening,
+    startedAt = startedAt,
+    updatedAt = 2_000L,
+  )
+
+  private fun offlineAction(session: OfflineSession) =
+    PendingAction(
+      id = "offline_session:${session.id}",
+      type = PendingActionType.OFFLINE_SESSION,
+      payload = moshi.adapter(OfflineSession::class.java).toJson(session),
+      createdAt = session.startedAt,
+      updatedAt = session.updatedAt,
+      attempts = 0,
+      lastError = null,
+      state = PendingActionState.PENDING,
     )
 }

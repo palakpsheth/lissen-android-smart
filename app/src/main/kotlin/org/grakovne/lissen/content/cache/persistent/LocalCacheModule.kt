@@ -10,7 +10,9 @@ import dagger.hilt.components.SingletonComponent
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookmarkDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedLibraryDao
-import org.grakovne.lissen.content.cache.persistent.dao.OfflineSessionDao
+import org.grakovne.lissen.content.cache.persistent.dao.CatalogDao
+import org.grakovne.lissen.content.cache.persistent.dao.DownloadQueueDao
+import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
 import javax.inject.Singleton
 
 @Module
@@ -56,6 +58,7 @@ object LocalCacheModule {
       .addMigrations(MIGRATION_23_24)
       .addMigrations(MIGRATION_24_25)
       .addMigrations(MIGRATION_25_26)
+      .addMigrations(MIGRATION_26_27)
       .build()
   }
 
@@ -73,5 +76,13 @@ object LocalCacheModule {
 
   @Provides
   @Singleton
-  fun provideOfflineSessionDao(appDatabase: LocalCacheStorage): OfflineSessionDao = appDatabase.offlineSessionDao()
+  fun providePendingActionDao(appDatabase: LocalCacheStorage): PendingActionDao = appDatabase.pendingActionDao()
+
+  @Provides
+  @Singleton
+  fun provideDownloadQueueDao(appDatabase: LocalCacheStorage): DownloadQueueDao = appDatabase.downloadQueueDao()
+
+  @Provides
+  @Singleton
+  fun provideCatalogDao(appDatabase: LocalCacheStorage): CatalogDao = appDatabase.catalogDao()
 }
