@@ -19,6 +19,7 @@ Legend: ✅ covered · ⬜ gap, feasible on the CI emulator · 🚫 blocked (rea
 | `RobustnessFlowE2ETest` | 1 | 7.3 rotation during playback |
 | `ShortcutFlowE2eTest` | 3 | registration after playback, drawer shortcut, intent launch |
 | `WidgetFlowE2eTest` | 4 | placeholder tap opens app, state widget controls, cover widget controls, small cover widget controls |
+| `SeriesExperienceE2ETest` | 5 | 8.1–8.5 (series links & `SeriesScreen`, split Continue listening, long-press mark completed/new outbox sync, download pause/resume/delete, cold-restart offline cached browse under R8) |
 
 Everything covered so far is the **direct scenario**: the control is present, the primary
 action works, the UI comes back. Nothing covers invalid input, empty results, cancellation,
@@ -76,11 +77,32 @@ content description, or visible string on `main`.
 | G26 | Color scheme survives restart (5.1b) | set Black → force-stop → relaunch → Appearance shows "Black" → revert to System | ✅ |
 | G27 | Download network policy (5.12) | Downloads → "Use for automatic downloads" → pick "WiFi or cellular network" → row reflects → revert "WiFi only" | 🚫 row disabled until automatic downloads are on, and downloads never complete on the emulator |
 
+### Series experience, outbox, downloads & offline catalogue (Phase 8 — R8 `minifiedTest`)
+
+| ID | Case | Plan | Status |
+|---|---|---|---|
+| S01 | Series links → `SeriesScreen` → player & Info sheet (8.1) | `book-1` → `playerSeriesLink_0` → `seriesScreen` ordered `book-1`/`book-2`/`book-4` (no `book-3`) → `seriesBook_book-2` → `playerInfoButton` → `"Midnight Tales #2"` → `seriesScreen` | ✅ |
+| S02 | Split Continue listening (8.2) | `booksInProgressHeader` + `seriesInProgressHeader` visible; long-press `bookInProgress_book-1` opens book action sheet; tap `seriesInProgress_midnight_tales` opens `book-1` in player | ✅ |
+| S03 | Long-press mark completed / mark new outbox sync (8.3) | Long-press `seriesBook_book-2` → "Mark as completed" → `Finished` + server `/api/me/progress/book-2` `isFinished=true`; "Mark as new" → `Not started` + server progress cleared (`404` or `isFinished=false, currentTime=0.0`) | ✅ |
+| S04 | Download pause / resume / delete (8.4) | `/__download_config` throttled stream → Downloads sheet shows "Entire series", starts "Entire book", `Pause` → `Resume`/`Delete` (`Paused`) → `Resume` → `Pause` → `Delete` | ✅ |
+| S05 | Offline / cached browse after cold restart (8.5) | Warm Room catalogue + HTTP cache online → `cmd connectivity airplane-mode enable` → `am force-stop` → relaunch renders `seriesItem_series-1` and opens `seriesScreen` (`book-1`/`book-2`/`book-4`) offline | ✅ |
+
+### Debug `androidTest` vs R8 `minifiedTest` coverage boundary (Series experience)
+
+| Capability | Debug `androidTest` (`compose-ui` shard) | R8 `minifiedTest` (`r8-core` shard) |
+|---|---|---|
+| Series route, header, rows, badges & states | `SeriesRouteTest`, `SeriesScreenTest`, `TrackDetailsComposableTest`, `MediaDetailComposableTest`, `SeriesE2ETest` | `SeriesExperienceE2ETest` (`S01`) |
+| Split Continue listening & carousel long-press | `BookCoverCarouselTest`, `ContinueListeningComposableTest`, `ContinueListeningE2ETest` | `SeriesExperienceE2ETest` (`S02`) |
+| Book/Series action sheets, confirmations & outbox | `BookActionSheetTest`, `SeriesActionSheetTest`, `SeriesComposableTest`, `SeriesE2ETest`, `ContinueListeningE2ETest` | `SeriesExperienceE2ETest` (`S03`) |
+| Download queue pause/resume/delete/retry & notifications | `DownloadsComposableTest`, `ContentCachingNotificationServiceTest`, `ContentCachingRollbackIntegrationTest`, `DownloadControlE2ETest` | `SeriesExperienceE2ETest` (`S04`) |
+| Room v27 schema migrations, catalogue mirror & offline browse | `LocalCacheStorageMigrationTest`, `CatalogRepositoryTest` | `SeriesExperienceE2ETest` (`S05`) |
+| Multi-theme / landscape / `1.3x` font-scale visual audit | `SeriesExperienceUxVisualAndroidTest` (`18_`–`25_`) | — (visual pixel audits run in debug Compose; R8 verifies shrunk runtime wiring) |
+
 ## 3. Blocked — recorded, not testable here
 
 | Case | Why |
 |---|---|
-| Phase 6 (download → offline → saved content) | downloads stall on the headless emulator (4% forever); `Shell.wifi` offline playback has nothing downloaded to play |
+| Phase 6 (download → offline → saved content on public demo) | downloads stall on the remote public demo (4% forever); deterministic local mock-server download pause/resume/delete (`S04`) and cold-restart offline catalogue browse (`S05`) are covered in `SeriesExperienceE2ETest` |
 | 7.1 resume at saved position | position clock frozen; G10 asserts the observable half (same chapter) |
 | 7.2 network cut during playback | same clock problem + flaky emulator link |
 | Toggle on/off state assertions (Material You, SSL bypass, autodownload…) | toggles expose no `checkable`/`checked` node; only row presence is assertable |

@@ -165,6 +165,30 @@ effect (where observable in UI), restore default, back out.
 | 7.1 | Process kill during playback | NOT covered: "resume at saved position" needs a live position clock, which is frozen on this emulator (see limitations) |
 | 7.2 | Network cut during playback | NOT covered: playback position cannot be observed here, and the emulator network is already flaky for the remote demo server |
 
+## Phase 8 — Series experience, outbox actions, download controls & offline catalogue cache (Lissen Smart fork)
+
+Runs against the R8-minified APK (`com.triplicatebio.lissen.minified`) and the deterministic
+local mock Audiobookshelf server (`scripts/mock_abs_server.py`, ABS 2.37.1 parity) in
+`SeriesExperienceE2ETest` (`MINIFIED_CORE_CLASSES`). Bottom sheets (`BookActionSheet`,
+`SeriesActionSheet`, `MediaDetailComposable`, `DownloadsComposable`) live in separate modal
+windows without `TestTagsAsResourceId`, so all sheet assertions use visible copy.
+
+| ID | Case | Assertions |
+|---|---|---|
+| 8.1 | Series links → `SeriesScreen` → player & Info sheet link | `playerSeriesLink_0` on `book-1` opens `seriesScreen` (`seriesHeaderTitle = "Midnight Tales"`, rows `seriesBook_book-1`, `seriesBook_book-2`, `seriesBook_book-4` in top-to-bottom sequence order, `seriesBook_book-3` absent); tapping `seriesBook_book-2` loads `Zephyr Night Stories`; `playerInfoButton` → `"Midnight Tales #2"` inside the Info sheet reopens `seriesScreen` |
+| 8.2 | Split Continue listening & series card launch | `booksInProgressHeader` ("Books in progress") and `seriesInProgressHeader` ("Series in progress") render on `LibraryScreen`; long-pressing `bookInProgress_book-1` opens `BookActionSheet` ("Open series"); tapping `seriesInProgress_midnight_tales` opens `A Sleepy Hollow Journey` in the player |
+| 8.3 | Long-press mark completed / mark new outbox sync | Long-pressing `seriesBook_book-2` → "Mark as completed" flips `seriesBookState_book-2` to `Finished` and drains via `PendingActionProcessor` to `/api/me/progress/book-2` (`isFinished = true`); "Mark as new" returns `Not started` and clears server progress (HTTP 404 delete or `isFinished = false, currentTime = 0.0`) |
+| 8.4 | Download pause, resume & delete from player sheet | With `/__download_config` chunk throttling, player Downloads sheet shows "Entire series", starts "Entire book", pauses (`Pause` → `Resume` + `Delete` + `Paused` status), resumes (`Resume` → `Pause` via HTTP Range), pauses again, and deletes (`Delete`) cleanly |
+| 8.5 | Offline cached library & series browse after cold restart | After browsing `book-1`, `Midnight Tales`, and "By Series" grouping online (populating the Room v27 catalogue mirror + disk HTTP cache), enabling `cmd connectivity airplane-mode enable` + `am force-stop` + relaunch still renders `seriesItem_series-1`, and long-press → "Open series" opens `seriesScreen` (`book-1`, `book-2`, `book-4`) offline before restoring connectivity |
+
+### Separation from debug `androidTest` coverage
+
+Fine-grained unit, Room, Compose, and visual checks stay in `app/src/androidTest` (run in the
+`compose-ui` shard of `scripts/ui_emulator_check.sh`):
+- Navigation & Compose screens/sheets: `SeriesRouteTest`, `SeriesScreenTest`, `BookCoverCarouselTest`, `ContinueListeningComposableTest`, `SeriesComposableTest`, `TrackDetailsComposableTest`, `MediaDetailComposableTest`, `BookActionSheetTest`, `SeriesActionSheetTest`, `DownloadsComposableTest`.
+- Persistence, migrations & notifications: `LocalCacheStorageMigrationTest` (v18→v27), `CatalogRepositoryTest`, `ContentCachingNotificationServiceTest`, `ContentCachingRollbackIntegrationTest`.
+- Debug Hilt E2E & visual audit (`18_`–`25_` across Light/Dark/OLED Black, Portrait/Landscape, OS `1.3x` font scale): `SeriesE2ETest`, `ContinueListeningE2ETest`, `DownloadControlE2ETest`, `SeriesExperienceUxVisualAndroidTest`.
+
 ## Excluded as decorative
 
 App artwork/illustrations, GitHub link row, license footer, album artwork pane (visual only),
@@ -195,10 +219,12 @@ The CI emulator is headless with no host audio and no working large-transfer med
 - **Audio/position clock is frozen.** `media_session` position does not advance in real time, so
   "playback progresses over time" cannot be asserted. Playback is covered clock-independently
   (Play → `PLAYING`, seek moves the position, next/previous change the chapter).
-- **Downloads never complete.** A started chapter download stalls at a fixed percentage (observed
-  stuck at 4% for >2 min). "Manage saved content" is a snapshot taken on open, so an in-flight,
-  stalled download does not reliably appear there. Therefore **Phase 6 is not covered**: the
-  Downloads tab options menu is asserted (4.4), but download→offline→saved-content is not.
+- **Downloads never complete on the remote public demo.** Against `https://demo.lissenapp.org`,
+  a started chapter download stalls at a fixed percentage (observed stuck at 4% for >2 min), so
+  Phase 6 remains uncovered against remote demo. Against the deterministic local mock server
+  (`scripts/mock_abs_server.py` with HTTP `Range` + `/__download_config` throttling), download
+  pause/resume/delete (`8.4`) and cold-restart offline catalogue browse (`8.5`) are covered in
+  `SeriesExperienceE2ETest`.
 - **Settings toggles expose no `checkable`/`checked` state** (Material toggles render as plain
   nodes), and **Boosted volume is a continuous dB slider**. Phase 5 therefore covers navigation +
   the Color scheme dialog reflection only; per-toggle state is not asserted (see Phase 5 note).

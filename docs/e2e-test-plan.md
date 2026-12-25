@@ -160,6 +160,38 @@ Assertions combine UI and direct QA stand API checks (`E2E_API_TOKEN`).
 | 10.2 | Network cut during playback, then restore | error handled, playback resumable (`cmd connectivity airplane-mode`) |
 | 10.3 | R8 guard: scan logcat after suite | no `ClassNotFoundException` / `NoSuchMethodError` / `Proguard`-related failures |
 
+### 11. Series experience, action sheets/outbox, download controls & offline catalogue cache (Lissen Smart fork)
+
+These flows run offline against the deterministic local mock Audiobookshelf server
+(`scripts/mock_abs_server.py`, ABS 2.37.1 wire parity: `book-1`..`book-8` including
+`Midnight Tales` `#1/#2/#3`, `Midnight Tales II`, comma-series `book-6`, dual-series `book-7`,
+two-file `book-8`, `/__download_config`, weak ETags / `304`, `PATCH /api/me/progress/batch/update`,
+and `DELETE /api/me/progress/{id}`). Coverage is explicitly split between debug `androidTest`
+and R8 `minifiedTest`:
+
+#### 11.1 Debug `androidTest` coverage (Compose, Room, Hilt & visual audit)
+
+| # | Flow | Debug `androidTest` classes |
+|---|---|---|
+| 11.1a | Series links (Listening now + Info sheet), route encoding & Series screen | `SeriesRouteTest`, `TrackDetailsComposableTest`, `MediaDetailComposableTest`, `SeriesScreenTest`, `SeriesE2ETest` |
+| 11.1b | Split Continue listening ("Books in progress" + "Series in progress") | `BookCoverCarouselTest`, `ContinueListeningComposableTest`, `ContinueListeningE2ETest` |
+| 11.1c | Long-press book/series action sheets, confirmations & optimistic progress marks | `BookActionSheetTest`, `SeriesActionSheetTest`, `SeriesComposableTest`, `SeriesE2ETest`, `ContinueListeningE2ETest` |
+| 11.1d | Download queue controls (pause/resume/stop/delete/retry, entire series, notifications & rollback) | `DownloadsComposableTest`, `ContentCachingNotificationServiceTest`, `ContentCachingRollbackIntegrationTest`, `DownloadControlE2ETest` |
+| 11.1e | Room v27 catalogue mirror, schema migrations (v18→v27) & offline fallbacks | `LocalCacheStorageMigrationTest`, `CatalogRepositoryTest` |
+| 11.1f | Visual screenshot audit (`18_`–`25_` across Light/Dark/OLED Black, Portrait/Landscape, OS `1.3x` font scale) | `SeriesExperienceUxVisualAndroidTest` |
+
+#### 11.2 R8 `minifiedTest` coverage (black-box UiAutomator against `com.triplicatebio.lissen.minified`)
+
+Wired into `MINIFIED_CORE_CLASSES` (`scripts/ui_emulator_check.sh` and `.github/workflows/instrumented_smoke.yml`) via `SeriesExperienceE2ETest`:
+
+| # | Test | Expected |
+|---|---|---|
+| 11.2a | Series link from Listening now & Info sheet → `SeriesScreen` → book player | `playerSeriesLink_0` opens `seriesScreen` (`Midnight Tales` in order `book-1`, `book-2`, `book-4`; excludes `book-3`); tapping `seriesBook_book-2` opens `Zephyr Night Stories`; tapping `"Midnight Tales #2"` inside the Info sheet reopens `seriesScreen` |
+| 11.2b | Split Continue listening | `booksInProgressHeader` ("Books in progress") and `seriesInProgressHeader` ("Series in progress") render; long-pressing `bookInProgress_book-1` opens the book action sheet; tapping `seriesInProgress_midnight_tales` opens `book-1` directly in the player |
+| 11.2c | Long-press mark completed / mark new outbox sync | Long-pressing `seriesBook_book-2` → "Mark as completed" updates `seriesBookState_book-2` to `Finished` and drains to `/api/me/progress/book-2` (`isFinished=true`); "Mark as new" returns `Not started` and clears progress on the server (`DELETE` 404 or `isFinished=false, currentTime=0.0`) |
+| 11.2d | Download pause, resume & delete | With `/__download_config` throttling, player Downloads sheet offers "Entire series", starts "Entire book", transitions `Pause` → `Resume`/`Delete` (with `Paused` status) → `Resume` → `Pause` → `Delete`, and removes the active download without crashing |
+| 11.2e | Offline / cached browse after cold restart | After browsing library, series, and "By Series" grouping online (populating Room catalogue + disk HTTP cache), enabling airplane mode and cold-restarting (`am force-stop`) still renders `seriesItem_series-1` and opens `seriesScreen` (`book-1`, `book-2`, `book-4`) offline |
+
 ## Extension candidates (proposed, not yet scheduled)
 
 | Area | Test | Why |
