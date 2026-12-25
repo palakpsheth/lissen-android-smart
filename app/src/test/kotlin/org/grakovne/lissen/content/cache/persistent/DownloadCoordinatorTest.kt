@@ -1,7 +1,9 @@
 package org.grakovne.lissen.content.cache.persistent
 
 import android.content.Context
+import io.mockk.clearMocks
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -595,8 +597,8 @@ class DownloadCoordinatorTest {
 
       coordinator.removeSeries("series-1")
 
-      io.mockk.coVerify { manager.dropCache("cached-1") }
-      io.mockk.coVerify { manager.dropCache("cached-2") }
+      coVerify { manager.dropCache("cached-1") }
+      coVerify { manager.dropCache("cached-2") }
     }
 
   @Test
@@ -631,6 +633,298 @@ class DownloadCoordinatorTest {
     every { context.getString(R.string.download_error_http, 502) } returns "Error del servidor (502)"
     assertEquals("Error del servidor (502)", coordinator.formatOperationError(OperationError.HttpError(502)))
   }
+
+  @Test
+  fun `resume resumeSeries and resumeAll clear pausedIds and populate queuedIds before serviceStarter and roll back on denial`() =
+    runBlocking {
+      queue.enqueueBook(
+        itemId = "book-1",
+        title = "Book 1",
+        option = AllItemsDownloadOption,
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+      )
+      coordinator.pause("book-1")
+      assertTrue(coordinator.isPaused("book-1"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("book-1"))
+
+      var resumeObservedQueued = false
+      var resumeObservedScheduled = false
+      var resumeObservedPaused = true
+      coordinator.serviceStarter = {
+        resumeObservedQueued = coordinator.hasQueuedWork()
+        resumeObservedScheduled = coordinator.isScheduled("book-1")
+        resumeObservedPaused = coordinator.isPaused("book-1")
+        false
+      }
+
+      coordinator.resume("book-1")
+
+      assertTrue(resumeObservedQueued)
+      assertTrue(resumeObservedScheduled)
+      assertFalse(resumeObservedPaused)
+      assertTrue(coordinator.isPaused("book-1"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("book-1"))
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("book-1").status)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("book-1")?.state)
+
+      queue.enqueueSeries(
+        seriesId = "series-1",
+        seriesTitle = "Saga",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("s1-book-1" to "Saga 1", "s1-book-2" to "Saga 2"),
+      )
+      coordinator.pauseSeries("series-1")
+      assertTrue(coordinator.isPaused("s1-book-1"))
+      assertTrue(coordinator.isPaused("s1-book-2"))
+      assertFalse(coordinator.hasQueuedWork())
+
+      var seriesObservedQueued = false
+      var seriesObservedScheduled = false
+      var seriesObservedPaused = true
+      coordinator.serviceStarter = {
+        seriesObservedQueued = coordinator.hasQueuedWork()
+        seriesObservedScheduled =
+          coordinator.isScheduled("s1-book-1") && coordinator.isScheduled("s1-book-2")
+        seriesObservedPaused =
+          coordinator.isPaused("s1-book-1") || coordinator.isPaused("s1-book-2")
+        false
+      }
+
+      coordinator.resumeSeries("series-1")
+
+      assertTrue(seriesObservedQueued)
+      assertTrue(seriesObservedScheduled)
+      assertFalse(seriesObservedPaused)
+      assertTrue(coordinator.isPaused("s1-book-1"))
+      assertTrue(coordinator.isPaused("s1-book-2"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("s1-book-1"))
+      assertFalse(coordinator.isScheduled("s1-book-2"))
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("s1-book-1").status)
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("s1-book-2").status)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("s1-book-1")?.state)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("s1-book-2")?.state)
+
+      var allObservedQueued = false
+      var allObservedScheduled = false
+      var allObservedPaused = true
+      coordinator.serviceStarter = {
+        allObservedQueued = coordinator.hasQueuedWork()
+        allObservedScheduled =
+          listOf("book-1", "s1-book-1", "s1-book-2").all(coordinator::isScheduled)
+        allObservedPaused =
+          listOf("book-1", "s1-book-1", "s1-book-2").any(coordinator::isPaused)
+        false
+      }
+
+      coordinator.resumeAll()
+
+      assertTrue(allObservedQueued)
+      assertTrue(allObservedScheduled)
+      assertFalse(allObservedPaused)
+      assertTrue(listOf("book-1", "s1-book-1", "s1-book-2").all(coordinator::isPaused))
+      assertFalse(coordinator.hasQueuedWork())
+      assertTrue(listOf("book-1", "s1-book-1", "s1-book-2").none(coordinator::isScheduled))
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("book-1")?.state)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("s1-book-1")?.state)
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("s1-book-2")?.state)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow { emit(CacheState(CacheStatus.Completed, progress = 1.0)) }
+      }
+      var allowedResumeObservedQueued = false
+      coordinator.serviceStarter = {
+        allowedResumeObservedQueued = coordinator.hasQueuedWork()
+        true
+      }
+      coordinator.resumeAll()
+      assertTrue(allowedResumeObservedQueued)
+      awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("book-1").status)
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("s1-book-1").status)
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("s1-book-2").status)
+    }
+
+  @Test
+  fun `retry and retryErrors preserve ERROR state in Room statuses and detached notification when serviceStarter returns false`() =
+    runBlocking {
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          val msg = if (item.id == "err-1") "Disk I/O failure" else "Network timeout"
+          emit(CacheState(CacheStatus.Error, message = msg))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "err-1",
+          title = "Error Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "err-2",
+          title = "Error Book 2",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("err-1")?.state == DownloadQueueState.ERROR &&
+          queue.fetchById("err-2")?.state == DownloadQueueState.ERROR
+      }
+
+      clearMocks(notificationService, answers = false)
+
+      var retryObservedQueued = false
+      var retryObservedScheduled = false
+      coordinator.serviceStarter = {
+        retryObservedQueued = coordinator.hasQueuedWork()
+        retryObservedScheduled = coordinator.isScheduled("err-1")
+        false
+      }
+
+      coordinator.retry("err-1")
+
+      assertTrue(retryObservedQueued)
+      assertTrue(retryObservedScheduled)
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("err-1"))
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-1")?.state)
+      assertEquals("Disk I/O failure", queue.fetchById("err-1")?.lastError)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("err-1").status)
+      assertEquals("Disk I/O failure", coordinator.statusOf("err-1").message)
+      verify(exactly = 0) { notificationService.cancel() }
+      verify {
+        notificationService.updateCachingNotification(
+          match { items -> items.any { it.first.id == "err-1" && it.second.status == CacheStatus.Error } },
+          force = true,
+        )
+      }
+
+      clearMocks(notificationService, answers = false)
+
+      var retryErrorsObservedQueued = false
+      var retryErrorsObservedScheduled = false
+      coordinator.serviceStarter = {
+        retryErrorsObservedQueued = coordinator.hasQueuedWork()
+        retryErrorsObservedScheduled =
+          coordinator.isScheduled("err-1") && coordinator.isScheduled("err-2")
+        false
+      }
+
+      coordinator.retryErrors()
+
+      assertTrue(retryErrorsObservedQueued)
+      assertTrue(retryErrorsObservedScheduled)
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("err-1"))
+      assertFalse(coordinator.isScheduled("err-2"))
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-1")?.state)
+      assertEquals("Disk I/O failure", queue.fetchById("err-1")?.lastError)
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-2")?.state)
+      assertEquals("Network timeout", queue.fetchById("err-2")?.lastError)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("err-1").status)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("err-2").status)
+      verify(exactly = 0) { notificationService.cancel() }
+      verify {
+        notificationService.updateCachingNotification(
+          match { items ->
+            items.map { it.first.id }.containsAll(listOf("err-1", "err-2")) &&
+              items.all { it.second.status == CacheStatus.Error }
+          },
+          force = true,
+        )
+      }
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow { emit(CacheState(CacheStatus.Completed, progress = 1.0)) }
+      }
+      coordinator.serviceStarter = { true }
+      coordinator.retryErrors()
+      awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("err-1").status)
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("err-2").status)
+    }
+
+  @Test
+  fun `enqueueBook and enqueueSeries remove added IDs from queuedIds when serviceStarter returns false`() =
+    runBlocking {
+      var bookObservedQueued = false
+      var bookObservedScheduled = false
+      coordinator.serviceStarter = {
+        bookObservedQueued = coordinator.hasQueuedWork()
+        bookObservedScheduled = coordinator.isScheduled("book-1")
+        false
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "book-1",
+          title = "Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+
+      assertTrue(bookObservedQueued)
+      assertTrue(bookObservedScheduled)
+      assertFalse(coordinator.isScheduled("book-1"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertEquals(DownloadQueueState.QUEUED, queue.fetchById("book-1")?.state)
+
+      var seriesObservedQueued = false
+      var seriesObservedScheduled = false
+      coordinator.serviceStarter = {
+        seriesObservedQueued = coordinator.hasQueuedWork()
+        seriesObservedScheduled =
+          coordinator.isScheduled("book-1") && coordinator.isScheduled("book-2")
+        false
+      }
+
+      val deniedEnqueue =
+        coordinator.enqueueSeries(
+          seriesId = "series-1",
+          seriesTitle = "Saga",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          books = listOf("book-1" to "Book 1", "book-2" to "Book 2"),
+        )
+
+      assertEquals(2, deniedEnqueue.size)
+      assertTrue(seriesObservedQueued)
+      assertTrue(seriesObservedScheduled)
+      assertFalse(coordinator.isScheduled("book-1"))
+      assertFalse(coordinator.isScheduled("book-2"))
+      assertFalse(coordinator.hasQueuedWork())
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow { emit(CacheState(CacheStatus.Completed, progress = 1.0)) }
+      }
+      coordinator.serviceStarter = { true }
+
+      val allowedEnqueue =
+        coordinator.enqueueSeries(
+          seriesId = "series-1",
+          seriesTitle = "Saga",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          books = listOf("book-1" to "Book 1", "book-2" to "Book 2"),
+        )
+
+      assertEquals(2, allowedEnqueue.size)
+      awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("book-1").status)
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("book-2").status)
+    }
 
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {
     withTimeout(2_000) {

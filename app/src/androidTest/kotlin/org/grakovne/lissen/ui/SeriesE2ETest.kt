@@ -23,6 +23,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.content.outbox.PendingActionProcessor
@@ -58,6 +59,9 @@ class SeriesE2ETest {
 
   @Inject
   lateinit var mediaRepository: MediaRepository
+
+  @Inject
+  lateinit var mediaProvider: LissenMediaProvider
 
   @Inject
   lateinit var accountDataResetter: AccountDataResetter
@@ -175,6 +179,9 @@ class SeriesE2ETest {
     // MediaProgress.js:245 invariant (must omit currentTime) while Mark New proves DELETE /api/me/progress/{id}.
     primeMockProgress("book-2", currentTime = 50.0, progress = 0.5)
     primeMockProgress("book-4", currentTime = 50.0, progress = 0.5)
+    runBlocking {
+      mediaProvider.invalidateProgressCache()
+    }
 
     openMidnightTalesSeriesFromPlayer()
 
