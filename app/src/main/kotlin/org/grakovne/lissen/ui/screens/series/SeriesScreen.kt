@@ -118,7 +118,7 @@ fun SeriesScreen(
         seriesName = resolvedTitle,
         libraryId = libraryId,
         libraryType = libraryType,
-        bookIds = state.books.map { it.book.id },
+        bookIds = if (state.loading) emptyList() else state.books.map { it.book.id },
       )
   }
 
@@ -178,20 +178,25 @@ fun SeriesScreen(
   }
 
   seriesActionTarget?.let { target ->
+    val liveTarget =
+      target.copy(
+        seriesName = resolvedTitle,
+        bookIds = if (state.loading) emptyList() else state.books.map { it.book.id },
+      )
     SeriesActionSheet(
-      target = target,
+      target = liveTarget,
       isForceCache = isForceCache,
       onDismissRequest = { seriesActionTarget = null },
       onOpenSeries = {},
-      onDownloadSeries = { actionsViewModel.downloadSeries(target) },
-      onPauseDownloads = { actionsViewModel.pauseSeriesDownloads(target) },
-      onResumeDownloads = { actionsViewModel.resumeSeriesDownloads(target) },
-      onStopDownloads = { actionsViewModel.stopSeriesDownloads(target) },
-      onRemoveDownloads = { actionsViewModel.removeSeriesDownloads(target) },
-      onMarkCompleted = { actionsViewModel.markSeriesCompleted(target) },
-      onMarkNew = { actionsViewModel.markSeriesNew(target) },
+      onDownloadSeries = { actionsViewModel.downloadSeries(liveTarget) },
+      onPauseDownloads = { actionsViewModel.pauseSeriesDownloads(liveTarget) },
+      onResumeDownloads = { actionsViewModel.resumeSeriesDownloads(liveTarget) },
+      onStopDownloads = { actionsViewModel.stopSeriesDownloads(liveTarget) },
+      onRemoveDownloads = { actionsViewModel.removeSeriesDownloads(liveTarget) },
+      onMarkCompleted = { actionsViewModel.markSeriesCompleted(liveTarget) },
+      onMarkNew = { actionsViewModel.markSeriesNew(liveTarget) },
       showOpenSeries = false,
-      bookCount = target.bookIds.size,
+      bookCount = state.books.size,
     )
   }
 }

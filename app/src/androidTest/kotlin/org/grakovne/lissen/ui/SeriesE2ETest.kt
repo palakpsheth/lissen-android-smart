@@ -125,6 +125,8 @@ class SeriesE2ETest {
     composeRule.onNodeWithTag("playerSeriesLink_0").performClick()
     composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesScreen"), TIMEOUT_MS)
     composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesBook_book-1"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesBook_book-2"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesBook_book-4"), TIMEOUT_MS)
   }
 
   @Test
@@ -168,6 +170,7 @@ class SeriesE2ETest {
     composeRule.onNodeWithTag("linkedSearchSeries").performClick()
     composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesScreen"), TIMEOUT_MS)
     composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesBook_book-1"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesBook_book-2"), TIMEOUT_MS)
     composeRule.onNodeWithTag("seriesHeaderTitle").assert(hasText("Midnight Tales")).assertIsDisplayed()
     composeRule.onNodeWithTag("seriesBook_book-2").assertIsDisplayed()
   }
