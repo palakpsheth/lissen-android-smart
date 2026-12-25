@@ -2,28 +2,45 @@ package org.grakovne.lissen.content.cache.persistent
 
 import android.net.Uri
 import androidx.core.net.toFile
+import androidx.room.withTransaction
+import kotlinx.coroutines.flow.Flow
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.effectiveIn
+import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
+import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.MediaProgress
+import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.PagedItems
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
+import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.asLibraryEntries
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
+
+private const val LOCAL_CACHE_SQLITE_BIND_CHUNK_SIZE = 500
 
 @Singleton
 class LocalCacheRepository
@@ -33,7 +50,14 @@ class LocalCacheRepository
     private val cachedLibraryRepository: CachedLibraryRepository,
     private val cachedBookmarkRepository: CachedBookmarkRepository,
     private val offlineSessionRepository: OfflineSessionRepository,
+    private val catalogRepository: CatalogRepository,
+    private val database: LocalCacheStorage,
+    private val pendingActionDao: PendingActionDao,
+    private val outboxGate: OutboxGate,
   ) {
+    private val progressPayloadAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
+    private val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
+
     fun provideFileUri(
       libraryItemId: String,
       fileId: String,
@@ -270,10 +294,111 @@ class LocalCacheRepository
       cachedBookRepository
         .fetchFinishedBookIds(bookIds)
 
+    suspend fun fetchDownloadedIds(ids: List<String>): Set<String> = cachedBookRepository.fetchDownloadedIds(ids)
+
+    suspend fun fetchBookProgressMap(ids: List<String>): Map<String, BookProgress> = cachedBookRepository.fetchBookProgressMap(ids)
+
+    fun observeMediaProgress(bookId: String): Flow<MediaProgress?> = cachedBookRepository.observeMediaProgress(bookId)
+
+    suspend fun applyMediaProgress(
+      bookIds: List<String>,
+      currentTime: Double,
+      isFinished: Boolean,
+      lastUpdate: Long,
+    ) {
+      cachedBookRepository.applyMediaProgress(
+        bookIds = bookIds,
+        currentTime = currentTime,
+        isFinished = isFinished,
+        lastUpdate = lastUpdate,
+      )
+    }
+
+    suspend fun applyProgressMark(
+      bookIds: List<String>,
+      isFinished: Boolean,
+      outboxPayloads: List<ProgressUpdatePayload>,
+      now: Long = System.currentTimeMillis(),
+    ) {
+      if (bookIds.isEmpty() && outboxPayloads.isEmpty()) return
+      val bookIdSet = bookIds.toSet()
+
+      outboxGate.withDbLock {
+        database.withTransaction {
+          cachedBookRepository.applyMediaProgress(
+            bookIds = bookIds,
+            currentTime = 0.0,
+            isFinished = isFinished,
+            lastUpdate = now,
+          )
+
+          outboxPayloads.forEach { payload ->
+            val id = PendingActionRepository.progressActionId(payload.libraryItemId)
+            val existing = pendingActionDao.fetchById(id)?.takeIf { it.id == id }
+            pendingActionDao.upsert(
+              PendingActionEntity(
+                id = id,
+                type = PendingActionType.PROGRESS_UPDATE.name,
+                payload = progressPayloadAdapter.toJson(payload),
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+                attempts = 0,
+                lastError = null,
+                state = PendingActionState.PENDING.name,
+              ),
+            )
+          }
+
+          if (bookIdSet.isNotEmpty()) {
+            val staleSessionIds =
+              pendingActionDao
+                .fetchByType(PendingActionType.OFFLINE_SESSION.name)
+                .mapNotNull { entity ->
+                  val session = runCatching { offlineSessionAdapter.fromJson(entity.payload) }.getOrNull()
+                  if (session != null && session.libraryItemId in bookIdSet) entity.id else null
+                }
+            staleSessionIds.chunked(LOCAL_CACHE_SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+              pendingActionDao.deleteByIds(chunk)
+            }
+          }
+        }
+      }
+    }
+
+    suspend fun applyProgressMark(
+      bookIds: List<String>,
+      isFinished: Boolean,
+      outboxPayload: ProgressUpdatePayload,
+      now: Long = System.currentTimeMillis(),
+    ) = applyProgressMark(
+      bookIds = bookIds,
+      isFinished = isFinished,
+      outboxPayloads = listOf(outboxPayload),
+      now = now,
+    )
+
+    suspend fun dropAllMediaProgress() = cachedBookRepository.dropAllMediaProgress()
+
     suspend fun fetchRecentListenedBooks(libraryId: String): OperationResult<List<RecentBook>> =
       cachedBookRepository
         .fetchRecentBooks(libraryId)
         .let { OperationResult.Success(it) }
+
+    suspend fun fetchContinueListening(
+      libraryId: String,
+      forceCache: Boolean = false,
+    ): OperationResult<ContinueListening> {
+      val books = cachedBookRepository.fetchRecentBooks(libraryId)
+      val series =
+        if (forceCache) {
+          cachedBookRepository.fetchDownloadedSeriesProgress(libraryId)
+        } else {
+          catalogRepository
+            .fetchSeriesInProgress(libraryId)
+            .ifEmpty { cachedBookRepository.fetchDownloadedSeriesProgress(libraryId) }
+        }
+      return OperationResult.Success(ContinueListening(books = books, series = series))
+    }
 
     suspend fun fetchLatestUpdate(libraryId: String) = cachedBookRepository.fetchLatestUpdate(libraryId)
 

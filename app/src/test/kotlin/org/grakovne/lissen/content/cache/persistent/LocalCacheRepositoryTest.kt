@@ -2,31 +2,48 @@ package org.grakovne.lissen.content.cache.persistent
 
 import android.net.Uri
 import androidx.core.net.toFile
+import androidx.room.withTransaction
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import io.mockk.slot
 import io.mockk.unmockkAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
+import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
+import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
+import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
+import org.grakovne.lissen.domain.OfflineSession
+import org.grakovne.lissen.domain.PendingActionState
+import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.RecentBook
+import org.grakovne.lissen.domain.SeriesInProgress
+import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
@@ -43,6 +60,10 @@ class LocalCacheRepositoryTest {
   private val cachedLibraryRepository = mockk<CachedLibraryRepository>(relaxed = true)
   private val cachedBookmarkRepository = mockk<CachedBookmarkRepository>(relaxed = true)
   private val offlineSessionRepository = mockk<OfflineSessionRepository>(relaxed = true)
+  private val catalogRepository = mockk<CatalogRepository>(relaxed = true)
+  private val database = mockk<LocalCacheStorage>(relaxed = true)
+  private val pendingActionDao = mockk<PendingActionDao>(relaxed = true)
+  private val outboxGate = OutboxGate()
 
   private lateinit var repository: LocalCacheRepository
 
@@ -54,6 +75,10 @@ class LocalCacheRepositoryTest {
         cachedLibraryRepository = cachedLibraryRepository,
         cachedBookmarkRepository = cachedBookmarkRepository,
         offlineSessionRepository = offlineSessionRepository,
+        catalogRepository = catalogRepository,
+        database = database,
+        pendingActionDao = pendingActionDao,
+        outboxGate = outboxGate,
       )
   }
 
@@ -547,6 +572,138 @@ class LocalCacheRepositoryTest {
 
         repository.deleteBookmark("book", 10.0)
         coVerify { cachedBookmarkRepository.deleteBookmark("book", 10.0) }
+      }
+
+    @Test
+    fun `bulk progress and download helpers delegate to cachedBookRepository`() =
+      runBlocking {
+        coEvery { cachedBookRepository.fetchDownloadedIds(listOf("b1", "b2")) } returns setOf("b1")
+        val progressMap = mapOf("b1" to BookProgress("b1", 12.0, 0.0, false, 100L))
+        coEvery { cachedBookRepository.fetchBookProgressMap(listOf("b1")) } returns progressMap
+        val observed = MediaProgress(currentTime = 12.0, isFinished = false, lastUpdate = 100L)
+        every { cachedBookRepository.observeMediaProgress("b1") } returns flowOf(observed)
+
+        assertEquals(setOf("b1"), repository.fetchDownloadedIds(listOf("b1", "b2")))
+        assertEquals(progressMap, repository.fetchBookProgressMap(listOf("b1")))
+        assertEquals(observed, repository.observeMediaProgress("b1").first())
+
+        repository.applyMediaProgress(listOf("b1"), currentTime = 0.0, isFinished = true, lastUpdate = 200L)
+        coVerify { cachedBookRepository.applyMediaProgress(listOf("b1"), 0.0, true, 200L) }
+
+        repository.dropAllMediaProgress()
+        coVerify { cachedBookRepository.dropAllMediaProgress() }
+      }
+  }
+
+  @Nested
+  inner class ContinueListeningLocal {
+    @Test
+    fun `forceCache uses only downloaded books and downloaded series progress`() =
+      runBlocking {
+        val recent = RecentBook("b1", "Book 1", null, null, 40, 100L)
+        val downloadedSeries = SeriesInProgress("s1", "Saga", "1", recent, SeriesInProgressKind.CURRENT)
+        coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns listOf(recent)
+        coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns listOf(downloadedSeries)
+
+        val result = repository.fetchContinueListening("lib", forceCache = true) as OperationResult.Success
+
+        assertEquals(ContinueListening(books = listOf(recent), series = listOf(downloadedSeries)), result.data)
+        coVerify(exactly = 0) { catalogRepository.fetchSeriesInProgress(any(), any()) }
+      }
+
+    @Test
+    fun `offline mode prefers catalog series progress when present`() =
+      runBlocking {
+        val recent = RecentBook("b1", "Book 1", null, null, 40, 100L)
+        val catalogSeries = SeriesInProgress("s1", "Saga", "2", recent, SeriesInProgressKind.NEXT)
+        coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns listOf(recent)
+        coEvery { catalogRepository.fetchSeriesInProgress("lib") } returns listOf(catalogSeries)
+
+        val result = repository.fetchContinueListening("lib", forceCache = false) as OperationResult.Success
+
+        assertEquals(ContinueListening(books = listOf(recent), series = listOf(catalogSeries)), result.data)
+        coVerify(exactly = 0) { cachedBookRepository.fetchDownloadedSeriesProgress(any(), any()) }
+      }
+
+    @Test
+    fun `offline mode falls back to downloaded series progress when catalog is empty`() =
+      runBlocking {
+        val recent = RecentBook("b1", "Book 1", null, null, 40, 100L)
+        val downloadedSeries = SeriesInProgress("s1", "Saga", "1", recent, SeriesInProgressKind.CURRENT)
+        coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns listOf(recent)
+        coEvery { catalogRepository.fetchSeriesInProgress("lib") } returns emptyList()
+        coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns listOf(downloadedSeries)
+
+        val result = repository.fetchContinueListening("lib") as OperationResult.Success
+
+        assertEquals(ContinueListening(books = listOf(recent), series = listOf(downloadedSeries)), result.data)
+      }
+  }
+
+  @Nested
+  inner class ApplyProgressMark {
+    @Test
+    fun `upserts progress, enqueues outbox row and removes stale offline sessions in one transaction`() =
+      runBlocking {
+        mockkStatic("androidx.room.RoomDatabaseKt")
+        val blockSlot = slot<suspend () -> Unit>()
+        coEvery { database.withTransaction(capture(blockSlot)) } coAnswers { blockSlot.captured.invoke() }
+
+        val offlineSession =
+          OfflineSession(
+            id = "sess-1",
+            libraryItemId = "b1",
+            episodeId = null,
+            libraryType = LibraryType.LIBRARY,
+            displayTitle = "Book 1",
+            displayAuthor = null,
+            duration = 100.0,
+            startTime = 0.0,
+            currentTime = 40.0,
+            timeListening = 40.0,
+            startedAt = 10L,
+            updatedAt = 20L,
+          )
+        val otherSession = offlineSession.copy(id = "sess-2", libraryItemId = "b2")
+        val sessionAdapter = moshi.adapter(OfflineSession::class.java)
+        coEvery { pendingActionDao.fetchById("progress:b1") } returns null
+        coEvery { pendingActionDao.fetchByType(PendingActionType.OFFLINE_SESSION.name) } returns
+          listOf(
+            PendingActionEntity(
+              "offline_session:sess-1",
+              PendingActionType.OFFLINE_SESSION.name,
+              sessionAdapter.toJson(offlineSession),
+              10L,
+              20L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+            PendingActionEntity(
+              "offline_session:sess-2",
+              PendingActionType.OFFLINE_SESSION.name,
+              sessionAdapter.toJson(otherSession),
+              10L,
+              20L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+          )
+
+        repository.applyProgressMark(
+          bookIds = listOf("b1"),
+          isFinished = true,
+          outboxPayload = ProgressUpdatePayload("b1", isFinished = true),
+          now = 500L,
+        )
+
+        coVerify { cachedBookRepository.applyMediaProgress(listOf("b1"), 0.0, true, 500L) }
+        coVerify {
+          pendingActionDao
+            .upsert(match { it.id == "progress:b1" && it.type == PendingActionType.PROGRESS_UPDATE.name && it.updatedAt == 500L })
+        }
+        coVerify { pendingActionDao.deleteByIds(listOf("offline_session:sess-1")) }
       }
   }
 
