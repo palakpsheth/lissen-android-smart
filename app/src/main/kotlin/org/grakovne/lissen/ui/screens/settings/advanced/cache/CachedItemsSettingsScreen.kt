@@ -71,6 +71,7 @@ import kotlinx.coroutines.launch
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.content.cache.persistent.CacheState
+import org.grakovne.lissen.content.cache.persistent.toCacheState
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DownloadQueueItem
@@ -409,39 +410,6 @@ private fun QueuedDownloadItemComposable(
     }
   }
 }
-
-private fun DownloadQueueItem.toCacheState(): CacheState =
-  when (state) {
-    DownloadQueueState.QUEUED,
-    DownloadQueueState.ACTIVE,
-    -> {
-      CacheState(
-        status = CacheStatus.Caching,
-        progress = progress,
-        bytesDone = bytesDone,
-        bytesTotal = bytesTotal,
-      )
-    }
-
-    DownloadQueueState.PAUSED -> {
-      CacheState(
-        status = CacheStatus.Paused,
-        progress = progress,
-        bytesDone = bytesDone,
-        bytesTotal = bytesTotal,
-      )
-    }
-
-    DownloadQueueState.ERROR -> {
-      CacheState(
-        status = CacheStatus.Error,
-        progress = progress,
-        bytesDone = bytesDone,
-        bytesTotal = bytesTotal,
-        message = lastError,
-      )
-    }
-  }
 
 @Composable
 private fun CachedItemComposable(

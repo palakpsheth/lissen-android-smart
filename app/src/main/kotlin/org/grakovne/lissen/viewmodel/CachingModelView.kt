@@ -22,7 +22,6 @@ import org.grakovne.lissen.common.sortedBySeriesPosition
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CacheState
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
-import org.grakovne.lissen.content.cache.persistent.ContentCachingProgress
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
@@ -47,7 +46,6 @@ class CachingModelView
   @Inject
   constructor(
     private val localCacheRepository: LocalCacheRepository,
-    private val contentCachingProgress: ContentCachingProgress,
     private val contentCachingManager: ContentCachingManager,
     private val downloadCoordinator: DownloadCoordinator,
     private val downloadQueueRepository: DownloadQueueRepository,
@@ -170,7 +168,7 @@ class CachingModelView
             onSuccess = { books ->
               if (books.isEmpty()) {
                 Timber.w("Series $seriesId returned no books, nothing to cache")
-                errorTargetItemId?.let { contentCachingProgress.emit(it, CacheState(CacheStatus.Error)) }
+                errorTargetItemId?.let { downloadCoordinator.reportError(it) }
                 return@foldAsync
               }
 
@@ -204,7 +202,7 @@ class CachingModelView
             onFailure = {
               Timber.e("Unable to fetch series $seriesId for caching: ${it.code}")
               errorTargetItemId?.let { targetId ->
-                contentCachingProgress.emit(targetId, CacheState(CacheStatus.Error))
+                downloadCoordinator.reportError(targetId, downloadCoordinator.formatOperationError(it.code))
               }
             },
           )

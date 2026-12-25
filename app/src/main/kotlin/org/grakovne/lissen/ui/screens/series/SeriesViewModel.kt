@@ -19,6 +19,7 @@ import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.persistent.toCacheState
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookProgress
@@ -26,7 +27,6 @@ import org.grakovne.lissen.domain.BookProgressState
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.CatalogSeries
 import org.grakovne.lissen.domain.DownloadQueueItem
-import org.grakovne.lissen.domain.DownloadQueueState
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.bookProgressState
 import org.grakovne.lissen.domain.mergeBookProgress
@@ -507,39 +507,6 @@ class SeriesViewModel
 
       return isDownloaded to downloadState
     }
-
-    private fun DownloadQueueItem.toCacheState(): CacheState =
-      when (state) {
-        DownloadQueueState.QUEUED,
-        DownloadQueueState.ACTIVE,
-        -> {
-          CacheState(
-            status = CacheStatus.Caching,
-            progress = progress,
-            bytesDone = bytesDone,
-            bytesTotal = bytesTotal,
-          )
-        }
-
-        DownloadQueueState.PAUSED -> {
-          CacheState(
-            status = CacheStatus.Paused,
-            progress = progress,
-            bytesDone = bytesDone,
-            bytesTotal = bytesTotal,
-          )
-        }
-
-        DownloadQueueState.ERROR -> {
-          CacheState(
-            status = CacheStatus.Error,
-            progress = progress,
-            bytesDone = bytesDone,
-            bytesTotal = bytesTotal,
-            message = lastError,
-          )
-        }
-      }
 
     private fun resolveProgressFraction(
       progressState: BookProgressState,

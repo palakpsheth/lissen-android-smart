@@ -21,7 +21,6 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CacheState
 import org.grakovne.lissen.content.cache.persistent.ContentCachingManager
-import org.grakovne.lissen.content.cache.persistent.ContentCachingProgress
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
@@ -52,7 +51,6 @@ import org.junit.jupiter.api.Test
 class CachingModelViewTest {
   private val testDispatcher = UnconfinedTestDispatcher()
   private val localCacheRepository = mockk<LocalCacheRepository>(relaxed = true)
-  private val contentCachingProgress = mockk<ContentCachingProgress>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
   private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
   private val downloadQueueRepository = mockk<DownloadQueueRepository>(relaxed = true)
@@ -77,7 +75,6 @@ class CachingModelViewTest {
     viewModel =
       CachingModelView(
         localCacheRepository = localCacheRepository,
-        contentCachingProgress = contentCachingProgress,
         contentCachingManager = contentCachingManager,
         downloadCoordinator = downloadCoordinator,
         downloadQueueRepository = downloadQueueRepository,
@@ -525,7 +522,7 @@ class CachingModelViewTest {
             books = any(),
           )
         }
-        coVerify { contentCachingProgress.emit("book-1", CacheState(CacheStatus.Error)) }
+        verify { downloadCoordinator.reportError("book-1") }
       }
 
     @Test
@@ -567,6 +564,7 @@ class CachingModelViewTest {
       runTest(testDispatcher) {
         coEvery { mediaProvider.fetchSeriesItems(any(), any(), any(), includeFinished = true) } returns
           OperationResult.Error(OperationError.NetworkError)
+        every { downloadCoordinator.formatOperationError(OperationError.NetworkError) } returns "Network error"
 
         viewModel.cacheSeries(detailedItem(series = listOf(BookSeries("1", "Saga", "series-1"))))
 
@@ -579,7 +577,7 @@ class CachingModelViewTest {
             books = any(),
           )
         }
-        coVerify { contentCachingProgress.emit("book-1", CacheState(CacheStatus.Error)) }
+        verify { downloadCoordinator.reportError("book-1", "Network error") }
       }
 
     private fun book(
