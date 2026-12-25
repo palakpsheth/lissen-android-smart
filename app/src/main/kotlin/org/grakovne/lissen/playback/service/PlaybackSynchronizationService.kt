@@ -74,7 +74,7 @@ class PlaybackSynchronizationService
             player: Player,
             events: Player.Events,
           ) {
-            if (player.playWhenReady && !exoPlayer.isAmbientMediaActive()) {
+            if (player.playWhenReady && events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED) && !exoPlayer.isAmbientMediaActive()) {
               syncSuspendedForFlush = false
             }
             if (syncEvents.any(events::contains)) {
@@ -271,6 +271,24 @@ class PlaybackSynchronizationService
       syncJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
+    }
+
+    fun resetForManualMark(bookId: String) {
+      val currentItem = syncState.value.item
+      if (currentItem?.id != bookId && syncState.value.localSession?.itemId != bookId) return
+
+      Timber.d("Resetting playback synchronization for manual mark on $bookId")
+      if (currentItem?.id == bookId) {
+        suspendSyncForExpirySeek()
+        listeningMark = ListeningMark(playingSince = null, unsyncedMs = 0)
+      }
+      syncState.update { state ->
+        when {
+          state.item?.id == bookId -> state.start(state.item)
+          state.localSession?.itemId == bookId -> state.releaseLocal()
+          else -> state
+        }
+      }
     }
 
     private fun handleSyncEvent() {

@@ -25,6 +25,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.ChaptersTimerOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DurationTimerOption
@@ -1943,6 +1944,179 @@ class MediaRepositoryTest {
         assertNull(repository.timerOption.value, "book B must not inherit book A Smart Sleep")
 
         collectJob.cancel()
+      }
+  }
+
+  @Nested
+  inner class RestartFromBeginning {
+    @Test
+    fun `pauses and seeks to the first chapter start`() =
+      runTest {
+        playing(podcast(progress = progress(65.0)), playing = true)
+        player.calls.clear()
+
+        repository.restartFromBeginning(isFinished = true)
+
+        assertEquals(listOf("pause", "seekTo(0, 0)"), player.calls)
+        assertEquals(0.0, repository.totalPosition.value)
+        assertEquals(0, repository.currentChapterIndex.value)
+        assertEquals(0.0, repository.currentChapterPosition.value)
+        assertEquals(30.0, repository.currentChapterDuration.value)
+        assertFalse(repository.isPlaying.value)
+        assertFalse(mainThread.polling)
+      }
+
+    @Test
+    fun `updates the loaded book progress to the start`() =
+      runTest {
+        playing(podcast(progress = progress(65.0)))
+        player.listener.onEnded()
+        player.calls.clear()
+
+        repository.restartFromBeginning(isFinished = true)
+
+        assertEquals(
+          0.0,
+          repository.playingBook.value
+            ?.progress
+            ?.currentTime,
+        )
+        assertEquals(
+          true,
+          repository.playingBook.value
+            ?.progress
+            ?.isFinished,
+        )
+        assertNull(repository.finishedBook.value)
+        verify {
+          preferences.savePlayingItem(
+            match { it.id == "podcast" && it.progress?.currentTime == 0.0 && it.progress.isFinished },
+          )
+        }
+
+        repository.restartFromBeginning(isFinished = false)
+
+        assertEquals(
+          0.0,
+          repository.playingBook.value
+            ?.progress
+            ?.currentTime,
+        )
+        assertEquals(
+          false,
+          repository.playingBook.value
+            ?.progress
+            ?.isFinished,
+        )
+      }
+
+    @Test
+    fun `falls back to first file duration for zero-chapter books`() =
+      runTest {
+        val zeroChapterBook =
+          podcast(chapters = emptyList()).copy(
+            files =
+              listOf(
+                BookFile(
+                  id = "file-0",
+                  name = "SingleFile.m4b",
+                  duration = 1_845.0,
+                  size = 10_000L,
+                  mimeType = "audio/mp4",
+                ),
+              ),
+            progress = progress(300.0),
+          )
+        playing(zeroChapterBook)
+
+        repository.restartFromBeginning(isFinished = false)
+
+        assertEquals(0.0, repository.totalPosition.value)
+        assertEquals(0, repository.currentChapterIndex.value)
+        assertEquals(0.0, repository.currentChapterPosition.value)
+        assertEquals(1_845.0, repository.currentChapterDuration.value)
+
+        playing(zeroChapterBook.copy(files = emptyList()))
+        repository.restartFromBeginning(isFinished = true)
+
+        assertEquals(0.0, repository.currentChapterDuration.value)
+      }
+
+    @Test
+    fun `clears active ChaptersTimerOption and SmartTimerOption state without re-arming on seek`() =
+      runTest {
+        playing(fourChapterBook(at = 35.0), playing = true)
+        repository.updateTimer(ChaptersTimerOption(3))
+        assertEquals(PlaybackCommand.SetTimer(145.0, ChaptersTimerOption(3)), eventBus.commands.first())
+
+        // Arm pending retargetChaptersTimer on same-position chapter pick (seek from 35s to c1 start 30s moves, then pick c1 again)
+        repository.setChapter(1)
+        eventBus.commands.first()
+        repository.setChapter(1)
+
+        repository.restartFromBeginning(isFinished = true)
+
+        assertNull(repository.timerOption.value)
+        assertNull(repository.timerRemaining.value)
+        assertEquals(PlaybackCommand.CancelTimer, eventBus.commands.first())
+        assertNull(withTimeoutOrNull(50L) { eventBus.commands.first() })
+
+        // Re-arming a 3-chapter timer at 0.0 and crossing to c1 must shrink toward c2 (not retarget for 3 more chapters)
+        repository.updateTimer(ChaptersTimerOption(3))
+        assertEquals(PlaybackCommand.SetTimer(120.0, ChaptersTimerOption(3)), eventBus.commands.first())
+        player.currentMediaItemIndex = 1
+        player.currentPositionMs = 0L
+        player.listener.onPositionDiscontinuity(byPlayback = false)
+        assertEquals(PlaybackCommand.SetTimer(90.0, ChaptersTimerOption(2)), eventBus.commands.first())
+
+        // SmartTimerOption is also stopped and cleared
+        repository.updateTimer(SmartTimerOption)
+        assertEquals(PlaybackCommand.StartSmartTimer(TimerActivationSource.MANUAL), eventBus.commands.first())
+        eventBus.updateSmartSleepProjection(
+          SmartSleepProjectionState(600L, SmartSleepPhase.ARMED_NIGHTSTAND, SmartSleepSurface.NIGHTSTAND, 0.4f),
+        )
+        assertEquals(600L, repository.timerRemaining.value)
+
+        repository.restartFromBeginning(isFinished = false)
+
+        assertNull(repository.timerOption.value)
+        assertNull(repository.timerRemaining.value)
+        assertEquals(PlaybackCommand.StopSmartTimer, eventBus.commands.first())
+      }
+
+    @Test
+    fun `stops active ambient tail before pausing and seeking without rearming flicker`() =
+      runTest {
+        every { preferences.getEffectiveTimerOption("book-1") } returns SmartTimerOption
+        every { ambientTailController.stopAndRestorePausedBook(true) } answers {
+          player.calls.add("stopAndRestorePausedBook")
+          activator.onTimerExpired()
+          isAmbientTailPlaying.value = false
+        }
+
+        playing(podcast(id = "book-1", progress = progress(65.0)), playing = true)
+        eventBus.commands.first()
+
+        isAmbientTailPlaying.value = true
+        eventBus.emit(PlaybackEvent.TimerExpired)
+        assertNull(repository.timerOption.value)
+        player.calls.clear()
+
+        repository.restartFromBeginning(isFinished = true)
+
+        assertEquals(listOf("stopAndRestorePausedBook", "pause", "seekTo(0, 0)"), player.calls)
+        verify(exactly = 1) { smartSleepTimerService.cancelPendingExpiry() }
+        assertNull(repository.timerOption.value)
+        assertEquals(0.0, repository.totalPosition.value)
+      }
+
+    @Test
+    fun `does nothing when no book is loaded`() =
+      runTest {
+        repository.restartFromBeginning(isFinished = true)
+
+        assertTrue(player.calls.isEmpty())
+        assertNull(repository.playingBook.value)
       }
   }
 }

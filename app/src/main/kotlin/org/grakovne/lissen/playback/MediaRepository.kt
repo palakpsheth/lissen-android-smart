@@ -478,6 +478,51 @@ class MediaRepository
       _finishedBook.value = null
     }
 
+    fun restartFromBeginning(isFinished: Boolean) {
+      mainThread.run {
+        val book = _playingBook.value ?: return@run
+        Timber.d("Restarting ${book.id} from the beginning (isFinished=$isFinished)")
+
+        cancelDefaultTimerRetry()
+        smartSleepTimerService.cancelPendingExpiry()
+        if (isAmbientTailActive()) {
+          suppressingAmbientReconcile = true
+          try {
+            ambientTailController.stopAndRestorePausedBook(earlyStop = true)
+          } finally {
+            suppressingAmbientReconcile = false
+          }
+        }
+        clearActiveTimer()
+        _timerRemaining.value = null
+        deferredTimer = deferredTimer?.takeIf { it.bookId == null }
+        playWhenReady = false
+        _isPlaying.value = false
+        progressPoller.stop()
+
+        player.pause()
+        player.whenConnected { player.seekTo(0, 0L) }
+
+        val updatedBook =
+          book.copy(
+            progress =
+              MediaProgress(
+                currentTime = 0.0,
+                isFinished = isFinished,
+                lastUpdate = System.currentTimeMillis(),
+              ),
+          )
+        _totalPosition.value = 0.0
+        _currentChapterIndex.value = 0
+        _currentChapterPosition.value = 0.0
+        _currentChapterDuration.value =
+          book.chapters.firstOrNull()?.duration ?: book.files.firstOrNull()?.duration ?: 0.0
+        _finishedBook.value = null
+        _playingBook.value = updatedBook
+        preferences.savePlayingItem(updatedBook)
+      }
+    }
+
     fun onBookOpened(bookId: String) {
       mainThread.run {
         if (_playingBook.value?.id == bookId && !_isPlaying.value && !isAmbientTailActive()) {
