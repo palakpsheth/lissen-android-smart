@@ -14,6 +14,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
+// Real-data provenance: live ABS 2.37.1 collection (265 series; audited 2026-12-24) contains
+// 3 ',', 3 '&' ("Carter & Lovecraft"), 15 ''', 44 '(...)', 41 ':' ("Star Wars: The New Jedi Order"),
+// and 1 non-ASCII series ("Portal to Xibalbá").
 class SeriesRouteTest {
   @get:Rule
   val composeRule = createComposeRule()
@@ -63,6 +66,8 @@ class SeriesRouteTest {
         Triple("ser/1", "Portal to Xibalbá", LibraryType.LIBRARY),
         Triple("ser-2", "Carter & Lovecraft", LibraryType.LIBRARY),
         Triple("ser-3", "Fred, the Vampire Accountant (GraphicAudio)", LibraryType.PODCAST),
+        Triple("ser-4", "Star Wars: The New Jedi Order", LibraryType.LIBRARY),
+        Triple("ser-5", "Ender's Saga", LibraryType.LIBRARY),
       )
 
     cases.forEach { (id, name, libraryType) ->

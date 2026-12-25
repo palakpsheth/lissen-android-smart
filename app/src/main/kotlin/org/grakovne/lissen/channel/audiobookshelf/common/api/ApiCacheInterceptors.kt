@@ -1,5 +1,6 @@
 package org.grakovne.lissen.channel.audiobookshelf.common.api
 
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
 import java.io.IOException
@@ -15,8 +16,19 @@ object ApiCachePolicy {
       normalized.endsWith("/personalized")
   }
 
+  fun isProgressUrl(url: HttpUrl): Boolean =
+    isProgressPath(url.encodedPath) ||
+      url.queryParameterValues("filter").any { it?.startsWith("progress.") == true }
+
   fun ttlSeconds(path: String): Int =
     if (isProgressPath(path)) {
+      PROGRESS_TTL_SECONDS
+    } else {
+      METADATA_TTL_SECONDS
+    }
+
+  fun ttlSeconds(url: HttpUrl): Int =
+    if (isProgressUrl(url)) {
       PROGRESS_TTL_SECONDS
     } else {
       METADATA_TTL_SECONDS
@@ -36,7 +48,12 @@ class ResponseCacheInterceptor : Interceptor {
       return response
     }
 
-    val ttl = ApiCachePolicy.ttlSeconds(request.url.encodedPath)
+    val contentType = response.header("Content-Type") ?: return response
+    if (!contentType.contains("json", ignoreCase = true)) {
+      return response
+    }
+
+    val ttl = ApiCachePolicy.ttlSeconds(request.url)
     return response
       .newBuilder()
       .header("Cache-Control", "private, max-age=$ttl")

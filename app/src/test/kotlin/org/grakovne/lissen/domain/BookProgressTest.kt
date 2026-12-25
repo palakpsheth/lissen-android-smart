@@ -4,6 +4,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
+// Real-data provenance: live ABS 2.37.1 mediaProgresses table (audited 2026-12-24) includes a
+// zero-duration anomaly row (duration = 0.0, currentTime = 145.2, isFinished = 0, progress = 0.0035)
+// and per-row progressId values required for DELETE /api/me/progress/{id}.
 class BookProgressTest {
   @Test
   fun `newer lastUpdate wins per book`() {

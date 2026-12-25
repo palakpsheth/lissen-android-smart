@@ -95,6 +95,10 @@ COVERS = {
     "book-6": build_cover_png((175, 68, 92)),
     "book-7": build_cover_png((66, 72, 134)),
     "book-8": build_cover_png((188, 146, 56)),
+    "book-9": build_cover_png((112, 128, 144)),
+    "book-10": build_cover_png((142, 68, 173)),
+    "book-11": build_cover_png((41, 128, 185)),
+    "book-12": build_cover_png((39, 174, 96)),
 }
 
 # Deliberately inconsistent server chapter metadata: unsorted, one inverted span, one
@@ -113,7 +117,7 @@ PATHOLOGICAL_CHAPTERS = [
 def chapters_for(b: dict) -> list:
     if b["id"] == "book-3":
         return list(PATHOLOGICAL_CHAPTERS)
-    if b.get("chapters"):
+    if "chapters" in b:
         return list(b["chapters"])
     return [
         {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
@@ -296,6 +300,8 @@ BOOKS = [
         "filename": "solo_drift.wav",
     },
     {
+        # Real-data provenance: ABS 2.37.1 live collection (1,943 books, 265 series) has 3 series
+        # containing ", " in the name, including "Fred, the Vampire Accountant".
         "id": "book-6",
         "ino": "1006",
         "libraryId": LIBRARY_ID,
@@ -328,6 +334,8 @@ BOOKS = [
         "filename": "fred_vampire_01.wav",
     },
     {
+        # Real-data provenance: ABS 2.37.1 live collection has 1 dual-series book ("Night Fall")
+        # appearing in both "Secret Histories (Eddie Drood) #12" and "Nightside #13".
         "id": "book-7",
         "ino": "1007",
         "libraryId": LIBRARY_ID,
@@ -413,8 +421,138 @@ BOOKS = [
             },
         ],
     },
+    {
+        # Real-data provenance: ABS 2.37.1 live collection has 291/1,943 books with 0 chapters
+        # alongside valid audioFiles and positive duration.
+        "id": "book-9",
+        "ino": "1009",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000700000,
+        "updatedAt": 1700000700000,
+        "ctimeMs": 1700000700000,
+        "title": "Chapterless Nocturne",
+        "subtitle": "Zero-Chapter Valid Audio Fixture",
+        "authorId": "author-8",
+        "authorName": "Elena Vance",
+        "authorNameLF": "Vance, Elena",
+        "narrator": "Local Narrator",
+        "genre": "Fiction",
+        "genres": ["Fiction"],
+        "seriesId": None,
+        "seriesName": "",
+        "seriesSeq": "",
+        "series": [],
+        "description": "Real-provenance ABS 2.37.1 fixture with zero chapter markers and valid audioFiles.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-9-main",
+        "filename": "chapterless_nocturne.wav",
+        "chapters": [],
+    },
+    {
+        # Real-data provenance: ABS 2.37.1 live collection series "Star Wars: The New Jedi Order"
+        # has a CAST(sequence AS FLOAT) collision between '01' and range '1-19' (plus ':' in name).
+        "id": "book-10",
+        "ino": "1010",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000800000,
+        "updatedAt": 1700000800000,
+        "ctimeMs": 1700000800000,
+        "title": "Vector Prime",
+        "subtitle": "Float-Collision Single Sequence Fixture",
+        "authorId": "author-9",
+        "authorName": "R. A. Salvatore",
+        "authorNameLF": "Salvatore, R. A.",
+        "narrator": "Marc Thompson",
+        "genre": "Science Fiction",
+        "genres": ["Science Fiction"],
+        "seriesId": "series-sw-njo",
+        "seriesName": "Star Wars: The New Jedi Order",
+        "seriesSeq": "01",
+        "series": [
+            {
+                "id": "series-sw-njo",
+                "name": "Star Wars: The New Jedi Order",
+                "sequence": "01",
+            }
+        ],
+        "description": "Real-provenance ABS 2.37.1 float-collision fixture ('01' vs '1-19').",
+        "publisher": "Random House Audio",
+        "publishedYear": "1999",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-10-main",
+        "filename": "vector_prime.wav",
+    },
+    {
+        # Real-data provenance: paired omnibus range '1-19' colliding at float 1.0 with '01'.
+        "id": "book-11",
+        "ino": "1011",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000900000,
+        "updatedAt": 1700000900000,
+        "ctimeMs": 1700000900000,
+        "title": "New Jedi Order Omnibus",
+        "subtitle": "Float-Collision Range Sequence Fixture",
+        "authorId": "author-9",
+        "authorName": "R. A. Salvatore",
+        "authorNameLF": "Salvatore, R. A.",
+        "narrator": "Marc Thompson",
+        "genre": "Science Fiction",
+        "genres": ["Science Fiction"],
+        "seriesId": "series-sw-njo",
+        "seriesName": "Star Wars: The New Jedi Order",
+        "seriesSeq": "1-19",
+        "series": [
+            {
+                "id": "series-sw-njo",
+                "name": "Star Wars: The New Jedi Order",
+                "sequence": "1-19",
+            }
+        ],
+        "description": "Real-provenance ABS 2.37.1 range sequence fixture colliding with '01' at float 1.0.",
+        "publisher": "Random House Audio",
+        "publishedYear": "2003",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-11-main",
+        "filename": "njo_omnibus.wav",
+    },
+    {
+        # Real-data provenance: ABS 2.37.1 live collection non-ASCII series name ("Portal to Xibalbá").
+        "id": "book-12",
+        "ino": "1012",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700001000000,
+        "updatedAt": 1700001000000,
+        "ctimeMs": 1700001000000,
+        "title": "Portal to Xibalbá",
+        "subtitle": "Unicode Diacritic Series Fixture",
+        "authorId": "author-10",
+        "authorName": "J. E. Feldman",
+        "authorNameLF": "Feldman, J. E.",
+        "narrator": "Local Narrator",
+        "genre": "Fantasy",
+        "genres": ["Fantasy"],
+        "seriesId": "series-xibalba",
+        "seriesName": "Portal to Xibalbá",
+        "seriesSeq": "1",
+        "series": [
+            {
+                "id": "series-xibalba",
+                "name": "Portal to Xibalbá",
+                "sequence": "1",
+            }
+        ],
+        "description": "Real-provenance ABS 2.37.1 Unicode diacritic series fixture.",
+        "publisher": "Lissen Smart Test Press",
+        "publishedYear": "2026",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-12-main",
+        "filename": "portal_to_xibalba.wav",
+    },
 ]
 BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
+ACTIVE_CONTINUE_LISTENING_BOOK_IDS = ("book-1", "book-5")
 
 
 def audio_files_for(b: dict) -> list[dict]:
@@ -540,12 +678,16 @@ class MockAbsState:
     def reset(self) -> None:
         with self.lock:
             now_ms = int(time.time() * 1000)
+            # Real-data provenance: ABS 2.37.1 returns 404 on GET /api/me/progress/{id} for untouched
+            # books (no mediaProgress row); prime only active Continue Listening items so E2E stays green.
             self.progress = {
-                b["id"]: {
-                    "id": f"prog-{b['id']}",
-                    "libraryItemId": b["id"],
+                book_id: {
+                    "id": f"prog-{book_id}",
+                    "libraryItemId": book_id,
                     "episodeId": None,
-                    "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
+                    "duration": float(
+                        BOOKS_BY_ID[book_id].get("duration", AUDIO_DURATION_SEC)
+                    ),
                     "currentTime": 0.0,
                     "isFinished": False,
                     "hideFromContinueListening": False,
@@ -554,7 +696,8 @@ class MockAbsState:
                     "finishedAt": None,
                     "progress": 0.0,
                 }
-                for b in BOOKS
+                for book_id in ACTIVE_CONTINUE_LISTENING_BOOK_IDS
+                if book_id in BOOKS_BY_ID
             }
             self.bookmarks = []
             self.sessions = {}
@@ -640,6 +783,7 @@ class MockAbsState:
         duration: float | None = None,
         hide_from_continue_listening: bool | None = None,
         finished_at: int | None = None,
+        recompute_progress: bool = False,
     ) -> dict:
         with self.lock:
             now_ms = int(time.time() * 1000)
@@ -699,12 +843,14 @@ class MockAbsState:
                             entry["isFinished"] = False
                             entry["finishedAt"] = None
 
-            # ABS 2.37.1 MediaProgress.js:237-248 (line 245 reverts isFinished if currentTime changes < duration)
+            # Real-data provenance: ABS 2.37.1 MediaProgress.js:237-248 reverts isFinished if
+            # currentTime changes < duration and NEVER recomputes progress on PATCH (only playback
+            # session sync recomputes progress from currentTime / duration).
             if current_time is not None:
                 new_time = float(current_time)
                 if entry["currentTime"] != new_time:
                     entry["currentTime"] = new_time
-                    if progress is None and entry["duration"] > 0:
+                    if recompute_progress and progress is None and entry["duration"] > 0:
                         entry["progress"] = min(
                             1.0, max(0.0, new_time / entry["duration"])
                         )
@@ -1175,8 +1321,11 @@ def make_handler(state: MockAbsState):
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/personalized":
-                book0_item = book_to_library_item(BOOKS[0])
-                book3 = BOOKS[3]
+                book1 = BOOKS_BY_ID["book-1"]
+                book1_item = book_to_library_item(book1)
+                book5 = BOOKS_BY_ID["book-5"]
+                book5_item = book_to_library_item(book5)
+                book3 = BOOKS_BY_ID["book-3"]
                 book3_series = series_entries_for(book3)[0]
                 self._send_json(
                     [
@@ -1185,21 +1334,37 @@ def make_handler(state: MockAbsState):
                             "labelStringKey": "LabelContinueListening",
                             "entities": [
                                 {
-                                    "id": BOOKS[0]["id"],
+                                    "id": book1["id"],
                                     "libraryId": LIBRARY_ID,
                                     "media": {
-                                        "id": BOOKS[0]["id"],
+                                        "id": book1["id"],
                                         "metadata": {
-                                            "title": BOOKS[0]["title"],
-                                            "subtitle": BOOKS[0]["subtitle"],
-                                            "seriesName": book0_item["media"][
+                                            "title": book1["title"],
+                                            "subtitle": book1["subtitle"],
+                                            "seriesName": book1_item["media"][
                                                 "metadata"
                                             ]["seriesName"],
-                                            "authorName": BOOKS[0]["authorName"],
-                                            "author": BOOKS[0]["authorName"],
+                                            "authorName": book1["authorName"],
+                                            "author": book1["authorName"],
                                         },
                                     },
-                                }
+                                },
+                                {
+                                    "id": book5["id"],
+                                    "libraryId": LIBRARY_ID,
+                                    "media": {
+                                        "id": book5["id"],
+                                        "metadata": {
+                                            "title": book5["title"],
+                                            "subtitle": book5["subtitle"],
+                                            "seriesName": book5_item["media"][
+                                                "metadata"
+                                            ]["seriesName"],
+                                            "authorName": book5["authorName"],
+                                            "author": book5["authorName"],
+                                        },
+                                    },
+                                },
                             ],
                         },
                         {
@@ -1236,7 +1401,7 @@ def make_handler(state: MockAbsState):
                                     "id": "series-1",
                                     "name": "Midnight Tales",
                                     "libraryId": LIBRARY_ID,
-                                    "books": [book0_item],
+                                    "books": [book1_item],
                                 }
                             ],
                         },
@@ -1246,8 +1411,8 @@ def make_handler(state: MockAbsState):
                             "type": "authors",
                             "entities": [
                                 {
-                                    "id": BOOKS[0]["authorId"],
-                                    "name": BOOKS[0]["authorName"],
+                                    "id": book1["authorId"],
+                                    "name": book1["authorName"],
                                     "libraryId": LIBRARY_ID,
                                     "numBooks": 1,
                                 }
@@ -1572,7 +1737,9 @@ def make_handler(state: MockAbsState):
                     item_id = state.sessions.get(sid, BOOKS[0]["id"])
                 if "currentTime" in payload:
                     state.update_progress(
-                        item_id, current_time=payload.get("currentTime")
+                        item_id,
+                        current_time=payload.get("currentTime"),
+                        recompute_progress=True,
                     )
                 self._send_json({})
                 return
@@ -1585,7 +1752,9 @@ def make_handler(state: MockAbsState):
                     item_id = sess.get("libraryItemId")
                     if item_id and "currentTime" in sess:
                         state.update_progress(
-                            item_id, current_time=sess.get("currentTime")
+                            item_id,
+                            current_time=sess.get("currentTime"),
+                            recompute_progress=True,
                         )
                     results.append({"id": sid, "success": True})
                 self._send_json({"results": results})
@@ -1711,7 +1880,7 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw)["libraries"][0]["id"] == LIBRARY_ID
         st, raw, hdrs = req(
             "GET",
-            f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=25&page=0&sort=media.metadata.title&desc=0",
         )
         library_items = json.loads(raw)["results"]
         assert st == 200 and len(library_items) == len(BOOKS)
@@ -1719,7 +1888,7 @@ def run_selftest() -> None:
         etag_items = hdrs["ETag"]
         st_304, raw_304, _ = req(
             "GET",
-            f"/api/libraries/{LIBRARY_ID}/items?limit=10&page=0&sort=media.metadata.title&desc=0",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=25&page=0&sort=media.metadata.title&desc=0",
             headers={"If-None-Match": etag_items},
         )
         assert st_304 == 304 and raw_304 == b""
@@ -1730,6 +1899,7 @@ def run_selftest() -> None:
         assert num_chapters["book-2"] == 2
         assert num_chapters["book-3"] == 6
         assert num_chapters["book-4"] == 3
+        assert num_chapters["book-9"] == 0
 
         # limit=0 returns all items with full minified metadata
         st, raw, _ = req(
@@ -1737,8 +1907,9 @@ def run_selftest() -> None:
             f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=title&desc=0&minified=1&collapseseries=0",
         )
         all_items = json.loads(raw)["results"]
-        assert st == 200 and len(all_items) == len(BOOKS) and len(all_items) >= 8
+        assert st == 200 and len(all_items) == len(BOOKS) and len(all_items) >= 12
         assert all_items[0]["id"] == "book-1"
+        assert all_items[-1]["id"] == "book-3"
         assert all(item.get("libraryId") == LIBRARY_ID for item in all_items)
         assert all("addedAt" in item and "updatedAt" in item for item in all_items)
         assert all("mediaSize" in item for item in all_items)
@@ -1752,6 +1923,18 @@ def run_selftest() -> None:
         assert (
             items_by_id["book-7"]["media"]["metadata"]["seriesName"]
             == "Secret Histories (Eddie Drood) #12, Nightside #13"
+        )
+        assert (
+            items_by_id["book-10"]["media"]["metadata"]["seriesName"]
+            == "Star Wars: The New Jedi Order #01"
+        )
+        assert (
+            items_by_id["book-11"]["media"]["metadata"]["seriesName"]
+            == "Star Wars: The New Jedi Order #1-19"
+        )
+        assert (
+            items_by_id["book-12"]["media"]["metadata"]["seriesName"]
+            == "Portal to Xibalbá #1"
         )
 
         # Series filter + sequence sorting
@@ -1792,6 +1975,23 @@ def run_selftest() -> None:
         assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
             "book-7"
         ]
+        njo_filter = "series." + base64.b64encode(b"series-sw-njo").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&filter={njo_filter}",
+        )
+        assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
+            "book-10",
+            "book-11",
+        ]
+        xibalba_filter = "series." + base64.b64encode(b"series-xibalba").decode()
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=sequence&desc=0&minified=1&filter={xibalba_filter}",
+        )
+        assert st == 200 and [item["id"] for item in json.loads(raw)["results"]] == [
+            "book-12"
+        ]
 
         # collapseseries=1 returns collapsed series + standalone books
         st, raw, _ = req(
@@ -1820,15 +2020,23 @@ def run_selftest() -> None:
         )
         assert collapsed_series["series-eddie-drood"]["libraryItemIds"] == ["book-7"]
         assert collapsed_series["series-nightside"]["libraryItemIds"] == ["book-7"]
-        assert {"book-5", "book-8"}.issubset(standalone_ids)
+        assert collapsed_series["series-sw-njo"]["libraryItemIds"] == [
+            "book-10",
+            "book-11",
+        ]
+        assert collapsed_series["series-xibalba"]["name"] == "Portal to Xibalbá"
+        assert {"book-5", "book-8", "book-9"}.issubset(standalone_ids)
 
-        # Personalized shelves: continue-listening, continue-series, media-less shelves
+        # Personalized shelves: continue-listening (series book-1 + standalone book-5), continue-series, media-less shelves
         st, raw, hdrs = req("GET", f"/api/libraries/{LIBRARY_ID}/personalized")
         assert st == 200 and hdrs.get("ETag", "").startswith('W/"')
         shelves = {s["id"]: s for s in json.loads(raw)}
-        assert shelves["continue-listening"]["entities"][0]["media"]["metadata"][
-            "seriesName"
-        ].startswith("Midnight Tales")
+        cl_entities = shelves["continue-listening"]["entities"]
+        assert [e["id"] for e in cl_entities] == ["book-1", "book-5"]
+        assert cl_entities[0]["media"]["metadata"]["seriesName"].startswith(
+            "Midnight Tales"
+        )
+        assert cl_entities[1]["media"]["metadata"]["seriesName"] == ""
         assert shelves["continue-series"]["entities"][0]["media"]["metadata"][
             "series"
         ] == {"id": "series-2", "name": "Midnight Tales II", "sequence": "1"}
@@ -1840,6 +2048,32 @@ def run_selftest() -> None:
         assert "media" not in shelves["recent-series"]["entities"][0]
         assert shelves["newest-authors"]["labelStringKey"] == "LabelNewestAuthors"
         assert "media" not in shelves["newest-authors"]["entities"][0]
+
+        # Zero-chapter book with valid audioFiles (real ABS 2.37.1 provenance: 291/1943 books)
+        st, raw, _ = req("GET", "/api/items/book-9")
+        book9_detail = json.loads(raw)
+        assert (
+            st == 200
+            and book9_detail["media"]["chapters"] == []
+            and len(book9_detail["media"]["audioFiles"]) == 1
+            and book9_detail["media"]["audioFiles"][0]["duration"] == float(AUDIO_DURATION_SEC)
+        )
+        st, raw, hdrs = req(
+            "GET",
+            "/api/items/book-9/file/file-book-9-main",
+            headers={"Range": "bytes=0-43"},
+        )
+        assert st == 206 and len(raw) == 44 and raw[:4] == b"RIFF"
+
+        # Untouched books return 404 after startup/reset; active Continue Listening books remain primed
+        st, _, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 404
+        st, _, _ = req("GET", "/api/me/progress/book-9")
+        assert st == 404
+        st, raw, _ = req("GET", "/api/me/progress/book-1")
+        assert st == 200 and json.loads(raw)["currentTime"] == 0.0
+        st, raw, _ = req("GET", "/api/me/progress/book-5")
+        assert st == 200 and json.loads(raw)["currentTime"] == 0.0
 
         # Multi-file book detail & second file streaming
         st, raw, _ = req("GET", "/api/items/book-8")
@@ -1905,6 +2139,25 @@ def run_selftest() -> None:
             and prog_after_unfinish["isFinished"] is False
         )
         assert me_hdrs2["ETag"] != etag_before
+
+        # ABS 2.37.1 MediaProgress.js:206/237 trap: PATCH {"isFinished": false, "currentTime": 0.0}
+        # on an already-unfinished in-progress book MUST leave progress stale (never recompute on PATCH).
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"currentTime": 50.0, "progress": 0.5}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, _ = req(
+            "PATCH", "/api/me/progress/book-2", {"isFinished": False, "currentTime": 0.0}
+        )
+        assert st == 200 and raw == b"OK"
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        stale_prog = json.loads(raw)
+        assert (
+            st == 200
+            and stale_prog["isFinished"] is False
+            and stale_prog["currentTime"] == 0.0
+            and abs(stale_prog["progress"] - 0.5) < 1e-6
+        )
 
         # In-progress reset via currentTime=0.0, progress=0.0 + DELETE /api/me/progress/{id}
         st, raw, _ = req(
@@ -2021,7 +2274,25 @@ def run_selftest() -> None:
         )
         assert st == 200
         st, raw, _ = req("GET", "/api/me/progress/book-1")
-        assert st == 200 and abs(json.loads(raw)["currentTime"] - 12.5) < 1e-6
+        sync_prog = json.loads(raw)
+        assert (
+            st == 200
+            and abs(sync_prog["currentTime"] - 12.5) < 1e-6
+            and abs(sync_prog["progress"] - (12.5 / AUDIO_DURATION_SEC)) < 1e-6
+        )
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {"sessions": [{"id": "local-1", "libraryItemId": "book-4", "currentTime": 60.0}]},
+        )
+        assert st == 200 and json.loads(raw)["results"][0]["success"] is True
+        st, raw, _ = req("GET", "/api/me/progress/book-4")
+        local_prog = json.loads(raw)
+        assert (
+            st == 200
+            and abs(local_prog["currentTime"] - 60.0) < 1e-6
+            and abs(local_prog["progress"] - (60.0 / AUDIO_DURATION_SEC)) < 1e-6
+        )
         st, raw, _ = req("GET", "/api/items/book-1/cover")
         assert st == 200 and raw.startswith(b"\x89PNG")
         st, raw, hdrs = req("HEAD", "/api/items/book-1/file/file-book-1-main")
@@ -2067,6 +2338,12 @@ def run_selftest() -> None:
         assert st == 200
         st, raw, _ = req("GET", "/api/me/progress/book-1")
         assert st == 200 and json.loads(raw)["currentTime"] == 0.0
+        st, raw, _ = req("GET", "/api/me/progress/book-5")
+        assert st == 200 and json.loads(raw)["currentTime"] == 0.0
+        st, _, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 404
+        st, _, _ = req("GET", "/api/me/progress/book-4")
+        assert st == 404
         st, raw, _ = req("GET", "/api/me")
         assert st == 200 and json.loads(raw)["bookmarks"] == []
         st, raw, _ = req("GET", "/api/me/bookmarks/book-1")

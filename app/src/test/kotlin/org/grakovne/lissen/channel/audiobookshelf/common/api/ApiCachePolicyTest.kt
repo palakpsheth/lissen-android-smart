@@ -1,5 +1,6 @@
 package org.grakovne.lissen.channel.audiobookshelf.common.api
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -36,5 +37,29 @@ class ApiCachePolicyTest {
     assertTrue(ApiCachePolicy.isProgressPath("/abs/api/libraries/lib-1/personalized"))
     assertFalse(ApiCachePolicy.isProgressPath("/api/libraries/lib-1/items"))
     assertFalse(ApiCachePolicy.isProgressPath("/api/media"))
+  }
+
+  @Test
+  fun `progress url predicate and ttl treat progress-filtered library queries as progress`() {
+    val hideCompletedUrl = "https://abs.example/api/libraries/lib-1/items?filter=progress.bm90LWZpbmlzaGVk".toHttpUrl()
+    val notStartedUrl = "https://abs.example/abs/api/libraries/lib-1/items?limit=100&filter=progress.bm90LXN0YXJ0ZWQ%3D".toHttpUrl()
+    val personalizedUrl = "https://abs.example/abs/api/libraries/lib-1/personalized".toHttpUrl()
+    val seriesFilterUrl = "https://abs.example/api/libraries/lib-1/items?filter=series.c2VyaWVzLTE%3D".toHttpUrl()
+    val plainItemsUrl = "https://abs.example/api/libraries/lib-1/items?limit=0&collapseseries=0".toHttpUrl()
+    val malformedFilterUrl = "https://abs.example/api/libraries/lib-1/items?filter=progress".toHttpUrl()
+
+    assertTrue(ApiCachePolicy.isProgressUrl(hideCompletedUrl))
+    assertTrue(ApiCachePolicy.isProgressUrl(notStartedUrl))
+    assertTrue(ApiCachePolicy.isProgressUrl(personalizedUrl))
+    assertEquals(60, ApiCachePolicy.ttlSeconds(hideCompletedUrl))
+    assertEquals(60, ApiCachePolicy.ttlSeconds(notStartedUrl))
+    assertEquals(60, ApiCachePolicy.ttlSeconds(personalizedUrl))
+
+    assertFalse(ApiCachePolicy.isProgressUrl(seriesFilterUrl))
+    assertFalse(ApiCachePolicy.isProgressUrl(plainItemsUrl))
+    assertFalse(ApiCachePolicy.isProgressUrl(malformedFilterUrl))
+    assertEquals(3_600, ApiCachePolicy.ttlSeconds(seriesFilterUrl))
+    assertEquals(3_600, ApiCachePolicy.ttlSeconds(plainItemsUrl))
+    assertEquals(3_600, ApiCachePolicy.ttlSeconds(malformedFilterUrl))
   }
 }

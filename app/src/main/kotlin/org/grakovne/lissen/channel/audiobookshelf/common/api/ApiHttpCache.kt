@@ -46,8 +46,8 @@ class ApiHttpCache
             val iterator = cache.urls()
             while (iterator.hasNext()) {
               val url = iterator.next()
-              val path = url.toHttpUrlOrNull()?.encodedPath ?: continue
-              if (ApiCachePolicy.isProgressPath(path)) {
+              val parsedUrl = url.toHttpUrlOrNull() ?: continue
+              if (ApiCachePolicy.isProgressUrl(parsedUrl)) {
                 iterator.remove()
                 removed++
               }

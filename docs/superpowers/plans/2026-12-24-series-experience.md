@@ -13,14 +13,14 @@
 ## Global Constraints
 
 - Work only in the worktree `/mnt/media_backups/lissen-android-smart/.worktrees/series-experience`, branch `feat/series-experience`; never commit to `main`; never push to `main`.
-- Use Azul Zulu JDK 25 and the hermetic toolchain (note `$ROOT_DIR/../env/activate-env.sh` does NOT exist in `.worktrees/` or `workspace:"share"`): `export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh && source "$LISSEN_ENV_ACTIVATE" && init_wt_gradle_home "$PWD/.gradle-user-home"` before every Gradle or `pr_check.sh` command; always pass `$GRADLE_OFFLINE_FLAGS`.
+- Use Azul Zulu JDK 25 and the hermetic toolchain (note `$ROOT_DIR/../env/activate-env.sh` does NOT exist in `.worktrees/` or `workspace:"share"`): `export LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh && source "$LISSEN_ENV_ACTIVATE" && init_wt_gradle_home "$PWD/.gradle-user-home"` before every Gradle or `pr_check.sh` command; always pass `$GRADLE_OFFLINE_FLAGS`.
 - No new third-party dependencies; use existing OkHttp, Room, Coil, Moshi (generated adapters only — `common/Moshi.kt` has no `KotlinJsonAdapterFactory`), Hilt and Compose.
 - No Robolectric in JVM unit tests (`:app:testDebugUnitTest` is pure JUnit 5 + MockK); keep engine logic pure Kotlin. Android/Room/Compose behavior goes to `app/src/androidTest`.
 - Kotlinter 6.0.0 strict (`app/build.gradle.kts:9`): 2-space indent, trailing commas, zero lint warnings. Never add `@Suppress` to hide warnings.
 - Default English copy goes in `app/src/main/res/values/strings.xml`; do not edit other locale files (Weblate owns them).
 - Do not modify `oAuth` scheme, packaging/applicationId, signing, or Play configuration. Keep `BuildConfig.ACRA_URI = ""`.
 - Real ABS server: `http://127.0.0.1:13378` (Audiobookshelf 2.37.1). Tester account: username `tester`; password is supplied at run time only and must never be written to repo, docs, logs, or committed tests. Never mutate the primary user's progress.
-- Final gate for the **single unified PR** (after waiting for PR #45 `chore/sync-upstream-03839204` to merge and rebasing) is `LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh` (7/7 stages), visual audit of `build/ui-audit/screenshots/*.png`, and **4 scoped `/adversarial-review` slices (`<= 2,000` LOC/slice) + cross-slice integration pass**.
+- Final gate for the **single unified PR** (after waiting for PR #45 `chore/sync-upstream-03839204` to merge and rebasing) is `LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh bash scripts/pr_check.sh` (7/7 stages), visual audit of `build/ui-audit/screenshots/*.png`, and **4 scoped `/adversarial-review` slices (`<= 2,000` LOC/slice) + cross-slice integration pass**.
 - Conventional commits without `Co-Authored-By` trailers.
 - **New English strings (ALL added once in Wave 0 to `app/src/main/res/values/strings.xml` — never edited by parallel workers):**
   - `library_screen_books_in_progress_title` = "Books in progress"
@@ -86,7 +86,7 @@ The five input classes / failure modes most likely to bite a real user, each pin
 
 ```bash
 cd /mnt/media_backups/lissen-android-smart/.worktrees/series-experience
-export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh
+export LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh
 source "$LISSEN_ENV_ACTIVATE"
 init_wt_gradle_home "$PWD/.gradle-user-home"
 ```
@@ -5420,7 +5420,7 @@ git commit -m "test(e2e): cover series links, continue listening and download co
 - [ ] **Step 1: Clear the emulator app and install the debug build**
 
 ```bash
-source /home/palak/Documents/.android-worktrees/env/activate-env.sh
+source ${LISSEN_ENV_DIR:-../env}/activate-env.sh
 adb -s emulator-5584 shell pm clear com.triplicatebio.lissen.debug
 ./gradlew $GRADLE_OFFLINE_FLAGS :app:assembleDebug 2>&1 | tail -c 4000
 adb -s emulator-5584 install -r app/build/outputs/apk/debug/app-debug.apk
@@ -5472,7 +5472,7 @@ Expected: `BUILD SUCCESSFUL`, zero lint issues.
 - [ ] **Step 3: Run the mandatory 7-stage gate**
 
 ```bash
-LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh
+LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh bash scripts/pr_check.sh
 ```
 Expected: `=== [pr_check] ALL 7/7 STAGES PASSED ===` and all `build/ui-audit/screenshots/*.png` visually audited (Light/Dark/OLED Black, portrait/landscape, 1.3x font scale) with no clipping/overlap/contrast defects.
 

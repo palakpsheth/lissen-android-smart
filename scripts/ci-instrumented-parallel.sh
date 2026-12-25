@@ -51,7 +51,9 @@ SHARD_CLASSES[1]="$NS.SettingsGapsE2ETest,$NS.SettingsFlowE2ETest"
 SHARD_FILTER[1]=class
 SHARD_CLASSES[2]="$NS.LoginFlowE2ETest,$NS.LoginRobustnessE2ETest,$NS.LibraryGapsE2ETest,$NS.LibraryFlowE2ETest,$NS.RobustnessFlowE2ETest"
 SHARD_FILTER[2]=class
-SHARD_CLASSES[3]="${SHARD_CLASSES[1]},${SHARD_CLASSES[2]}"
+# Exclude SeriesExperienceE2ETest: it targets mock_abs_server.py fixtures (run via scripts/ui_emulator_check.sh),
+# whereas shard 3 runs against demo.lissenapp.org without mock_abs_server.py.
+SHARD_CLASSES[3]="${SHARD_CLASSES[1]},${SHARD_CLASSES[2]},$NS.SeriesExperienceE2ETest"
 SHARD_FILTER[3]=notClass
 
 AVD_PREFIX="ci-e2e"

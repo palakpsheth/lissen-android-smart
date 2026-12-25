@@ -227,6 +227,146 @@ class AudioBookShelfApiServiceClientCacheTest {
     }
 
   @Test
+  fun `fetchPersonalizedFeed caches with weak ETag revalidates on refresh and evicts as progress`() =
+    runTest {
+      val server = MockWebServer()
+      server.start()
+      try {
+        val refreshScope = RefreshScope()
+        coEvery { hostProvider.resolveHost() } returns Host.external(server.url("/").toString())
+        val realService =
+          AudioBookShelfApiService(
+            context = context,
+            hostProvider = hostProvider,
+            session = session,
+            connection = connection,
+            requestHeadersProvider = requestHeadersProvider,
+            loginResponseConverter = loginResponseConverter,
+            conditionalCache = conditionalCache,
+            networkService = networkService,
+            apiHttpCache = apiHttpCache,
+            refreshScope = refreshScope,
+          )
+
+        val feedV1 =
+          """
+          [
+            {
+              "id": "continue-listening",
+              "labelStringKey": "LabelContinueListening",
+              "entities": [
+                {
+                  "id": "book-1",
+                  "libraryId": "lib-1",
+                  "media": {
+                    "id": "book-1",
+                    "metadata": {
+                      "title": "A Sleepy Hollow Journey",
+                      "seriesName": "Midnight Tales #1",
+                      "authorName": "Washington Irving"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+          """.trimIndent()
+        val feedV2 =
+          """
+          [
+            {
+              "id": "continue-listening",
+              "labelStringKey": "LabelContinueListening",
+              "entities": [
+                {
+                  "id": "book-5",
+                  "libraryId": "lib-1",
+                  "media": {
+                    "id": "book-5",
+                    "metadata": {
+                      "title": "Solo Drift Chronicles",
+                      "seriesName": "",
+                      "authorName": "Morgan Hale"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+          """.trimIndent()
+
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "application/json; charset=utf-8")
+            .addHeader("ETag", "W/\"feed-v1\"")
+            .body(feedV1)
+            .build(),
+        )
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(304)
+            .addHeader("ETag", "W/\"feed-v1\"")
+            .build(),
+        )
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "application/json; charset=utf-8")
+            .addHeader("ETag", "W/\"feed-v2\"")
+            .body(feedV2)
+            .build(),
+        )
+
+        val first = realService.makeRequest { it.fetchPersonalizedFeed("lib-1") }
+        val cached = realService.makeRequest { it.fetchPersonalizedFeed("lib-1") }
+        assertTrue(first is OperationResult.Success)
+        assertEquals(first, cached)
+        assertEquals(1, server.requestCount)
+        assertEquals(
+          "book-1",
+          (first as OperationResult.Success)
+            .data
+            .single()
+            .entities
+            .single()
+            .id,
+        )
+
+        val revalidated =
+          refreshScope.revalidating {
+            realService.makeRequest { it.fetchPersonalizedFeed("lib-1") }
+          }
+        assertEquals(first, revalidated)
+        assertEquals(2, server.requestCount)
+        assertNull(server.takeRequest().headers["If-None-Match"])
+        assertEquals("W/\"feed-v1\"", server.takeRequest().headers["If-None-Match"])
+
+        val evicted = apiHttpCache.evictProgressPaths()
+        assertEquals(1, evicted)
+
+        val refetched = realService.makeRequest { it.fetchPersonalizedFeed("lib-1") }
+        assertTrue(refetched is OperationResult.Success)
+        assertEquals(3, server.requestCount)
+        assertNull(server.takeRequest().headers["If-None-Match"])
+        assertEquals(
+          "book-5",
+          (refetched as OperationResult.Success)
+            .data
+            .single()
+            .entities
+            .single()
+            .id,
+        )
+      } finally {
+        runCatching { server.close() }.getOrNull()
+      }
+    }
+
+  @Test
   fun `refreshAccessToken refreshes via api and returns false when refresh token is missing`() =
     runTest {
       val api = mockk<AudiobookshelfApiClient>()

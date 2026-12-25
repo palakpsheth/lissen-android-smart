@@ -1,8 +1,12 @@
 package org.grakovne.lissen.ui
 
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -23,6 +27,8 @@ import org.grakovne.lissen.content.outbox.PendingActionProcessor
 import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.ui.activity.AppActivity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -105,6 +111,10 @@ class ContinueListeningE2ETest {
       .assertIsDisplayed()
       .assert(hasText("A Sleepy Hollow Journey"))
     composeRule
+      .onNodeWithTag("bookInProgress_book-5")
+      .assertIsDisplayed()
+      .assert(hasText("Solo Drift Chronicles"))
+    composeRule
       .onNodeWithTag("seriesInProgress_midnight_tales")
       .assertIsDisplayed()
       .assert(hasText("Midnight Tales"))
@@ -112,6 +122,32 @@ class ContinueListeningE2ETest {
       .onNodeWithTag("seriesInProgress_series-2")
       .assertIsDisplayed()
       .assert(hasText("Midnight Tales II"))
+
+    val booksHeaderBottom = composeRule.onNodeWithTag("booksInProgressHeader").getUnclippedBoundsInRoot().bottom
+    val seriesHeaderTop = composeRule.onNodeWithTag("seriesInProgressHeader").getUnclippedBoundsInRoot().top
+    val book5Bounds = composeRule.onNodeWithTag("bookInProgress_book-5").getUnclippedBoundsInRoot()
+    assertTrue("Standalone book-5 must render under booksInProgressHeader", book5Bounds.top >= booksHeaderBottom)
+    assertTrue("Standalone book-5 must render above seriesInProgressHeader", book5Bounds.bottom <= seriesHeaderTop)
+
+    composeRule.onNodeWithTag("seriesInProgress_book-5").assertDoesNotExist()
+    val seriesCardNodes =
+      composeRule
+        .onAllNodes(
+          SemanticsMatcher("seriesInProgress card") { node ->
+            node.config
+              .getOrNull(SemanticsProperties.TestTag)
+              ?.startsWith("seriesInProgress_") == true
+          },
+        ).fetchSemanticsNodes()
+    assertEquals(2, seriesCardNodes.size)
+    assertTrue(
+      "Standalone book-5 must not render under seriesInProgressHeader",
+      seriesCardNodes.none { node ->
+        node.config
+          .getOrNull(SemanticsProperties.Text)
+          ?.any { it.text.contains("Solo Drift Chronicles") } == true
+      },
+    )
   }
 
   @Test

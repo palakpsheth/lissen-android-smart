@@ -16,6 +16,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
 
+// Real-data provenance: live ABS 2.37.1 server parity (audited 2026-12-24) — MediaProgress.js:245
+// reverts isFinished when PATCH includes currentTime on an in-progress book, and Mark New clears
+// progress via DELETE /api/me/progress/{id} (404 thereafter) rather than leaving stale progress.
 @RunWith(AndroidJUnit4::class)
 class SeriesExperienceE2ETest {
   @Test
@@ -81,33 +84,49 @@ class SeriesExperienceE2ETest {
   @Test
   fun seriesBook_longPressMarkCompletedAndMarkNew_syncsViaOutbox() {
     val server = SeriesMockClient.login()
-    server.resetBookProgress("book-2")
+    server.primeBookProgress("book-2", currentTime = 50.0, progress = 0.5)
+    server.primeBookProgress("book-4", currentTime = 50.0, progress = 0.5)
 
-    loggedInApp {
-      openBook(By.res("bookItem_book-1"))
-      clickUntil(By.res("playerSeriesLink_0"), By.res("seriesScreen"))
-      waitForElement(By.res("seriesBook_book-2"))
+    try {
+      loggedInApp {
+        openBook(By.res("bookItem_book-1"))
+        clickUntil(By.res("playerSeriesLink_0"), By.res("seriesScreen"))
+        waitForElement(By.res("seriesBook_book-2"))
+        waitForSeriesRowState("book-2", "50%")
+        waitForSeriesRowState("book-4", "50%")
 
-      longClickUntil(By.res("seriesBook_book-2"), By.text("Mark as completed"))
-      clickElement(By.text("Mark as completed"))
-      waitUntilAbsent(By.text("Mark as completed"), 15_000)
-      waitForSeriesRowState("book-2", "Finished")
+        longClickUntil(By.res("seriesBook_book-2"), By.text("Mark as completed"))
+        clickElement(By.text("Mark as completed"))
+        waitUntilAbsent(By.text("Mark as completed"), 15_000)
+        waitForSeriesRowState("book-2", "Finished")
 
-      waitUntilServerCondition("book-2 should sync as finished via outbox") {
-        server.progressOrNull("book-2")?.isFinished == true
+        waitUntilServerCondition("book-2 should sync as finished via outbox") {
+          server.progressOrNull("book-2")?.isFinished == true
+        }
+
+        longClickUntil(By.res("seriesBook_book-2"), By.text("Mark as new"))
+        clickElement(By.text("Mark as new"))
+        waitUntilAbsent(By.text("Mark as new"), 15_000)
+        waitForSeriesRowState("book-2", "Not started")
+
+        waitUntilServerCondition("book-2 progress should return 404 after DELETE /api/me/progress/{id}") {
+          server.progressOrNull("book-2") == null
+        }
+
+        // Also cover Mark New directly on an in-progress book (book-4 at 50%).
+        longClickUntil(By.res("seriesBook_book-4"), By.text("Mark as new"))
+        clickElement(By.text("Mark as new"))
+        waitUntilAbsent(By.text("Mark as new"), 15_000)
+        waitForSeriesRowState("book-4", "Not started")
+
+        waitUntilServerCondition("in-progress book-4 should return 404 after DELETE /api/me/progress/{id}") {
+          server.progressOrNull("book-4") == null
+        }
+
+        assertAppAlive(" after mark completed and mark new outbox round-trip under R8")
       }
-
-      longClickUntil(By.res("seriesBook_book-2"), By.text("Mark as new"))
-      clickElement(By.text("Mark as new"))
-      waitUntilAbsent(By.text("Mark as new"), 15_000)
-      waitForSeriesRowState("book-2", "Not started")
-
-      waitUntilServerCondition("book-2 should sync as unstarted via outbox") {
-        val progress = server.progressOrNull("book-2")
-        progress == null || (!progress.isFinished && progress.currentTime == 0.0)
-      }
-
-      assertAppAlive(" after mark completed and mark new outbox round-trip under R8")
+    } finally {
+      server.resetServer()
     }
   }
 
@@ -332,8 +351,16 @@ class SeriesExperienceE2ETest {
       }
     }
 
-    fun resetBookProgress(itemId: String) {
-      val body = """{"isFinished":false,"currentTime":0.0,"progress":0.0}"""
+    fun primeBookProgress(
+      itemId: String,
+      currentTime: Double,
+      progress: Double,
+    ) {
+      val body =
+        JSONObject()
+          .put("currentTime", currentTime)
+          .put("progress", progress)
+          .toString()
       val request =
         Request
           .Builder()
@@ -344,6 +371,20 @@ class SeriesExperienceE2ETest {
       client.newCall(request).execute().use { response ->
         val text = response.body.string()
         if (!response.isSuccessful) throw AssertionError("PATCH ${request.url} failed with ${response.code}: $text")
+      }
+    }
+
+    fun resetServer() {
+      val request =
+        Request
+          .Builder()
+          .url("$host/__reset")
+          .post("{}".toRequestBody(JSON))
+          .build()
+      try {
+        client.newCall(request).execute().use { it.body.close() }
+      } catch (_: Exception) {
+        // Best-effort cleanup so subsequent tests inherit clean mock progress state.
       }
     }
 

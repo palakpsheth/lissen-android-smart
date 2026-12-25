@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
+// Real-data provenance: live ABS 2.37.1 collection (1,943 books, 265 series; audited 2026-12-24)
+// has 157/157 sequences matching ^(\d+(?:\.\d+)?)(?:-\d+(?:\.\d+)?)?$ (leading zeros, decimals,
+// ranges) and 3 CAST(sequence AS FLOAT) collision series: "Star Wars: The New Jedi Order"
+// ('01'/'1-19'), "Descendants of War" ('4'/'04'), and "Star Wars: Rise of the Empire Era (Legends)" ('01'/'01').
 class SeriesOrderingTest {
   private fun book(
     id: String,

@@ -1784,7 +1784,7 @@ libraryItemIds}` for series and normal items for standalone books.
 
 Because the user asked for real emulator connections to the real ABS server where needed:
 
-1. Boot an AVD with the hermetic toolchain (`export LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh && source "$LISSEN_ENV_ACTIVATE"`, `AVD lissen-smart-ui-34-5584`), headless KVM.
+1. Boot an AVD with the hermetic toolchain (`export LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh && source "$LISSEN_ENV_ACTIVATE"`, `AVD lissen-smart-ui-34-5584`), headless KVM.
 2. Install the debug APK. Note: the emulator's existing debug install has a saved session for the
    local mock ABS server (`http://10.0.2.2:46791`, user `demo`); clear app data / reinstall before
    logging into the real server.
@@ -1812,7 +1812,7 @@ Because the user asked for real emulator connections to the real ABS server wher
 ### 12.6 Gates and commands
 
 - Fast loop: `./gradlew lintKotlin :app:testDebugUnitTest --tests "org.grakovne.lissen.<area>.*"`
-- Full gate on final code: `LISSEN_ENV_ACTIVATE=/home/palak/Documents/.android-worktrees/env/activate-env.sh bash scripts/pr_check.sh` (all 7 stages) + visual audit of
+- Full gate on final code: `LISSEN_ENV_ACTIVATE=${LISSEN_ENV_DIR:-../env}/activate-env.sh bash scripts/pr_check.sh` (all 7 stages) + visual audit of
   `build/ui-audit/screenshots/*.png`.
 - `docs/e2e-test-plan.md` and `docs/minified-e2e-business-cases.md` updated with the new flows.
 

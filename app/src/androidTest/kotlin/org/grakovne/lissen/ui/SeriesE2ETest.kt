@@ -19,6 +19,10 @@ import androidx.test.rule.GrantPermissionRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.content.outbox.PendingActionProcessor
@@ -31,10 +35,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
-import java.net.HttpURLConnection
-import java.net.URI
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
+// Real-data provenance: live ABS 2.37.1 collection (1,943 books, 265 series; audited 2026-12-24)
+// has comma-containing series ("Fred, the Vampire Accountant"), dual-series book ("Night Fall" in
+// "Secret Histories (Eddie Drood) #12" and "Nightside #13"), MediaProgress.js:245 reverting
+// isFinished when PATCH sends currentTime, and DELETE /api/me/progress/{id} returning 404 after clear.
 @OptIn(ExperimentalTestApi::class)
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
@@ -163,39 +170,67 @@ class SeriesE2ETest {
 
   @Test
   fun longPressBookMarkCompletedAndMarkNewUpdatesRowAndSyncs() {
+    // Prime both target books as in-progress (currentTime=50.0, progress=0.5) before opening the
+    // series so GET /api/me persists their progressIds and Mark Completed exercises the ABS 2.37.1
+    // MediaProgress.js:245 invariant (must omit currentTime) while Mark New proves DELETE /api/me/progress/{id}.
+    primeMockProgress("book-2", currentTime = 50.0, progress = 0.5)
+    primeMockProgress("book-4", currentTime = 50.0, progress = 0.5)
+
     openMidnightTalesSeriesFromPlayer()
 
-    composeRule.onNodeWithTag("seriesBook_book-1").performTouchInput { longClick() }
+    composeRule.waitUntil(TIMEOUT_MS) {
+      runCatching {
+        composeRule.onNodeWithTag("seriesBookState_book-2").assert(hasText("50%"))
+        composeRule.onNodeWithTag("seriesBookState_book-4").assert(hasText("50%"))
+      }.isSuccess
+    }
+
+    composeRule.onNodeWithTag("seriesBook_book-2").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
     composeRule.onNodeWithTag("actionMarkCompleted").performClick()
 
     composeRule.waitUntil(TIMEOUT_MS) {
       runCatching {
-        composeRule.onNodeWithTag("seriesBookState_book-1").assert(hasText("Finished"))
+        composeRule.onNodeWithTag("seriesBookState_book-2").assert(hasText("Finished"))
         composeRule.onNodeWithTag("seriesHeaderSummary").assert(hasText("1 of 3 listened"))
       }.isSuccess
     }
 
     composeRule.waitUntil(TIMEOUT_MS) {
-      fetchMockProgress("book-1")?.optBoolean("isFinished", false) == true
+      fetchMockProgress("book-2")?.optBoolean("isFinished", false) == true
     }
 
     composeRule.waitUntilDoesNotExist(hasTestTag("bookActionSheet"), TIMEOUT_MS)
-    composeRule.onNodeWithTag("seriesBook_book-1").performTouchInput { longClick() }
+    composeRule.onNodeWithTag("seriesBook_book-2").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
     composeRule.onNodeWithTag("actionMarkNew").performClick()
 
     composeRule.waitUntil(TIMEOUT_MS) {
       runCatching {
-        composeRule.onNodeWithTag("seriesBookState_book-1").assert(hasText("Not started"))
+        composeRule.onNodeWithTag("seriesBookState_book-2").assert(hasText("Not started"))
         composeRule.onNodeWithTag("seriesHeaderSummary").assert(hasText("0 of 3 listened"))
       }.isSuccess
     }
 
     composeRule.waitUntil(TIMEOUT_MS) {
-      val progress = fetchMockProgress("book-1")
-      progress == null ||
-        (!progress.optBoolean("isFinished", true) && progress.optDouble("progress", 1.0) == 0.0)
+      fetchMockProgress("book-2") == null
+    }
+
+    // Mark New directly on an in-progress book must also delete server progress (404) without
+    // leaving stale progress behind on ABS 2.37.1.
+    composeRule.waitUntilDoesNotExist(hasTestTag("bookActionSheet"), TIMEOUT_MS)
+    composeRule.onNodeWithTag("seriesBook_book-4").performTouchInput { longClick() }
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
+    composeRule.onNodeWithTag("actionMarkNew").performClick()
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      runCatching {
+        composeRule.onNodeWithTag("seriesBookState_book-4").assert(hasText("Not started"))
+      }.isSuccess
+    }
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      fetchMockProgress("book-4") == null
     }
   }
 
@@ -266,47 +301,65 @@ class SeriesE2ETest {
 
   private fun resetMockServer() {
     try {
-      val connection =
-        URI.create("${E2E_HOST.trimEnd('/')}/__reset").toURL().openConnection() as HttpURLConnection
-      try {
-        connection.requestMethod = "POST"
-        connection.connectTimeout = HTTP_TIMEOUT_MS
-        connection.readTimeout = HTTP_TIMEOUT_MS
-        connection.doOutput = true
-        connection.outputStream.use { it.write("{}".toByteArray()) }
-        connection.responseCode
-      } finally {
-        connection.disconnect()
-      }
+      val request =
+        Request
+          .Builder()
+          .url("${E2E_HOST.trimEnd('/')}/__reset")
+          .post("{}".toRequestBody(JSON))
+          .build()
+      httpClient.newCall(request).execute().use { it.body.close() }
     } catch (_: Exception) {
       // Ignore reset errors if run against a server without /__reset.
     }
   }
 
+  private fun primeMockProgress(
+    itemId: String,
+    currentTime: Double,
+    progress: Double,
+  ) {
+    val body =
+      JSONObject()
+        .put("currentTime", currentTime)
+        .put("progress", progress)
+        .toString()
+    val request =
+      Request
+        .Builder()
+        .url("${E2E_HOST.trimEnd('/')}/api/me/progress/$itemId")
+        .patch(body.toRequestBody(JSON))
+        .build()
+    httpClient.newCall(request).execute().use { response ->
+      val text = response.body.string()
+      assertTrue("PATCH ${request.url} failed with ${response.code}: $text", response.isSuccessful)
+    }
+  }
+
   private fun fetchMockProgress(itemId: String): JSONObject? {
-    val connection =
-      URI
-        .create("${E2E_HOST.trimEnd('/')}/api/me/progress/$itemId")
-        .toURL()
-        .openConnection() as HttpURLConnection
-    return try {
-      connection.requestMethod = "GET"
-      connection.connectTimeout = HTTP_TIMEOUT_MS
-      connection.readTimeout = HTTP_TIMEOUT_MS
-      if (connection.responseCode == HttpURLConnection.HTTP_NOT_FOUND) {
+    val request =
+      Request
+        .Builder()
+        .url("${E2E_HOST.trimEnd('/')}/api/me/progress/$itemId")
+        .get()
+        .build()
+    return httpClient.newCall(request).execute().use { response ->
+      if (response.code == 404) {
         null
-      } else if (connection.responseCode in 200..299) {
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
-        JSONObject(body)
+      } else if (response.isSuccessful) {
+        JSONObject(response.body.string())
       } else {
         null
       }
-    } finally {
-      connection.disconnect()
     }
   }
 
   private companion object {
-    const val HTTP_TIMEOUT_MS = 5_000
+    val JSON = "application/json".toMediaType()
+    val httpClient: OkHttpClient =
+      OkHttpClient
+        .Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
   }
 }

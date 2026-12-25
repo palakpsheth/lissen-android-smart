@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -59,10 +60,12 @@ class HttpCacheIntegrationTest {
   private fun ok(
     body: String = "body",
     cacheControl: String? = null,
+    contentType: String? = "application/json; charset=utf-8",
   ) = MockResponse
     .Builder()
     .code(200)
     .addHeader("ETag", "W/\"v1\"")
+    .apply { contentType?.let { addHeader("Content-Type", it) } }
     .apply { cacheControl?.let { addHeader("Cache-Control", it) } }
     .body(body)
     .build()
@@ -209,27 +212,81 @@ class HttpCacheIntegrationTest {
   fun `evicting progress paths removes progress entries while preserving metadata entries`() =
     runBlocking {
       server.enqueue(ok(body = "libs-1"))
+      server.enqueue(ok(body = "series-items-1"))
       server.enqueue(ok(body = "me-1"))
       server.enqueue(ok(body = "prog-1"))
       server.enqueue(ok(body = "feed-1"))
+      server.enqueue(ok(body = "progress-filtered-1"))
 
       client.newCall(request("/abs/api/libraries")).execute().use { it.body.string() }
+      client
+        .newCall(request("/abs/api/libraries/lib-1/items?filter=series.c2VyaWVzLTE%3D"))
+        .execute()
+        .use { it.body.string() }
       client.newCall(request("/abs/api/me")).execute().use { it.body.string() }
       client.newCall(request("/abs/api/me/progress/book-1")).execute().use { it.body.string() }
       client.newCall(request("/abs/api/libraries/lib-1/personalized")).execute().use { it.body.string() }
-      assertEquals(4, server.requestCount)
+      val filteredResp =
+        client
+          .newCall(request("/abs/api/libraries/lib-1/items?filter=progress.bm90LWZpbmlzaGVk"))
+          .execute()
+      filteredResp.use {
+        assertEquals("private, max-age=60", it.headers["Cache-Control"])
+        assertEquals("progress-filtered-1", it.body.string())
+      }
+      assertEquals(6, server.requestCount)
 
       val removed = apiHttpCache.evictProgressPaths()
-      assertEquals(3, removed)
+      assertEquals(4, removed)
 
       val libs = client.newCall(request("/abs/api/libraries")).execute().use { it.body.string() }
+      val seriesItems =
+        client
+          .newCall(request("/abs/api/libraries/lib-1/items?filter=series.c2VyaWVzLTE%3D"))
+          .execute()
+          .use { it.body.string() }
       assertEquals("libs-1", libs)
-      assertEquals(4, server.requestCount)
+      assertEquals("series-items-1", seriesItems)
+      assertEquals(6, server.requestCount)
 
       server.enqueue(ok(body = "me-2"))
+      server.enqueue(ok(body = "progress-filtered-2"))
       val me = client.newCall(request("/abs/api/me")).execute().use { it.body.string() }
+      val filteredRefetched =
+        client
+          .newCall(request("/abs/api/libraries/lib-1/items?filter=progress.bm90LWZpbmlzaGVk"))
+          .execute()
+          .use { it.body.string() }
       assertEquals("me-2", me)
-      assertEquals(5, server.requestCount)
+      assertEquals("progress-filtered-2", filteredRefetched)
+      assertEquals(8, server.requestCount)
+    }
+
+  @Test
+  fun `captive portal html and missing content-type are not stamped with synthetic cache control`() =
+    runBlocking {
+      server.enqueue(ok(body = "<html>Sign in to Wi-Fi</html>", contentType = "text/html; charset=utf-8"))
+      server.enqueue(ok(body = """{"libraries":[]}""", contentType = "APPLICATION/JSON"))
+
+      val portalResponse = client.newCall(request()).execute()
+      portalResponse.use {
+        assertNull(it.headers["Cache-Control"])
+        assertEquals("<html>Sign in to Wi-Fi</html>", it.body.string())
+      }
+
+      val realResponse = client.newCall(request()).execute()
+      realResponse.use {
+        assertEquals("private, max-age=3600", it.headers["Cache-Control"])
+        assertEquals("""{"libraries":[]}""", it.body.string())
+      }
+      assertEquals(2, server.requestCount)
+
+      server.enqueue(ok(body = "no-content-type", contentType = null))
+      val untypedResponse = client.newCall(request("/api/items/book-9")).execute()
+      untypedResponse.use {
+        assertNull(it.headers["Cache-Control"])
+        assertEquals("no-content-type", it.body.string())
+      }
     }
 
   @Test

@@ -27,36 +27,55 @@ class AudiobookshelfHostProvider
 
     fun provideHost(): Host? {
       val external = externalHost() ?: return null
+      val key = probeKey(external)
 
-      return decidedHost(probeKey()) ?: external
+      return decidedHost(key)
+        ?: offlineRetainedHost(external, key.routes)
+        ?: external
     }
 
     suspend fun resolveHost(): Host? {
       val external = externalHost() ?: return null
+      val initialKey = probeKey(external)
 
-      decidedHost(probeKey())?.let { return it }
+      decidedHost(initialKey)?.let { return it }
+      if (!networkService.isNetworkAvailable()) {
+        return offlineRetainedHost(external, initialKey.routes) ?: external
+      }
 
       return probing.withLock {
-        val key = probeKey()
+        val key = probeKey(external)
 
         decidedHost(key)
-          ?: probe(external).also { decision = Decision(key, it) }
+          ?: if (!networkService.isNetworkAvailable()) {
+            offlineRetainedHost(external, key.routes) ?: external
+          } else {
+            probe(external).also { decision = Decision(key, it) }
+          }
       }
     }
 
     // Forces a re-probe; invalidation alone could be lost to a probe already in flight.
     suspend fun reprobeHost(): Host? {
       val external = externalHost() ?: return null
+      if (!networkService.isNetworkAvailable()) {
+        return offlineRetainedHost(external, probeKey(external).routes) ?: external
+      }
 
       return probing.withLock {
-        val key = probeKey()
+        val key = probeKey(external)
 
-        probe(external).also { decision = Decision(key, it) }
+        if (!networkService.isNetworkAvailable()) {
+          offlineRetainedHost(external, key.routes) ?: external
+        } else {
+          probe(external).also { decision = Decision(key, it) }
+        }
       }
     }
 
     fun invalidateInternalHost() {
       if (decision?.host?.type != HostType.INTERNAL) return
+      if (!networkService.isNetworkAvailable()) return
 
       Timber.d("Dropping the internal host: a request over it could not be delivered")
       decision = null
@@ -66,8 +85,25 @@ class AudiobookshelfHostProvider
 
     private fun decidedHost(key: ProbeKey): Host? = decision?.takeIf { it.key == key }?.host
 
+    private fun offlineRetainedHost(
+      external: Host,
+      routes: Set<String>,
+    ): Host? {
+      if (networkService.isNetworkAvailable()) return null
+      val current = decision ?: return null
+      if (current.key.externalUrl != external.url) return null
+      return when (current.host.type) {
+        HostType.INTERNAL -> current.host.takeIf { it.url in routes }
+        HostType.EXTERNAL -> current.host
+      }
+    }
+
     private suspend fun probe(external: Host): Host {
       val routes = connection.getLocalUrls()
+
+      if (!networkService.isNetworkAvailable()) {
+        return offlineRetainedHost(external, routes.map { it.route }.toSet()) ?: external
+      }
 
       if (routes.isEmpty() || !networkService.reachesPrivateAddresses()) {
         return external
@@ -80,8 +116,9 @@ class AudiobookshelfHostProvider
         ?: external
     }
 
-    private fun probeKey() =
+    private fun probeKey(external: Host) =
       ProbeKey(
+        externalUrl = external.url,
         networkGeneration = networkService.getNetworkGeneration(),
         routes = connection.getLocalUrls().map { it.route }.toSet(),
       )
@@ -94,6 +131,7 @@ class AudiobookshelfHostProvider
     )
 
     private data class ProbeKey(
+      val externalUrl: String,
       val networkGeneration: Long,
       val routes: Set<String>,
     )
