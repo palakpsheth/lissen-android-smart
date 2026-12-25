@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -80,7 +81,12 @@ fun MediaDetailComposable(
             .fillMaxWidth()
             .padding(horizontal = 16.dp),
       ) {
-        val seriesItems = playingBook?.series.orEmpty()
+        val seriesItems =
+          if (libraryType == LibraryType.LIBRARY) {
+            seriesLinks(playingBook?.series.orEmpty())
+          } else {
+            emptyList()
+          }
 
         playingBook
           ?.title
@@ -104,16 +110,8 @@ fun MediaDetailComposable(
           }
 
         seriesItems.forEach { series ->
-          val seriesLabel =
-            buildString {
-              append(series.name)
-              series.serialNumber
-                ?.takeIf(String::isNotBlank)
-                ?.let { append(" #$it") }
-            }
-
           Text(
-            text = seriesLabel,
+            text = series.label,
             style = typography.titleSmall,
             color = colorScheme.onBackground.copy(alpha = 0.6f),
             textDecoration = TextDecoration.Underline,
@@ -126,9 +124,16 @@ fun MediaDetailComposable(
                 .clickable(
                   interactionSource = remember { MutableInteractionSource() },
                   indication = null,
+                  role = Role.Button,
                 ) {
                   onDismissRequest()
-                  navController.showLinkedSearch(series.name)
+                  playingBook?.let { book ->
+                    openSeriesLink(
+                      link = series,
+                      book = book,
+                      navController = navController,
+                    )
+                  }
                 },
           )
         }

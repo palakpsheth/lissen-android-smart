@@ -83,10 +83,12 @@ import org.grakovne.lissen.ui.screens.player.composable.MediaDetailComposable
 import org.grakovne.lissen.ui.screens.player.composable.NavigationBarComposable
 import org.grakovne.lissen.ui.screens.player.composable.PlayerSettingsComposable
 import org.grakovne.lissen.ui.screens.player.composable.PlayingQueueComposable
+import org.grakovne.lissen.ui.screens.player.composable.SeriesLinksComposable
 import org.grakovne.lissen.ui.screens.player.composable.TrackControlComposable
 import org.grakovne.lissen.ui.screens.player.composable.TrackDetailsComposable
 import org.grakovne.lissen.ui.screens.player.composable.common.provideNowPlayingTitle
 import org.grakovne.lissen.ui.screens.player.composable.fallback.PlayingQueueFallbackComposable
+import org.grakovne.lissen.ui.screens.player.composable.openSeriesLink
 import org.grakovne.lissen.ui.screens.player.composable.placeholder.BookCoverPlaceholder
 import org.grakovne.lissen.ui.screens.player.composable.placeholder.ChapterNumberPlaceholder
 import org.grakovne.lissen.ui.screens.player.composable.placeholder.NavigationBarPlaceholderComposable
@@ -95,6 +97,7 @@ import org.grakovne.lissen.ui.screens.player.composable.placeholder.TrackControl
 import org.grakovne.lissen.ui.screens.player.composable.placeholder.TrackDetailsPlaceholderComposable
 import org.grakovne.lissen.ui.screens.player.composable.primaryAuthorName
 import org.grakovne.lissen.ui.screens.player.composable.provideChapterNumberTitle
+import org.grakovne.lissen.ui.screens.player.composable.seriesLinks
 import org.grakovne.lissen.ui.screens.player.composable.seriesName
 import org.grakovne.lissen.viewmodel.CachingModelView
 import org.grakovne.lissen.viewmodel.FinishedSuggestionViewModel
@@ -385,6 +388,7 @@ fun PlayerScreen(
             playingBook = playingBook,
             bookTitle = bookTitle,
             playerViewModel = playerViewModel,
+            navController = navController,
             libraryType = libraryType,
             imageLoader = imageLoader,
             seekTime = seekTime,
@@ -426,6 +430,7 @@ fun PlayerScreen(
               bookTitle = bookTitle,
               bookSubtitle = bookSubtitle,
               playerViewModel = playerViewModel,
+              navController = navController,
               imageLoader = imageLoader,
               libraryType = libraryType,
               seekTime = seekTime,
@@ -488,11 +493,11 @@ fun PlayerScreen(
         onDismiss = finishedSuggestionViewModel::dismiss,
         onSeeAll = {
           finishedSuggestionViewModel.dismiss()
-          when (suggestion.source) {
-            FinishedSuggestionSource.SERIES -> navController.showLinkedSearch(book.seriesName())
-            FinishedSuggestionSource.AUTHOR -> navController.showLinkedSearch(book.primaryAuthorName())
-            FinishedSuggestionSource.LIBRARY -> navController.showLibrary()
-          }
+          navigateFinishedSeeAll(
+            book = book,
+            source = suggestion.source,
+            navController = navController,
+          )
         },
         onCandidateClick = { candidate ->
           finishedSuggestionViewModel.dismiss()
@@ -509,6 +514,7 @@ private fun PlayerArtworkAndControls(
   bookTitle: String,
   bookSubtitle: String?,
   playerViewModel: PlayerViewModel,
+  navController: AppNavigationService,
   imageLoader: ImageLoader,
   libraryType: LibraryType,
   seekTime: SeekTime,
@@ -523,6 +529,7 @@ private fun PlayerArtworkAndControls(
     } else {
       TrackDetailsComposable(
         viewModel = playerViewModel,
+        navController = navController,
         imageLoader = imageLoader,
         libraryType = libraryType,
       )
@@ -544,11 +551,12 @@ private fun PlayerArtworkAndControls(
 }
 
 @Composable
-private fun PlayerArtworkAndControlsWide(
+internal fun PlayerArtworkAndControlsWide(
   isPlaybackReady: Boolean,
   playingBook: DetailedItem?,
   bookTitle: String,
   playerViewModel: PlayerViewModel,
+  navController: AppNavigationService,
   libraryType: LibraryType,
   imageLoader: ImageLoader,
   seekTime: SeekTime,
@@ -603,6 +611,21 @@ private fun PlayerArtworkAndControlsWide(
     )
 
     Spacer(modifier = Modifier.height(2.dp))
+
+    if (isPlaybackReady && libraryType == LibraryType.LIBRARY) {
+      SeriesLinksComposable(
+        series = playingBook?.series.orEmpty(),
+        onSeriesClick = { link ->
+          playingBook?.let { currentBook ->
+            openSeriesLink(
+              link = link,
+              book = currentBook,
+              navController = navController,
+            )
+          }
+        },
+      )
+    }
 
     if (isPlaybackReady) {
       Text(
@@ -743,3 +766,32 @@ internal fun isSortable(
     null -> preferredLibraryType == LibraryType.PODCAST
     else -> ReorderPlanner.supportsReorder(requestedBook)
   }
+
+internal fun navigateFinishedSeeAll(
+  book: DetailedItem,
+  source: FinishedSuggestionSource,
+  navController: AppNavigationService,
+) {
+  when (source) {
+    FinishedSuggestionSource.SERIES -> {
+      val target = seriesLinks(book.series).firstOrNull { it.id != null }
+      if (target != null) {
+        openSeriesLink(
+          link = target,
+          book = book,
+          navController = navController,
+        )
+      } else {
+        navController.showLinkedSearch(book.seriesName())
+      }
+    }
+
+    FinishedSuggestionSource.AUTHOR -> {
+      navController.showLinkedSearch(book.primaryAuthorName())
+    }
+
+    FinishedSuggestionSource.LIBRARY -> {
+      navController.showLibrary()
+    }
+  }
+}

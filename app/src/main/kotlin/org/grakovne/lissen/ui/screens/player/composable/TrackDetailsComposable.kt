@@ -35,6 +35,7 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.ui.components.AsyncShimmeringImage
 import org.grakovne.lissen.ui.components.BookCoverKey
+import org.grakovne.lissen.ui.navigation.AppNavigationService
 import org.grakovne.lissen.viewmodel.PlayerViewModel
 
 @Composable
@@ -68,6 +69,7 @@ fun BookCover(
 fun TrackDetailsComposable(
   libraryType: LibraryType,
   viewModel: PlayerViewModel,
+  navController: AppNavigationService,
   modifier: Modifier = Modifier,
   imageLoader: ImageLoader,
 ) {
@@ -130,6 +132,21 @@ fun TrackDetailsComposable(
         Spacer(modifier = Modifier.height(2.dp))
       }
 
+    if (libraryType == LibraryType.LIBRARY) {
+      SeriesLinksComposable(
+        series = book?.series.orEmpty(),
+        onSeriesClick = { link ->
+          book?.let { currentBook ->
+            openSeriesLink(
+              link = link,
+              book = currentBook,
+              navController = navController,
+            )
+          }
+        },
+      )
+    }
+
     Text(
       text =
         provideChapterNumberTitle(
@@ -172,3 +189,23 @@ fun provideChapterNumberTitle(
       )
     }
   }
+
+internal fun openSeriesLink(
+  link: SeriesLink,
+  book: DetailedItem,
+  navController: AppNavigationService,
+) {
+  val seriesId = link.id?.trim()?.takeIf { it.isNotEmpty() }
+  val seriesName = link.name.trim()
+
+  if (seriesId != null) {
+    navController.showSeries(
+      seriesId = seriesId,
+      seriesName = seriesName,
+      libraryId = book.libraryId,
+      libraryType = book.libraryType,
+    )
+  } else {
+    navController.showLinkedSearch(seriesName)
+  }
+}
