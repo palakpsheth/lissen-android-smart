@@ -22,13 +22,34 @@ class CatalogBookEntityConverter
       item: LibraryItem,
       seriesId: String?,
       now: Long,
+      knownSeriesNames: Set<String> = emptySet(),
     ): CatalogBookEntity? {
       val metadata = item.media.metadata
       val title = metadata.title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-      val seriesNames = metadata.seriesName?.trim()?.takeIf { it.isNotEmpty() }
+      val structuredSeriesDtos =
+        metadata.series
+          ?.mapNotNull { entry ->
+            val name = entry.name.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            BookSeriesDto(
+              title = name,
+              sequence = entry.sequence?.trim()?.takeIf { it.isNotEmpty() },
+              id = entry.id.trim().takeIf { it.isNotEmpty() },
+            )
+          }?.takeIf { it.isNotEmpty() }
+      val rawSeriesNames = metadata.seriesName?.trim()?.takeIf { it.isNotEmpty() }
+      val seriesNames =
+        rawSeriesNames
+          ?: structuredSeriesDtos?.joinToString(", ") { dto ->
+            buildString {
+              append(dto.title)
+              dto.sequence?.let { append(" #$it") }
+            }
+          }
       val seriesDtos =
-        parseSeriesLabels(seriesNames)
-          .map { BookSeriesDto(title = it.name, sequence = it.sequence, id = null) }
+        structuredSeriesDtos
+          ?: parseSeriesLabels(seriesNames, knownSeriesNames)
+            .map { BookSeriesDto(title = it.name, sequence = it.sequence, id = null) }
+      val resolvedSeriesId = seriesId ?: structuredSeriesDtos?.firstOrNull { !it.id.isNullOrBlank() }?.id
 
       return CatalogBookEntity(
         id = item.id,
@@ -43,7 +64,7 @@ class CatalogBookEntityConverter
         libraryId = item.libraryId,
         seriesJson = encodeSeriesDtos(seriesDtos),
         seriesNames = seriesNames,
-        seriesId = seriesId,
+        seriesId = resolvedSeriesId,
         genresJson = encodeStringList(metadata.genres.orEmpty()),
         addedAt = item.addedAt ?: 0L,
         updatedAt = item.updatedAt ?: item.ctimeMs ?: 0L,

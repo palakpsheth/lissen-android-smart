@@ -341,7 +341,7 @@ class LocalCacheRepository
                 type = PendingActionType.PROGRESS_UPDATE.name,
                 payload = progressPayloadAdapter.toJson(payload),
                 createdAt = existing?.createdAt ?: now,
-                updatedAt = now,
+                updatedAt = outboxGate.nextWriteToken(now, existing?.updatedAt),
                 attempts = 0,
                 lastError = null,
                 state = PendingActionState.PENDING.name,

@@ -6,6 +6,7 @@ import okhttp3.Cache
 import okhttp3.Interceptor
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.audiobookshelf.common.model.user.PersonalizedFeedSeriesAdapter
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibrarySeriesListAdapter
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.domain.fixUriScheme
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
@@ -55,6 +56,7 @@ class ApiClient(
       Moshi
         .Builder()
         .add(PersonalizedFeedSeriesAdapter())
+        .add(LibrarySeriesListAdapter())
         .build()
   }
 }

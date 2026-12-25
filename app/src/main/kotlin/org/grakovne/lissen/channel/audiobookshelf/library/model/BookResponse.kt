@@ -41,7 +41,7 @@ data class LibraryMetadataResponse(
 data class LibrarySeriesResponse(
   val id: String,
   val name: String,
-  val sequence: String?,
+  val sequence: String? = null,
 )
 
 @Keep

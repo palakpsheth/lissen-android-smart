@@ -91,6 +91,9 @@ interface CatalogDao {
   @Query("SELECT * FROM catalog_books WHERE id IN (:ids)")
   suspend fun fetchBooksByIds(ids: List<String>): List<CatalogBookEntity>
 
+  @Query("SELECT id FROM catalog_books WHERE libraryId = :libraryId")
+  suspend fun fetchBookIdsForLibrary(libraryId: String): List<String>
+
   @Query("SELECT * FROM catalog_books WHERE libraryId = :libraryId AND seriesId IS NULL")
   suspend fun fetchStandaloneBooksOfLibrary(libraryId: String): List<CatalogBookEntity>
 

@@ -383,4 +383,75 @@ class CatalogRepositoryUnitTest {
 
       assertEquals(listOf("fred-1", "fred-2"), repository.fetchSeriesBooks("s-fred").map { it.id })
     }
+
+  @Test
+  fun `replaceCatalog resolves unnumbered series before numbered series via known catalog series names`() =
+    runBlocking {
+      val booksSlot = slot<List<CatalogBookEntity>>()
+      val bookSeriesSlot = slot<List<CatalogBookSeriesEntity>>()
+      coEvery { catalogDao.replaceLibrary("lib-1", capture(booksSlot), capture(bookSeriesSlot), any(), 10L) } returns Unit
+
+      val collapsedA = item("ab", "Crossover", collapsed = CollapsedSeries("ser-a", "Series A", 1, listOf("ab")))
+      val collapsedB = item("ab", "Crossover", collapsed = CollapsedSeries("ser-b", "Series B", 1, listOf("ab")))
+      val collapsedFred =
+        item("fred-1", "Fred 1", collapsed = CollapsedSeries("ser-fred", "Fred, the Vampire Accountant", 1, listOf("fred-1")))
+
+      repository.replaceCatalog(
+        libraryId = "lib-1",
+        items =
+          listOf(
+            item("ab", "Crossover", "Series A, Series B #2"),
+            item("fred-1", "Fred 1", "Fred, the Vampire Accountant #01"),
+          ),
+        collapsedSeriesItems = listOf(collapsedA, collapsedB, collapsedFred),
+        now = 10L,
+      )
+
+      val linksByKey = bookSeriesSlot.captured.associateBy { it.bookId to it.seriesId }
+      assertEquals(null, linksByKey["ab" to "ser-a"]?.sequence)
+      assertEquals("2", linksByKey["ab" to "ser-b"]?.sequence)
+      assertEquals("01", linksByKey["fred-1" to "ser-fred"]?.sequence)
+
+      val abBook = booksSlot.captured.first { it.id == "ab" }
+      assertEquals(2, converter.decodeSeriesDtos(abBook.seriesJson).size)
+    }
+
+  @Test
+  fun `applyRemoteProgress reconciles absent rows on empty and partial snapshots while protecting pending book ids`() =
+    runBlocking {
+      coEvery { catalogDao.fetchBookIdsForLibrary("lib-1") } returns listOf("b1", "b2", "b3")
+      coEvery { cachedBookDao.fetchBookIdsForLibrary("lib-1") } returns listOf("b2", "b4", "b5")
+
+      val emptyDeletedSlot = slot<List<String>>()
+      coEvery { cachedBookDao.deleteMediaProgress(capture(emptyDeletedSlot)) } returns 3
+
+      // (a) Empty snapshot clears all non-pending books in libraryId, preserving pending progress (b3) & offline session (b5)
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress = emptyList(),
+        pendingBookIds = setOf("b3", "b5"),
+      )
+
+      assertEquals(setOf("b1", "b2", "b4"), emptyDeletedSlot.captured.toSet())
+
+      // (b) Partial snapshot upserts returned non-pending b1 and clears only absent non-pending b2 & b4
+      val partialDeletedSlot = slot<List<String>>()
+      val upsertSlot = slot<List<MediaProgressEntity>>()
+      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns emptyList()
+      coEvery { cachedBookDao.upsertMediaProgress(capture(upsertSlot)) } returns Unit
+      coEvery { cachedBookDao.deleteMediaProgress(capture(partialDeletedSlot)) } returns 2
+
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress =
+          listOf(
+            BookProgress("b1", 45.0, 0.45, false, 2000L, progressId = "mp-1"),
+            BookProgress("b3", 10.0, 0.10, false, 2000L, progressId = "mp-3"),
+          ),
+        pendingBookIds = setOf("b3", "b5"),
+      )
+
+      assertEquals(listOf(MediaProgressEntity("b1", 45.0, false, 2000L, "mp-1")), upsertSlot.captured)
+      assertEquals(setOf("b2", "b4"), partialDeletedSlot.captured.toSet())
+    }
 }

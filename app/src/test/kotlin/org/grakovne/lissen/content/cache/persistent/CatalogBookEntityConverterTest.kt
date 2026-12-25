@@ -1,9 +1,14 @@
 package org.grakovne.lissen.content.cache.persistent
 
+import com.squareup.moshi.Moshi
 import org.grakovne.lissen.channel.audiobookshelf.library.model.CollapsedSeries
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItemsResponse
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryMetadata
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibrarySeriesListAdapter
+import org.grakovne.lissen.channel.audiobookshelf.library.model.LibrarySeriesResponse
 import org.grakovne.lissen.channel.audiobookshelf.library.model.Media
+import org.grakovne.lissen.content.cache.persistent.entity.BookSeriesDto
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogSeriesEntity
 import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.BookSeries
@@ -209,5 +214,151 @@ class CatalogBookEntityConverterTest {
     assertEquals(1, decodedSeries.size)
     assertEquals("Fred, the Vampire Accountant", decodedSeries.single().title)
     assertEquals("01", decodedSeries.single().sequence)
+  }
+
+  @Test
+  fun `fromLibraryItem prefers structured metadata series over flattened seriesName`() {
+    val structuredItem =
+      LibraryItem(
+        id = "multi-1",
+        libraryId = "lib-1",
+        media =
+          Media(
+            numChapters = 5,
+            metadata =
+              LibraryMetadata(
+                title = "Crossover Book",
+                subtitle = null,
+                seriesName = "Series A, Series B #2",
+                authorName = "Author",
+                series =
+                  listOf(
+                    LibrarySeriesResponse(id = "ser-a", name = "Series A", sequence = null),
+                    LibrarySeriesResponse(id = "ser-b", name = "Series B", sequence = "2"),
+                  ),
+              ),
+            duration = 500.0,
+          ),
+      )
+
+    val entity = converter.fromLibraryItem(structuredItem, seriesId = null, now = 100L)!!
+    assertEquals("ser-a", entity.seriesId)
+    assertEquals(
+      listOf(
+        BookSeriesDto(title = "Series A", sequence = null, id = "ser-a"),
+        BookSeriesDto(title = "Series B", sequence = "2", id = "ser-b"),
+      ),
+      converter.decodeSeriesDtos(entity.seriesJson),
+    )
+  }
+
+  @Test
+  fun `fromLibraryItem splits known unnumbered series in flattened seriesName while preserving comma series`() {
+    val known = setOf("Series A", "Series B", "Fred, the Vampire Accountant")
+    val flattenedMulti = item(id = "multi-2", seriesName = "Series A, Series B #2")
+    val flattenedFred = item(id = "fred-1", seriesName = "Fred, the Vampire Accountant #01")
+
+    val multiEntity = converter.fromLibraryItem(flattenedMulti, seriesId = "ser-a", now = 100L, knownSeriesNames = known)!!
+    assertEquals(
+      listOf(
+        BookSeriesDto(title = "Series A", sequence = null, id = null),
+        BookSeriesDto(title = "Series B", sequence = "2", id = null),
+      ),
+      converter.decodeSeriesDtos(multiEntity.seriesJson),
+    )
+
+    val fredEntity = converter.fromLibraryItem(flattenedFred, seriesId = "ser-fred", now = 100L, knownSeriesNames = known)!!
+    assertEquals(
+      listOf(
+        BookSeriesDto(title = "Fred, the Vampire Accountant", sequence = "01", id = null),
+      ),
+      converter.decodeSeriesDtos(fredEntity.seriesJson),
+    )
+  }
+
+  @Test
+  fun `LibrarySeriesListAdapter parses array single-object and omitted metadata series payloads`() {
+    val adapter =
+      Moshi
+        .Builder()
+        .add(LibrarySeriesListAdapter())
+        .build()
+        .adapter(LibraryItemsResponse::class.java)
+
+    val parsed =
+      adapter.fromJson(
+        """
+        {
+          "results": [
+            {
+              "id": "b-arr",
+              "media": {
+                "numChapters": 1,
+                "metadata": {
+                  "title": "Array Item",
+                  "subtitle": null,
+                  "seriesName": "Series A, Series B #2",
+                  "authorName": "Author",
+                  "series": [
+                    {"id": "ser-a", "name": "Series A", "sequence": null},
+                    {"id": "ser-b", "name": "Series B", "sequence": "2"}
+                  ]
+                }
+              }
+            },
+            {
+              "id": "b-obj",
+              "media": {
+                "numChapters": 1,
+                "metadata": {
+                  "title": "Filtered Minified Item",
+                  "subtitle": null,
+                  "seriesName": "Star Wars: The New Jedi Order #01",
+                  "authorName": "R. A. Salvatore",
+                  "series": {"id": "ser-njo", "name": "Star Wars: The New Jedi Order", "sequence": "01"}
+                }
+              }
+            },
+            {
+              "id": "b-null",
+              "media": {
+                "numChapters": 1,
+                "metadata": {
+                  "title": "Minified Item",
+                  "subtitle": null,
+                  "seriesName": "Fred, the Vampire Accountant #01",
+                  "authorName": "Drew Hayes"
+                }
+              }
+            }
+          ],
+          "page": 0,
+          "total": 3
+        }
+        """.trimIndent(),
+      )!!
+
+    assertEquals(
+      2,
+      parsed.results[0]
+        .media.metadata.series
+        ?.size,
+    )
+    assertEquals(
+      "ser-a",
+      parsed.results[0]
+        .media.metadata.series
+        ?.get(0)
+        ?.id,
+    )
+    assertEquals(
+      listOf(LibrarySeriesResponse("ser-njo", "Star Wars: The New Jedi Order", "01")),
+      parsed.results[1]
+        .media.metadata.series,
+    )
+    assertNull(
+      parsed.results[2]
+        .media.metadata.series,
+    )
   }
 }

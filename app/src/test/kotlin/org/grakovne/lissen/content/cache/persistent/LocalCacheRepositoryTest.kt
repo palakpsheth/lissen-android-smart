@@ -705,6 +705,40 @@ class LocalCacheRepositoryTest {
         }
         coVerify { pendingActionDao.deleteByIds(listOf("offline_session:sess-1")) }
       }
+
+    @Test
+    fun `same-millisecond replacement applyProgressMark advances outbox updatedAt monotonically`() =
+      runBlocking {
+        mockkStatic("androidx.room.RoomDatabaseKt")
+        val blockSlot = slot<suspend () -> Unit>()
+        coEvery { database.withTransaction(capture(blockSlot)) } coAnswers { blockSlot.captured.invoke() }
+
+        val rows = linkedMapOf<String, PendingActionEntity>()
+        coEvery { pendingActionDao.fetchById(any()) } answers { rows[firstArg()] }
+        coEvery { pendingActionDao.upsert(any()) } answers {
+          val entity = firstArg<PendingActionEntity>()
+          rows[entity.id] = entity
+        }
+        coEvery { pendingActionDao.fetchByType(PendingActionType.OFFLINE_SESSION.name) } returns emptyList()
+
+        repository.applyProgressMark(
+          bookIds = listOf("b1"),
+          isFinished = true,
+          outboxPayload = ProgressUpdatePayload("b1", isFinished = true),
+          now = 500L,
+        )
+        val firstToken = rows["progress:b1"]!!.updatedAt
+
+        repository.applyProgressMark(
+          bookIds = listOf("b1"),
+          isFinished = false,
+          outboxPayload = ProgressUpdatePayload("b1", isFinished = false),
+          now = 500L,
+        )
+        val secondToken = rows["progress:b1"]!!.updatedAt
+
+        assertTrue(secondToken > firstToken)
+      }
   }
 
   private fun book(id: String) = Book(id = id, subtitle = null, series = null, title = "Book $id", author = null)

@@ -1551,6 +1551,20 @@ class LissenMediaProviderTest {
       }
 
     @Test
+    fun `remote success reconciles empty remote progress snapshot for audiobook library`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        val feed = ContinueListening()
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Success(feed)
+        coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+        coEvery { pendingActionRepository.pendingBookIds() } returns setOf("pending-offline")
+
+        assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
+        coVerify(exactly = 1) { catalogRepository.applyRemoteProgress("l1", emptyList(), setOf("pending-offline")) }
+      }
+
+    @Test
     fun `remote success skips catalog upsert for podcast library`() =
       runBlocking {
         every { preferences.isForceCache() } returns false

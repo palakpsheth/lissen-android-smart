@@ -22,10 +22,24 @@ class OutboxGate
   constructor() {
     val sessionGeneration = AtomicLong(0L)
     val dbMutex = Mutex()
+    private val lastWriteToken = AtomicLong(0L)
 
     fun generation(): Long = sessionGeneration.get()
 
     fun nextGeneration(): Long = sessionGeneration.incrementAndGet()
+
+    fun nextWriteToken(
+      now: Long,
+      existingUpdatedAt: Long?,
+    ): Long {
+      val counter: AtomicLong? = lastWriteToken
+      if (counter == null) {
+        return maxOf(now, (existingUpdatedAt ?: 0L) + 1L)
+      }
+      return counter.updateAndGet { prev ->
+        maxOf(now, (existingUpdatedAt ?: 0L) + 1L, prev + 1L)
+      }
+    }
 
     @PublishedApi
     internal class HeldDbLock(

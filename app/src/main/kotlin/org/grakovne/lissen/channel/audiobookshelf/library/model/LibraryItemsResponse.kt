@@ -52,4 +52,5 @@ data class LibraryMetadata(
   val publishedYear: String? = null,
   val publisher: String? = null,
   val description: String? = null,
+  val series: List<LibrarySeriesResponse>? = null,
 )

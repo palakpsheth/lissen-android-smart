@@ -196,6 +196,9 @@ interface CachedBookDao {
   @Query("SELECT id FROM detailed_books WHERE id IN (:ids)")
   suspend fun fetchBookIds(ids: List<String>): List<String>
 
+  @Query("SELECT id FROM detailed_books WHERE libraryId = :libraryId")
+  suspend fun fetchBookIdsForLibrary(libraryId: String): List<String>
+
   @Query("SELECT * FROM detailed_books WHERE id IN (:ids)")
   suspend fun fetchBooksByIds(ids: List<String>): List<BookEntity>
 
@@ -354,6 +357,9 @@ interface CachedBookDao {
   @Transaction
   @Query("DELETE FROM media_progress WHERE bookId = :bookId")
   suspend fun deleteMediaProgress(bookId: String)
+
+  @Query("DELETE FROM media_progress WHERE bookId IN (:bookIds)")
+  suspend fun deleteMediaProgress(bookIds: List<String>): Int
 
   @Transaction
   suspend fun dropCache() {

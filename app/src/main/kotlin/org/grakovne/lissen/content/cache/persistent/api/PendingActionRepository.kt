@@ -13,6 +13,7 @@ import org.grakovne.lissen.domain.PendingAction
 import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.ProgressUpdatePayload
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -28,12 +29,26 @@ class PendingActionRepository
     private val progressAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
     private val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
+    private val lastWriteToken = AtomicLong(0L)
 
     @Volatile
     private var onEnqueued: (() -> Unit)? = null
 
+    private fun nextWriteToken(
+      now: Long,
+      existingUpdatedAt: Long?,
+    ): Long =
+      lastWriteToken.updateAndGet { prev ->
+        val gateToken = outboxGate.nextWriteToken(now, existingUpdatedAt)
+        maxOf(now, (existingUpdatedAt ?: 0L) + 1L, prev + 1L, gateToken)
+      }
+
     fun setOnEnqueued(listener: (() -> Unit)?) {
       onEnqueued = listener
+    }
+
+    fun notifyEnqueued() {
+      onEnqueued?.invoke()
     }
 
     suspend fun enqueueProgressUpdates(
@@ -53,7 +68,7 @@ class PendingActionRepository
                 type = PendingActionType.PROGRESS_UPDATE.name,
                 payload = progressAdapter.toJson(payload),
                 createdAt = existing?.createdAt ?: now,
-                updatedAt = now,
+                updatedAt = nextWriteToken(now, existing?.updatedAt),
                 attempts = 0,
                 lastError = null,
                 state = PendingActionState.PENDING.name,
@@ -63,13 +78,14 @@ class PendingActionRepository
           }
         }
 
-      onEnqueued?.invoke()
+      notifyEnqueued()
       return actions
     }
 
     suspend fun enqueueBookmarkCreate(
       bookmark: Bookmark,
       now: Long = System.currentTimeMillis(),
+      notifyEnqueued: Boolean = true,
     ): PendingAction {
       val positionSeconds = bookmark.totalPosition.toLong()
       val createId = bookmarkCreateActionId(bookmark.libraryItemId, positionSeconds)
@@ -94,7 +110,7 @@ class PendingActionRepository
               type = PendingActionType.BOOKMARK_CREATE.name,
               payload = payloadJson,
               createdAt = existing?.createdAt ?: now,
-              updatedAt = now,
+              updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,
               state = PendingActionState.PENDING.name,
@@ -103,13 +119,16 @@ class PendingActionRepository
           entity.toDomain()
         }
 
-      onEnqueued?.invoke()
+      if (notifyEnqueued) {
+        notifyEnqueued()
+      }
       return action
     }
 
     suspend fun enqueueBookmarkDelete(
       bookmark: Bookmark,
       now: Long = System.currentTimeMillis(),
+      notifyEnqueued: Boolean = true,
     ): PendingAction {
       val positionSeconds = bookmark.totalPosition.toLong()
       val createId = bookmarkCreateActionId(bookmark.libraryItemId, positionSeconds)
@@ -134,7 +153,7 @@ class PendingActionRepository
               type = PendingActionType.BOOKMARK_DELETE.name,
               payload = payloadJson,
               createdAt = existing?.createdAt ?: now,
-              updatedAt = now,
+              updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,
               state = PendingActionState.PENDING.name,
@@ -143,7 +162,9 @@ class PendingActionRepository
           entity.toDomain()
         }
 
-      onEnqueued?.invoke()
+      if (notifyEnqueued) {
+        notifyEnqueued()
+      }
       return action
     }
 
@@ -163,7 +184,7 @@ class PendingActionRepository
               type = PendingActionType.OFFLINE_SESSION.name,
               payload = payloadJson,
               createdAt = existing?.createdAt ?: session.startedAt,
-              updatedAt = now,
+              updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,
               state = PendingActionState.PENDING.name,
@@ -172,7 +193,7 @@ class PendingActionRepository
           entity.toDomain()
         }
 
-      onEnqueued?.invoke()
+      notifyEnqueued()
       return action
     }
 
@@ -215,7 +236,7 @@ class PendingActionRepository
           attempts = existing.attempts + 1,
           lastError = lastError,
           state = state.name,
-          updatedAt = now,
+          updatedAt = nextWriteToken(now, existing.updatedAt),
         ) > 0
       }
 
@@ -236,13 +257,24 @@ class PendingActionRepository
 
     suspend fun pendingBookIds(): Set<String> =
       outboxGate.withDbLock {
-        dao
-          .fetchByType(PendingActionType.PROGRESS_UPDATE.name)
-          .mapNotNull { entity ->
-            runCatching { progressAdapter.fromJson(entity.payload)?.libraryItemId }
-              .getOrNull()
-              ?: entity.id.removePrefix(PROGRESS_PREFIX).takeIf { it.isNotBlank() }
-          }.toSet()
+        val progressBookIds =
+          dao
+            .fetchByType(PendingActionType.PROGRESS_UPDATE.name)
+            .mapNotNull { entity ->
+              runCatching { progressAdapter.fromJson(entity.payload)?.libraryItemId }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: entity.id.removePrefix(PROGRESS_PREFIX).takeIf { it.isNotBlank() }
+            }
+        val offlineSessionBookIds =
+          dao
+            .fetchByType(PendingActionType.OFFLINE_SESSION.name)
+            .mapNotNull { entity ->
+              runCatching { offlineSessionAdapter.fromJson(entity.payload)?.libraryItemId }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            }
+        (progressBookIds + offlineSessionBookIds).toSet()
       }
 
     suspend fun dropAll() {

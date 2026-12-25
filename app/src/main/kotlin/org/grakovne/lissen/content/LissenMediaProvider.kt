@@ -514,7 +514,7 @@ class LissenMediaProvider
                     Timber.w(ex, "Opportunistic remote progress fetch failed: fetchContinueListening")
                     null
                   }
-                if (remoteProgressResult is OperationResult.Success && remoteProgressResult.data.isNotEmpty()) {
+                if (remoteProgressResult is OperationResult.Success) {
                   runCatalogWrite("fetchContinueListeningProgress", gen) {
                     val pendingIds = pendingActionRepository.pendingBookIds()
                     catalogRepository.applyRemoteProgress(

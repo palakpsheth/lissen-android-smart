@@ -1,10 +1,13 @@
 package org.grakovne.lissen.content.cache.temporary
 
+import androidx.room.withTransaction
 import jakarta.inject.Inject
 import jakarta.inject.Singleton
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.isSame
@@ -12,12 +15,40 @@ import timber.log.Timber
 
 @Singleton
 class CachedBookmarkProvider
-  @Inject
-  constructor(
+  internal constructor(
     private val channelProvider: AudiobookshelfChannelProvider,
     private val localCacheRepository: LocalCacheRepository,
     private val pendingActions: PendingActionRepository,
+    private val outboxGate: OutboxGate,
+    private val runInTransaction: suspend (suspend () -> Unit) -> Unit,
   ) {
+    @Inject
+    constructor(
+      channelProvider: AudiobookshelfChannelProvider,
+      localCacheRepository: LocalCacheRepository,
+      pendingActions: PendingActionRepository,
+      database: LocalCacheStorage,
+      outboxGate: OutboxGate,
+    ) : this(
+      channelProvider = channelProvider,
+      localCacheRepository = localCacheRepository,
+      pendingActions = pendingActions,
+      outboxGate = outboxGate,
+      runInTransaction = { block -> database.withTransaction { block() } },
+    )
+
+    constructor(
+      channelProvider: AudiobookshelfChannelProvider,
+      localCacheRepository: LocalCacheRepository,
+      pendingActions: PendingActionRepository,
+    ) : this(
+      channelProvider = channelProvider,
+      localCacheRepository = localCacheRepository,
+      pendingActions = pendingActions,
+      outboxGate = OutboxGate(),
+      runInTransaction = { block -> block() },
+    )
+
     suspend fun provideBookmarks(libraryItemId: String): List<Bookmark> =
       localCacheRepository
         .fetchBookmarks(libraryItemId)
@@ -86,8 +117,15 @@ class CachedBookmarkProvider
           syncState = BookmarkSyncState.PENDING_CREATE,
         )
 
-      localCacheRepository.upsertBookmark(localDraft)
-      pendingActions.enqueueBookmarkCreate(localDraft)
+      outboxGate.withDbLock {
+        runInTransaction {
+          outboxGate.withHeldLockInCurrentJob {
+            localCacheRepository.upsertBookmark(localDraft)
+            pendingActions.enqueueBookmarkCreate(localDraft, notifyEnqueued = false)
+          }
+        }
+      }
+      pendingActions.notifyEnqueued()
 
       return localDraft
     }
@@ -95,7 +133,14 @@ class CachedBookmarkProvider
     suspend fun dropBookmark(bookmark: Bookmark) {
       Timber.d("Dropping bookmark (local-first) for ${bookmark.libraryItemId} at position=${bookmark.totalPosition.toInt()}s")
       val pendingDelete = bookmark.copy(syncState = BookmarkSyncState.PENDING_DELETE)
-      localCacheRepository.upsertBookmark(pendingDelete)
-      pendingActions.enqueueBookmarkDelete(pendingDelete)
+      outboxGate.withDbLock {
+        runInTransaction {
+          outboxGate.withHeldLockInCurrentJob {
+            localCacheRepository.upsertBookmark(pendingDelete)
+            pendingActions.enqueueBookmarkDelete(pendingDelete, notifyEnqueued = false)
+          }
+        }
+      }
+      pendingActions.notifyEnqueued()
     }
   }

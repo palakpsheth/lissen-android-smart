@@ -326,6 +326,123 @@ class CatalogRepositoryTest {
     }
 
   @Test
+  fun applyRemoteProgressReconcilesAbsentRowsAndProtectsPendingProgressAndOfflineSessions() =
+    runBlocking {
+      val catalogDao = database.catalogDao()
+      val cachedDao = database.cachedBookDao()
+      val pendingRepo = PendingActionRepository(database.pendingActionDao())
+
+      catalogDao.upsertBooks(
+        listOf(
+          catalogBook("b1", "lib-1", null, null),
+          catalogBook("b2", "lib-1", null, null),
+          catalogBook("b-pending-mark", "lib-1", null, null),
+          catalogBook("b-other-lib", "lib-2", null, null),
+        ),
+      )
+      cachedDao.upsertBook(
+        BookEntity(
+          id = "b-offline-dl",
+          title = "Offline Downloaded",
+          subtitle = null,
+          author = null,
+          narrator = null,
+          year = null,
+          abstract = null,
+          publisher = null,
+          duration = 100,
+          libraryId = "lib-1",
+          seriesJson = null,
+          seriesNames = null,
+          seriesId = null,
+          createdAt = 0L,
+          updatedAt = 0L,
+        ),
+      )
+      cachedDao.upsertBook(
+        BookEntity(
+          id = "b-stale-dl",
+          title = "Stale Downloaded",
+          subtitle = null,
+          author = null,
+          narrator = null,
+          year = null,
+          abstract = null,
+          publisher = null,
+          duration = 100,
+          libraryId = "lib-1",
+          seriesJson = null,
+          seriesNames = null,
+          seriesId = null,
+          createdAt = 0L,
+          updatedAt = 0L,
+        ),
+      )
+
+      cachedDao.upsertMediaProgress(
+        listOf(
+          MediaProgressEntity("b1", 30.0, false, 100L),
+          MediaProgressEntity("b2", 100.0, true, 200L),
+          MediaProgressEntity("b-stale-dl", 50.0, false, 300L),
+          MediaProgressEntity("b-pending-mark", 0.0, true, 400L),
+          MediaProgressEntity("b-offline-dl", 75.0, false, 500L),
+          MediaProgressEntity("b-other-lib", 20.0, false, 600L),
+        ),
+      )
+
+      pendingRepo.enqueueProgressUpdates(
+        listOf(ProgressUpdatePayload("b-pending-mark", isFinished = true)),
+        now = 1_000L,
+      )
+      pendingRepo.enqueueOfflineSession(
+        OfflineSession(
+          id = "sess-dl",
+          libraryItemId = "b-offline-dl",
+          episodeId = null,
+          libraryType = LibraryType.LIBRARY,
+          displayTitle = "Offline Downloaded",
+          displayAuthor = null,
+          duration = 100.0,
+          startTime = 0.0,
+          currentTime = 75.0,
+          timeListening = 75.0,
+          startedAt = 900L,
+          updatedAt = 1_000L,
+        ),
+        now = 1_000L,
+      )
+
+      val protectedIds = pendingRepo.pendingBookIds()
+      assertEquals(setOf("b-pending-mark", "b-offline-dl"), protectedIds)
+
+      // Partial snapshot: keeps b1 (updated), deletes absent b2 & b-stale-dl, preserves protected & other-library rows
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress = listOf(BookProgress("b1", 40.0, 0.4, false, 1_500L, progressId = "mp-1")),
+        pendingBookIds = protectedIds,
+      )
+
+      assertEquals(40.0, cachedDao.fetchMediaProgress("b1")?.currentTime)
+      assertNull(cachedDao.fetchMediaProgress("b2"))
+      assertNull(cachedDao.fetchMediaProgress("b-stale-dl"))
+      assertEquals(true, cachedDao.fetchMediaProgress("b-pending-mark")?.isFinished)
+      assertEquals(75.0, cachedDao.fetchMediaProgress("b-offline-dl")?.currentTime)
+      assertEquals(20.0, cachedDao.fetchMediaProgress("b-other-lib")?.currentTime)
+
+      // Empty snapshot: clears b1 too while still preserving protected & other-library rows
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress = emptyList(),
+        pendingBookIds = protectedIds,
+      )
+
+      assertNull(cachedDao.fetchMediaProgress("b1"))
+      assertEquals(true, cachedDao.fetchMediaProgress("b-pending-mark")?.isFinished)
+      assertEquals(75.0, cachedDao.fetchMediaProgress("b-offline-dl")?.currentTime)
+      assertEquals(20.0, cachedDao.fetchMediaProgress("b-other-lib")?.currentTime)
+    }
+
+  @Test
   fun dropCachePreservesProgressForCatalogBooksAndDeletesNonCatalogProgress() =
     runBlocking {
       val cachedDao = database.cachedBookDao()

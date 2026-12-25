@@ -61,4 +61,43 @@ class SeriesLabelsTest {
       parseSeriesLabels("Series A #1, Series B"),
     )
   }
+
+  @Test
+  fun `splits unnumbered known series before numbered series while keeping comma-in-name series intact`() {
+    val known =
+      setOf(
+        "Series A",
+        "Series B",
+        "Series C",
+        "Fred",
+        "Fred, the Vampire Accountant",
+        "Have Sword, Will Travel",
+        "Nightside",
+      )
+
+    assertEquals(
+      listOf(SeriesLabel("Series A", null), SeriesLabel("Series B", "2")),
+      parseSeriesLabels("Series A, Series B #2", knownSeriesNames = known),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Series A", null), SeriesLabel("Series B", null), SeriesLabel("Series C", "3")),
+      parseSeriesLabels("Series A, Series B, Series C #3", knownSeriesNames = known),
+    )
+    assertEquals(
+      listOf(SeriesLabel("series a", null), SeriesLabel("Series B", "2")),
+      parseSeriesLabels("series a, Series B #2", knownSeriesNames = setOf("SERIES A")),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Have Sword, Will Travel", null), SeriesLabel("Nightside", "13")),
+      parseSeriesLabels("Have Sword, Will Travel, Nightside #13", knownSeriesNames = known),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Fred, the Vampire Accountant", "01")),
+      parseSeriesLabels("Fred, the Vampire Accountant #01", knownSeriesNames = known),
+    )
+    assertEquals(
+      listOf(SeriesLabel("Fred, the Vampire Accountant", "01")),
+      parseSeriesLabels("Fred, the Vampire Accountant #01", knownSeriesNames = setOf("Series A", "Series B")),
+    )
+  }
 }

@@ -130,7 +130,7 @@ class PlayerGapsE2ETest {
     assertTrue("the sheet should start disabled", elementExists(By.text("Disabled")))
 
     dragSleepTimerRightUntil(By.text(Pattern.compile("At the end of the (chapter|episode)|At the end of the next (chapter|episode)|After \\d+ (chapter|episode)s?")))
-    assertTrue("the chapter half should offer chapter presets", presetButtonExists("3"))
+    assertTrue("the chapter half should offer chapter presets", presetButtonExists("3", timeoutMs = 5_000L))
     assertTrue("the duration presets must leave the chapter half", !presetButtonExists("15"))
 
     tapPresetButton("3")
@@ -176,13 +176,23 @@ class PlayerGapsE2ETest {
     throw AssertionError("no preset button with caption '$text' found")
   }
 
-  private fun UiAutomatorTestScope.presetButtonExists(text: String): Boolean {
-    val buttons = device.findObjects(By.clazz("android.widget.Button"))
-    return device
-      .findObjects(By.text(text))
-      .any { caption ->
-        buttons.any { it.visibleBounds.contains(caption.visibleBounds.centerX(), caption.visibleBounds.centerY()) }
-      }
+  private fun UiAutomatorTestScope.presetButtonExists(
+    text: String,
+    timeoutMs: Long = 0L,
+  ): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (true) {
+      val buttons = device.findObjects(By.clazz("android.widget.Button"))
+      val exists =
+        device
+          .findObjects(By.text(text))
+          .any { caption ->
+            buttons.any { it.visibleBounds.contains(caption.visibleBounds.centerX(), caption.visibleBounds.centerY()) }
+          }
+      if (exists) return true
+      if (System.currentTimeMillis() >= deadline) return false
+      Thread.sleep(300)
+    }
   }
 
   private fun UiAutomatorTestScope.chapterNumber(): Int =

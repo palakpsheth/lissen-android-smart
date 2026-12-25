@@ -4,16 +4,22 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
@@ -317,8 +323,94 @@ class CachedBookmarkProviderTest {
         assertEquals(BookmarkSyncState.PENDING_CREATE, draft.syncState)
         assertEquals("book", draft.libraryItemId)
         assertTrue(store.contains(draft))
-        coVerify(exactly = 1) { pendingActions.enqueueBookmarkCreate(draft, any()) }
+        coVerify(exactly = 1) { pendingActions.enqueueBookmarkCreate(draft, any(), notifyEnqueued = false) }
+        verify(exactly = 1) { pendingActions.notifyEnqueued() }
         coVerify(exactly = 0) { channel.createBookmark(any()) }
+      }
+
+    @Test
+    fun `executes bookmark upsert and outbox enqueue atomically in one transaction under OutboxGate and notifies after commit`() =
+      runBlocking {
+        val gate = OutboxGate()
+        var txCount = 0
+        var inTx = false
+        var upsertSawLockAndTx = false
+        var enqueueSawLockAndTx = false
+        var notifySawUnlockedOutsideTx = false
+
+        val txProvider =
+          CachedBookmarkProvider(
+            channelProvider = channelProvider,
+            localCacheRepository = localCacheRepository,
+            pendingActions = pendingActions,
+            outboxGate = gate,
+            runInTransaction = { block ->
+              txCount++
+              inTx = true
+              try {
+                withContext(Job()) { block() }
+              } finally {
+                inTx = false
+              }
+            },
+          )
+
+        coEvery { localCacheRepository.upsertBookmark(any()) } answers {
+          upsertSawLockAndTx = gate.dbMutex.isLocked && inTx
+          store.add(firstArg())
+        }
+        coEvery { pendingActions.enqueueBookmarkCreate(any(), any(), notifyEnqueued = false) } coAnswers {
+          // Verify nested withDbLock re-entrancy works across transaction Job boundary
+          gate.withDbLock {
+            enqueueSawLockAndTx = gate.dbMutex.isLocked && inTx
+          }
+          mockk(relaxed = true)
+        }
+        every { pendingActions.notifyEnqueued() } answers {
+          notifySawUnlockedOutsideTx = !gate.dbMutex.isLocked && !inTx
+        }
+
+        txProvider.createBookmark(totalTime = 15.0, libraryItemId = "book", title = "Atomic")
+
+        assertEquals(1, txCount)
+        assertTrue(upsertSawLockAndTx)
+        assertTrue(enqueueSawLockAndTx)
+        assertTrue(notifySawUnlockedOutsideTx)
+      }
+
+    @Test
+    fun `rolls back bookmark write and does not call notifyEnqueued when outbox enqueue throws`() =
+      runBlocking {
+        val gate = OutboxGate()
+        val txProvider =
+          CachedBookmarkProvider(
+            channelProvider = channelProvider,
+            localCacheRepository = localCacheRepository,
+            pendingActions = pendingActions,
+            outboxGate = gate,
+            runInTransaction = { block ->
+              val snapshot = store.toList()
+              try {
+                withContext(Job()) { block() }
+              } catch (ex: Throwable) {
+                store.clear()
+                store.addAll(snapshot)
+                throw ex
+              }
+            },
+          )
+
+        coEvery { pendingActions.enqueueBookmarkCreate(any(), any(), any()) } throws IllegalStateException("outbox write failed")
+
+        assertThrows(IllegalStateException::class.java) {
+          runBlocking {
+            txProvider.createBookmark(totalTime = 15.0, libraryItemId = "book", title = "Fail")
+          }
+        }
+
+        assertTrue(store.isEmpty())
+        assertFalse(gate.dbMutex.isLocked)
+        verify(exactly = 0) { pendingActions.notifyEnqueued() }
       }
   }
 
@@ -337,9 +429,49 @@ class CachedBookmarkProviderTest {
           pendingActions.enqueueBookmarkDelete(
             existing.copy(syncState = BookmarkSyncState.PENDING_DELETE),
             any(),
+            notifyEnqueued = false,
           )
         }
+        verify(exactly = 1) { pendingActions.notifyEnqueued() }
         coVerify(exactly = 0) { channel.dropBookmark(any()) }
+      }
+
+    @Test
+    fun `executes pending delete upsert and outbox enqueue atomically under OutboxGate and skips notifyEnqueued on failure`() =
+      runBlocking {
+        val gate = OutboxGate()
+        val existing = bookmark(10.0, 1L, BookmarkSyncState.SYNCED)
+        store += existing
+
+        val txProvider =
+          CachedBookmarkProvider(
+            channelProvider = channelProvider,
+            localCacheRepository = localCacheRepository,
+            pendingActions = pendingActions,
+            outboxGate = gate,
+            runInTransaction = { block ->
+              val snapshot = store.toList()
+              try {
+                withContext(Job()) { block() }
+              } catch (ex: Throwable) {
+                store.clear()
+                store.addAll(snapshot)
+                throw ex
+              }
+            },
+          )
+
+        coEvery { pendingActions.enqueueBookmarkDelete(any(), any(), any()) } throws IllegalStateException("delete enqueue failed")
+
+        assertThrows(IllegalStateException::class.java) {
+          runBlocking {
+            txProvider.dropBookmark(existing)
+          }
+        }
+
+        assertEquals(listOf(BookmarkSyncState.SYNCED), store.map { it.syncState })
+        assertFalse(gate.dbMutex.isLocked)
+        verify(exactly = 0) { pendingActions.notifyEnqueued() }
       }
   }
 }

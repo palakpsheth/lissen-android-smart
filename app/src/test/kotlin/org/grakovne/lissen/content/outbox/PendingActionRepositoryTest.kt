@@ -170,4 +170,137 @@ class PendingActionRepositoryTest {
 
       assertFalse(lockHeldDuringCallback)
     }
+
+  @Test
+  fun `same-millisecond replacement produces strictly greater updatedAt and rejects stale ack or failure`() =
+    runBlocking {
+      val rows = linkedMapOf<String, PendingActionEntity>()
+      coEvery { dao.fetchById(any()) } answers { rows[firstArg()] }
+      coEvery { dao.upsert(any()) } answers {
+        val entity = firstArg<PendingActionEntity>()
+        rows[entity.id] = entity
+      }
+      coEvery { dao.delete(any()) } answers {
+        if (rows.remove(firstArg()) != null) 1 else 0
+      }
+      coEvery { dao.deleteIfUnchanged(any(), any()) } answers {
+        val id = firstArg<String>()
+        val expected = secondArg<Long>()
+        if (rows[id]?.updatedAt == expected) {
+          rows.remove(id)
+          1
+        } else {
+          0
+        }
+      }
+      coEvery { dao.updateFailure(any(), any(), any(), any(), any(), any()) } answers {
+        val id = firstArg<String>()
+        val expected = secondArg<Long>()
+        val existing = rows[id]
+        if (existing != null && existing.updatedAt == expected) {
+          rows[id] =
+            existing.copy(
+              attempts = thirdArg(),
+              lastError = arg(3),
+              state = arg(4),
+              updatedAt = arg(5),
+            )
+          1
+        } else {
+          0
+        }
+      }
+
+      val now = 1_000L
+      val first = repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = true)), now = now).single()
+      val replacement = repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = false)), now = now).single()
+
+      assertTrue(replacement.updatedAt > first.updatedAt)
+      assertFalse(repository.deleteIfUnchanged(first.id, first.updatedAt))
+      assertFalse(repository.markFailure(first.id, first.updatedAt, "503", PendingActionState.BLOCKED, now = now))
+      assertEquals(replacement.updatedAt, rows[first.id]?.updatedAt)
+      assertEquals("PENDING", rows[first.id]?.state)
+      assertEquals(
+        ProgressUpdatePayload("b1", isFinished = false),
+        moshi.adapter(ProgressUpdatePayload::class.java).fromJson(rows[first.id]!!.payload),
+      )
+
+      assertTrue(repository.markFailure(first.id, replacement.updatedAt, "503", PendingActionState.PENDING, now = now))
+      val afterFailureUpdatedAt = rows[first.id]!!.updatedAt
+      assertTrue(afterFailureUpdatedAt > replacement.updatedAt)
+
+      val bookmark = Bookmark("b1", "Mark", 42.0, now, BookmarkSyncState.PENDING_CREATE)
+      val bmCreate1 = repository.enqueueBookmarkCreate(bookmark, now = now)
+      val bmDelete = repository.enqueueBookmarkDelete(bookmark, now = now)
+      val bmCreate2 = repository.enqueueBookmarkCreate(bookmark, now = now)
+      assertTrue(bmDelete.updatedAt > bmCreate1.updatedAt)
+      assertTrue(bmCreate2.updatedAt > bmDelete.updatedAt)
+
+      val session =
+        OfflineSession(
+          id = "s1",
+          libraryItemId = "b1",
+          episodeId = null,
+          libraryType = LibraryType.LIBRARY,
+          displayTitle = "Dune",
+          displayAuthor = "Frank Herbert",
+          duration = 300.0,
+          startTime = 0.0,
+          currentTime = 30.0,
+          timeListening = 30.0,
+          startedAt = now,
+          updatedAt = now,
+        )
+      val sess1 = repository.enqueueOfflineSession(session, now = now)
+      val sess2 = repository.enqueueOfflineSession(session.copy(currentTime = 60.0), now = now)
+      assertTrue(sess2.updatedAt > sess1.updatedAt)
+    }
+
+  @Test
+  fun `pendingBookIds includes both pending progress updates and pending offline sessions`() =
+    runBlocking {
+      val progressJson = moshi.adapter(ProgressUpdatePayload::class.java).toJson(ProgressUpdatePayload("book-7", isFinished = true))
+      val sessionJson =
+        moshi.adapter(OfflineSession::class.java).toJson(
+          OfflineSession(
+            id = "sess-9",
+            libraryItemId = "book-9",
+            episodeId = null,
+            libraryType = LibraryType.LIBRARY,
+            displayTitle = "Book 9",
+            displayAuthor = null,
+            duration = 100.0,
+            startTime = 0.0,
+            currentTime = 25.0,
+            timeListening = 25.0,
+            startedAt = 10L,
+            updatedAt = 20L,
+          ),
+        )
+      coEvery { dao.fetchByType("PROGRESS_UPDATE") } returns
+        listOf(
+          PendingActionEntity("progress:book-7", "PROGRESS_UPDATE", progressJson, 1L, 1L, 0, null, "PENDING"),
+        )
+      coEvery { dao.fetchByType("OFFLINE_SESSION") } returns
+        listOf(
+          PendingActionEntity("offline_session:sess-9", "OFFLINE_SESSION", sessionJson, 1L, 1L, 0, null, "PENDING"),
+        )
+
+      assertEquals(setOf("book-7", "book-9"), repository.pendingBookIds())
+    }
+
+  @Test
+  fun `bookmark enqueue skips listener when notifyEnqueued is false until notifyEnqueued is invoked`() =
+    runBlocking {
+      var notifications = 0
+      repository.setOnEnqueued { notifications++ }
+      val bookmark = Bookmark("b1", "Mark", 12.0, 100L, BookmarkSyncState.PENDING_CREATE)
+
+      repository.enqueueBookmarkCreate(bookmark, now = 100L, notifyEnqueued = false)
+      repository.enqueueBookmarkDelete(bookmark, now = 101L, notifyEnqueued = false)
+      assertEquals(0, notifications)
+
+      repository.notifyEnqueued()
+      assertEquals(1, notifications)
+    }
 }

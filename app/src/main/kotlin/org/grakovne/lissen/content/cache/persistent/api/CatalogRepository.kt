@@ -70,6 +70,7 @@ class CatalogRepository
           }.distinctBy { it.id }
 
       val seriesNameById = seriesEntities.associate { it.id to it.name }
+      val knownSeriesNames = seriesEntities.mapTo(linkedSetOf()) { it.name }
       val seriesIdsByBookId = linkedMapOf<String, LinkedHashSet<String>>()
 
       for (collapsedItem in collapsedSeriesItems) {
@@ -81,6 +82,15 @@ class CatalogRepository
           }
       }
 
+      for (item in items) {
+        item.media.metadata.series.orEmpty().forEach { entry ->
+          val structuredId = entry.id.trim()
+          if (structuredId.isNotEmpty() && structuredId in seriesNameById) {
+            seriesIdsByBookId.getOrPut(item.id) { linkedSetOf() }.add(structuredId)
+          }
+        }
+      }
+
       val bookEntities =
         items
           .mapNotNull { item ->
@@ -89,6 +99,7 @@ class CatalogRepository
                 item = item,
                 seriesId = seriesIdsByBookId[item.id]?.firstOrNull(),
                 now = now,
+                knownSeriesNames = knownSeriesNames,
               )?.let { entity -> if (entity.libraryId == null) entity.copy(libraryId = libraryId) else entity }
           }.distinctBy { it.id }
 
@@ -98,14 +109,24 @@ class CatalogRepository
       val bookSeriesRows = mutableListOf<CatalogBookSeriesEntity>()
       for ((bookId, seriesIds) in seriesIdsByBookId) {
         if (bookId !in validBookIds) continue
-        val rawSeriesName = itemsById[bookId]?.media?.metadata?.seriesName
+        val sourceItem = itemsById[bookId]
+        val rawSeriesName = sourceItem?.media?.metadata?.seriesName
+        val structuredSeries = sourceItem?.media?.metadata?.series
         for (seriesId in seriesIds) {
           val seriesName = seriesNameById[seriesId]
+          val structuredSequence =
+            structuredSeries
+              ?.firstOrNull { entry ->
+                entry.id.trim() == seriesId ||
+                  (seriesName != null && entry.name.trim().equals(seriesName.trim(), ignoreCase = true))
+              }?.sequence
+              ?.trim()
+              ?.takeIf { it.isNotEmpty() }
           bookSeriesRows +=
             CatalogBookSeriesEntity(
               bookId = bookId,
               seriesId = seriesId,
-              sequence = resolveSequenceForSeries(rawSeriesName, seriesName),
+              sequence = structuredSequence ?: resolveSequenceForSeries(rawSeriesName, seriesName, knownSeriesNames),
             )
         }
       }
@@ -135,6 +156,20 @@ class CatalogRepository
           .flatMap { chunk -> dao.fetchBooksByIds(chunk) }
           .associateBy { it.id }
 
+      val needsKnownSeriesNames =
+        !seriesId.isNullOrBlank() ||
+          uniqueBooks.any { book ->
+            val incomingSeries = book.series?.trim()?.takeIf { it.isNotEmpty() }
+            val existing = existingById[book.id]
+            incomingSeries != null && (incomingSeries != existing?.seriesNames || existing.seriesJson.isNullOrBlank())
+          }
+      val knownSeriesNames =
+        if (needsKnownSeriesNames) {
+          dao.fetchSeriesOfLibrary(libraryId).mapTo(linkedSetOf()) { it.name }
+        } else {
+          emptySet()
+        }
+
       val mergedEntities =
         uniqueBooks.map { book ->
           val existing = existingById[book.id]
@@ -152,7 +187,7 @@ class CatalogRepository
 
               else -> {
                 converter.encodeSeriesDtos(
-                  parseSeriesLabels(incomingSeries).map {
+                  parseSeriesLabels(incomingSeries, knownSeriesNames).map {
                     BookSeriesDto(title = it.name, sequence = it.sequence, id = null)
                   },
                 )
@@ -186,12 +221,14 @@ class CatalogRepository
 
       if (!seriesId.isNullOrBlank()) {
         val seriesName = dao.fetchSeriesById(seriesId)?.name
+        val effectiveKnownSeries =
+          if (!seriesName.isNullOrBlank()) knownSeriesNames + seriesName else knownSeriesNames
         val links =
           uniqueBooks.map { book ->
             CatalogBookSeriesEntity(
               bookId = book.id,
               seriesId = seriesId,
-              sequence = resolveSequenceForSeries(book.series, seriesName),
+              sequence = resolveSequenceForSeries(book.series, seriesName, effectiveKnownSeries),
             )
           }
         links.chunked(CATALOG_BULK_UPSERT_CHUNK_SIZE).forEach { chunk ->
@@ -332,7 +369,14 @@ class CatalogRepository
       if (entities.isEmpty()) return emptyList()
 
       val linksByBookId = dao.fetchBookSeriesLinks(seriesId).associateBy { it.bookId }
-      val seriesName = dao.fetchSeriesById(seriesId)?.name
+      val seriesEntity = dao.fetchSeriesById(seriesId)
+      val seriesName = seriesEntity?.name
+      val knownSeriesNames =
+        seriesEntity
+          ?.libraryId
+          ?.let { libId -> dao.fetchSeriesOfLibrary(libId).mapTo(linkedSetOf()) { it.name } }
+          .orEmpty()
+          .let { names -> if (!seriesName.isNullOrBlank()) names + seriesName else names }
 
       return entities
         .distinctBy { it.id }
@@ -340,7 +384,15 @@ class CatalogRepository
           val book = converter.toBook(entity)
           val rawSeq =
             linksByBookId[entity.id]?.sequence?.trim()?.takeIf { it.isNotEmpty() }
-              ?: resolveSequenceForSeries(entity.seriesNames, seriesName)
+              ?: converter
+                .decodeSeriesDtos(entity.seriesJson)
+                .firstOrNull { dto ->
+                  dto.id == seriesId ||
+                    (seriesName != null && dto.title.trim().equals(seriesName.trim(), ignoreCase = true))
+                }?.sequence
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+              ?: resolveSequenceForSeries(entity.seriesNames, seriesName, knownSeriesNames)
           val seqValue = seriesSequenceValue(rawSeq)
           val isRange = seqValue != null && rawSeq?.contains('-') == true
           Triple(book, seqValue, isRange)
@@ -618,6 +670,7 @@ class CatalogRepository
 
       val seriesEntities = dao.fetchSeriesOfLibrary(libraryId)
       if (seriesEntities.isEmpty()) return emptyList()
+      val knownSeriesNames = seriesEntities.mapTo(linkedSetOf()) { it.name }
 
       val progressByBookId = dao.fetchProgressForLibrary(libraryId).associateBy { it.bookId }
       val linksBySeriesId = dao.fetchBookSeriesLinksOfLibrary(libraryId).groupBy { it.seriesId }
@@ -632,14 +685,14 @@ class CatalogRepository
           val row = progressByBookId[link.bookId] ?: return@forEach
           val sequence =
             link.sequence?.trim()?.takeIf { it.isNotEmpty() }
-              ?: resolveSequenceForSeries(row.seriesNames, series.name)
+              ?: resolveSequenceForSeries(row.seriesNames, series.name, knownSeriesNames)
           membersByBookId[link.bookId] = row to sequence
         }
 
         fallbackBooksBySeriesId[series.id].orEmpty().forEach { book ->
           if (book.id in membersByBookId) return@forEach
           val row = progressByBookId[book.id] ?: return@forEach
-          val sequence = resolveSequenceForSeries(row.seriesNames, series.name)
+          val sequence = resolveSequenceForSeries(row.seriesNames, series.name, knownSeriesNames)
           membersByBookId[book.id] = row to sequence
         }
 
@@ -729,7 +782,12 @@ class CatalogRepository
       progress: List<BookProgress>,
       pendingBookIds: Set<String>,
     ) {
-      if (progress.isEmpty()) return
+      val remoteBookIds =
+        progress
+          .asSequence()
+          .map { it.libraryItemId }
+          .filter { it.isNotBlank() }
+          .toSet()
 
       val candidates =
         progress
@@ -740,29 +798,31 @@ class CatalogRepository
           .values
           .toList()
 
-      if (candidates.isEmpty()) return
-
       outboxGate.withDbLock {
-        val existingById =
-          candidates
-            .map { it.libraryItemId }
-            .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
-            .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
-            .associateBy { it.bookId }
-
         val toUpsert =
-          candidates.mapNotNull { remote ->
-            val existing = existingById[remote.libraryItemId]
-            if (existing == null || remote.lastUpdate >= existing.lastUpdate) {
-              MediaProgressEntity(
-                bookId = remote.libraryItemId,
-                currentTime = remote.currentTime,
-                isFinished = remote.isFinished,
-                lastUpdate = remote.lastUpdate,
-                progressId = remote.progressId ?: existing?.progressId,
-              )
-            } else {
-              null
+          if (candidates.isEmpty()) {
+            emptyList()
+          } else {
+            val existingById =
+              candidates
+                .map { it.libraryItemId }
+                .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
+                .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
+                .associateBy { it.bookId }
+
+            candidates.mapNotNull { remote ->
+              val existing = existingById[remote.libraryItemId]
+              if (existing == null || remote.lastUpdate >= existing.lastUpdate) {
+                MediaProgressEntity(
+                  bookId = remote.libraryItemId,
+                  currentTime = remote.currentTime,
+                  isFinished = remote.isFinished,
+                  lastUpdate = remote.lastUpdate,
+                  progressId = remote.progressId ?: existing?.progressId,
+                )
+              } else {
+                null
+              }
             }
           }
 
@@ -770,7 +830,25 @@ class CatalogRepository
           cachedBookDao.upsertMediaProgress(chunk)
         }
 
-        Timber.d("Applied ${toUpsert.size} remote progress row(s) for library $libraryId")
+        val staleIds =
+          if (libraryId.isBlank()) {
+            emptyList()
+          } else {
+            val knownLibraryBookIds =
+              buildSet {
+                addAll(dao.fetchBookIdsForLibrary(libraryId))
+                addAll(cachedBookDao.fetchBookIdsForLibrary(libraryId))
+              }
+            knownLibraryBookIds.filter { bookId ->
+              bookId !in remoteBookIds && bookId !in pendingBookIds
+            }
+          }
+
+        staleIds.chunked(CATALOG_SQLITE_VARIABLES_LIMIT).forEach { chunk ->
+          cachedBookDao.deleteMediaProgress(chunk)
+        }
+
+        Timber.d("Applied ${toUpsert.size} remote progress row(s) and cleared ${staleIds.size} stale row(s) for library $libraryId")
       }
     }
 
@@ -795,9 +873,10 @@ class CatalogRepository
     private fun resolveSequenceForSeries(
       rawSeriesNames: String?,
       seriesName: String?,
+      knownSeriesNames: Set<String> = emptySet(),
     ): String? {
       if (rawSeriesNames.isNullOrBlank()) return null
-      val labels = parseSeriesLabels(rawSeriesNames)
+      val labels = parseSeriesLabels(rawSeriesNames, knownSeriesNames)
       val trimmedTarget = seriesName?.trim()?.takeIf { it.isNotEmpty() }
 
       if (trimmedTarget != null) {
