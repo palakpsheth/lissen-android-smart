@@ -296,9 +296,8 @@ These were explicitly chosen in the interview and are binding:
     a finished book or `currentTime = 0.0, progress = 0.0` with `isFinished = null` when resetting an
     in-progress book — matching ABS 2.37.1 `MediaProgress.js:190-248`).
   - `BookmarkPayload(libraryItemId: String, title: String, totalPosition: Double, createdAt: Long)`
-  - `OfflineSessionPayload(...)` (or annotate `domain/OfflineSession.kt` with
-    `@JsonClass(generateAdapter = true)`, but dedicated payload DTOs are preferred so the domain
-    model stays free of persistence concerns).
+  - `domain/OfflineSession.kt` carries `@Keep @JsonClass(generateAdapter = true)` directly
+    (matching Tasks 4, 10, and 12 — no duplicate `OfflineSessionPayload` DTO).
 - `domain/ContinueListening.kt` (new):
   ```kotlin
   @Keep
@@ -627,8 +626,8 @@ New files:
 - Live updates: observes one shared `StateFlow` download snapshot (`isDownloaded` comes from a single
   chunked `SELECT id FROM detailed_books WHERE id IN (…)`, never a per-row `fetchBook`) and a
   `ProgressChangeNotifier` so long-press actions update rows without leaving the screen.
-- Tapping a book calls `navController.showPlayer(book.id, book.title, book.subtitle,
-  replacePlayer = true)` (§7.1).
+- Tapping a book calls `navController.showPlayerFromSeries(seriesRoute, book.id, book.title,
+  book.subtitle)` (§7.1).
 
 **`SeriesScreen` UI** (`Scaffold` + `TopAppBar`):
 
@@ -847,7 +846,7 @@ seriesSequence)`):
 | Action | Shown when | Effect |
 | --- | --- | --- |
 | Mark as completed | progress is not finished | local progress = finished at 0, enqueue `PROGRESS_UPDATE` `isFinished=true` |
-| Mark as new | progress is not unplayed | local progress = 0/unplayed, enqueue `PROGRESS_UPDATE` `isFinished=false, currentTime=0` |
+| Mark as new | progress is not unplayed | local progress = 0/unplayed, enqueue `PROGRESS_UPDATE` (`deleteProgressId` → `DELETE /api/me/progress/{id}`, else `isFinished=false` for finished or `{currentTime=0.0, progress=0.0}` for in-progress, per §9.3) |
 | Download book | not downloaded, not queued | enqueue full-book download (`AllItemsDownloadOption`) |
 | Pause download | download active | pause queue row |
 | Resume download | download paused | resume queue row |
@@ -1071,9 +1070,9 @@ as `Provider<AccountDataResetter>` into `LissenMediaProvider` to break the Hilt 
    pause, seek to chapter 0 / position 0, fall back `_currentChapterDuration` to
    `book.files.firstOrNull()?.duration ?: 0.0` (for the 291/1,943 zero-chapter books), update
    `_playingBook` progress to `MediaProgress(0.0, isFinished, now)`, and clear `_finishedBook`.
-3. Emit `ProgressChangeNotifier.notify(bookIds)` so `LibraryViewModel`, `SeriesViewModel` and any
+4. Emit `ProgressChangeNotifier.notify(bookIds)` so `LibraryViewModel`, `SeriesViewModel` and any
    `ContinueListening` collectors refresh.
-4. `ProgressChangeNotifier` is a singleton `MutableSharedFlow<Set<String>>(extraBufferCapacity = 64,
+5. `ProgressChangeNotifier` is a singleton `MutableSharedFlow<Set<String>>(extraBufferCapacity = 64,
    onBufferOverflow = BufferOverflow.DROP_OLDEST)`; collectors reload progress from
    `media_progress`/repository and never touch the network synchronously.
 
@@ -1652,7 +1651,7 @@ UiAutomator E2E in `minifiedTest`, and `bash scripts/pr_check.sh` for the 7-stag
 | Outbox repository | `content/outbox/PendingActionRepositoryTest.kt` (new) | progress coalescing per book; bookmark create/delete coalescing with the single `bookmark:create|delete:<item>:<positionSeconds>` id scheme; offline session accumulation via `accumulateOfflineSession`; `deleteIfUnchanged`; `state` BLOCKED reset; clear all |
 | Outbox payloads | `content/outbox/PendingActionPayloadSerializationTest.kt` (new) | `ProgressUpdatePayload`, `BookmarkPayload`, `OfflineSessionPayload` round-trip through `common/moshi` (generated adapters, no reflective Kotlin adapter) |
 | Outbox processor | `content/outbox/PendingActionProcessorTest.kt` (new) | batch progress upload and delete rows; single fallback on permanent batch error; bookmark handlers update local rows, delete-404 = success, create reconciliation; offline session batching/drop **excluding the active local session**; transient error increments attempts and schedules backoff; permanent error sets BLOCKED and stops auto loop; network reconnect drains; logout/account reset cancels and clears; optimistic local `media_progress` update; playing-book action pauses/seeks/restarts; coalescing while a request is in flight preserves the newer intent |
-| Account reset | `content/outbox/AccountDataResetterTest.kt` (new) or `viewmodel/ConnectionSettingsViewModelTest.kt` (extend) | logout/login clears `pending_actions`, `download_queue`, `catalog_books`, `catalog_series`, `catalog_state`, `media_progress`, pending bookmarks, status maps, ConditionalCache and HTTP cache; stops `ContentCachingService`; awaits in-flight drain; downloaded files remain |
+| Account reset | `content/outbox/AccountDataResetterTest.kt` (new) or `viewmodel/ConnectionSettingsViewModelTest.kt` (extend) | logout/login clears `pending_actions`, `download_queue`, `catalog_books`, `catalog_book_series`, `catalog_series`, `catalog_state`, `media_progress`, pending bookmarks, status maps, ConditionalCache and HTTP cache; stops `ContentCachingService`; awaits in-flight drain; downloaded files remain |
 | Offline session repository | `content/cache/persistent/api/OfflineSessionRepositoryTest.kt` (rewrite) | record accumulates by session id, fetch/drop/dropAll against outbox table (DAO mocked) |
 | Bookmark provider | `content/cache/temporary/CachedBookmarkProviderTest.kt` (update) | create/drop write pending rows and enqueue outbox, no direct network uploads; fetch reconciles remote while preserving pending rows |
 | Speed/ETA | `content/cache/persistent/DownloadSpeedMeterTest.kt` (new) | first sample 0 B/s; window trimming; constant speed; ETA null at 0 speed; unknown remaining |
@@ -1910,7 +1909,7 @@ original v1 document where relevant.
 | M19 | Catalogue sync concurrency, order, startup contention, 304 re-upsert | Single-flight mutex + session guard; collapsed series before books; deferred start; fingerprint skip (§11.3). |
 | M20/M22 | Unlisted breaking tests and compilation | Full list in §12.2b; new test rows in §12.1/§12.2. |
 | M21/M23 | `observeBookState` per-row `fetchBook`; mock server parity | Bulk `SELECT id … IN (…)` + shared flow (§9.2); mock server update list in §12.3. |
-| M24 | Player → Series → other book → back twice switches playback back | `showPlayer(replacePlayer = true)` pops the old player entry before pushing the new one (§7.1). |
+| M24 | Player → Series → other book → back twice switches playback back | `showPlayerFromSeries(seriesRoute, bookId, title, subtitle)` replaces via `getBackStackEntry(ROUTE_PLAYER_PATTERN)` before pushing `playerRoute` (§7.1). |
 | P1 | Pause only in chunk callback, blocking calls/queued fetches | Check before `fetchBook`/`execute()`, cancel active `Call`, retries resume from `.part` (§10.3). |
 | P2 | Cover cache pruning per write, no lock, write-time not access-time | Single mutex + debounce + prune to 90% + documented FIFO ceiling; list covers can request thumbnail width (§11.2). |
 | P3 | Per-8 KB speed sampling, unbounded deque | 64 KB buffer, sample at most every 100 ms, bounded 3 s window, zero-elapsed guard (§10.3). |
