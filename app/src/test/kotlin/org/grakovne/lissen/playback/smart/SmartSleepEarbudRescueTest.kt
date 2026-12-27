@@ -11,6 +11,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +31,7 @@ import org.grakovne.lissen.playback.MediaLibraryTree
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -168,7 +170,10 @@ class SmartSleepEarbudRescueTest {
       assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
       assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
 
-      verify(exactly = 1) { sessionPlayer.pause() }
+      verifyOrder {
+        smartSleepTimerService.stopResetChime()
+        sessionPlayer.pause()
+      }
       verify(exactly = 1) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
 
       // Advance well past 700 ms -> deferred learner commit MUST remain cancelled!
@@ -245,6 +250,129 @@ class SmartSleepEarbudRescueTest {
       runCurrent()
       verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, false) }
       verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+    }
+
+  @Test
+  fun `discrete KEYCODE_MEDIA_PLAY during canary fade rescues immediately without arming double-tap pause`() =
+    runTest(scheduler) {
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
+
+      val downHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+      val upHandled = callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+
+      assertTrue(downHandled, "ACTION_DOWN for KEYCODE_MEDIA_PLAY must be intercepted during Canary Fade")
+      assertTrue(upHandled, "Paired ACTION_UP for KEYCODE_MEDIA_PLAY must be consumed")
+      verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, true) }
+      verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+      verify(exactly = 0) { sessionPlayer.pause() }
+
+      // Follow-up taps within 600 ms must NOT trigger double-tap pause
+      elapsedMs += 250L
+      advanceTimeBy(250L)
+      runCurrent()
+
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+
+      advanceTimeBy(1_000L)
+      runCurrent()
+      verify(exactly = 0) { sessionPlayer.pause() }
+      verify(exactly = 0) { smartSleepTimerService.stopResetChime() }
+      verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+      verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+    }
+
+  @Test
+  fun `discrete KEYCODE_MEDIA_PLAY repeat events are consumed while fading or while down was consumed`() =
+    runTest(scheduler) {
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
+
+      // Repeat event before initial down is consumed while fading without calling rescueFade
+      assertTrue(
+        callback.onMediaButtonEvent(
+          session,
+          controller,
+          keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, repeatCount = 1),
+        ),
+      )
+      verify(exactly = 0) { smartSleepTimerService.rescueFade(any(), any()) }
+
+      // Initial ACTION_DOWN rescues and transitions phase out of CANARY_FADING while key is still held
+      assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertEquals(SmartSleepPhase.ARMED_NIGHTSTAND, smartSleepPhaseFlow.value)
+
+      // Repeat while held (consumedDownKeyCode == KEYCODE_MEDIA_PLAY) is still consumed
+      assertTrue(
+        callback.onMediaButtonEvent(
+          session,
+          controller,
+          keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, repeatCount = 2),
+        ),
+      )
+      assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, true) }
+
+      // Repeat while non-fading and not consumed passes through
+      assertFalse(
+        callback.onMediaButtonEvent(
+          session,
+          controller,
+          keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, repeatCount = 1),
+        ),
+      )
+    }
+
+  @Test
+  fun `discrete KEYCODE_MEDIA_PLAY passes through when rescueFade returns false or outside canary fade and during ambient tail`() =
+    runTest(scheduler) {
+      // 1. rescueFade == false during CANARY_FADING
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
+      every { smartSleepTimerService.rescueFade(any(), any()) } returns false
+
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, true) }
+
+      // 2. Non-fading states (INACTIVE, ARMED_NIGHTSTAND)
+      listOf(SmartSleepPhase.INACTIVE, SmartSleepPhase.ARMED_NIGHTSTAND).forEach { phase ->
+        smartSleepPhaseFlow.value = phase
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      }
+
+      // 3. AMBIENT_TAIL state passes through without stopping ambient tail or rescuing
+      smartSleepPhaseFlow.value = SmartSleepPhase.AMBIENT_TAIL
+      isAmbientFlow.value = true
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+
+      verify(exactly = 1) { smartSleepTimerService.rescueFade(any(), any()) }
+      verify(exactly = 0) { ambientTailController.stopAndRestorePausedBook(any()) }
+    }
+
+  @Test
+  fun `stale consumedDownKeyCode from dropped ACTION_UP is cleared on subsequent pass-through ACTION_DOWN`() =
+    runTest(scheduler) {
+      // 1. KEYCODE_MEDIA_PLAY consumed during CANARY_FADING, but Bluetooth drops ACTION_UP
+      smartSleepPhaseFlow.value = SmartSleepPhase.CANARY_FADING
+      assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertEquals(SmartSleepPhase.ARMED_NIGHTSTAND, smartSleepPhaseFlow.value)
+
+      // Later non-fading KEYCODE_MEDIA_PLAY ACTION_DOWN passes through and clears stale consumedDownKeyCode so ACTION_UP also passes through
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+
+      // 2. KEYCODE_MEDIA_PAUSE consumed during AMBIENT_TAIL, but Bluetooth drops ACTION_UP
+      isAmbientFlow.value = true
+      assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+      isAmbientFlow.value = false
+      smartSleepPhaseFlow.value = SmartSleepPhase.INACTIVE
+
+      // Later non-fading KEYCODE_MEDIA_PAUSE ACTION_DOWN passes through and clears stale consumedDownKeyCode so ACTION_UP also passes through
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+      assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
     }
 
   @Suppress("DEPRECATION")

@@ -1,17 +1,21 @@
 package org.grakovne.lissen.playback.smart
 
 import android.content.Context
+import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.Uri
 import android.os.PowerManager
+import android.view.KeyEvent
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaSession
 import io.mockk.Runs
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifyOrder
@@ -20,6 +24,7 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,10 +44,12 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.AmbientSoundMode
+import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.NetworkTransport
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -55,6 +62,8 @@ import org.grakovne.lissen.domain.TimerActivationSource
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.MainThread
+import org.grakovne.lissen.playback.MediaLibrarySessionCallback
+import org.grakovne.lissen.playback.MediaLibraryTree
 import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.PlaybackCommand
 import org.grakovne.lissen.playback.PlaybackEvent
@@ -111,6 +120,7 @@ class SmartSleepInteractionTest {
   private val signalCollector = mockk<SmartSleepSignalCollector>(relaxed = true)
   private val telemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
   private val defaultTimerActivator = mockk<DefaultTimerActivator>(relaxed = true)
+  private val chimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
   private val syncState = SyncStateStore()
   private val eventBus = PlaybackEventBus()
   private val onlineLearner = SmartSleepOnlineLearner()
@@ -248,6 +258,7 @@ class SmartSleepInteractionTest {
         onlineLearner = onlineLearner,
         mediaProvider = mediaProvider,
         clock = mutableClock,
+        chimePlayer = chimePlayer,
       ).apply {
         mainDispatcher = testDispatcher
         ioDispatcher = testDispatcher
@@ -1973,6 +1984,7 @@ class SmartSleepInteractionTest {
           onlineLearner = onlineLearner,
           mediaProvider = mediaProvider,
           clock = mutableClock,
+          chimePlayer = chimePlayer,
         ).apply {
           mainDispatcher = testDispatcher
           ioDispatcher = testDispatcher
@@ -2477,6 +2489,564 @@ class SmartSleepInteractionTest {
           harness.close()
         }
       }
+
+    @Test
+    fun `ambient-tail shake wake plays reset chime after play and survives DurationTimerOption stopSmartTimer`() =
+      runTest(scheduler) {
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = false),
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.WARM_BELL,
+            resetChimeVolume = 0.45f,
+          )
+        val book = podcast(id = "book-collab-duration-chime", progress = progress(40.0))
+        syncState.update { it.start(book) }
+
+        val defaultDuration = DurationTimerOption(15)
+        val harness = CollaboratorHarness(defaultTimer = defaultDuration)
+        val cmdJob = harness.routeCommandsIn(backgroundScope)
+        try {
+          runCurrent()
+          clearMocks(chimePlayer, answers = false)
+
+          harness.repo.registerPlayingBook(book)
+          harness.repo.updateTimer(SmartTimerOption)
+          runCurrent()
+          assertEquals(SmartTimerOption, harness.repo.timerOption.value)
+
+          repeat(350) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+          assertEquals(SmartSleepPhase.CANARY_FADING, harness.collabService.smartSleepPhase.value)
+
+          // Unrescued expiry enters ambient tail silently
+          harness.collabCountdowns.last().finish()
+          runCurrent()
+          advanceTimeBy(3_000L)
+          runCurrent()
+          assertTrue(harness.collabTail.isAmbientTailPlaying.value)
+          verify(exactly = 0) { chimePlayer.play(any(), any()) }
+          clearMocks(chimePlayer, answers = false)
+
+          // Shake wake restores paused book -> calls exoPlayer.play() -> plays reset chime -> DurationTimerOption SetTimer calls stopSmartTimer() while inactive
+          repeat(4) { index ->
+            val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+            val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
+            signalListeners.toList().forEach {
+              it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+            }
+          }
+          runCurrent()
+
+          assertFalse(harness.collabTail.isAmbientTailPlaying.value)
+          assertTrue(harness.repo.isPlaying.value)
+          assertEquals(15, (harness.repo.timerOption.value as? DurationTimerOption)?.duration)
+          verifyOrder {
+            exoPlayer.play()
+            chimePlayer.play(ResetChimeSound.WARM_BELL, 0.45f)
+          }
+          verify(exactly = 0) { chimePlayer.stop() }
+        } finally {
+          cmdJob.cancel()
+          harness.close()
+        }
+      }
+  }
+
+  @Nested
+  inner class ResetChimeMatrix {
+    private fun enterEngineCanaryFade(fadeSeconds: Int = 30) {
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+      repeat(350) {
+        currentElapsedMs += 1_000L
+        scheduler.advanceTimeBy(1_000L)
+        scheduler.runCurrent()
+      }
+      assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+      fadeService.startCanaryFade(fadeSeconds)
+      playbackTimer.startTimer(fadeSeconds.toDouble(), SmartTimerOption)
+    }
+
+    private fun enterActiveCanaryFade(fadeSeconds: Int = 30) {
+      service.startSmartTimer(TimerActivationSource.MANUAL)
+      service.triggerCanaryFadeForTest(fadeSeconds)
+      fadeService.startCanaryFade(fadeSeconds)
+      playbackTimer.startTimer(fadeSeconds.toDouble(), SmartTimerOption)
+      assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+    }
+
+    @Test
+    fun `all canary fade rescue paths play configured clamped reset chime after restoring volume`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-chime-play-matrix", progress = progress(60.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.WOOD_TAP,
+            resetChimeVolume = 1.8f, // clamps to 1.0f
+          )
+
+        // 0. Raw IMU SHAKE_RESCUE through SmartSleepScoreEngine
+        clearMocks(chimePlayer, answers = false)
+        playerVolume = 0.9f
+        enterEngineCanaryFade(30)
+        advanceTimeBy(5_000L)
+        currentElapsedMs += 5_000L
+        runCurrent()
+        assertTrue(playerVolume < 0.9f)
+        val shakeSample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
+        signalListeners.toList().forEach {
+          it.onRawImuSample(currentElapsedMs + 100L, shakeSample, 7.0f)
+          it.onRawImuSample(currentElapsedMs + 350L, shakeSample, 7.0f)
+        }
+        runCurrent()
+        assertFalse(fadeService.isFading.value)
+        assertEquals(0.9f, playerVolume, 0.001f)
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
+        service.stopSmartTimer()
+
+        // 1. Direct / discrete / interaction rescue reasons
+        val directActions: List<Pair<String, () -> Unit>> =
+          listOf(
+            "EARBUD_RESCUE_TAP" to {
+              assertTrue(service.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false))
+            },
+            "VOLUME_RESCUE" to {
+              signalListeners.toList().forEach {
+                it.onDiscreteSignal(SmartSleepEventType.VOLUME_RESCUE, 0.5f)
+              }
+            },
+            "SCREEN_WAKE_RESCUE" to {
+              signalListeners.toList().forEach {
+                it.onDiscreteSignal(SmartSleepEventType.SCREEN_WAKE_RESCUE, 1f)
+              }
+            },
+            "HARDWARE_MOTION" to {
+              signalListeners.toList().forEach {
+                it.onDiscreteSignal(SmartSleepEventType.HARDWARE_MOTION, 1f)
+              }
+            },
+            "MANUAL_SEEK" to {
+              service.onUserInteraction(SmartSleepEventType.MANUAL_SEEK)
+            },
+            "onUserInteraction(null)" to {
+              service.onUserInteraction()
+            },
+          )
+
+        directActions.forEach { (label, trigger) ->
+          clearMocks(chimePlayer, answers = false)
+          playerVolume = 0.9f
+          enterActiveCanaryFade(30)
+          advanceTimeBy(5_000L)
+          currentElapsedMs += 5_000L
+          runCurrent()
+          assertTrue(playerVolume < 0.9f, "Volume should be fading before $label")
+
+          trigger()
+          runCurrent()
+
+          assertFalse(fadeService.isFading.value, "Fade should be cancelled on $label")
+          assertEquals(0.9f, playerVolume, 0.001f, "Volume should be restored on $label")
+          verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
+          service.stopSmartTimer()
+        }
+
+        // 2. Engine-driven STEP_AWAKE_RESET during Canary Fade
+        clearMocks(chimePlayer, answers = false)
+        currentSignals = stillNightSignals(elapsedMs = currentElapsedMs)
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+
+        currentSignals =
+          currentSignals.copy(
+            snapshot = currentSignals.snapshot.copy(stepsInLast10s = 5),
+          )
+        currentElapsedMs += 1_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
+        verify { telemetryRecorder.recordAwakeRescue(SmartSleepEventType.STEP_AWAKE_RESET, any()) }
+        service.stopSmartTimer()
+
+        // 3. Engine-driven MATTRESS_TOSS_RESET during Canary Fade
+        clearMocks(chimePlayer, answers = false)
+        currentSignals =
+          stillNightSignals(elapsedMs = currentElapsedMs).let { base ->
+            base.copy(snapshot = base.snapshot.copy(mattressTossSustained = true))
+          }
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        // Settle 25s with mattressTossSustained = true to classify MATTRESS surface, then quiet down to enter fade
+        repeat(25) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        currentSignals =
+          currentSignals.copy(
+            snapshot = currentSignals.snapshot.copy(mattressTossSustained = false),
+          )
+        repeat(1_200) {
+          if (service.smartSleepPhase.value != SmartSleepPhase.CANARY_FADING) {
+            currentElapsedMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+          }
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+
+        currentSignals =
+          currentSignals.copy(
+            snapshot = currentSignals.snapshot.copy(mattressTossSustained = true),
+          )
+        currentElapsedMs += 1_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
+        verify { telemetryRecorder.recordAwakeRescue(SmartSleepEventType.MATTRESS_TOSS_RESET, any()) }
+        service.stopSmartTimer()
+      }
+
+    @Test
+    fun `silent paths never play reset chime`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-chime-silent", progress = progress(60.0))
+        syncState.update { it.start(book) }
+
+        // 1. resetChimeEnabled = false on fade rescue and ambient wake
+        currentSettings =
+          currentSettings.copy(
+            resetChimeEnabled = false,
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+          )
+        clearMocks(chimePlayer, answers = false)
+        enterActiveCanaryFade(30)
+        assertTrue(service.rescueFade(SmartSleepEventType.SHAKE_RESCUE))
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        service.stopSmartTimer()
+
+        // Ambient wake with resetChimeEnabled = false
+        clearMocks(chimePlayer, answers = false)
+        every { exoPlayer.play() } answers {
+          playerPlayWhenReady = true
+          playerIsPlaying = true
+        }
+        val playWhenReadyEvents =
+          mockk<Player.Events> {
+            every { contains(any()) } answers { firstArg<Int>() == Player.EVENT_PLAY_WHEN_READY_CHANGED }
+          }
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        countdowns.last().finish()
+        playerListeners.toList().forEach { it.onEvents(exoPlayer, playWhenReadyEvents) }
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+        repeat(4) { index ->
+          val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+          val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
+          signalListeners.toList().forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+        assertTrue(playerPlayWhenReady)
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+
+        // Re-enable chime for all remaining silent path checks
+        currentSettings = currentSettings.copy(resetChimeEnabled = true, resetChimeSound = ResetChimeSound.SOFT_CHIME)
+
+        // 2. Manual pause during fade (cancelCanaryFadeStateOnly)
+        clearMocks(chimePlayer, answers = false)
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        enterActiveCanaryFade(30)
+        exoPlayer.pause()
+        runCurrent()
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        verify(atLeast = 1) { chimePlayer.stop() }
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        service.stopSmartTimer()
+
+        // 3. stopSmartTimer while active/fading stops chime without playing; while inactive does not call stop
+        clearMocks(chimePlayer, answers = false)
+        enterActiveCanaryFade(30)
+        service.stopSmartTimer()
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        verify(exactly = 1) { chimePlayer.stop() }
+        clearMocks(chimePlayer, answers = false)
+        service.stopSmartTimer()
+        verify(exactly = 0) { chimePlayer.stop() }
+
+        // 4. Driving suppression CancelCanaryFade
+        clearMocks(chimePlayer, answers = false)
+        currentSignals = stillNightSignals(elapsedMs = currentElapsedMs)
+        service.startSmartTimer(TimerActivationSource.SCHEDULED)
+        repeat(350) {
+          currentElapsedMs += 1_000L
+          advanceTimeBy(1_000L)
+          runCurrent()
+        }
+        assertEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        fadeService.startCanaryFade(30)
+        playbackTimer.startTimer(30.0, SmartTimerOption)
+        currentSignals = currentSignals.copy(snapshot = currentSignals.snapshot.copy(inCarMode = true))
+        currentElapsedMs += 1_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(SmartSleepPhase.DRIVING_SUPPRESSED, service.smartSleepPhase.value)
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        verify(exactly = 1) { chimePlayer.stop() }
+        currentSignals = stillNightSignals(elapsedMs = currentElapsedMs)
+        service.stopSmartTimer()
+
+        // 5. Earbud tap stopping ambient tail
+        clearMocks(chimePlayer, answers = false)
+        val callback =
+          MediaLibrarySessionCallback(
+            context = context,
+            preferences = preferences,
+            mediaRepository = mockk<MediaRepository>(relaxed = true),
+            lissenMediaProvider = mediaProvider,
+            libraryTree = mockk<MediaLibraryTree>(relaxed = true),
+            playbackSynchronizationService = syncService,
+            activeMediaControllers = ActiveMediaControllers(),
+            ambientTailController = ambientTailController,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+          )
+        ambientTailController.startAmbientTail(
+          mode = AmbientSoundMode.BROWN_NOISE,
+          durationMinutes = 10,
+          volume = 0.15f,
+          restoreItems = playerMediaItems,
+          restoreIndex = 0,
+          restorePositionMs = 5_000L,
+          originalVolume = 0.8f,
+        )
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+        val session = mockk<MediaSession>(relaxed = true) { every { player } returns exoPlayer }
+        val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HEADSETHOOK)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HEADSETHOOK)))
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+
+        // 6. Standard non-Smart timer fade cancel
+        clearMocks(chimePlayer, answers = false)
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        currentSettings = currentSettings.copy(fadeEnabled = true, fadeSeconds = 15)
+        playbackTimer.startTimer(15.0, DurationTimerOption(1))
+        eventBus.emit(PlaybackEvent.TimerTick(10L))
+        runCurrent()
+        assertTrue(fadeService.isFading.value)
+        playbackTimer.stopTimer()
+        fadeService.cancelFadeAndRestore()
+        runCurrent()
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+
+        // 7. Racing rescueFade while playbackTimer.isSmartTimerExpiring == true
+        clearMocks(chimePlayer, answers = false)
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        enterActiveCanaryFade(30)
+        // Finish countdown without running busJob yet so isActive/inCanaryFade are still true while isSmartTimerExpiring == true
+        countdowns.last().finish()
+        assertTrue(playbackTimer.isSmartTimerExpiring)
+        assertFalse(service.rescueFade(SmartSleepEventType.SHAKE_RESCUE))
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        verify(exactly = 0) { chimePlayer.stop() }
+        val events = mockk<Player.Events> { every { contains(any()) } answers { firstArg<Int>() == Player.EVENT_PLAY_WHEN_READY_CHANGED } }
+        playerListeners.toList().forEach { it.onEvents(exoPlayer, events) }
+        advanceUntilIdle()
+      }
+
+    @Test
+    fun `cutoff paths stop chime on double-tap before pause, manual pause, and destroy, but not on transient buffering`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-chime-cutoff", progress = progress(60.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.SOFT_CHIME,
+            resetChimeVolume = 0.35f,
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+          )
+
+        val callback =
+          MediaLibrarySessionCallback(
+            context = context,
+            preferences = preferences,
+            mediaRepository = mockk<MediaRepository>(relaxed = true),
+            lissenMediaProvider = mediaProvider,
+            libraryTree = mockk<MediaLibraryTree>(relaxed = true),
+            playbackSynchronizationService = syncService,
+            activeMediaControllers = ActiveMediaControllers(),
+            ambientTailController = ambientTailController,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+          ).apply {
+            elapsedRealtimeProvider = { currentElapsedMs }
+          }
+        val session = mockk<MediaSession>(relaxed = true) { every { player } returns exoPlayer }
+        val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
+
+        // 1. BT double-tap within 600 ms calls stopResetChime() before exoPlayer.pause()
+        clearMocks(chimePlayer, answers = false)
+        enterActiveCanaryFade(30)
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.35f) }
+
+        currentElapsedMs += 350L
+        advanceTimeBy(350L)
+        runCurrent()
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+
+        verifyOrder {
+          chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.35f)
+          chimePlayer.stop()
+          exoPlayer.pause()
+        }
+        service.stopSmartTimer()
+
+        // 2. Transient buffering (onIsPlayingChanged(false) while playWhenReady = true) does NOT stop chime; manual pause DOES stop chime
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        clearMocks(chimePlayer, answers = false)
+        enterActiveCanaryFade(30)
+        assertTrue(service.rescueFade(SmartSleepEventType.SHAKE_RESCUE))
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.35f) }
+        clearMocks(chimePlayer, answers = false)
+
+        // Transient buffering: isPlaying -> false while playWhenReady stays true
+        playerIsPlaying = false
+        playerPlayWhenReady = true
+        playerListeners.toList().forEach { it.onIsPlayingChanged(false) }
+        runCurrent()
+        verify(exactly = 0) { chimePlayer.stop() }
+
+        // Manual pause: playWhenReady -> false stops chime immediately
+        playerPlayWhenReady = false
+        playerListeners.toList().forEach {
+          it.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        }
+        runCurrent()
+        verify(exactly = 1) { chimePlayer.stop() }
+
+        // 3. destroy() stops chime even when service is already inactive
+        service.stopSmartTimer()
+        assertFalse(service.isActive)
+        clearMocks(chimePlayer, answers = false)
+        service.destroy()
+        verify(exactly = 1) { chimePlayer.stop() }
+      }
+
+    @Test
+    fun `real callback and SmartSleepTimerService handle KEYCODE_MEDIA_PLAY rescue with chime and immediate learner commit`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-real-media-play", progress = progress(60.0))
+        syncState.update { it.start(book) }
+        playerVolume = 0.85f
+        currentSettings =
+          currentSettings.copy(
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.WARM_BELL,
+            resetChimeVolume = 0.5f,
+            canaryFadeSeconds = LearnableInt(45, learnEnabled = true),
+          )
+
+        val callback =
+          MediaLibrarySessionCallback(
+            context = context,
+            preferences = preferences,
+            mediaRepository = mockk<MediaRepository>(relaxed = true),
+            lissenMediaProvider = mediaProvider,
+            libraryTree = mockk<MediaLibraryTree>(relaxed = true),
+            playbackSynchronizationService = syncService,
+            activeMediaControllers = ActiveMediaControllers(),
+            ambientTailController = ambientTailController,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+          ).apply {
+            elapsedRealtimeProvider = { currentElapsedMs }
+          }
+        val session = mockk<MediaSession>(relaxed = true) { every { player } returns exoPlayer }
+        val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
+
+        clearMocks(chimePlayer, telemetryRecorder, answers = false)
+        enterActiveCanaryFade(45)
+        advanceTimeBy(10_000L)
+        currentElapsedMs += 10_000L
+        runCurrent()
+        assertTrue(playerVolume < 0.85f)
+
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+
+        // Rescued immediately: volume restored, chime played, learner & telemetry committed at t=0 without waiting 700 ms
+        assertFalse(fadeService.isFading.value)
+        assertEquals(0.85f, playerVolume, 0.001f)
+        assertNotEquals(SmartSleepPhase.CANARY_FADING, service.smartSleepPhase.value)
+        verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WARM_BELL, 0.5f) }
+        verify(exactly = 1) { telemetryRecorder.recordAwakeRescue(SmartSleepEventType.EARBUD_RESCUE_TAP, any()) }
+        assertNotNull(currentLearned.canaryFadeSeconds)
+
+        // Follow-up tap within 600 ms does NOT arm double-tap pause or cut off chime
+        currentElapsedMs += 250L
+        advanceTimeBy(250L)
+        runCurrent()
+        assertFalse(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        verify(exactly = 0) { chimePlayer.stop() }
+        verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+      }
+
+    @Suppress("DEPRECATION")
+    private fun mediaKeyIntent(
+      action: Int,
+      keyCode: Int,
+      repeatCount: Int = 0,
+    ): Intent {
+      val event =
+        mockk<KeyEvent> {
+          every { this@mockk.action } returns action
+          every { this@mockk.keyCode } returns keyCode
+          every { this@mockk.repeatCount } returns repeatCount
+        }
+      return mockk<Intent> {
+        every { getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) } returns event
+      }
+    }
   }
 
   private fun fakeSensorEvent(

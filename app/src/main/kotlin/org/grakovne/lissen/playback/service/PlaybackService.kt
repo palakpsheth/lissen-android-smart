@@ -160,6 +160,7 @@ class PlaybackService : MediaLibraryService() {
     Timber.d("PlaybackService destroyed")
     smartSleepTimerService.cancelPendingExpiry()
     smartSleepTimerService.stopSmartTimer()
+    smartSleepTimerService.stopResetChime()
     ambientTailController.cancelWithoutRestore()
     playbackTimer.stopTimer()
     sleepTimerFadeService.cancelFadeAndRestore()
