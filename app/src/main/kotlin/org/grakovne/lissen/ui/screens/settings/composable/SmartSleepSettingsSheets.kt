@@ -21,9 +21,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.DoNotDisturb
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.WaterDrop
@@ -46,6 +49,7 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +76,7 @@ import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
@@ -973,6 +978,177 @@ fun SmartSleepAmbientTailBottomSheet(
 }
 
 @Composable
+fun resetChimeSummary(settings: SleepTimerSettings): String {
+  if (!settings.resetChimeEnabled) {
+    return stringResource(R.string.smart_sleep_reset_chime_off)
+  }
+  val styleLabel =
+    when (settings.resetChimeSound) {
+      ResetChimeSound.SOFT_CHIME -> stringResource(R.string.reset_chime_sound_soft_chime)
+      ResetChimeSound.WARM_BELL -> stringResource(R.string.reset_chime_sound_warm_bell)
+      ResetChimeSound.WOOD_TAP -> stringResource(R.string.reset_chime_sound_wood_tap)
+    }
+  val clampedVolume =
+    settings.resetChimeVolume
+      .takeIf { it.isFinite() }
+      ?.coerceIn(
+        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+        SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+      ) ?: SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME
+  return stringResource(
+    R.string.smart_sleep_reset_chime_summary,
+    styleLabel,
+    (clampedVolume * 100f).roundToInt(),
+  )
+}
+
+@Composable
+fun SmartSleepResetChimeBottomSheet(
+  settings: SleepTimerSettings,
+  onEnabledChange: (Boolean) -> Unit,
+  onSoundChange: (ResetChimeSound) -> Unit,
+  onVolumeChange: (Float) -> Unit,
+  onPreview: (ResetChimeSound, Float) -> Unit,
+  onStopPreview: () -> Unit,
+  onDismissRequest: () -> Unit,
+) {
+  val latestSound by rememberUpdatedState(settings.resetChimeSound)
+  val safeVolume =
+    settings.resetChimeVolume
+      .takeIf { it.isFinite() }
+      ?.coerceIn(
+        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+        SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+      ) ?: SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME
+  val initialStep = (safeVolume * 20f).roundToInt().coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP)
+  val latestStep by rememberUpdatedState(initialStep)
+  val latestOnVolumeChange by rememberUpdatedState(onVolumeChange)
+  val latestOnPreview by rememberUpdatedState(onPreview)
+  val latestOnStopPreview by rememberUpdatedState(onStopPreview)
+
+  DisposableEffect(Unit) {
+    onDispose {
+      latestOnStopPreview()
+    }
+  }
+
+  LissenModalBottomSheet(
+    containerColor = colorScheme.background,
+    onDismissRequest = onDismissRequest,
+  ) {
+    Column(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .padding(bottom = 24.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+      Text(
+        text = stringResource(R.string.smart_sleep_reset_chime_title),
+        style = typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp),
+      )
+
+      SettingsToggleItem(
+        title = stringResource(R.string.smart_sleep_reset_chime_enabled_title),
+        description = stringResource(R.string.smart_sleep_reset_chime_enabled_description),
+        initialState = settings.resetChimeEnabled,
+        onCheckedChange = onEnabledChange,
+      )
+
+      HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+
+      SettingsOptionRow(
+        title = stringResource(R.string.reset_chime_sound_soft_chime),
+        icon = Icons.Outlined.MusicNote,
+        selected = settings.resetChimeSound == ResetChimeSound.SOFT_CHIME,
+        trailing = Icons.Outlined.Check,
+        onClick = {
+          onSoundChange(ResetChimeSound.SOFT_CHIME)
+          latestOnPreview(ResetChimeSound.SOFT_CHIME, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+        },
+      )
+
+      SettingsOptionRow(
+        title = stringResource(R.string.reset_chime_sound_warm_bell),
+        icon = Icons.Outlined.NotificationsNone,
+        selected = settings.resetChimeSound == ResetChimeSound.WARM_BELL,
+        trailing = Icons.Outlined.Check,
+        onClick = {
+          onSoundChange(ResetChimeSound.WARM_BELL)
+          latestOnPreview(ResetChimeSound.WARM_BELL, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+        },
+      )
+
+      SettingsOptionRow(
+        title = stringResource(R.string.reset_chime_sound_wood_tap),
+        icon = Icons.Outlined.GraphicEq,
+        selected = settings.resetChimeSound == ResetChimeSound.WOOD_TAP,
+        trailing = Icons.Outlined.Check,
+        onClick = {
+          onSoundChange(ResetChimeSound.WOOD_TAP)
+          latestOnPreview(ResetChimeSound.WOOD_TAP, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+        },
+      )
+
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+        Text(
+          text = stringResource(R.string.smart_sleep_reset_chime_volume_title),
+          style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(top = 4.dp),
+        )
+
+        CommonSlider(
+          internalValue = latestStep,
+          range = RESET_CHIME_MIN_STEP..RESET_CHIME_MAX_STEP,
+          formatHeader = {
+            "${it.roundToInt().coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP) * RESET_CHIME_STEP_PERCENT}%"
+          },
+          formatIndex = { it * RESET_CHIME_STEP_PERCENT },
+          labeledIndexes = resetChimeLabeledSteps,
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(vertical = 8.dp),
+          onUpdate = { value ->
+            val nextStep = value.roundToInt().coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP)
+            if (nextStep != latestStep) {
+              latestOnVolumeChange(nextStep * RESET_CHIME_STEP_PERCENT / 100f)
+            }
+          },
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        FilledTonalButton(
+          onClick = { latestOnPreview(latestSound, latestStep * RESET_CHIME_STEP_PERCENT / 100f) },
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(text = stringResource(R.string.smart_sleep_reset_chime_preview))
+        }
+      }
+    }
+  }
+}
+
+@Composable
 fun SmartSleepTravelContextBottomSheet(
   settings: SleepTimerSettings,
   learned: SmartSleepLearnedState,
@@ -1668,3 +1844,7 @@ private const val STORAGE_STEP_MB = 25
 private const val STORAGE_MIN_STEP = 1
 private const val STORAGE_MAX_STEP = 41
 private val storageLabeledSteps = listOf(1, 4, 10, 20, 30, 41)
+private const val RESET_CHIME_MIN_STEP = 1
+private const val RESET_CHIME_MAX_STEP = 20
+private const val RESET_CHIME_STEP_PERCENT = 5
+private val resetChimeLabeledSteps = listOf(1, 5, 10, 15, 20)

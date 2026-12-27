@@ -1,6 +1,9 @@
 package org.grakovne.lissen.viewmodel
 
 import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -21,6 +24,7 @@ import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
 import org.grakovne.lissen.domain.ReplayableSessionRecord
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -36,6 +40,7 @@ import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
 import org.grakovne.lissen.playback.smart.ReplayOptimizationResult
+import org.grakovne.lissen.playback.smart.SmartSleepChimePlayer
 import org.grakovne.lissen.playback.smart.SmartSleepReplayOptimizer
 import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
 import org.grakovne.lissen.playback.smart.SmartSleepSignalSnapshot
@@ -64,6 +69,7 @@ class PlaybackSettingsViewModelTest {
   private val telemetryStore = mockk<SmartSleepTelemetryStore>(relaxed = true)
   private val replayOptimizer = mockk<SmartSleepReplayOptimizer>(relaxed = true)
   private val travelContextProvider = mockk<TravelContextProvider>(relaxed = true)
+  private val chimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
   private val fixedClock = Clock.fixed(Instant.ofEpochMilli(1_700_000_000_000L), ZoneOffset.UTC)
 
   private lateinit var settingsFlow: MutableStateFlow<SleepTimerSettings>
@@ -71,7 +77,9 @@ class PlaybackSettingsViewModelTest {
   private lateinit var viewModel: PlaybackSettingsViewModel
 
   private fun buildViewModel(
+    playback: PlaybackPreferences = this.playback,
     signalCollector: SmartSleepSignalCollector = mockk(relaxed = true),
+    chimePlayer: SmartSleepChimePlayer = this.chimePlayer,
     elapsedRealtimeProvider: () -> Long = { 0L },
   ): PlaybackSettingsViewModel =
     PlaybackSettingsViewModel(
@@ -81,6 +89,7 @@ class PlaybackSettingsViewModelTest {
       replayOptimizer = replayOptimizer,
       travelContextProvider = travelContextProvider,
       signalCollector = signalCollector,
+      chimePlayer = chimePlayer,
       clock = fixedClock,
       ioDispatcher = testDispatcher,
       computeDispatcher = testDispatcher,
@@ -91,6 +100,7 @@ class PlaybackSettingsViewModelTest {
     initialSettings: SleepTimerSettings = SleepTimerSettings.Default,
     initialLearned: SmartSleepLearnedState = SmartSleepLearnedState.Empty,
     signalCollector: SmartSleepSignalCollector = mockk(relaxed = true),
+    chimePlayer: SmartSleepChimePlayer = this.chimePlayer,
     elapsedRealtimeProvider: () -> Long = { 0L },
   ): Pair<PlaybackPreferences, PlaybackSettingsViewModel> {
     val fakePrefs = FakeSharedPreferences()
@@ -108,6 +118,7 @@ class PlaybackSettingsViewModelTest {
         replayOptimizer = replayOptimizer,
         travelContextProvider = travelContextProvider,
         signalCollector = signalCollector,
+        chimePlayer = chimePlayer,
         clock = fixedClock,
         ioDispatcher = testDispatcher,
         computeDispatcher = testDispatcher,
@@ -892,6 +903,7 @@ class PlaybackSettingsViewModelTest {
           replayOptimizer = replayOptimizer,
           travelContextProvider = travelContextProvider,
           signalCollector = mockk(relaxed = true),
+          chimePlayer = chimePlayer,
           clock = fixedClock,
         )
 
@@ -1126,6 +1138,176 @@ class PlaybackSettingsViewModelTest {
       assertEquals(previousOptimizedAt, realViewModel.telemetryStats.value.lastOptimizedAtEpochMs)
       assertEquals(1.75f, realViewModel.telemetryStats.value.lastReplayLoss)
       assertEquals(SmartSleepOptimizationStatus.InsufficientSessions, realViewModel.lastOptimizationStatus.value)
+    }
+  }
+
+  @Nested
+  inner class ResetChimePreferences {
+    @Test
+    fun `preferResetChimeEnabled disables chime and stops active preview`() {
+      viewModel.preferResetChimeEnabled(false)
+
+      assertFalse(viewModel.sleepTimerSettings.value.resetChimeEnabled)
+      verify(exactly = 1) { chimePlayer.stop() }
+      verify(exactly = 0) { chimePlayer.play(any(), any()) }
+    }
+
+    @Test
+    fun `preferResetChimeEnabled enables chime without stopping or playing preview`() {
+      settingsFlow.value = SleepTimerSettings.Default.copy(resetChimeEnabled = false)
+
+      viewModel.preferResetChimeEnabled(true)
+
+      assertTrue(viewModel.sleepTimerSettings.value.resetChimeEnabled)
+      verify(exactly = 0) { chimePlayer.stop() }
+      verify(exactly = 0) { chimePlayer.play(any(), any()) }
+    }
+
+    @Test
+    fun `preferResetChimeSound is pure persistence with no audio side effects`() {
+      viewModel.preferResetChimeSound(ResetChimeSound.WARM_BELL)
+
+      assertEquals(ResetChimeSound.WARM_BELL, viewModel.sleepTimerSettings.value.resetChimeSound)
+      verify(exactly = 0) { chimePlayer.play(any(), any()) }
+      verify(exactly = 0) { chimePlayer.stop() }
+    }
+
+    @Test
+    fun `preferResetChimeVolume clamps finite out-of-range and non-finite values`() {
+      viewModel.preferResetChimeVolume(0.65f)
+      assertEquals(0.65f, viewModel.sleepTimerSettings.value.resetChimeVolume, 0.0001f)
+
+      viewModel.preferResetChimeVolume(Float.NaN)
+      assertEquals(
+        SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      viewModel.preferResetChimeVolume(Float.POSITIVE_INFINITY)
+      assertEquals(
+        SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      viewModel.preferResetChimeVolume(Float.NEGATIVE_INFINITY)
+      assertEquals(
+        SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      viewModel.preferResetChimeVolume(-0.5f)
+      assertEquals(
+        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      viewModel.preferResetChimeVolume(0.0f)
+      assertEquals(
+        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      viewModel.preferResetChimeVolume(2.5f)
+      assertEquals(
+        SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+        viewModel.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+    }
+
+    @Test
+    fun `previewResetChime reads synchronously from preferences even when StateFlow lags`() {
+      val laggingFlow = MutableStateFlow(SleepTimerSettings.Default)
+      var stored = SleepTimerSettings.Default
+      val laggingPlayback = mockk<PlaybackPreferences>(relaxed = true)
+      every { laggingPlayback.getSleepTimerSettings() } answers { stored }
+      every { laggingPlayback.sleepTimerSettingsFlow } returns laggingFlow
+      every { laggingPlayback.saveSleepTimerSettings(any()) } answers {
+        // Deliberately do NOT emit to laggingFlow to simulate SharedPreferences listener lag.
+        stored = firstArg<SleepTimerSettings>().clamped()
+      }
+      every { laggingPlayback.getSmartSleepLearnedState() } returns SmartSleepLearnedState.Empty
+      every { laggingPlayback.smartSleepLearnedStateFlow } returns learnedStateFlow
+      every { laggingPlayback.getRewindOnPause() } returns RewindOnPauseSettings.Default
+      every { laggingPlayback.getEqualizer() } returns EqualizerSettings.Default
+      every { laggingPlayback.getSeekTime() } returns SeekTime.Default
+      val localChimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
+      val vm = buildViewModel(playback = laggingPlayback, chimePlayer = localChimePlayer)
+
+      vm.preferResetChimeSound(ResetChimeSound.WOOD_TAP)
+      vm.preferResetChimeVolume(0.80f)
+
+      // StateFlow still holds stale defaults, confirming preview does not read sleepTimerSettings.value.
+      assertEquals(ResetChimeSound.SOFT_CHIME, vm.sleepTimerSettings.value.resetChimeSound)
+      assertEquals(
+        SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+        vm.sleepTimerSettings.value.resetChimeVolume,
+        0.0001f,
+      )
+
+      vm.previewResetChime()
+
+      verify(exactly = 1) { localChimePlayer.play(ResetChimeSound.WOOD_TAP, 0.80f) }
+    }
+
+    @Test
+    fun `previewResetChime immediately after real preference writes plays latest persisted values even when disabled`() {
+      val localChimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
+      val (_, realVm) =
+        buildRealPreferencesViewModel(
+          initialSettings = SleepTimerSettings.Default.copy(resetChimeEnabled = false),
+          chimePlayer = localChimePlayer,
+        )
+
+      realVm.preferResetChimeSound(ResetChimeSound.WARM_BELL)
+      realVm.preferResetChimeVolume(0.70f)
+      realVm.previewResetChime()
+
+      verify(exactly = 1) { localChimePlayer.play(ResetChimeSound.WARM_BELL, 0.70f) }
+    }
+
+    @Test
+    fun `previewResetChime honors explicit sound and volume overrides`() {
+      viewModel.preferResetChimeSound(ResetChimeSound.SOFT_CHIME)
+      viewModel.preferResetChimeVolume(0.25f)
+
+      viewModel.previewResetChime(sound = ResetChimeSound.WOOD_TAP, volume = 0.90f)
+      verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 0.90f) }
+
+      viewModel.previewResetChime(sound = ResetChimeSound.WARM_BELL)
+      verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WARM_BELL, 0.25f) }
+
+      viewModel.previewResetChime(volume = 0.55f)
+      verify(exactly = 1) { chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.55f) }
+    }
+
+    @Test
+    fun `stopResetChimePreview stops active preview playback`() {
+      viewModel.stopResetChimePreview()
+
+      verify(exactly = 1) { chimePlayer.stop() }
+    }
+
+    @Test
+    fun `onCleared stops active chime preview`() {
+      val localChimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
+      val vm = buildViewModel(chimePlayer = localChimePlayer)
+      val store = ViewModelStore()
+      val factory =
+        object : ViewModelProvider.Factory {
+          @Suppress("UNCHECKED_CAST")
+          override fun <T : ViewModel> create(modelClass: Class<T>): T = vm as T
+        }
+      ViewModelProvider.create(store, factory)[PlaybackSettingsViewModel::class.java]
+
+      store.clear()
+
+      verify(exactly = 1) { localChimePlayer.stop() }
     }
   }
 }
