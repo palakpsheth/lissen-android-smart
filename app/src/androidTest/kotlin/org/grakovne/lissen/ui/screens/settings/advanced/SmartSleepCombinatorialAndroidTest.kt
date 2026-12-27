@@ -29,6 +29,7 @@ import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.ChaptersTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
@@ -37,6 +38,7 @@ import org.grakovne.lissen.domain.TelemetryStorageStats
 import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.ui.screens.player.composable.TimerComposable
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepAmbientTailBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepResetChimeBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepSignalMultipliersBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTelemetryBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTravelContextBottomSheet
@@ -162,14 +164,15 @@ class SmartSleepCombinatorialAndroidTest {
         }
       }
 
-      // 1) Disabled + defaults + 0 learned multipliers + Ambient Off + all 3 travel guards + Telemetry enabled
+      // 1) Disabled + defaults + 0 learned multipliers + Ambient Off + Chime default + all 3 travel guards + Telemetry enabled
       composeRule.onNodeWithText("Disabled").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("14 of 14 signals learning").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("Off").performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Ambient tail") and hasText("Off")).performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Fade-reset chime") and hasText("Soft chime · 35%")).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Android Auto · > 16 mph · Steps on").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("12 sessions · 42.3 MB / 250 MB local-only").performScrollTo().assertIsDisplayed()
 
-      // 2) DurationTimerOption + Schedule OFF + 3 learned multipliers + Brown noise + Telemetry paused
+      // 2) DurationTimerOption + Schedule OFF + 3 learned multipliers + Brown noise + Warm bell chime + Telemetry paused
       defaultTimer.value = DurationTimerOption(15)
       settings.value =
         SleepTimerSettings.Default.copy(
@@ -177,6 +180,8 @@ class SmartSleepCombinatorialAndroidTest {
           ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
           ambientSoundMinutes = 20,
           ambientSoundVolume = 0.35f,
+          resetChimeSound = ResetChimeSound.WARM_BELL,
+          resetChimeVolume = 0.60f,
           suppressInAndroidAuto = false,
           suppressAboveSpeedEnabled = false,
           stepDetectorEnabled = false,
@@ -194,36 +199,43 @@ class SmartSleepCombinatorialAndroidTest {
       composeRule.onNodeWithText("Schedule off · Nightstand 20 min").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("14 of 14 signals learning · 3 learned").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Brown noise · 20 min · 35%").performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Fade-reset chime") and hasText("Warm bell · 60%")).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Driving & step guards off").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Paused · 12 sessions · 42.3 MB / 250 MB local-only").performScrollTo().assertIsDisplayed()
 
-      // 3) ChaptersTimerOption(1) LIBRARY vs PODCAST + Soft rain
+      // 3) ChaptersTimerOption(1) LIBRARY vs PODCAST + Soft rain + Wood tap chime
       defaultTimer.value = ChaptersTimerOption(1)
       settings.value =
         settings.value.copy(
           ambientSoundMode = AmbientSoundMode.SOFT_RAIN,
           ambientSoundMinutes = 10,
           ambientSoundVolume = 0.15f,
+          resetChimeSound = ResetChimeSound.WOOD_TAP,
+          resetChimeVolume = 0.20f,
         )
       composeRule.waitForIdle()
       composeRule.onNodeWithText("At the end of the chapter").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Soft rain · 10 min · 15%").performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Fade-reset chime") and hasText("Wood tap · 20%")).performScrollTo().assertIsDisplayed()
 
       composeRule.runOnIdle { libraryType = LibraryType.PODCAST }
       composeRule.waitForIdle()
       composeRule.onNodeWithText("At the end of the episode").performScrollTo().assertIsDisplayed()
 
-      // 4) SmartTimerOption + Activity permission missing drops "Steps on"
+      // 4) SmartTimerOption + Activity permission missing drops "Steps on" + both Ambient tail & Fade-reset chime Off
       defaultTimer.value = SmartTimerOption
       composeRule.runOnIdle { hasActivityPerm = false }
       settings.value =
         SleepTimerSettings.Default.copy(
+          resetChimeEnabled = false,
           suppressInAndroidAuto = true,
           suppressAboveSpeedEnabled = true,
           stepDetectorEnabled = true,
         )
       composeRule.waitForIdle()
       composeRule.onNodeWithText("Smart sleep timer").performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Ambient tail") and hasText("Off")).performScrollTo().assertIsDisplayed()
+      composeRule.onNode(hasText("Fade-reset chime") and hasText("Off")).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Android Auto · > 16 mph").performScrollTo().assertIsDisplayed()
     } finally {
       Locale.setDefault(previousLocale)
@@ -512,6 +524,106 @@ class SmartSleepCombinatorialAndroidTest {
       .onFirst()
       .performScrollTo()
       .assertIsDisplayed()
+  }
+
+  @Test
+  fun resetChimeSheet_toggleAllSoundsPreviewAndDisposeStopRenderAndDispatch() {
+    var sheetVisible by mutableStateOf(true)
+    var currentSettings by mutableStateOf(
+      SleepTimerSettings.Default.copy(
+        resetChimeEnabled = true,
+        resetChimeSound = ResetChimeSound.SOFT_CHIME,
+        resetChimeVolume = SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+      ),
+    )
+    val enabledChanges = mutableListOf<Boolean>()
+    val selectedSounds = mutableListOf<ResetChimeSound>()
+    val previews = mutableListOf<Pair<ResetChimeSound, Float>>()
+    var stopPreviewCalls = 0
+
+    composeRule.setContent {
+      if (sheetVisible) {
+        SmartSleepResetChimeBottomSheet(
+          settings = currentSettings,
+          onEnabledChange = { enabled ->
+            enabledChanges += enabled
+            currentSettings = currentSettings.copy(resetChimeEnabled = enabled)
+          },
+          onSoundChange = { sound ->
+            selectedSounds += sound
+            currentSettings = currentSettings.copy(resetChimeSound = sound)
+          },
+          onVolumeChange = { volume ->
+            currentSettings = currentSettings.copy(resetChimeVolume = volume)
+          },
+          onPreview = { sound, volume ->
+            previews += sound to volume
+          },
+          onStopPreview = { stopPreviewCalls += 1 },
+          onDismissRequest = {},
+        )
+      }
+    }
+
+    composeRule.waitUntilAtLeastOneExists(hasText("Play chime on fade reset"), WAIT_MS)
+    composeRule.onNodeWithText("5%").performScrollTo().assertIsDisplayed()
+
+    // Toggle off and verify sound controls stay visible and interactive while disabled
+    composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().performClick()
+    composeRule.waitForIdle()
+    assertEquals(listOf(false), enabledChanges)
+    assertFalse(currentSettings.resetChimeEnabled)
+
+    composeRule.onNodeWithText("Warm bell").performScrollTo().performClick()
+    composeRule.waitForIdle()
+
+    // Toggle back on and exercise the remaining sound options
+    composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().performClick()
+    composeRule.waitForIdle()
+    assertEquals(listOf(false, true), enabledChanges)
+    assertTrue(currentSettings.resetChimeEnabled)
+
+    composeRule.onNodeWithText("Wood tap").performScrollTo().performClick()
+    composeRule.onNodeWithText("Soft chime").performScrollTo().performClick()
+    composeRule.waitForIdle()
+
+    assertEquals(
+      listOf(ResetChimeSound.WARM_BELL, ResetChimeSound.WOOD_TAP, ResetChimeSound.SOFT_CHIME),
+      selectedSounds,
+    )
+    assertEquals(3, previews.size)
+    assertEquals(ResetChimeSound.WARM_BELL, previews[0].first)
+    assertEquals(0.05f, previews[0].second, 0.001f)
+    assertEquals(ResetChimeSound.WOOD_TAP, previews[1].first)
+    assertEquals(0.05f, previews[1].second, 0.001f)
+    assertEquals(ResetChimeSound.SOFT_CHIME, previews[2].first)
+    assertEquals(0.05f, previews[2].second, 0.001f)
+
+    // Max volume boundary (100%) + Preview chime button dispatches current sound and volume
+    composeRule.runOnIdle {
+      currentSettings =
+        currentSettings.copy(
+          resetChimeSound = ResetChimeSound.WARM_BELL,
+          resetChimeVolume = SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+        )
+    }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithText("100%").performScrollTo().assertIsDisplayed()
+
+    composeRule
+      .onNode(hasText("Preview chime") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+      .performScrollTo()
+      .performClick()
+    composeRule.waitForIdle()
+    assertEquals(4, previews.size)
+    assertEquals(ResetChimeSound.WARM_BELL, previews[3].first)
+    assertEquals(1.00f, previews[3].second, 0.001f)
+
+    // Leaving composition invokes onStopPreview via DisposableEffect
+    assertEquals(0, stopPreviewCalls)
+    composeRule.runOnIdle { sheetVisible = false }
+    composeRule.waitForIdle()
+    assertEquals(1, stopPreviewCalls)
   }
 
   @Test

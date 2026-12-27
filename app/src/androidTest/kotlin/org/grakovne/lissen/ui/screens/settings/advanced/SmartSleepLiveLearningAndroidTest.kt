@@ -32,6 +32,7 @@ import org.grakovne.lissen.persistence.preferences.PreferencesReset
 import org.grakovne.lissen.persistence.preferences.SecurePreferenceStore
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.smart.ChargingType
+import org.grakovne.lissen.playback.smart.SmartSleepChimePlayer
 import org.grakovne.lissen.playback.smart.SmartSleepReplayOptimizer
 import org.grakovne.lissen.playback.smart.TravelContextProvider
 import org.grakovne.lissen.playback.smart.telemetry.SmartSleepTelemetryStore
@@ -93,6 +94,9 @@ class SmartSleepLiveLearningAndroidTest {
   lateinit var travelContextProvider: TravelContextProvider
 
   @Inject
+  lateinit var chimePlayer: SmartSleepChimePlayer
+
+  @Inject
   lateinit var clock: Clock
 
   @Before
@@ -129,6 +133,7 @@ class SmartSleepLiveLearningAndroidTest {
         replayOptimizer = replayOptimizer,
         travelContextProvider = travelContextProvider,
         signalCollector = mockk(relaxed = true),
+        chimePlayer = chimePlayer,
         clock = clock,
       )
 
