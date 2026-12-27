@@ -1,13 +1,16 @@
 package org.grakovne.lissen.playback
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.Looper
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.os.BundleCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaLibraryService
@@ -16,6 +19,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.SettableFuture
 import io.mockk.Ordering
@@ -41,6 +45,7 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.SeekTime
+import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.FileClip
@@ -73,12 +78,16 @@ class MediaLibrarySessionCallbackTest {
   private lateinit var libraryTree: MediaLibraryTree
   private lateinit var playbackSynchronizationService: PlaybackSynchronizationService
   private lateinit var activeMediaControllers: ActiveMediaControllers
+  private lateinit var smartSleepTimerService: SmartSleepTimerService
+  private lateinit var smartSleepTelemetryRecorder: SmartSleepTelemetryRecorder
+  private lateinit var smartSleepPhase: MutableStateFlow<SmartSleepPhase>
   private lateinit var callback: MediaLibrarySessionCallback
   private lateinit var serviceScope: CoroutineScope
   private lateinit var seekTime: MutableStateFlow<SeekTime>
   private lateinit var playbackSpeed: MutableStateFlow<Float>
 
   private lateinit var session: MediaLibraryService.MediaLibrarySession
+  private lateinit var sessionPlayer: Player
   private lateinit var controller: MediaSession.ControllerInfo
 
   @Before
@@ -91,6 +100,8 @@ class MediaLibrarySessionCallbackTest {
     playbackSynchronizationService = mockk(relaxed = true)
 
     session = mockk(relaxed = true)
+    sessionPlayer = mockk(relaxed = true)
+    every { session.player } returns sessionPlayer
     controller = mockk(relaxed = true)
     coEvery { lissenMediaProvider.withLatestProgress(any()) } answers { firstArg() }
 
@@ -103,10 +114,11 @@ class MediaLibrarySessionCallbackTest {
 
     activeMediaControllers = ActiveMediaControllers()
     val ambientTailController = mockk<AmbientTailController>(relaxed = true)
-    val smartSleepTimerService = mockk<SmartSleepTimerService>(relaxed = true)
-    val smartSleepTelemetryRecorder = mockk<SmartSleepTelemetryRecorder>(relaxed = true)
+    smartSleepTimerService = mockk(relaxed = true)
+    smartSleepTelemetryRecorder = mockk(relaxed = true)
+    smartSleepPhase = MutableStateFlow(SmartSleepPhase.INACTIVE)
     every { ambientTailController.isAmbientTailPlaying } returns MutableStateFlow(false)
-    every { smartSleepTimerService.smartSleepPhase } returns MutableStateFlow(SmartSleepPhase.INACTIVE)
+    every { smartSleepTimerService.smartSleepPhase } returns smartSleepPhase
 
     callback =
       MediaLibrarySessionCallback(
@@ -688,6 +700,97 @@ class MediaLibrarySessionCallbackTest {
     Thread.sleep(500)
     coVerify(exactly = 1) { mediaRepository.createBookmark(any()) }
   }
+
+  @Test
+  fun onMediaButtonEvent_discreteMediaPlayDuringCanaryFade_rescuesImmediatelyWithoutArmingDoubleTapPause() {
+    var nowMs = 10_000L
+    callback.elapsedRealtimeProvider = { nowMs }
+    smartSleepPhase.value = SmartSleepPhase.CANARY_FADING
+    every { smartSleepTimerService.rescueFade(any(), any()) } answers {
+      smartSleepPhase.value = SmartSleepPhase.ARMED_NIGHTSTAND
+      true
+    }
+
+    var playDownHandled = false
+    var playUpHandled = false
+    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      playDownHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+      playUpHandled = callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+    }
+
+    assertTrue("Real KeyEvent KEYCODE_MEDIA_PLAY ACTION_DOWN must be consumed during CANARY_FADING", playDownHandled)
+    assertTrue("Real KeyEvent KEYCODE_MEDIA_PLAY ACTION_UP must be consumed after rescued ACTION_DOWN", playUpHandled)
+    verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, true) }
+    verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+
+    // A follow-up pause tap within 600 ms must pass through because discrete PLAY never arms double-tap-to-pause.
+    nowMs += 200L
+    var pauseDownHandled = true
+    var pauseUpHandled = true
+    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      pauseDownHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+      pauseUpHandled = callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+    }
+
+    assertFalse("Discrete MEDIA_PLAY rescue must not arm double-tap-to-pause", pauseDownHandled)
+    assertFalse("Unconsumed KEYCODE_MEDIA_PAUSE ACTION_UP must pass through", pauseUpHandled)
+    verify(exactly = 0) { smartSleepTimerService.stopResetChime() }
+    verify(exactly = 0) { sessionPlayer.pause() }
+    verify(exactly = 0) { smartSleepTelemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+  }
+
+  @Test
+  fun onMediaButtonEvent_mediaPauseDoubleTapWithinWindow_stopsResetChimeAndPausesPlayback() {
+    var nowMs = 20_000L
+    callback.elapsedRealtimeProvider = { nowMs }
+    smartSleepPhase.value = SmartSleepPhase.CANARY_FADING
+    every { smartSleepTimerService.rescueFade(any(), any()) } answers {
+      smartSleepPhase.value = SmartSleepPhase.ARMED_NIGHTSTAND
+      true
+    }
+
+    var firstDownHandled = false
+    var firstUpHandled = false
+    var secondDownHandled = false
+    var secondUpHandled = false
+    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      firstDownHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+      firstUpHandled = callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+      nowMs += 300L
+      secondDownHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+      secondUpHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+    }
+
+    assertTrue("First KEYCODE_MEDIA_PAUSE ACTION_DOWN must rescue during CANARY_FADING", firstDownHandled)
+    assertTrue("First KEYCODE_MEDIA_PAUSE ACTION_UP must be consumed", firstUpHandled)
+    assertTrue("Second KEYCODE_MEDIA_PAUSE ACTION_DOWN within 600 ms must be consumed", secondDownHandled)
+    assertTrue("Second KEYCODE_MEDIA_PAUSE ACTION_UP must be consumed", secondUpHandled)
+
+    verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, false) }
+    verify(ordering = Ordering.ORDERED) {
+      smartSleepTimerService.stopResetChime()
+      sessionPlayer.pause()
+    }
+    verify(exactly = 1) { smartSleepTelemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+
+    // Wait past the 700 ms deferred rescue commit window to verify double-tap cancelled it.
+    Thread.sleep(850L)
+    verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+  }
+
+  private fun mediaButtonIntent(
+    action: Int,
+    keyCode: Int,
+  ): Intent =
+    Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(
+      Intent.EXTRA_KEY_EVENT,
+      KeyEvent(action, keyCode),
+    )
 
   private val bookmarkCommand = SessionCommand(MediaLibrarySessionCallback.BOOKMARK_COMMAND, Bundle.EMPTY)
 

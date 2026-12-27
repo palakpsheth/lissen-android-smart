@@ -12,6 +12,7 @@ import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -32,6 +33,7 @@ import org.grakovne.lissen.persistence.preferences.SettingsBackup
 import org.grakovne.lissen.persistence.preferences.SettingsBackupManager
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -133,6 +135,9 @@ class SmartSleepPreferencesAndBackupAndroidTest {
           fadeSeconds = 45,
           scheduleEnabled = false,
           shakeToExtendInFade = false,
+          resetChimeEnabled = false,
+          resetChimeSound = ResetChimeSound.WOOD_TAP,
+          resetChimeVolume = 0.70f,
           createLastAwakeBookmark = false,
           suppressInAndroidAuto = false,
           suppressAboveSpeedEnabled = false,
@@ -216,7 +221,11 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     assertEquals(false, diagnosticsPreferences.isActivityLoggingEnabled())
 
     // Smart Sleep settings & learned state preserved; ephemeral lastUnrescuedExpiry stripped
-    assertEquals(customSmartSettings, playbackPreferences.getSleepTimerSettings())
+    val restoredSettings = playbackPreferences.getSleepTimerSettings()
+    assertEquals(customSmartSettings, restoredSettings)
+    assertFalse(restoredSettings.resetChimeEnabled)
+    assertEquals(ResetChimeSound.WOOD_TAP, restoredSettings.resetChimeSound)
+    assertEquals(0.70f, restoredSettings.resetChimeVolume, 0.001f)
     val restoredLearned = playbackPreferences.getSmartSleepLearnedState()
     assertEquals(customLearned.copy(lastUnrescuedExpiry = null), restoredLearned)
     assertEquals(835.0f, restoredLearned.localGroundPressureHpa!!, 0.01f)
@@ -241,8 +250,72 @@ class SmartSleepPreferencesAndBackupAndroidTest {
     assertEquals(ColorScheme.DARK, appearancePreferences.getColorScheme())
     assertEquals(1.25f, playbackPreferences.getPlaybackSpeed(), 0.001f)
     assertEquals(true, libraryPreferences.getHideCompleted())
-    assertEquals(SleepTimerSettings.Default, playbackPreferences.getSleepTimerSettings())
+    val restoredSettings = playbackPreferences.getSleepTimerSettings()
+    assertEquals(SleepTimerSettings.Default, restoredSettings)
+    assertTrue(restoredSettings.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, restoredSettings.resetChimeSound)
+    assertEquals(0.35f, restoredSettings.resetChimeVolume, 0.001f)
     assertEquals(SmartSleepLearnedState.Empty, playbackPreferences.getSmartSleepLearnedState())
+  }
+
+  @Test
+  fun settingsBackup_legacyStockJsonWithSleepTimerFade_defaultsResetChimeFields() {
+    val legacyStockJson =
+      """
+      {
+        "schemaVersion": 1,
+        "colorScheme": "DARK",
+        "sleepTimerSettings": {
+          "fadeEnabled": true,
+          "fadeSeconds": 30
+        }
+      }
+      """.trimIndent()
+    val decoded = moshi.adapter(SettingsBackup::class.java).fromJson(legacyStockJson)
+    assertNotNull("Legacy stock backup JSON must decode cleanly", decoded)
+
+    settingsBackupManager.importSettings(decoded!!)
+
+    val restored = playbackPreferences.getSleepTimerSettings()
+    assertEquals(ColorScheme.DARK, appearancePreferences.getColorScheme())
+    assertTrue(restored.fadeEnabled)
+    assertEquals(30, restored.fadeSeconds)
+    assertTrue(restored.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, restored.resetChimeSound)
+    assertEquals(0.35f, restored.resetChimeVolume, 0.001f)
+  }
+
+  @Test
+  fun settingsBackup_unknownResetChimeSound_fallsBackToSoftChimeWithoutClearingPrefs() {
+    appearancePreferences.saveColorScheme(ColorScheme.BLACK)
+    playbackPreferences.savePlaybackSpeed(1.5f)
+
+    val futureBackupJson =
+      """
+      {
+        "schemaVersion": 1,
+        "sleepTimerSettings": {
+          "fadeEnabled": true,
+          "fadeSeconds": 45,
+          "resetChimeEnabled": false,
+          "resetChimeSound": "FUTURE_CRYSTAL_GONG",
+          "resetChimeVolume": 0.65
+        }
+      }
+      """.trimIndent()
+    val decoded = moshi.adapter(SettingsBackup::class.java).fromJson(futureBackupJson)
+    assertNotNull("Backup JSON with unknown resetChimeSound must decode with fallback", decoded)
+
+    settingsBackupManager.importSettings(decoded!!)
+
+    assertEquals(ColorScheme.BLACK, appearancePreferences.getColorScheme())
+    assertEquals(1.5f, playbackPreferences.getPlaybackSpeed(), 0.001f)
+    val restored = playbackPreferences.getSleepTimerSettings()
+    assertTrue(restored.fadeEnabled)
+    assertEquals(45, restored.fadeSeconds)
+    assertFalse(restored.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, restored.resetChimeSound)
+    assertEquals(0.65f, restored.resetChimeVolume, 0.001f)
   }
 
   @Test

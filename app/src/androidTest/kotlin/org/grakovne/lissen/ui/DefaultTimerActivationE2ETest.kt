@@ -24,7 +24,9 @@ import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.ImuSample20Hz
 import org.grakovne.lissen.domain.LearnableInt
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
+import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepPhase
 import org.grakovne.lissen.domain.SmartTimerOption
@@ -373,6 +375,59 @@ class DefaultTimerActivationE2ETest {
     openBook(BOOK_1_ID, play = false)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
     assertFalse("book should remain paused on reopen after shake-wake", mediaRepository.isPlaying.value)
+    assertNavBarShowsSmartSleepPreview()
+  }
+
+  @Test
+  fun smartSleepCanaryFadeRescue_withResetChimeEnabled_keepsPlaybackAndSmartTimerActive() {
+    composeRule.loginToLibrary()
+    composeRule.waitUntilBookItemsExist()
+    playbackPreferences.saveDefaultTimerOption(SmartTimerOption)
+    playbackPreferences.saveSleepTimerSettings(
+      SleepTimerSettings.Default.copy(
+        resetChimeEnabled = true,
+        resetChimeSound = ResetChimeSound.SOFT_CHIME,
+        resetChimeVolume = 0.35f,
+        ambientSoundMode = AmbientSoundMode.OFF,
+        canaryFadeSeconds = LearnableInt(15, learnEnabled = false),
+      ),
+    )
+
+    openBook(BOOK_1_ID, play = true)
+    composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
+
+    var volumeBeforeFade = 1f
+    runOnMain { volumeBeforeFade = exoPlayer.volume }
+
+    triggerSmartCanaryExpiry(fadeSeconds = 10)
+    composeRule.waitUntil(TIMEOUT_MS) {
+      smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING &&
+        sleepTimerFadeService.isFading.value
+    }
+
+    var rescued = false
+    runOnMain {
+      rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.SHAKE_RESCUE)
+    }
+    assertTrue("rescueFade during CANARY_FADING must return true", rescued)
+
+    composeRule.waitUntil(TIMEOUT_MS) {
+      smartSleepTimerService.smartSleepPhase.value != SmartSleepPhase.CANARY_FADING &&
+        !sleepTimerFadeService.isFading.value
+    }
+    // Allow the real SmartSleepChimePlayer AudioTrack worker to execute without disturbing ExoPlayer.
+    Thread.sleep(300L)
+
+    var volumeAfterRescue = 0f
+    runOnMain { volumeAfterRescue = exoPlayer.volume }
+    assertTrue("playback must stay playing after Canary Fade rescue", mediaRepository.isPlaying.value)
+    assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
+    assertTrue(
+      "phase must leave CANARY_FADING after rescue (was ${smartSleepTimerService.smartSleepPhase.value})",
+      smartSleepTimerService.smartSleepPhase.value != SmartSleepPhase.CANARY_FADING,
+    )
+    assertTrue("SmartSleepTimerService must remain active after rescue", smartSleepTimerService.isActive)
+    assertEquals("ExoPlayer volume must restore after Canary Fade rescue", volumeBeforeFade, volumeAfterRescue, 0.01f)
     assertNavBarShowsSmartSleepPreview()
   }
 
