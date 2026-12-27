@@ -83,6 +83,7 @@ class SmartSleepTimerService
     private val onlineLearner: SmartSleepOnlineLearner,
     private val mediaProvider: LissenMediaProvider,
     private val clock: Clock,
+    private val chimePlayer: SmartSleepChimePlayer,
   ) : RunningComponent {
     @VisibleForTesting
     internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main
@@ -188,6 +189,8 @@ class SmartSleepTimerService
         ) {
           if (playWhenReady && !isAmbientPlaying()) {
             cancelPendingExpiry()
+          } else if (!playWhenReady && !isAmbientPlaying() && !playbackTimer.isSmartTimerExpiring) {
+            chimePlayer.stop()
           }
         }
 
@@ -279,8 +282,20 @@ class SmartSleepTimerService
         }
     }
 
+    fun stopResetChime() {
+      chimePlayer.stop()
+    }
+
+    private fun playResetChimeIfEnabled() {
+      val settings = preferences.getSleepTimerSettings().clamped()
+      if (settings.resetChimeEnabled) {
+        chimePlayer.play(settings.resetChimeSound, settings.resetChimeVolume)
+      }
+    }
+
     fun destroy() {
       stopSmartTimer()
+      chimePlayer.stop()
       stopAmbientWakeMonitoring()
       exoPlayer.removeListener(playerListener)
       busJob?.cancel()
@@ -356,6 +371,7 @@ class SmartSleepTimerService
     }
 
     fun stopSmartTimer() {
+      val wasActive = isActive
       val wasFading = inCanaryFade
       isActive = false
       inCanaryFade = false
@@ -365,6 +381,10 @@ class SmartSleepTimerService
       tickJob?.cancel()
       tickJob = null
       cancelPendingExpiry()
+
+      if (wasActive || wasFading) {
+        chimePlayer.stop()
+      }
 
       if (wasFading) {
         sleepTimerFadeService.cancelFadeAndRestore()
@@ -416,6 +436,7 @@ class SmartSleepTimerService
           Timber.d("Waking from ambient tail via shake; restoring book and resuming playback")
           ambientTailController.stopAndRestorePausedBook(earlyStop = true)
           exoPlayer.play()
+          playResetChimeIfEnabled()
         } finally {
           waking = false
         }
@@ -426,7 +447,7 @@ class SmartSleepTimerService
       reason: SmartSleepEventType,
       recordLearner: Boolean = true,
     ): Boolean {
-      if (!isActive || !inCanaryFade) return false
+      if (!isActive || !inCanaryFade || playbackTimer.isSmartTimerExpiring) return false
 
       inCanaryFade = false
       awaitingCanaryExpiry = false
@@ -435,6 +456,7 @@ class SmartSleepTimerService
 
       sleepTimerFadeService.cancelFadeAndRestore()
       playbackTimer.stopTimer()
+      playResetChimeIfEnabled()
 
       engine?.onUserInteraction(reason)?.let { actions ->
         actions
@@ -593,6 +615,7 @@ class SmartSleepTimerService
     private fun cancelCanaryFadeForSuppression() {
       inCanaryFade = false
       awaitingCanaryExpiry = false
+      chimePlayer.stop()
       signalCollector.setHighRateShakeMode(false)
       releaseCanaryWakeLock()
       sleepTimerFadeService.cancelFadeAndRestore()
@@ -602,6 +625,7 @@ class SmartSleepTimerService
     private fun cancelCanaryFadeStateOnly() {
       inCanaryFade = false
       awaitingCanaryExpiry = false
+      chimePlayer.stop()
       signalCollector.setHighRateShakeMode(false)
       releaseCanaryWakeLock()
       sleepTimerFadeService.cancelFadeAndRestore()
