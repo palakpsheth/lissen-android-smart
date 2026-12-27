@@ -10,6 +10,7 @@ import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.AudioOutputRoute
 import org.grakovne.lissen.domain.LibraryViewType
 import org.grakovne.lissen.domain.NetworkTransport
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SmartSleepEventType
 import org.grakovne.lissen.domain.SmartSleepOutcomeType
 import org.grakovne.lissen.domain.SmartSleepPhase
@@ -49,6 +50,7 @@ val moshi: Moshi =
         }
       },
     ).add(AmbientSoundMode::class.java, enumAdapterWithFallback(AmbientSoundMode.OFF))
+    .add(ResetChimeSound::class.java, enumAdapterWithFallback(ResetChimeSound.SOFT_CHIME))
     .add(SmartSleepSurface::class.java, enumAdapterWithFallback(SmartSleepSurface.UNKNOWN))
     .add(SmartSleepPhase::class.java, enumAdapterWithFallback(SmartSleepPhase.INACTIVE))
     .add(TimerActivationSource::class.java, enumAdapterWithFallback(TimerActivationSource.MANUAL))

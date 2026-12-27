@@ -13,6 +13,9 @@ data class SleepTimerSettings(
   val maxProjectionMinutes: Int = DEFAULT_MAX_PROJECTION_MINUTES,
   val scheduleEnabled: Boolean = true,
   val shakeToExtendInFade: Boolean = true,
+  val resetChimeEnabled: Boolean = true,
+  val resetChimeSound: ResetChimeSound = ResetChimeSound.SOFT_CHIME,
+  val resetChimeVolume: Float = DEFAULT_RESET_CHIME_VOLUME,
   val createLastAwakeBookmark: Boolean = true,
   val suppressInAndroidAuto: Boolean = true,
   val suppressAboveSpeedEnabled: Boolean = true,
@@ -97,6 +100,12 @@ data class SleepTimerSettings(
     return copy(
       fadeSeconds = fadeSeconds.coerceIn(MIN_FADE_SECONDS, MAX_FADE_SECONDS),
       maxProjectionMinutes = maxProjectionMinutes.coerceIn(MIN_MAX_PROJECTION_MINUTES, MAX_MAX_PROJECTION_MINUTES),
+      resetChimeVolume =
+        resetChimeVolume.finiteOrDefault(
+          default = DEFAULT_RESET_CHIME_VOLUME,
+          min = MIN_RESET_CHIME_VOLUME,
+          max = MAX_RESET_CHIME_VOLUME,
+        ),
       ambientSoundMinutes = ambientSoundMinutes.coerceIn(MIN_AMBIENT_SOUND_MINUTES, MAX_AMBIENT_SOUND_MINUTES),
       ambientSoundVolume =
         ambientSoundVolume.finiteOrDefault(
@@ -250,6 +259,9 @@ data class SleepTimerSettings(
       maxProjectionSeconds = if (cleanSettings.maxProjectionEnabled) cleanSettings.maxProjectionMinutes * 60 else null,
       scheduleEnabled = cleanSettings.scheduleEnabled,
       shakeToExtendInFade = cleanSettings.shakeToExtendInFade,
+      resetChimeEnabled = cleanSettings.resetChimeEnabled,
+      resetChimeSound = cleanSettings.resetChimeSound,
+      resetChimeVolume = cleanSettings.resetChimeVolume,
       createLastAwakeBookmark = cleanSettings.createLastAwakeBookmark,
       suppressInAndroidAuto = cleanSettings.suppressInAndroidAuto,
       suppressAboveSpeedEnabled = cleanSettings.suppressAboveSpeedEnabled,
@@ -510,6 +522,10 @@ data class SleepTimerSettings(
     const val MAX_AMBIENT_SOUND_VOLUME = 0.50f
     const val DEFAULT_AMBIENT_SOUND_VOLUME = 0.15f
 
+    const val MIN_RESET_CHIME_VOLUME = 0.05f
+    const val MAX_RESET_CHIME_VOLUME = 1.00f
+    const val DEFAULT_RESET_CHIME_VOLUME = 0.35f
+
     const val MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB = 25
     const val MAX_LOCAL_TELEMETRY_MAX_STORAGE_MB = 1024
     const val DEFAULT_LOCAL_TELEMETRY_MAX_STORAGE_MB = 250
@@ -604,6 +620,9 @@ data class ResolvedSmartSleepThresholds(
   val maxProjectionSeconds: Int?,
   val scheduleEnabled: Boolean,
   val shakeToExtendInFade: Boolean,
+  val resetChimeEnabled: Boolean,
+  val resetChimeSound: ResetChimeSound,
+  val resetChimeVolume: Float,
   val createLastAwakeBookmark: Boolean,
   val suppressInAndroidAuto: Boolean,
   val suppressAboveSpeedEnabled: Boolean,

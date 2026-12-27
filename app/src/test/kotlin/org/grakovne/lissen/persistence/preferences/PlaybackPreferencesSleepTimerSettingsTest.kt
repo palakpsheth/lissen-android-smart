@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.AmbientSoundMode
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartSleepThresholdKey
@@ -69,6 +70,53 @@ class PlaybackPreferencesSleepTimerSettingsTest {
       assertEquals(true, result.fadeEnabled)
       assertEquals(35, result.fadeSeconds)
       assertEquals(AmbientSoundMode.OFF, result.ambientSoundMode)
+      verify(exactly = 0) { editor.remove("sleep_timer_settings") }
+    }
+
+    @Test
+    fun `returns reset chime defaults for legacy 2-field 30s fade json`() {
+      every { sharedPreferences.getString("sleep_timer_settings", null) } returns
+        """{"fadeEnabled":true,"fadeSeconds":30}"""
+
+      val result = preferences.getSleepTimerSettings()
+
+      assertEquals(SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30), result)
+      assertTrue(result.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, result.resetChimeSound)
+      assertEquals(0.35f, result.resetChimeVolume, 1e-6f)
+      verify(exactly = 0) { editor.remove("sleep_timer_settings") }
+    }
+
+    @Test
+    fun `returns reset chime defaults for pre-chime smart sleep json`() {
+      every { sharedPreferences.getString("sleep_timer_settings", null) } returns
+        """{"fadeEnabled":true,"fadeSeconds":25,"maxProjectionEnabled":false,"maxProjectionMinutes":180,"scheduleEnabled":true,"shakeToExtendInFade":true,"ambientSoundMode":"BROWN_NOISE","ambientSoundMinutes":15,"ambientSoundVolume":0.25}"""
+
+      val result = preferences.getSleepTimerSettings()
+
+      assertTrue(result.fadeEnabled)
+      assertEquals(25, result.fadeSeconds)
+      assertFalse(result.maxProjectionEnabled)
+      assertEquals(180, result.maxProjectionMinutes)
+      assertEquals(AmbientSoundMode.BROWN_NOISE, result.ambientSoundMode)
+      assertTrue(result.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, result.resetChimeSound)
+      assertEquals(0.35f, result.resetChimeVolume, 1e-6f)
+      verify(exactly = 0) { editor.remove("sleep_timer_settings") }
+    }
+
+    @Test
+    fun `falls back to ResetChimeSound SOFT_CHIME for unknown enum value without clearing prefs`() {
+      every { sharedPreferences.getString("sleep_timer_settings", null) } returns
+        """{"fadeEnabled":true,"fadeSeconds":35,"resetChimeEnabled":false,"resetChimeSound":"FUTURE_GONG","resetChimeVolume":0.6}"""
+
+      val result = preferences.getSleepTimerSettings()
+
+      assertTrue(result.fadeEnabled)
+      assertEquals(35, result.fadeSeconds)
+      assertFalse(result.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, result.resetChimeSound)
+      assertEquals(0.6f, result.resetChimeVolume, 1e-6f)
       verify(exactly = 0) { editor.remove("sleep_timer_settings") }
     }
 
@@ -140,6 +188,36 @@ class PlaybackPreferencesSleepTimerSettingsTest {
       verify { editor.putString("sleep_timer_settings", capture(jsonSlot)) }
       val written = moshi.adapter(SleepTimerSettings::class.java).fromJson(jsonSlot.captured)
       assertEquals(SleepTimerSettings(fadeEnabled = false, fadeSeconds = 60), written)
+    }
+
+    @Test
+    fun `round-trips reset chime settings and clamps volume on save`() {
+      val fakePrefs = FakeSharedPreferences()
+      val fakeContext = mockk<Context>(relaxed = true)
+      every { fakeContext.getSharedPreferences(any(), any()) } returns fakePrefs
+      val store = SecurePreferenceStore(fakeContext)
+      val prefs = PlaybackPreferences(store, LibraryPreferences(store))
+
+      val custom =
+        SleepTimerSettings(
+          resetChimeEnabled = false,
+          resetChimeSound = ResetChimeSound.WARM_BELL,
+          resetChimeVolume = 0.65f,
+        )
+      prefs.saveSleepTimerSettings(custom)
+      val loaded = prefs.getSleepTimerSettings()
+
+      assertEquals(custom, loaded)
+      assertFalse(loaded.resetChimeEnabled)
+      assertEquals(ResetChimeSound.WARM_BELL, loaded.resetChimeSound)
+      assertEquals(0.65f, loaded.resetChimeVolume, 1e-6f)
+
+      prefs.saveSleepTimerSettings(custom.copy(resetChimeVolume = Float.NaN))
+      assertEquals(
+        SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+        prefs.getSleepTimerSettings().resetChimeVolume,
+        1e-6f,
+      )
     }
   }
 
