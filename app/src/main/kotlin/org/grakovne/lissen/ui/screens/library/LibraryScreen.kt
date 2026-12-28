@@ -148,6 +148,8 @@ fun LibraryScreen(
     mutableStateOf(LibraryOrderingConfiguration.default)
   }
   var pullRefreshing by remember { mutableStateOf(false) }
+  // the content stays on screen, and with it the scroll position
+  var silentRefreshing by remember { mutableStateOf(false) }
   val recentBookRefreshing by libraryViewModel.recentBookUpdating.collectAsState()
   val searchRequested by libraryViewModel.searchRequested.collectAsState()
   val searchToken by libraryViewModel.searchToken.collectAsState()
@@ -219,6 +221,7 @@ fun LibraryScreen(
   }
 
   fun refreshContent(showPullRefreshing: Boolean) {
+    silentRefreshing = false
     coroutineScope.launch {
       if (libraryViewModel.hasCredentials().not()) {
         navController.showLogin()
@@ -263,7 +266,7 @@ fun LibraryScreen(
         return@derivedStateOf false
       }
 
-      pullRefreshing || recentBookRefreshing || library.loadState.refresh is LoadState.Loading
+      pullRefreshing || (!silentRefreshing && (recentBookRefreshing || library.loadState.refresh is LoadState.Loading))
     }
   }
 
@@ -344,6 +347,7 @@ fun LibraryScreen(
       currentLibraryId = settingsViewModel.fetchPreferredLibraryId()
       currentOrdering = settingsViewModel.fetchLibraryOrdering()
       localCacheUpdatedAt = cachingModelView.fetchLatestUpdate(currentLibraryId) ?: 0L
+      silentRefreshing = false
 
       refreshLibraryContent(
         refreshPaging = library::refresh,
@@ -356,6 +360,17 @@ fun LibraryScreen(
 
     if (libraryViewModel.hasCredentials().not()) {
       navController.showLogin()
+    }
+  }
+
+  LaunchedEffect(library, searchRequested) {
+    if (searchRequested) return@LaunchedEffect
+
+    libraryViewModel.finishedChanges.collect {
+      libraryViewModel.refreshOnFinishedChange {
+        silentRefreshing = library.itemCount > 0
+        library.refresh()
+      }
     }
   }
 

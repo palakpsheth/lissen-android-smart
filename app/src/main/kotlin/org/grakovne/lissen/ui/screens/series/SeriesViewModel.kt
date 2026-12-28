@@ -18,7 +18,6 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
-import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.persistent.toCacheState
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
@@ -64,7 +63,6 @@ class SeriesViewModel
     private val downloadQueueRepository: DownloadQueueRepository,
     private val downloadCoordinator: DownloadCoordinator,
     private val progressChangeNotifier: ProgressChangeNotifier,
-    private val pendingActionRepository: PendingActionRepository,
     private val libraryPreferences: LibraryPreferences,
   ) : ViewModel() {
     private data class OpenRequest(
@@ -144,7 +142,7 @@ class SeriesViewModel
           val ids = currentBooks.map { it.id }
           if (ids.none { it in changedIds }) return@collect
           currentRemoteProgress = currentRemoteProgress.filterNot { it.libraryItemId in changedIds }
-          currentPendingBookIds = pendingActionRepository.pendingBookIds()
+          currentPendingBookIds = localCacheRepository.fetchPendingSyncBookIds()
           currentLocalProgress = localCacheRepository.fetchBookProgressMap(ids)
           publishState()
         }
@@ -300,7 +298,7 @@ class SeriesViewModel
         val sortedCatalog = catalogBooks.sortedBySeriesPosition(resolvedTitle)
         val ids = sortedCatalog.map { it.id }
         val localProgress = localCacheRepository.fetchBookProgressMap(ids)
-        val pendingBookIds = pendingActionRepository.pendingBookIds()
+        val pendingBookIds = localCacheRepository.fetchPendingSyncBookIds()
         val durations = loadDurations(ids, localProgress)
         val downloadedIds = localCacheRepository.fetchDownloadedIds(ids)
         if (generation != loadGeneration) return
@@ -359,7 +357,7 @@ class SeriesViewModel
           val sortedBooks = resolvedBooks.sortedBySeriesPosition(resolvedTitle)
           val ids = sortedBooks.map { it.id }
           val idSet = ids.toSet()
-          val pendingBookIds = pendingActionRepository.pendingBookIds()
+          val pendingBookIds = localCacheRepository.fetchPendingSyncBookIds()
           val remoteProgress =
             when (remoteProgressResult) {
               is OperationResult.Success -> {
@@ -403,7 +401,7 @@ class SeriesViewModel
           if (catalogBooks.isEmpty() && currentBooks.isNotEmpty()) {
             val ids = currentBooks.map { it.id }
             val localProgress = localCacheRepository.fetchBookProgressMap(ids)
-            val pendingBookIds = pendingActionRepository.pendingBookIds()
+            val pendingBookIds = localCacheRepository.fetchPendingSyncBookIds()
             val durations = loadDurations(ids, localProgress)
             val downloadedIds = localCacheRepository.fetchDownloadedIds(ids)
             if (generation != loadGeneration) return

@@ -35,6 +35,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -62,6 +63,7 @@ class AccountDataResetterTest {
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
   private val notificationService = mockk<ContentCachingNotificationService>(relaxed = true)
   private val notifier = mockk<ProgressChangeNotifier>(relaxed = true)
+  private val cachedFinishedMarkProvider = mockk<CachedFinishedMarkProvider>(relaxed = true)
   private val context = mockk<Context>(relaxed = true)
 
   private lateinit var resetter: AccountDataResetterImpl
@@ -92,6 +94,7 @@ class AccountDataResetterTest {
         contentCachingManager = contentCachingManager,
         contentCachingNotificationService = notificationService,
         progressChangeNotifier = notifier,
+        cachedFinishedMarkProvider = cachedFinishedMarkProvider,
         context = context,
       )
   }
@@ -114,6 +117,9 @@ class AccountDataResetterTest {
         generationDuringCancel = outboxGate.generation()
         dbLockedDuringCancel = outboxGate.dbMutex.isLocked
       }
+      coEvery { cachedFinishedMarkProvider.cancelPendingAndReset() } coAnswers {
+        assertFalse(outboxGate.dbMutex.isLocked)
+      }
       coEvery { catalogSync.cancelAndJoin() } coAnswers {
         assertFalse(outboxGate.dbMutex.isLocked)
       }
@@ -122,6 +128,9 @@ class AccountDataResetterTest {
       }
       coEvery { downloadQueue.clearAll() } coAnswers {
         dbLockedDuringTx = outboxGate.dbMutex.isLocked
+      }
+      coEvery { localCache.dropAllFinishedMarks() } coAnswers {
+        assertTrue(outboxGate.dbMutex.isLocked)
       }
 
       assertEquals(0L, outboxGate.generation())
@@ -136,6 +145,7 @@ class AccountDataResetterTest {
       coVerifyOrder {
         syncService.cancelSynchronization()
         processor.cancelDrain()
+        cachedFinishedMarkProvider.cancelPendingAndReset()
         catalogSync.cancelAndJoin()
         coordinator.stopAllAndJoin(suppressPersist = true)
         contentCachingManager.removeAllPartialFiles()
@@ -145,6 +155,7 @@ class AccountDataResetterTest {
         bookmarks.dropPending()
         bookmarks.dropNonDownloaded()
         localCache.dropAllMediaProgress()
+        localCache.dropAllFinishedMarks()
         coordinator.clear()
         context.stopService(any())
         notificationService.cancel()

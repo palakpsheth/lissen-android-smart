@@ -67,7 +67,11 @@ class OfflineFallbackInterceptor(
 ) : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
-    if (request.method != "GET" || request.tag(Cacheable::class.java) == null) {
+    if (
+      request.method != "GET" ||
+      request.tag(Cacheable::class.java) == null ||
+      request.headers["Cache-Control"]?.contains("no-store", ignoreCase = true) == true
+    ) {
       return chain.proceed(request)
     }
 

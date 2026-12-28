@@ -16,9 +16,11 @@ import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -90,6 +92,7 @@ class ForegroundRefreshTest {
     every { player.playWhenReady } answers { playWhenReady }
 
     every { sessionPreferences.getDeviceId() } returns "device"
+    coEvery { mediaProvider.updateFinished(any()) } returns Unit
     coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
     coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
 
@@ -122,6 +125,70 @@ class ForegroundRefreshTest {
         ?.progress
         ?.currentTime,
     )
+  }
+
+  @Test
+  fun `the finished mark is refreshed on every return to the foreground`() {
+    playing = true
+
+    service.onForeground()
+    scheduler.advanceUntilIdle()
+
+    coVerify(exactly = 1) { mediaProvider.updateFinished(item) }
+  }
+
+  @Test
+  fun `updateFinished runs sequentially inside foregroundRefreshJob and cancels on onBackground`() {
+    val fetchGate = CompletableDeferred<Unit>()
+    coEvery { mediaProvider.fetchBookFromServer("podcast", any()) } coAnswers {
+      fetchGate.await()
+      OperationResult.Success(podcast(progress = progress(100.0)))
+    }
+
+    service.onForeground()
+    scheduler.runCurrent()
+
+    coVerify(exactly = 0) { mediaProvider.updateFinished(any()) }
+
+    service.onBackground()
+    fetchGate.complete(Unit)
+    scheduler.advanceUntilIdle()
+
+    coVerify(exactly = 0) { mediaProvider.updateFinished(any()) }
+  }
+
+  @Test
+  fun `going to background cancels an in-flight updateFinished and allows a subsequent foreground refresh`() {
+    playing = true
+    var started = false
+    var cancelled = false
+    coEvery { mediaProvider.updateFinished(item) } coAnswers {
+      started = true
+      try {
+        awaitCancellation()
+      } catch (e: CancellationException) {
+        cancelled = true
+        throw e
+      }
+    }
+
+    service.onForeground()
+    service.onForeground()
+    scheduler.runCurrent()
+
+    assertTrue(started)
+    coVerify(exactly = 1) { mediaProvider.updateFinished(item) }
+
+    service.onBackground()
+    scheduler.advanceUntilIdle()
+
+    assertTrue(cancelled)
+
+    coEvery { mediaProvider.updateFinished(item) } returns Unit
+    service.onForeground()
+    scheduler.advanceUntilIdle()
+
+    coVerify(exactly = 2) { mediaProvider.updateFinished(item) }
   }
 
   @Test

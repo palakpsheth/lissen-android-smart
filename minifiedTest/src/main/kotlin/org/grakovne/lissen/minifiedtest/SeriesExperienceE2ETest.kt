@@ -347,6 +347,7 @@ class SeriesExperienceE2ETest {
           isFinished = json.getBoolean("isFinished"),
           currentTime = json.getDouble("currentTime"),
           lastUpdate = json.getLong("lastUpdate"),
+          finishedAt = json.optLong("finishedAt").takeIf { it > 0 },
         )
       }
     }

@@ -186,6 +186,8 @@ fun PlayerScreen(
   val episodeOrdering by remember(bookId) { playerViewModel.episodeOrdering(bookId) }.collectAsState(initial = null)
   val autoSkip by remember(bookId) { playerViewModel.autoSkip(bookId) }.collectAsState(initial = AutoSkipConfiguration.disabled)
 
+  val markedFinished by playerViewModel.markedFinished.collectAsState()
+
   val sortable = isSortable(playingBook, preferredLibraryType)
 
   val screenTitle =
@@ -318,7 +320,12 @@ fun PlayerScreen(
                   }
 
                   IconButton(
-                    onClick = { if (isPlaybackReady) settingsSelected = true },
+                    onClick = {
+                      if (isPlaybackReady) {
+                        playerViewModel.updateFinished()
+                        settingsSelected = true
+                      }
+                    },
                     modifier =
                       Modifier
                         .padding(end = 4.dp)
@@ -478,6 +485,9 @@ fun PlayerScreen(
       onOrderingChanged = { playerViewModel.setEpisodeOrdering(bookId, it) },
       autoSkip = autoSkip,
       onAutoSkipChanged = { playerViewModel.setAutoSkip(bookId, it) },
+      finished = markedFinished,
+      finishedVisible = libraryType == LibraryType.LIBRARY,
+      onFinishedChanged = { playerViewModel.setFinished(it) },
       onDismissRequest = { settingsSelected = false },
       navController = navController,
     )

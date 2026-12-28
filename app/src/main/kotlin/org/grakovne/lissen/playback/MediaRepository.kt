@@ -6,16 +6,22 @@ import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +103,13 @@ class MediaRepository
 
     private val _playingBook = MutableStateFlow<DetailedItem?>(null)
     val playingBook: StateFlow<DetailedItem?> = _playingBook.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val markedFinished: Flow<Boolean> =
+      playingBook
+        .map { it?.id }
+        .distinctUntilChanged()
+        .flatMapLatest { id -> id?.let { mediaChannel.finishedFlow(it) } ?: flowOf(false) }
 
     private val _finishedBook = MutableStateFlow<DetailedItem?>(null)
     val finishedBook: StateFlow<DetailedItem?> = _finishedBook.asStateFlow()
@@ -617,6 +630,7 @@ class MediaRepository
           onSuccess = {
             startPreparingPlayback(chapterId?.let { id -> it.openedAt(id) } ?: it)
             playingBookmarks.refreshFromServerAsync()
+            scope.launch { updateFinished() }
             true
           },
           onFailure = {
@@ -780,6 +794,8 @@ class MediaRepository
         queueBuildingItemId = null
         _isPlaybackReady.value = true
         playingBookmarks.refreshFromServerAsync()
+        scope.launch { updateFinished() }
+
         // a re-registration of the same book in a new order invalidates the timer's target
         if (current?.id == book.id &&
           _timerOption.value is ChaptersTimerOption &&
@@ -810,6 +826,16 @@ class MediaRepository
     suspend fun dropBookmark(bookmark: Bookmark) = playingBookmarks.drop(bookmark)
 
     suspend fun updateBookmarks() = playingBookmarks.refreshFromServer()
+
+    suspend fun setFinished(finished: Boolean) {
+      val book = _playingBook.value ?: return
+      mediaChannel.setFinished(book, finished, _totalPosition.value)
+    }
+
+    suspend fun updateFinished() {
+      val book = _playingBook.value ?: return
+      withContext(ioDispatcher) { mediaChannel.updateFinished(book) }
+    }
 
     @VisibleForTesting
     fun release() {

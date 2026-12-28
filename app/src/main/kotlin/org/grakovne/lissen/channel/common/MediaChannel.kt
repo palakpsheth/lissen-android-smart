@@ -16,6 +16,7 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.OfflineSessionSyncResult
 import org.grakovne.lissen.domain.PagedItems
@@ -165,4 +166,20 @@ interface MediaChannel {
   suspend fun dropBookmark(bookmark: Bookmark): OperationResult<Unit>
 
   suspend fun createBookmark(request: CreateBookmarkRequest): OperationResult<Bookmark>
+
+  /** Null when the server has no progress for the item. */
+  suspend fun fetchProgress(libraryItemId: String): OperationResult<MediaProgress?> = OperationResult.Error(OperationError.InternalError)
+
+  /** [markedAt] becomes the finish date, in epoch milliseconds. */
+  suspend fun createFinishedMark(
+    libraryItemId: String,
+    markedAt: Long,
+  ): OperationResult<Unit> = OperationResult.Error(OperationError.InternalError)
+
+  /** [currentTime] is the position the item keeps without the mark. */
+  suspend fun dropFinishedMark(
+    libraryItemId: String,
+    currentTime: Double,
+    duration: Double,
+  ): OperationResult<Unit> = OperationResult.Error(OperationError.InternalError)
 }

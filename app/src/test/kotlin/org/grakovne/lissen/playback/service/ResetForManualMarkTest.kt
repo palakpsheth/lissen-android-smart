@@ -82,6 +82,7 @@ class ResetForManualMarkTest {
     every { player.isPlaying } answers { playWhenReady }
 
     every { sessionPreferences.getDeviceId() } returns "device"
+    coEvery { mediaProvider.updateFinished(any()) } returns Unit
 
     service =
       PlaybackSynchronizationService(player, mediaProvider, sessionPreferences, syncState).apply {

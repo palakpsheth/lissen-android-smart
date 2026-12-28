@@ -30,6 +30,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import timber.log.Timber
 import javax.inject.Inject
@@ -44,8 +45,7 @@ interface AccountDataResetter {
 
 @Singleton
 class AccountDataResetterImpl
-  @Inject
-  constructor(
+  private constructor(
     private val outboxGate: OutboxGate,
     private val playbackSynchronizationService: PlaybackSynchronizationService,
     private val pendingActionProcessor: PendingActionProcessor,
@@ -62,8 +62,89 @@ class AccountDataResetterImpl
     private val contentCachingManager: ContentCachingManager,
     private val contentCachingNotificationService: ContentCachingNotificationService,
     private val progressChangeNotifier: ProgressChangeNotifier,
-    @param:ApplicationContext private val context: Context,
+    private val context: Context,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider?,
   ) : AccountDataResetter {
+    @Inject
+    constructor(
+      outboxGate: OutboxGate,
+      playbackSynchronizationService: PlaybackSynchronizationService,
+      pendingActionProcessor: PendingActionProcessor,
+      catalogSyncServiceProvider: Provider<CatalogSyncService>,
+      downloadCoordinator: DownloadCoordinator,
+      database: LocalCacheStorage,
+      pendingActions: PendingActionRepository,
+      downloadQueue: DownloadQueueRepository,
+      catalogRepository: CatalogRepository,
+      localCache: LocalCacheRepository,
+      bookmarks: CachedBookmarkRepository,
+      conditionalCache: ConditionalCache,
+      apiHttpCache: ApiHttpCache,
+      contentCachingManager: ContentCachingManager,
+      contentCachingNotificationService: ContentCachingNotificationService,
+      progressChangeNotifier: ProgressChangeNotifier,
+      cachedFinishedMarkProvider: CachedFinishedMarkProvider,
+      @ApplicationContext context: Context,
+    ) : this(
+      outboxGate,
+      playbackSynchronizationService,
+      pendingActionProcessor,
+      catalogSyncServiceProvider,
+      downloadCoordinator,
+      database,
+      pendingActions,
+      downloadQueue,
+      catalogRepository,
+      localCache,
+      bookmarks,
+      conditionalCache,
+      apiHttpCache,
+      contentCachingManager,
+      contentCachingNotificationService,
+      progressChangeNotifier,
+      context,
+      cachedFinishedMarkProvider,
+    )
+
+    constructor(
+      outboxGate: OutboxGate,
+      playbackSynchronizationService: PlaybackSynchronizationService,
+      pendingActionProcessor: PendingActionProcessor,
+      catalogSyncServiceProvider: Provider<CatalogSyncService>,
+      downloadCoordinator: DownloadCoordinator,
+      database: LocalCacheStorage,
+      pendingActions: PendingActionRepository,
+      downloadQueue: DownloadQueueRepository,
+      catalogRepository: CatalogRepository,
+      localCache: LocalCacheRepository,
+      bookmarks: CachedBookmarkRepository,
+      conditionalCache: ConditionalCache,
+      apiHttpCache: ApiHttpCache,
+      contentCachingManager: ContentCachingManager,
+      contentCachingNotificationService: ContentCachingNotificationService,
+      progressChangeNotifier: ProgressChangeNotifier,
+      context: Context,
+    ) : this(
+      outboxGate,
+      playbackSynchronizationService,
+      pendingActionProcessor,
+      catalogSyncServiceProvider,
+      downloadCoordinator,
+      database,
+      pendingActions,
+      downloadQueue,
+      catalogRepository,
+      localCache,
+      bookmarks,
+      conditionalCache,
+      apiHttpCache,
+      contentCachingManager,
+      contentCachingNotificationService,
+      progressChangeNotifier,
+      context,
+      null,
+    )
+
     private val resetMutex = Mutex()
     private val scope =
       CoroutineScope(
@@ -86,6 +167,7 @@ class AccountDataResetterImpl
           playbackSynchronizationService.cancelSynchronization()
         }
         pendingActionProcessor.cancelDrain()
+        cachedFinishedMarkProvider?.cancelPendingAndReset()
         catalogSyncServiceProvider.get().cancelAndJoin()
         downloadCoordinator.stopAllAndJoin(suppressPersist = true)
 
@@ -100,6 +182,7 @@ class AccountDataResetterImpl
               bookmarks.dropPending()
               bookmarks.dropNonDownloaded()
               localCache.dropAllMediaProgress()
+              localCache.dropAllFinishedMarks()
             }
           }
         }

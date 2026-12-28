@@ -482,6 +482,9 @@ class CachedBookRepositoryTest {
       repository.syncProgress(playing, PlaybackProgress(currentChapterTime = 9.9, currentTotalTime = 9.9))
       assertEquals(19.9, progressSlot.captured.currentTime, 1e-9)
       assertFalse(progressSlot.captured.isFinished)
+
+      repository.syncProgress(playing, PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0), markedFinished = true)
+      assertTrue(progressSlot.captured.isFinished)
     }
 
   private fun orderedChapter(
@@ -968,6 +971,36 @@ class CachedBookRepositoryTest {
       repository.syncProgress(item, PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0))
 
       assertEquals("mp-b1", slot.captured.progressId)
+    }
+
+  @Test
+  fun `syncProgress retains existing progressId when markedFinished is true and ignores blank progressId`() =
+    runBlocking {
+      val item = orderedItem(listOf(orderedChapter("c0", index = 0, publishedAt = 1L)), currentTime = null)
+      coEvery { bookDao.fetchMediaProgress("b1") } returns
+        MediaProgressEntity("b1", 2.0, false, 10L, progressId = "mp-b1")
+      val slot = slot<MediaProgressEntity>()
+      coEvery { bookDao.upsertMediaProgress(capture(slot)) } returns Unit
+
+      val finished =
+        repository.syncProgress(
+          item,
+          PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0),
+          markedFinished = true,
+        )
+
+      assertTrue(finished)
+      assertTrue(slot.captured.isFinished)
+      assertEquals("mp-b1", slot.captured.progressId)
+
+      coEvery { bookDao.fetchMediaProgress("b1") } returns
+        MediaProgressEntity("b1", 2.0, false, 10L, progressId = "   ")
+      repository.syncProgress(
+        item,
+        PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0),
+        markedFinished = true,
+      )
+      assertEquals(null, slot.captured.progressId)
     }
 
   @Test

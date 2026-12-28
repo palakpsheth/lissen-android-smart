@@ -13,6 +13,7 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.content.cache.persistent.CatalogBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
+import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.dao.CatalogDao
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookSeriesEntity
@@ -453,5 +454,41 @@ class CatalogRepositoryUnitTest {
 
       assertEquals(listOf(MediaProgressEntity("b1", 45.0, false, 2000L, "mp-1")), upsertSlot.captured)
       assertEquals(setOf("b2", "b4"), partialDeletedSlot.captured.toSet())
+    }
+
+  @Test
+  fun `applyRemoteProgress protects pending marks and chunk-deletes synced finished marks dropped elsewhere`() =
+    runBlocking {
+      val finishedMarkDao = mockk<CachedFinishedMarkDao>(relaxed = true)
+      val repoWithMarks = CatalogRepository(catalogDao, converter, cachedBookDao, finishedMarkDao)
+
+      val staleBooks = (1..505).map { "stale-$it" }
+      coEvery { catalogDao.fetchBookIdsForLibrary("lib-1") } returns
+        listOf("finished-remote", "unfinished-remote", "pending-unfinished", "pending-stale") + staleBooks
+      coEvery { cachedBookDao.fetchBookIdsForLibrary("lib-1") } returns emptyList()
+      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns emptyList()
+
+      val clearedChunks = mutableListOf<List<String>>()
+      coEvery { finishedMarkDao.deleteSyncedByIds(capture(clearedChunks)) } answers {
+        firstArg<List<String>>().size
+      }
+
+      repoWithMarks.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress =
+          listOf(
+            BookProgress("finished-remote", 100.0, 1.0, isFinished = true, lastUpdate = 2000L),
+            BookProgress("unfinished-remote", 30.0, 0.3, isFinished = false, lastUpdate = 2000L),
+            BookProgress("pending-unfinished", 10.0, 0.1, isFinished = false, lastUpdate = 2000L),
+          ),
+        pendingBookIds = setOf("pending-unfinished", "pending-stale"),
+      )
+
+      assertEquals(listOf(500, 6), clearedChunks.map { it.size })
+      val clearedSet = clearedChunks.flatten().toSet()
+      assertEquals((staleBooks + "unfinished-remote").toSet(), clearedSet)
+      assertTrue("finished-remote" !in clearedSet)
+      assertTrue("pending-unfinished" !in clearedSet)
+      assertTrue("pending-stale" !in clearedSet)
     }
 }

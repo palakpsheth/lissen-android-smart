@@ -59,7 +59,11 @@ class OfflineSessionSyncService
       )
 
     /** For a logout: there is no account left to upload the rows to. */
-    fun dropAllSessions(): Job = scope.launch { offlineSessions.dropAll() }
+    fun dropAllSessions(): Job =
+      scope.launch {
+        offlineSessions.dropAll()
+        mediaProvider.dropFinishedMarks()
+      }
 
     /**
      * Uploads all pending offline sessions except [excluding].

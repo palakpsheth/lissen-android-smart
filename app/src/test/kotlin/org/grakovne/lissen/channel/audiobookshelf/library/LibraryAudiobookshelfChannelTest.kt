@@ -2,6 +2,7 @@ package org.grakovne.lissen.channel.audiobookshelf.library
 
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
@@ -27,6 +28,7 @@ import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.domain.BookProgress
+import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -476,6 +478,97 @@ class LibraryAudiobookshelfChannelTest {
       val result = channel.searchBooks(LIBRARY, "saga", 20) as OperationResult.Success
 
       assertEquals(listOf("b1", "b1-3", "b1.5", "b2", "b10"), result.data.map { it.id })
+    }
+
+  @Test
+  fun `the mark is sent with its own finish date`() =
+    runBlocking {
+      coEvery { repository.updateMediaProgress("b1", any()) } returns OperationResult.Success(Unit)
+
+      channel.createFinishedMark("b1", markedAt = 7L)
+
+      coVerify(exactly = 1) { repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true, finishedAt = 7L)) }
+    }
+
+  @Test
+  fun `dropping the mark restores the position the server resets with it`() =
+    runBlocking {
+      coEvery { repository.updateMediaProgress("b1", any()) } returns OperationResult.Success(Unit)
+
+      assertInstanceOf(OperationResult.Success::class.java, channel.dropFinishedMark("b1", currentTime = 25.0, duration = 100.0))
+
+      coVerifyOrder {
+        repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = false))
+        repository.updateMediaProgress("b1", UpdateMediaProgressRequest(currentTime = 25.0, progress = 0.25))
+      }
+    }
+
+  @Test
+  fun `a position at the start or the end of the book is not restored`() =
+    runBlocking {
+      coEvery { repository.updateMediaProgress("b1", any()) } returns OperationResult.Success(Unit)
+
+      channel.dropFinishedMark("b1", currentTime = 0.0, duration = 100.0)
+      channel.dropFinishedMark("b1", currentTime = 95.0, duration = 100.0)
+
+      coVerify(exactly = 2) { repository.updateMediaProgress("b1", any()) }
+      coVerify(exactly = 2) { repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = false)) }
+    }
+
+  @Test
+  fun `dropFinishedMark skips restore on non-finite or non-positive inputs and restores clamped progress at boundary`() =
+    runBlocking {
+      coEvery { repository.updateMediaProgress("b1", any()) } returns OperationResult.Success(Unit)
+
+      val invalidCases =
+        listOf(
+          Double.NaN to 100.0,
+          Double.POSITIVE_INFINITY to 100.0,
+          Double.NEGATIVE_INFINITY to 100.0,
+          25.0 to Double.NaN,
+          25.0 to Double.POSITIVE_INFINITY,
+          25.0 to 0.0,
+          25.0 to -10.0,
+          -5.0 to 100.0,
+        )
+      invalidCases.forEach { (currentTime, duration) ->
+        assertInstanceOf(OperationResult.Success::class.java, channel.dropFinishedMark("b1", currentTime, duration))
+      }
+
+      coVerify(exactly = invalidCases.size) { repository.updateMediaProgress("b1", any()) }
+      coVerify(exactly = invalidCases.size) { repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = false)) }
+
+      assertInstanceOf(OperationResult.Success::class.java, channel.dropFinishedMark("b1", currentTime = 90.0, duration = 100.0))
+      coVerify(exactly = 1) { repository.updateMediaProgress("b1", UpdateMediaProgressRequest(currentTime = 90.0, progress = 0.9)) }
+    }
+
+  @Test
+  fun `a failed drop does not touch the position`() =
+    runBlocking {
+      coEvery { repository.updateMediaProgress("b1", any()) } returns OperationResult.Error(OperationError.NetworkError)
+
+      assertInstanceOf(OperationResult.Error::class.java, channel.dropFinishedMark("b1", currentTime = 25.0, duration = 100.0))
+
+      coVerify(exactly = 1) { repository.updateMediaProgress("b1", any()) }
+    }
+
+  @Test
+  fun `fetchProgress uses uncached endpoint and treats 404 as null progress`() =
+    runBlocking {
+      coEvery { repository.fetchLibraryItemProgressUncached("b1") } returns OperationResult.Error(OperationError.NotFoundError)
+      coEvery { repository.fetchLibraryItemProgressUncached("b2") } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { repository.fetchLibraryItemProgressUncached("b3") } returns
+        OperationResult.Success(
+          MediaProgressResponse("b3", null, 42.0, true, 9_000L, 0.5, id = "mp-3"),
+        )
+
+      assertEquals(OperationResult.Success(null), channel.fetchProgress("b1"))
+      assertInstanceOf(OperationResult.Error::class.java, channel.fetchProgress("b2"))
+      assertEquals(
+        OperationResult.Success(MediaProgress(currentTime = 42.0, isFinished = true, lastUpdate = 9_000L)),
+        channel.fetchProgress("b3"),
+      )
+      coVerify(exactly = 0) { repository.fetchLibraryItemProgress(any()) }
     }
 
   private fun page(

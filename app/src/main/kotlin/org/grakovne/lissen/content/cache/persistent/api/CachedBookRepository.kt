@@ -44,7 +44,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
 
-private const val FINISHED_POSITION_EPSILON = 1.0
+internal const val FINISHED_POSITION_EPSILON = 1.0
 
 private const val SQLITE_VARIABLES_LIMIT = 999
 
@@ -839,10 +839,26 @@ class CachedBookRepository
         .map { it.bookId }
         .toSet()
 
+    suspend fun adoptProgress(
+      bookId: String,
+      progress: MediaProgress,
+    ) = bookDao.adoptMediaProgress(
+      MediaProgressEntity(
+        bookId = bookId,
+        currentTime = progress.currentTime,
+        isFinished = progress.isFinished,
+        lastUpdate = progress.lastUpdate,
+      ),
+    )
+
+    suspend fun clearFinished(bookId: String) = bookDao.updateFinished(bookId, finished = false)
+
+    /** Returns whether the item is finished now. */
     suspend fun syncProgress(
       playingItem: DetailedItem,
       progress: PlaybackProgress,
-    ) {
+      markedFinished: Boolean = false,
+    ): Boolean {
       val totalDuration = playingItem.chapters.sumOf { it.duration }
       val canonicalTime = ChapterOrdering.toCanonicalPosition(playingItem, progress.currentTotalTime)
       val existingProgressId =
@@ -855,12 +871,13 @@ class CachedBookRepository
         MediaProgressEntity(
           bookId = playingItem.id,
           currentTime = canonicalTime,
-          isFinished = progress.currentTotalTime >= totalDuration - FINISHED_POSITION_EPSILON,
+          isFinished = markedFinished || progress.currentTotalTime >= totalDuration - FINISHED_POSITION_EPSILON,
           lastUpdate = Instant.now().toEpochMilli(),
           progressId = existingProgressId,
         )
 
       bookDao.upsertMediaProgress(entity)
+      return entity.isFinished
     }
 
     private fun escapeLikePattern(raw: String): String =

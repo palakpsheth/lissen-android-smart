@@ -722,6 +722,208 @@ class LocalCacheStorageMigrationTest {
     }
   }
 
+  @Test
+  fun migrate27To28_createsFinishedMarks_andPreservesV27TablesAndProgressId() {
+    helper.createDatabase(TEST_DB, 27).use { db ->
+      db.execSQL(
+        """
+        INSERT INTO detailed_books (id, title, duration, createdAt, updatedAt, libraryId)
+        VALUES ('book-1', 'Dune', 120, 0, 0, 'lib-1')
+        """.trimIndent(),
+      )
+      db.execSQL(
+        """
+        INSERT INTO media_progress (bookId, currentTime, isFinished, lastUpdate, progressId)
+        VALUES ('book-1', 42.0, 1, 7, 'mp-server-1')
+        """.trimIndent(),
+      )
+      db.execSQL(
+        """
+        INSERT INTO pending_actions (id, type, payload, createdAt, updatedAt, attempts, lastError, state)
+        VALUES ('progress:book-1', 'PROGRESS_UPDATE', '{"libraryItemId":"book-1","isFinished":true}', 10, 10, 0, NULL, 'PENDING')
+        """.trimIndent(),
+      )
+      db.execSQL(
+        """
+        INSERT INTO download_queue (
+          itemId, title, seriesId, seriesTitle, optionId, currentPosition, libraryId, libraryType,
+          state, sequential, bytesDone, bytesTotal, attempts, lastError, enqueuedAt, updatedAt
+        )
+        VALUES ('book-1', 'Dune', NULL, NULL, 'all', 0.0, 'lib-1', 'LIBRARY', 'QUEUED', 0, 0, 0, 0, NULL, 10, 10)
+        """.trimIndent(),
+      )
+      db.execSQL(
+        """
+        INSERT INTO catalog_books (
+          id, title, subtitle, author, narrator, publisher, year, description, duration, libraryId,
+          seriesJson, seriesNames, seriesId, genresJson, addedAt, updatedAt, syncedAt
+        )
+        VALUES ('book-1', 'Dune', NULL, 'Frank Herbert', NULL, NULL, NULL, NULL, 120.0, 'lib-1', NULL, NULL, 'ser-1', '[]', 0, 0, 10)
+        """.trimIndent(),
+      )
+      db.execSQL(
+        """
+        INSERT INTO catalog_series (id, libraryId, name, author, bookCount, coverItemIds, description, addedAt, updatedAt)
+        VALUES ('ser-1', 'lib-1', 'Dune', 'Frank Herbert', 1, '["book-1"]', NULL, 0, 0)
+        """.trimIndent(),
+      )
+      db.execSQL("INSERT INTO catalog_book_series (bookId, seriesId, sequence) VALUES ('book-1', 'ser-1', '1')")
+      db.execSQL("INSERT INTO catalog_state (libraryId, lastSyncedAt) VALUES ('lib-1', 10)")
+    }
+
+    val db = helper.runMigrationsAndValidate(TEST_DB, 28, true, MIGRATION_27_28)
+
+    db.query("SELECT currentTime, isFinished, progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(42.0, cursor.getDouble(0), 0.0)
+      assertEquals(1, cursor.getInt(1))
+      assertEquals("mp-server-1", cursor.getString(2))
+    }
+
+    db.query("SELECT COUNT(*) FROM pending_actions WHERE id = 'progress:book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+    db.query("SELECT COUNT(*) FROM download_queue WHERE itemId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+    db.query("SELECT COUNT(*) FROM catalog_books WHERE id = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+    db.query("SELECT COUNT(*) FROM catalog_series WHERE id = 'ser-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+    db.query("SELECT COUNT(*) FROM catalog_book_series WHERE bookId = 'book-1' AND seriesId = 'ser-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(1, cursor.getInt(0))
+    }
+    db.query("SELECT lastSyncedAt FROM catalog_state WHERE libraryId = 'lib-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(10L, cursor.getLong(0))
+    }
+
+    db.query("SELECT COUNT(*) FROM cached_finished_mark").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(0, cursor.getInt(0))
+    }
+
+    db.execSQL(
+      """
+      INSERT INTO cached_finished_mark (libraryItemId, currentTime, duration, markedAt, syncState)
+      VALUES ('book-1', 42.0, 120.0, 1000, 'PENDING_CREATE')
+      """.trimIndent(),
+    )
+    db
+      .query(
+        """
+        SELECT currentTime, duration, markedAt, syncState
+        FROM cached_finished_mark WHERE libraryItemId = 'book-1'
+        """.trimIndent(),
+      ).use { cursor ->
+        assertTrue(cursor.moveToFirst())
+        assertEquals(42.0, cursor.getDouble(0), 0.0)
+        assertEquals(120.0, cursor.getDouble(1), 0.0)
+        assertEquals(1000L, cursor.getLong(2))
+        assertEquals("PENDING_CREATE", cursor.getString(3))
+      }
+  }
+
+  @Test
+  fun migrateFrom25To28_appliesEveryStepInChain() {
+    helper.createDatabase(TEST_DB, 25).use { db ->
+      db.execSQL(
+        """
+        INSERT INTO detailed_books (id, title, duration, createdAt, updatedAt, libraryId)
+        VALUES ('book-1', 'Dune', 120, 0, 0, 'lib-1')
+        """.trimIndent(),
+      )
+      db.execSQL("INSERT INTO media_progress (bookId, currentTime, isFinished, lastUpdate) VALUES ('book-1', 15.0, 0, 500)")
+      db.execSQL(
+        """
+        INSERT INTO offline_playback_session (
+          id, libraryItemId, episodeId, libraryType, displayTitle, displayAuthor,
+          duration, startTime, currentTime, timeListening, startedAt, updatedAt
+        )
+        VALUES ('session-25', 'book-1', NULL, 'LIBRARY', 'Dune', 'Frank Herbert', 120.0, 0.0, 15.0, 15.0, 400, 500)
+        """.trimIndent(),
+      )
+    }
+
+    val db = helper.runMigrationsAndValidate(TEST_DB, 28, true, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
+
+    db
+      .query(
+        """
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name IN (
+          'pending_actions', 'download_queue', 'catalog_books', 'catalog_book_series',
+          'catalog_series', 'catalog_state', 'cached_finished_mark', 'offline_playback_session'
+        )
+        ORDER BY name
+        """.trimIndent(),
+      ).use { cursor ->
+        val names = mutableListOf<String>()
+        while (cursor.moveToNext()) names += cursor.getString(0)
+        assertEquals(
+          listOf(
+            "cached_finished_mark",
+            "catalog_book_series",
+            "catalog_books",
+            "catalog_series",
+            "catalog_state",
+            "download_queue",
+            "pending_actions",
+          ),
+          names,
+        )
+      }
+
+    db.query("SELECT id, type, state FROM pending_actions WHERE id = 'offline_session:session-25'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals("offline_session:session-25", cursor.getString(0))
+      assertEquals("OFFLINE_SESSION", cursor.getString(1))
+      assertEquals("PENDING", cursor.getString(2))
+    }
+
+    db.query("SELECT currentTime, progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(15.0, cursor.getDouble(0), 0.0)
+      assertTrue(cursor.isNull(1))
+    }
+    db.execSQL("UPDATE media_progress SET progressId = 'mp-28' WHERE bookId = 'book-1'")
+    db.query("SELECT progressId FROM media_progress WHERE bookId = 'book-1'").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals("mp-28", cursor.getString(0))
+    }
+
+    db.query("SELECT COUNT(*) FROM cached_finished_mark").use { cursor ->
+      assertTrue(cursor.moveToFirst())
+      assertEquals(0, cursor.getInt(0))
+    }
+    db.execSQL(
+      """
+      INSERT INTO cached_finished_mark (libraryItemId, currentTime, duration, markedAt, syncState)
+      VALUES ('book-1', 15.0, 120.0, 2000, 'SYNCED')
+      """.trimIndent(),
+    )
+    db
+      .query(
+        """
+        SELECT currentTime, duration, markedAt, syncState
+        FROM cached_finished_mark WHERE libraryItemId = 'book-1'
+        """.trimIndent(),
+      ).use { cursor ->
+        assertTrue(cursor.moveToFirst())
+        assertEquals(15.0, cursor.getDouble(0), 0.0)
+        assertEquals(120.0, cursor.getDouble(1), 0.0)
+        assertEquals(2000L, cursor.getLong(2))
+        assertEquals("SYNCED", cursor.getString(3))
+      }
+  }
+
   companion object {
     private const val TEST_DB = "local-cache-migration-test"
   }

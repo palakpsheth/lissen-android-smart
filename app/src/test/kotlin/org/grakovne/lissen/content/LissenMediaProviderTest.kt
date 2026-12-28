@@ -27,6 +27,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
@@ -36,6 +37,8 @@ import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.FinishedMark
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
@@ -82,6 +85,7 @@ class LissenMediaProviderTest {
 
   @BeforeEach
   fun setup() {
+    coEvery { localCacheRepository.fetchFinishedMark(any()) } returns null
     every { channelProvider.provideMediaChannel() } returns mediaChannel
     every { channelProvider.provideMediaChannel(any()) } returns mediaChannel
     coEvery { pendingActionRepository.pendingBookIds() } returns emptySet()
@@ -92,6 +96,7 @@ class LissenMediaProviderTest {
         localCacheRepository,
         cachedCoverProvider,
         cachedBookmarkProvider,
+        CachedFinishedMarkProvider(channelProvider, localCacheRepository),
         conditionalCache,
         catalogRepository,
         refreshScope,
@@ -589,6 +594,19 @@ class LissenMediaProviderTest {
       }
 
     @Test
+    fun `position 0 left by an interrupted drop of the mark does not replace the cached one`() =
+      runBlocking {
+        val stored = item.copy(progress = MediaProgress(currentTime = 0.0, isFinished = false, lastUpdate = 2_000L))
+        coEvery { localCacheRepository.isFinishedMarkDropPending("book-1") } returns true
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns
+          MediaProgress(currentTime = 150.0, isFinished = false, lastUpdate = 1_000L)
+
+        val result = provider.withLatestProgress(stored)
+
+        assertEquals(150.0, result.progress?.currentTime)
+      }
+
+    @Test
     fun `without a cached progress the stored one stays`() =
       runBlocking {
         val stored = item.copy(progress = MediaProgress(currentTime = 30.0, isFinished = false, lastUpdate = 1_000L))
@@ -696,6 +714,29 @@ class LissenMediaProviderTest {
         val result = provider.withLatestProgress(stored)
 
         assertNull(result.progress)
+      }
+
+    @Test
+    fun `a mid-book finished mark keeps its position while an end-of-book or zero-duration finished mark trims to null`() =
+      runBlocking {
+        val midBook = item.copy(progress = MediaProgress(currentTime = 50.0, isFinished = true, lastUpdate = 1_000L))
+        coEvery { localCacheRepository.fetchPlayingItemProgress("book-1") } returns null
+
+        val kept = provider.withLatestProgress(midBook)
+        assertEquals(MediaProgress(currentTime = 50.0, isFinished = true, lastUpdate = 1_000L), kept.progress)
+
+        every { preferences.isForceCache() } returns false
+        coEvery { mediaChannel.fetchBook("book-1") } returns OperationResult.Success(midBook)
+        val fetched = provider.fetchBook("book-1") as OperationResult.Success
+        assertEquals(MediaProgress(currentTime = 50.0, isFinished = true, lastUpdate = 1_000L), fetched.data.progress)
+
+        val pastEnd = item.copy(progress = MediaProgress(currentTime = 220.0, isFinished = true, lastUpdate = 1_000L))
+        assertNull(provider.withLatestProgress(pastEnd).progress)
+
+        val zeroDuration =
+          detailedItem(id = "book-1", chapters = emptyList(), files = emptyList())
+            .copy(progress = MediaProgress(currentTime = 50.0, isFinished = true, lastUpdate = 1_000L))
+        assertNull(provider.withLatestProgress(zeroDuration).progress)
       }
   }
 
@@ -1559,9 +1600,12 @@ class LissenMediaProviderTest {
         coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Success(feed)
         coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
         coEvery { pendingActionRepository.pendingBookIds() } returns setOf("pending-offline")
+        coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("pending-mark")
 
         assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
-        coVerify(exactly = 1) { catalogRepository.applyRemoteProgress("l1", emptyList(), setOf("pending-offline")) }
+        coVerify(exactly = 1) {
+          catalogRepository.applyRemoteProgress("l1", emptyList(), setOf("pending-offline", "pending-mark"))
+        }
       }
 
     @Test
@@ -1972,4 +2016,69 @@ class LissenMediaProviderTest {
     createdAt = createdAt,
     syncState = BookmarkSyncState.SYNCED,
   )
+
+  @Nested
+  inner class Finished {
+    private val book = detailedItem("book-1").copy(libraryType = LibraryType.LIBRARY)
+    private val podcast = detailedItem("podcast-1").copy(libraryType = LibraryType.PODCAST)
+    private val progress = PlaybackProgress(currentChapterTime = 10.0, currentTotalTime = 100.0)
+    private val pending =
+      FinishedMark("book-1", currentTime = 100.0, duration = 1_000.0, markedAt = 7L, syncState = FinishedMarkSyncState.PENDING_CREATE)
+
+    @BeforeEach
+    fun setUp() {
+      every { channelProvider.resolveLibraryType(any()) } answers { firstArg<LibraryType?>() ?: LibraryType.LIBRARY }
+      coEvery { mediaChannel.createFinishedMark(any(), any()) } returns OperationResult.Success(Unit)
+    }
+
+    @Test
+    fun `a remote sync is followed by the mark it dropped`() =
+      runBlocking {
+        coEvery { localCacheRepository.fetchFinishedMark("book-1") } returns pending
+        coEvery { mediaChannel.syncProgress("session-1", progress, 42.0) } returns OperationResult.Success(Unit)
+
+        provider.syncProgress(PlaybackSession.remote("session-1", "book-1"), book, 0, progress, 42.0)
+
+        coVerify(timeout = 1_000) { mediaChannel.createFinishedMark("book-1", 7L) }
+        coVerifyOrder {
+          mediaChannel.syncProgress("session-1", progress, 42.0)
+          mediaChannel.createFinishedMark("book-1", 7L)
+        }
+      }
+
+    @Test
+    fun `an offline upload leaves the mark pending for after the last batch`() =
+      runBlocking {
+        val sessions = listOf(mockk<OfflineSession> { every { libraryItemId } returns "book-1" })
+        coEvery { mediaChannel.syncOfflineSessions(sessions, "device") } returns OperationResult.Success(emptyList())
+
+        provider.syncOfflineSessions(sessions, "device")
+
+        coVerifyOrder {
+          localCacheRepository.updateFinishedMark("book-1", FinishedMarkSyncState.SYNCED, FinishedMarkSyncState.PENDING_CREATE)
+          mediaChannel.syncOfflineSessions(sessions, "device")
+        }
+        coVerify(exactly = 0) { mediaChannel.createFinishedMark(any(), any()) }
+      }
+
+    @Test
+    fun `a podcast can not be marked and is not refreshed`() =
+      runBlocking {
+        provider.setFinished(podcast, finished = true, totalPosition = 1.0)
+        provider.updateFinished(podcast)
+
+        coVerify(exactly = 0) { localCacheRepository.setFinished(any(), any(), any()) }
+        coVerify(exactly = 0) { mediaChannel.fetchProgress(any()) }
+      }
+
+    @Test
+    fun `an item without a type belongs to the active library`() =
+      runBlocking {
+        val untyped = book.copy(libraryType = null)
+
+        provider.setFinished(untyped, finished = true, totalPosition = 1.0)
+
+        coVerify(exactly = 1) { localCacheRepository.setFinished(untyped, true, 1.0) }
+      }
+  }
 }

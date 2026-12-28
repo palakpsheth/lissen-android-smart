@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -53,9 +54,25 @@ class LibraryViewModel
     private val _recentBookUpdating = MutableStateFlow(false)
     val recentBookUpdating: StateFlow<Boolean> = _recentBookUpdating.asStateFlow()
 
+    private val _finishedChanges = MutableStateFlow(mediaChannel.finishedChanges.value)
+    val finishedChanges: StateFlow<Long> = _finishedChanges.asStateFlow()
+    private var handledFinishedChanges = _finishedChanges.value
+
     init {
       viewModelScope.launch {
-        progressChangeNotifier.changes.collectLatest {
+        mediaChannel.finishedChanges.drop(1).collect {
+          _finishedChanges.update { it + 1 }
+        }
+      }
+
+      viewModelScope.launch {
+        progressChangeNotifier.changes.collect {
+          _finishedChanges.update { it + 1 }
+        }
+      }
+
+      viewModelScope.launch {
+        _finishedChanges.drop(1).collectLatest {
           refreshContinueListening()
         }
       }
@@ -232,6 +249,15 @@ class LibraryViewModel
 
     fun requestCatalogSync() {
       catalogSyncService.requestSync(force = true)
+    }
+
+    /** Refreshes the content once per change of [finishedChanges]; the pager outlives the screen, and so does what it has seen. */
+    fun refreshOnFinishedChange(refreshPaging: () -> Unit) {
+      val changes = finishedChanges.value
+      if (changes == handledFinishedChanges) return
+
+      handledFinishedChanges = changes
+      refreshPaging()
     }
 
     suspend fun fetchRecentListening() {

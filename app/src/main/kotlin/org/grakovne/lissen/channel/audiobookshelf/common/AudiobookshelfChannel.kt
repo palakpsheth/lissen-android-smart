@@ -35,6 +35,7 @@ import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.CreateBookmarkRequest
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
+import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.OfflineSessionSyncResult
 import org.grakovne.lissen.domain.PagedItems
@@ -218,6 +219,69 @@ abstract class AudiobookshelfChannel(
       .createBookmarks(request = request)
       .map { bookmarkItemResponseConverter.apply(item = it, syncState = BookmarkSyncState.SYNCED) }
 
+  override suspend fun fetchProgress(libraryItemId: String): OperationResult<MediaProgress?> =
+    dataRepository
+      .fetchLibraryItemProgressUncached(libraryItemId)
+      .fold(
+        onSuccess = {
+          OperationResult.Success(
+            MediaProgress(currentTime = it.currentTime, isFinished = it.isFinished, lastUpdate = it.lastUpdate),
+          )
+        },
+        onFailure = {
+          // the server answers 404 for a book without progress
+          when (it.code) {
+            OperationError.NotFoundError -> OperationResult.Success(null)
+            else -> OperationResult.Error(it.code, it.message)
+          }
+        },
+      )
+
+  override suspend fun createFinishedMark(
+    libraryItemId: String,
+    markedAt: Long,
+  ): OperationResult<Unit> =
+    dataRepository.updateMediaProgress(
+      libraryItemId = libraryItemId,
+      request = UpdateMediaProgressRequest(isFinished = true, finishedAt = markedAt),
+    )
+
+  /**
+   * The server resets the position together with the mark and ignores a position sent in the same
+   * request. A position restored near the end would finish the book again.
+   */
+  override suspend fun dropFinishedMark(
+    libraryItemId: String,
+    currentTime: Double,
+    duration: Double,
+  ): OperationResult<Unit> {
+    val dropped =
+      dataRepository.updateMediaProgress(
+        libraryItemId = libraryItemId,
+        request = UpdateMediaProgressRequest(isFinished = false),
+      )
+    if (
+      !currentTime.isFinite() ||
+      !duration.isFinite() ||
+      duration <= 0.0 ||
+      currentTime <= 0.0 ||
+      duration - currentTime < FINISHED_TIME_REMAINING_SECONDS
+    ) {
+      return dropped
+    }
+
+    return dropped.flatMap {
+      dataRepository.updateMediaProgress(
+        libraryItemId = libraryItemId,
+        request =
+          UpdateMediaProgressRequest(
+            currentTime = currentTime,
+            progress = (currentTime / duration).coerceIn(0.0, 1.0),
+          ),
+      )
+    }
+  }
+
   override suspend fun fetchServerVersion(): OperationResult<String?> =
     dataRepository
       .fetchServerStatus()
@@ -243,4 +307,8 @@ abstract class AudiobookshelfChannel(
       deviceId = deviceId,
       deviceName = getClientName(),
     )
+
+  private companion object {
+    private const val FINISHED_TIME_REMAINING_SECONDS = 10.0
+  }
 }

@@ -20,6 +20,7 @@ import org.grakovne.lissen.channel.audiobookshelf.Host
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.model.metadata.LibrariesResponse
+import org.grakovne.lissen.channel.common.LibraryFilters
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.NetworkService
@@ -29,6 +30,9 @@ import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -51,7 +55,9 @@ class AudioBookshelfRepositoryIntegrationTest {
   private val requestHeadersProvider = mockk<RequestHeadersProvider>()
   private val loginResponseConverter = mockk<LoginResponseConverter>(relaxed = true)
   private val networkService = mockk<NetworkService>(relaxed = true)
+  private val refreshScope = RefreshScope()
 
+  private lateinit var service: AudioBookShelfApiService
   private lateinit var repository: AudioBookshelfRepository
 
   @BeforeEach
@@ -65,8 +71,9 @@ class AudioBookshelfRepositoryIntegrationTest {
     every { connection.getSslBypass() } returns false
     every { connection.getClientCertAlias() } returns null
     every { requestHeadersProvider.fetchRequestHeaders() } returns emptyList()
+    every { networkService.isNetworkAvailable() } returns true
 
-    val service =
+    service =
       AudioBookShelfApiService(
         context = context,
         hostProvider = hostProvider,
@@ -77,7 +84,7 @@ class AudioBookshelfRepositoryIntegrationTest {
         conditionalCache = ConditionalCache(),
         networkService = networkService,
         apiHttpCache = ApiHttpCache(Cache(File(cacheDir, "http_cache"), 10L * 1024 * 1024)),
-        refreshScope = RefreshScope(),
+        refreshScope = refreshScope,
       )
 
     val http = OkHttpClient.Builder().build()
@@ -93,7 +100,7 @@ class AudioBookshelfRepositoryIntegrationTest {
 
     service.clientFactory = { _ -> AudioBookShelfApiService.ChannelClients(api = api, http = http) }
 
-    repository = AudioBookshelfRepository(context, service)
+    repository = AudioBookshelfRepository(context, service, networkService, refreshScope)
   }
 
   @AfterEach
@@ -131,6 +138,96 @@ class AudioBookshelfRepositoryIntegrationTest {
       assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.NotFoundError), repository.fetchLibraries())
       assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.HttpError(500)), repository.fetchLibraries())
       assertEquals(OperationResult.Error<LibrariesResponse>(OperationError.Unauthorized), repository.fetchLibraries())
+    }
+
+  @Test
+  fun `progressVersion advances online only on first load, revalidation, or invalidation and stays stable offline`() =
+    runBlocking {
+      suspend fun requestedVersion(
+        repo: AudioBookshelfRepository = repository,
+        filter: String?,
+        page: Int = 0,
+      ): String? {
+        server.enqueue(json("""{"results":[],"page":0,"total":0}"""))
+        repo.fetchLibraryItems("lib-1", 20, page, "title", "0", filter)
+        return server.takeRequest().url.queryParameter("progressVersion")
+      }
+      val byProgress = encodeLibraryFilter(LibraryFilters.PROGRESS, LibraryFilters.NOT_FINISHED)
+
+      val loaded = requestedVersion(filter = byProgress)
+      assertNotNull(loaded)
+      assertEquals(loaded, requestedVersion(filter = byProgress, page = 1))
+      assertEquals(loaded, requestedVersion(filter = byProgress))
+
+      val revalidated = refreshScope.revalidating { requestedVersion(filter = byProgress) }
+      assertNotNull(revalidated)
+      assertNotEquals(loaded, revalidated)
+
+      repository.invalidateProgressVersion()
+      val afterInvalidate = requestedVersion(filter = byProgress)
+      assertNotNull(afterInvalidate)
+      assertNotEquals(revalidated, afterInvalidate)
+
+      every { networkService.isNetworkAvailable() } returns false
+      repository.invalidateProgressVersion()
+      assertEquals(afterInvalidate, refreshScope.revalidating { requestedVersion(filter = byProgress) })
+
+      val coldOfflineRepo = AudioBookshelfRepository(context, service, networkService, refreshScope)
+      assertNull(requestedVersion(repo = coldOfflineRepo, filter = byProgress))
+
+      every { networkService.isNetworkAvailable() } returns true
+      val backOnline = requestedVersion(filter = byProgress)
+      assertNotNull(backOnline)
+      assertNotEquals(afterInvalidate, backOnline)
+
+      assertNull(requestedVersion(filter = null))
+      assertNull(requestedVersion(filter = encodeLibraryFilter(LibraryFilters.GENRES, "Fantasy")))
+    }
+
+  @Test
+  fun `updateMediaProgress patches only the given fields and accepts a plain text answer`() =
+    runBlocking {
+      repeat(3) {
+        server.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .body("OK")
+            .build(),
+        )
+      }
+
+      val finished = repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = false))
+      repository.updateMediaProgress("b1", UpdateMediaProgressRequest(currentTime = 25.0, progress = 0.25))
+      repository.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true, finishedAt = 1_700_000_000_000))
+
+      assertEquals(OperationResult.Success(Unit), finished)
+      val request = server.takeRequest()
+      assertEquals("PATCH", request.method)
+      assertEquals("/api/me/progress/b1", request.url.encodedPath)
+      assertEquals("""{"isFinished":false}""", request.body?.utf8())
+      assertEquals("""{"currentTime":25.0,"progress":0.25}""", server.takeRequest().body?.utf8())
+      assertEquals("""{"isFinished":true,"finishedAt":1700000000000}""", server.takeRequest().body?.utf8())
+    }
+
+  @Test
+  fun `fetchLibraryItemProgressUncached sends Cache-Control no-store and maps the progress`() =
+    runBlocking {
+      server.enqueue(
+        json("""{"id":"mp-1","libraryItemId":"b1","currentTime":42.5,"isFinished":true,"lastUpdate":1700000000000,"progress":0.5}"""),
+      )
+
+      val result = repository.fetchLibraryItemProgressUncached("b1")
+
+      val request = server.takeRequest()
+      assertEquals("GET", request.method)
+      assertEquals("/api/me/progress/b1", request.url.encodedPath)
+      assertEquals("no-store", request.headers["Cache-Control"])
+      val success = result as OperationResult.Success
+      assertEquals("mp-1", success.data.id)
+      assertEquals(42.5, success.data.currentTime)
+      assertTrue(success.data.isFinished)
+      assertEquals(1_700_000_000_000L, success.data.lastUpdate)
     }
 
   @Test

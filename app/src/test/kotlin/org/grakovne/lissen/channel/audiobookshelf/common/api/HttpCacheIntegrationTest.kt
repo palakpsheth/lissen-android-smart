@@ -302,4 +302,31 @@ class HttpCacheIntegrationTest {
       assertEquals("second", second)
       assertEquals(2, server.requestCount)
     }
+
+  @Test
+  fun `no-store request bypasses offline and network-failure cache fallback`() =
+    runBlocking {
+      val path = "/api/me/progress/book-1"
+      server.enqueue(ok(body = "stale"))
+      server.enqueue(ok(body = "fresh"))
+
+      client.newCall(request(path)).execute().use { it.body.string() }
+
+      online = false
+      val noStoreRequest =
+        Request
+          .Builder()
+          .url(server.url(path))
+          .header("Cache-Control", "no-store")
+          .tag(Cacheable::class.java, Cacheable())
+          .build()
+      val live = client.newCall(noStoreRequest).execute().use { it.body.string() }
+      assertEquals("fresh", live)
+      assertEquals(2, server.requestCount)
+
+      online = true
+      server.close()
+      assertThrows(IOException::class.java) { client.newCall(noStoreRequest).execute() }
+      Unit
+    }
 }

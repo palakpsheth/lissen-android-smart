@@ -3,6 +3,8 @@ package org.grakovne.lissen.content
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
@@ -23,6 +25,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.content.ordering.ChapterOrdering
 import org.grakovne.lissen.content.outbox.AccountDataResetter
 import org.grakovne.lissen.content.outbox.OutboxGate
@@ -64,6 +67,7 @@ class LissenMediaProvider
     private val localCacheRepository: LocalCacheRepository,
     private val cachedCoverProvider: CachedCoverProvider,
     private val cachedBookmarkProvider: CachedBookmarkProvider,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
     private val conditionalCache: ConditionalCache,
     private val catalogRepository: CatalogRepository,
     private val refreshScope: RefreshScope,
@@ -105,6 +109,35 @@ class LissenMediaProvider
       sortedByDescending { it.createdAt }
         .distinctBy { it.libraryItemId to it.totalPosition }
 
+    fun finishedFlow(libraryItemId: String): Flow<Boolean> = cachedFinishedMarkProvider.finishedFlow(libraryItemId)
+
+    /** Grows when the user's own marks change, here or on the server; a sync restoring a mark does not count. */
+    val finishedChanges: StateFlow<Long> get() = cachedFinishedMarkProvider.changes
+
+    suspend fun fetchUnsentFinishedIds(): Set<String> = localCacheRepository.fetchUnsentFinishedIds()
+
+    suspend fun setFinished(
+      item: DetailedItem,
+      finished: Boolean,
+      totalPosition: Double,
+    ) {
+      if (item.isBook()) cachedFinishedMarkProvider.setFinished(item, finished, totalPosition)
+    }
+
+    suspend fun updateFinished(item: DetailedItem) {
+      if (item.isBook()) cachedFinishedMarkProvider.refresh(item.id)
+    }
+
+    suspend fun uploadFinishedMarks(): List<OperationError> = cachedFinishedMarkProvider.uploadPending()
+
+    suspend fun dropFinishedMarks() {
+      outboxGate.withDbLock {
+        localCacheRepository.dropAllFinishedMarks()
+      }
+    }
+
+    private fun DetailedItem.isBook(): Boolean = channelProvider.resolveLibraryType(libraryType) == LibraryType.LIBRARY
+
     fun provideFileUri(
       libraryItemId: String,
       chapterId: String,
@@ -138,7 +171,9 @@ class LissenMediaProvider
 
       return when (session.sessionSource) {
         PlaybackSessionSource.REMOTE -> {
-          provideChannelFor(detailedItem.libraryType).syncProgress(session.sessionId, progress, timeListened)
+          cachedFinishedMarkProvider.keepingMark(detailedItem.id) {
+            provideChannelFor(detailedItem.libraryType).syncProgress(session.sessionId, progress, timeListened)
+          }
         }
 
         PlaybackSessionSource.LOCAL -> {
@@ -161,6 +196,7 @@ class LissenMediaProvider
     ): OperationResult<List<OfflineSessionSyncResult>> {
       Timber.d("Uploading ${sessions.size} offline session(s)")
 
+      sessions.forEach { cachedFinishedMarkProvider.expectReset(it.libraryItemId) }
       return providePreferredChannel().syncOfflineSessions(sessions, deviceId)
     }
 
@@ -516,7 +552,8 @@ class LissenMediaProvider
                   }
                 if (remoteProgressResult is OperationResult.Success) {
                   runCatalogWrite("fetchContinueListeningProgress", gen) {
-                    val pendingIds = pendingActionRepository.pendingBookIds()
+                    val pendingIds =
+                      pendingActionRepository.pendingBookIds() + localCacheRepository.fetchPendingSyncBookIds()
                     catalogRepository.applyRemoteProgress(
                       libraryId = libraryId,
                       progress = remoteProgressResult.data,
@@ -890,7 +927,7 @@ class LissenMediaProvider
           detailedItem.copy(progress = null)
         }
 
-        progress.isFinished -> {
+        progress.isFinished && (timelineEnd <= 0.0 || progress.currentTime >= timelineEnd) -> {
           detailedItem.copy(progress = null)
         }
 
@@ -908,7 +945,10 @@ class LissenMediaProvider
 
     private suspend fun mergeLocalItemProgress(detailedItem: DetailedItem): DetailedItem {
       val cachedProgress = localCacheRepository.fetchPlayingItemProgress(detailedItem.id)
-      val channelProgress = detailedItem.progress
+      val channelProgress =
+        detailedItem.progress
+          // an interrupted drop of the mark leaves position 0 on the server until it is retried
+          ?.takeUnless { it.currentTime <= 0 && localCacheRepository.isFinishedMarkDropPending(detailedItem.id) }
 
       val updatedProgress =
         listOfNotNull(cachedProgress, channelProgress)

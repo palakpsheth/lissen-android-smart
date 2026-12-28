@@ -20,6 +20,7 @@ Legend: ✅ covered · ⬜ gap, feasible on the CI emulator · 🚫 blocked (rea
 | `ShortcutFlowE2eTest` | 3 | registration after playback, drawer shortcut, intent launch |
 | `WidgetFlowE2eTest` | 4 | placeholder tap opens app, state widget controls, cover widget controls, small cover widget controls |
 | `SeriesExperienceE2ETest` | 5 | 8.1–8.5 (series links & `SeriesScreen`, split Continue listening, long-press mark completed/new outbox sync, download pause/resume/delete, cold-restart offline cached browse under R8) |
+| `MarkFinishedE2ETest` | 3 | Manual mark-as-finished in player settings survives regular playback sync (`finishedAt` preserved), dropping mark preserves playback position, hide-finished filtered library round-trip & cross-device unfinish sync |
 
 Everything covered so far is the **direct scenario**: the control is present, the primary
 action works, the UI comes back. Nothing covers invalid input, empty results, cancellation,
@@ -95,7 +96,8 @@ content description, or visible string on `main`.
 | Split Continue listening & carousel long-press | `BookCoverCarouselTest`, `ContinueListeningComposableTest`, `ContinueListeningE2ETest` | `SeriesExperienceE2ETest` (`S02`) |
 | Book/Series action sheets, confirmations & outbox | `BookActionSheetTest`, `SeriesActionSheetTest`, `SeriesComposableTest`, `SeriesE2ETest`, `ContinueListeningE2ETest` | `SeriesExperienceE2ETest` (`S03`) |
 | Download queue pause/resume/delete/retry & notifications | `DownloadsComposableTest`, `ContentCachingNotificationServiceTest`, `ContentCachingRollbackIntegrationTest`, `DownloadControlE2ETest` | `SeriesExperienceE2ETest` (`S04`) |
-| Room v27 schema migrations, catalogue mirror & offline browse | `LocalCacheStorageMigrationTest`, `CatalogRepositoryTest` | `SeriesExperienceE2ETest` (`S05`) |
+| Room v28 schema migrations, `cached_finished_mark`, catalogue mirror & offline browse | `LocalCacheStorageMigrationTest`, `CatalogRepositoryTest`, `FinishedMarkTransactionTest`, `CachedFinishedMarkDaoTest` | `SeriesExperienceE2ETest` (`S05`), `MarkFinishedE2ETest` |
+| Manual mark-as-finished (player settings, sync & filtered library) | `PlayerSettingsComposableTest`, `PlayerSettingsUxVisualAndroidTest` (`27_player_settings_*`), `LibraryGridScreenTest`, `FinishedMarkTransactionTest`, `CachedFinishedMarkDaoTest` | `MarkFinishedE2ETest` (3 tests, runs last in `r8-core`) |
 | Multi-theme / landscape / `1.3x` font-scale visual audit | `SeriesExperienceUxVisualAndroidTest` (`18_`–`25_`) | — (visual pixel audits run in debug Compose; R8 verifies shrunk runtime wiring) |
 
 ## 3. Blocked — recorded, not testable here

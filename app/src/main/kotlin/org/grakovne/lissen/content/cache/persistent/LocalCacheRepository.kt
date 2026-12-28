@@ -11,8 +11,10 @@ import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedFinishedMarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.FINISHED_POSITION_EPSILON
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
@@ -24,6 +26,8 @@ import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.FinishedMark
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
@@ -37,6 +41,7 @@ import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.asLibraryEntries
 import java.io.File
+import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -49,12 +54,37 @@ class LocalCacheRepository
     private val cachedBookRepository: CachedBookRepository,
     private val cachedLibraryRepository: CachedLibraryRepository,
     private val cachedBookmarkRepository: CachedBookmarkRepository,
+    private val cachedFinishedMarkRepository: CachedFinishedMarkRepository,
     private val offlineSessionRepository: OfflineSessionRepository,
     private val catalogRepository: CatalogRepository,
     private val database: LocalCacheStorage,
     private val pendingActionDao: PendingActionDao,
+    private val pendingActionRepository: PendingActionRepository,
     private val outboxGate: OutboxGate,
   ) {
+    constructor(
+      cachedBookRepository: CachedBookRepository,
+      cachedLibraryRepository: CachedLibraryRepository,
+      cachedBookmarkRepository: CachedBookmarkRepository,
+      cachedFinishedMarkRepository: CachedFinishedMarkRepository,
+      offlineSessionRepository: OfflineSessionRepository,
+      catalogRepository: CatalogRepository,
+      database: LocalCacheStorage,
+      pendingActionDao: PendingActionDao,
+      outboxGate: OutboxGate,
+    ) : this(
+      cachedBookRepository = cachedBookRepository,
+      cachedLibraryRepository = cachedLibraryRepository,
+      cachedBookmarkRepository = cachedBookmarkRepository,
+      cachedFinishedMarkRepository = cachedFinishedMarkRepository,
+      offlineSessionRepository = offlineSessionRepository,
+      catalogRepository = catalogRepository,
+      database = database,
+      pendingActionDao = pendingActionDao,
+      pendingActionRepository = PendingActionRepository(pendingActionDao, outboxGate),
+      outboxGate = outboxGate,
+    )
+
     private val progressPayloadAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
 
@@ -66,12 +96,43 @@ class LocalCacheRepository
         .provideFileUri(libraryItemId, fileId)
         .takeIf { it.toFile().exists() }
 
+    /** In one transaction, so that a tap on the mark never lands between reading it and storing the progress. */
     suspend fun syncProgress(
       detailedItem: DetailedItem,
       progress: PlaybackProgress,
     ): OperationResult<Unit> {
-      cachedBookRepository.syncProgress(detailedItem, progress)
+      outboxGate.withDbLock {
+        database.withTransaction {
+          val mark = cachedFinishedMarkRepository.fetchMark(detailedItem.id)
+          val dropped = mark?.takeIf { it.syncState == FinishedMarkSyncState.PENDING_DELETE }
+
+          val finished =
+            cachedBookRepository.syncProgress(
+              playingItem = detailedItem,
+              progress = progress,
+              markedFinished = mark != null && dropped == null,
+            )
+
+          if (dropped != null) followDroppedMark(dropped, progress.currentTotalTime, finished)
+        }
+      }
+
       return OperationResult.Success(Unit)
+    }
+
+    /** A drop holds until the book is listened to the end again; a tap at the very end is not undone by staying there. */
+    private suspend fun followDroppedMark(
+      mark: FinishedMark,
+      position: Double,
+      finished: Boolean,
+    ) {
+      val droppedAtTheEnd = mark.currentTime >= mark.duration - FINISHED_POSITION_EPSILON
+
+      when {
+        finished && droppedAtTheEnd -> cachedBookRepository.clearFinished(mark.libraryItemId)
+        finished -> cachedFinishedMarkRepository.deleteMark(mark.libraryItemId, mark.syncState)
+        position < mark.currentTime -> cachedFinishedMarkRepository.upsertMark(mark.copy(currentTime = position))
+      }
     }
 
     suspend fun recordOfflineSession(
@@ -89,6 +150,8 @@ class LocalCacheRepository
       progress = progress,
       timeListened = timeListened,
     )
+
+    suspend fun hasOfflineSessions(libraryItemId: String) = offlineSessionRepository.hasSessions(libraryItemId)
 
     suspend fun dropAllOfflineSessions() = offlineSessionRepository.dropAll()
 
@@ -350,6 +413,10 @@ class LocalCacheRepository
           }
 
           if (bookIdSet.isNotEmpty()) {
+            bookIdSet.chunked(LOCAL_CACHE_SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+              cachedFinishedMarkRepository.deleteByIds(chunk)
+            }
+
             val staleSessionIds =
               pendingActionDao
                 .fetchByType(PendingActionType.OFFLINE_SESSION.name)
@@ -425,4 +492,136 @@ class LocalCacheRepository
       syncState: BookmarkSyncState,
       createdAt: Long,
     ): Boolean = cachedBookmarkRepository.deleteIfUnchanged(libraryItemId, totalPosition, syncState, createdAt)
+
+    fun finishedFlow(libraryItemId: String): Flow<Boolean> = cachedFinishedMarkRepository.finishedFlow(libraryItemId)
+
+    suspend fun fetchFinishedMark(libraryItemId: String): FinishedMark? = cachedFinishedMarkRepository.fetchMark(libraryItemId)
+
+    suspend fun fetchPendingFinishedMarks(): List<String> =
+      outboxGate.withDbLock {
+        val offlinePendingIds = offlineSessionRepository.pendingLibraryItemIds()
+        cachedFinishedMarkRepository
+          .fetchPendingIds()
+          .filterNot { it in offlinePendingIds }
+      }
+
+    suspend fun fetchPendingSyncBookIds(): Set<String> =
+      outboxGate.withDbLock {
+        pendingActionRepository.pendingBookIds() + cachedFinishedMarkRepository.fetchNonSyncedIds()
+      }
+
+    suspend fun fetchUnsentFinishedIds(): Set<String> =
+      outboxGate.withDbLock {
+        val pendingMarkIds = cachedFinishedMarkRepository.fetchUnsentIds()
+        val outboxFinishedIds =
+          pendingActionDao
+            .fetchByType(PendingActionType.PROGRESS_UPDATE.name)
+            .mapNotNull { entity ->
+              val payload = runCatching { progressPayloadAdapter.fromJson(entity.payload) }.getOrNull()
+              if (payload?.isFinished == true && payload.libraryItemId.isNotBlank()) {
+                payload.libraryItemId
+              } else {
+                null
+              }
+            }
+        pendingMarkIds + outboxFinishedIds
+      }
+
+    suspend fun hasPendingProgressAction(libraryItemId: String): Boolean =
+      outboxGate.withDbLock {
+        pendingActionDao.fetchById(PendingActionRepository.progressActionId(libraryItemId)) != null
+      }
+
+    suspend fun setFinished(
+      detailedItem: DetailedItem,
+      finished: Boolean,
+      totalPosition: Double,
+    ) {
+      val duration =
+        detailedItem.chapters
+          .sumOf { it.duration }
+          .takeIf { it.isFinite() && it > 0.0 }
+          ?: detailedItem.files
+            .sumOf { it.duration }
+            .takeIf { it.isFinite() && it > 0.0 }
+          ?: 0.0
+      val safePosition = totalPosition.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+
+      val mark =
+        FinishedMark(
+          libraryItemId = detailedItem.id,
+          currentTime = safePosition,
+          duration = duration,
+          markedAt = Instant.now().toEpochMilli(),
+          syncState =
+            when (finished) {
+              true -> FinishedMarkSyncState.PENDING_CREATE
+              false -> FinishedMarkSyncState.PENDING_DELETE
+            },
+        )
+
+      outboxGate.withDbLock {
+        database.withTransaction {
+          pendingActionDao.delete(PendingActionRepository.progressActionId(detailedItem.id))
+          cachedFinishedMarkRepository.upsertMark(mark)
+          cachedBookRepository.syncProgress(
+            playingItem = detailedItem,
+            progress = PlaybackProgress(currentTotalTime = safePosition, currentChapterTime = 0.0),
+            markedFinished = finished,
+          )
+
+          // the position at the very end would keep the book finished
+          if (!finished) cachedBookRepository.clearFinished(detailedItem.id)
+        }
+      }
+    }
+
+    suspend fun updateFinishedMark(
+      libraryItemId: String,
+      from: FinishedMarkSyncState,
+      to: FinishedMarkSyncState,
+      markedAt: Long? = null,
+    ) = cachedFinishedMarkRepository.updateSyncState(libraryItemId = libraryItemId, from = from, to = to, markedAt = markedAt)
+
+    /** A mark that has left [syncState] meanwhile is a newer decision, and it stays. Returns whether the mark is dropped. */
+    suspend fun dropFinishedMark(
+      libraryItemId: String,
+      syncState: FinishedMarkSyncState,
+    ): Boolean =
+      outboxGate.withDbLock {
+        database.withTransaction {
+          cachedFinishedMarkRepository
+            .deleteMark(libraryItemId, syncState)
+            .also { dropped -> if (dropped) cachedBookRepository.clearFinished(libraryItemId) }
+        }
+      }
+
+    suspend fun isFinishedMarkDropPending(libraryItemId: String): Boolean =
+      fetchFinishedMark(libraryItemId)?.syncState == FinishedMarkSyncState.PENDING_DELETE
+
+    suspend fun dropAllFinishedMarks() = cachedFinishedMarkRepository.dropAll()
+
+    /**
+     * [progress] is null when the server has none. A mark still to be uploaded was set while the
+     * server was answering, so the answer is outdated.
+     */
+    suspend fun adoptProgress(
+      libraryItemId: String,
+      progress: MediaProgress?,
+    ) {
+      outboxGate.withDbLock {
+        database.withTransaction {
+          if (pendingActionDao.fetchById(PendingActionRepository.progressActionId(libraryItemId)) != null) {
+            return@withTransaction
+          }
+          val mark = cachedFinishedMarkRepository.fetchMark(libraryItemId)
+
+          when {
+            mark != null && mark.syncState != FinishedMarkSyncState.SYNCED -> Unit
+            progress == null -> cachedBookRepository.clearFinished(libraryItemId)
+            else -> cachedBookRepository.adoptProgress(libraryItemId, progress)
+          }
+        }
+      }
+    }
   }
