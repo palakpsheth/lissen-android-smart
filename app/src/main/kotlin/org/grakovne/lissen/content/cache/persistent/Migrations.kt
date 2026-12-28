@@ -722,3 +722,20 @@ val MIGRATION_26_27 =
       db.execSQL("DROP TABLE offline_playback_session")
     }
   }
+
+val MIGRATION_27_28 =
+  object : Migration(27, 28) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS cached_finished_mark (
+            libraryItemId TEXT NOT NULL PRIMARY KEY,
+            currentTime REAL NOT NULL,
+            duration REAL NOT NULL,
+            markedAt INTEGER NOT NULL,
+            syncState TEXT NOT NULL
+        )
+        """.trimIndent(),
+      )
+    }
+  }

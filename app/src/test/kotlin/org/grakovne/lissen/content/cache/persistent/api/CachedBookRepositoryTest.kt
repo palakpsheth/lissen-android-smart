@@ -482,6 +482,9 @@ class CachedBookRepositoryTest {
       repository.syncProgress(playing, PlaybackProgress(currentChapterTime = 9.9, currentTotalTime = 9.9))
       assertEquals(19.9, progressSlot.captured.currentTime, 1e-9)
       assertFalse(progressSlot.captured.isFinished)
+
+      repository.syncProgress(playing, PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0), markedFinished = true)
+      assertTrue(progressSlot.captured.isFinished)
     }
 
   private fun orderedChapter(
@@ -971,6 +974,36 @@ class CachedBookRepositoryTest {
     }
 
   @Test
+  fun `syncProgress retains existing progressId when markedFinished is true and ignores blank progressId`() =
+    runBlocking {
+      val item = orderedItem(listOf(orderedChapter("c0", index = 0, publishedAt = 1L)), currentTime = null)
+      coEvery { bookDao.fetchMediaProgress("b1") } returns
+        MediaProgressEntity("b1", 2.0, false, 10L, progressId = "mp-b1")
+      val slot = slot<MediaProgressEntity>()
+      coEvery { bookDao.upsertMediaProgress(capture(slot)) } returns Unit
+
+      val finished =
+        repository.syncProgress(
+          item,
+          PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0),
+          markedFinished = true,
+        )
+
+      assertTrue(finished)
+      assertTrue(slot.captured.isFinished)
+      assertEquals("mp-b1", slot.captured.progressId)
+
+      coEvery { bookDao.fetchMediaProgress("b1") } returns
+        MediaProgressEntity("b1", 2.0, false, 10L, progressId = "   ")
+      repository.syncProgress(
+        item,
+        PlaybackProgress(currentChapterTime = 5.0, currentTotalTime = 5.0),
+        markedFinished = true,
+      )
+      assertEquals(null, slot.captured.progressId)
+    }
+
+  @Test
   fun `applyMediaProgress upserts progress in chunks of 500`() =
     runBlocking {
       val ids = (1..505).map { "b$it" }
@@ -1067,6 +1100,57 @@ class CachedBookRepositoryTest {
       assertEquals("b4", result[1].book.id)
       assertEquals(null, result[1].book.listenedPercentage)
       assertEquals("2", result[1].sequence)
+    }
+
+  @Test
+  fun `syncProgress uses file duration fallback for chapterless books and keeps zero-duration books unfinished`() =
+    runBlocking {
+      val entities = mutableListOf<MediaProgressEntity>()
+      coEvery { bookDao.upsertMediaProgress(capture(entities)) } returns Unit
+
+      val chapterless =
+        DetailedItem(
+          id = "b-files",
+          title = "Chapterless",
+          subtitle = null,
+          author = null,
+          narrator = null,
+          publisher = null,
+          series = emptyList(),
+          year = null,
+          abstract = null,
+          files =
+            listOf(
+              BookFile("f1", "part1.mp3", 120.0, 0L, "audio/mpeg"),
+              BookFile("f2", "part2.mp3", 80.0, 0L, "audio/mpeg"),
+            ),
+          chapters = emptyList(),
+          progress = null,
+          libraryId = LIBRARY_ID,
+          localProvided = false,
+          createdAt = 0L,
+          updatedAt = 0L,
+        )
+
+      assertFalse(repository.syncProgress(chapterless, PlaybackProgress(currentTotalTime = 50.0, currentChapterTime = 50.0)))
+      assertFalse(entities.last().isFinished)
+
+      assertTrue(repository.syncProgress(chapterless, PlaybackProgress(currentTotalTime = 199.5, currentChapterTime = 79.5)))
+      assertTrue(entities.last().isFinished)
+
+      val zeroDuration = chapterless.copy(id = "b-zero", files = emptyList())
+      assertFalse(repository.syncProgress(zeroDuration, PlaybackProgress(currentTotalTime = 0.0, currentChapterTime = 0.0)))
+      assertFalse(entities.last().isFinished)
+      assertFalse(repository.syncProgress(zeroDuration, PlaybackProgress(currentTotalTime = 25.0, currentChapterTime = 25.0)))
+      assertFalse(entities.last().isFinished)
+      assertTrue(
+        repository.syncProgress(
+          zeroDuration,
+          PlaybackProgress(currentTotalTime = 0.0, currentChapterTime = 0.0),
+          markedFinished = true,
+        ),
+      )
+      assertTrue(entities.last().isFinished)
     }
 
   companion object {

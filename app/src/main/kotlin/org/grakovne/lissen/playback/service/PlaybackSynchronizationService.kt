@@ -147,12 +147,21 @@ class PlaybackSynchronizationService
     @VisibleForTesting
     internal fun onForeground() {
       if (foregroundRefreshJob?.isActive == true) return
-      foregroundRefreshJob = serviceScope.launch { refreshPausedProgress() }
+      foregroundRefreshJob =
+        serviceScope.launch {
+          refreshPausedProgress()
+
+          // a mark dropped elsewhere must not come back with the next sync
+          syncState.value.item?.let { item ->
+            withContext(ioDispatcher) { mediaProvider.updateFinished(item) }
+          }
+        }
     }
 
     @VisibleForTesting
     internal fun onBackground() {
       foregroundRefreshJob?.cancel()
+      foregroundRefreshJob = null
     }
 
     // The loaded queue stays in place while the process lives, so a book listened to on
@@ -248,6 +257,7 @@ class PlaybackSynchronizationService
       syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
+      foregroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
       syncState.update { it.start(item) }
@@ -259,6 +269,7 @@ class PlaybackSynchronizationService
       syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
+      foregroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
       listeningMark = listeningMark.copy(playingSince = null)
@@ -269,6 +280,7 @@ class PlaybackSynchronizationService
       syncSuspendedForFlush = true
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
+      foregroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
     }
@@ -322,6 +334,7 @@ class PlaybackSynchronizationService
       syncSuspendedForFlush = true
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
+      foregroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
 

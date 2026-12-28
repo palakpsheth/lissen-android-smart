@@ -70,6 +70,12 @@ interface AudiobookshelfApiClient {
     @Tag cacheable: Cacheable = Cacheable(),
   ): Response<MediaProgressResponse>
 
+  @GET("api/me/progress/{itemId}")
+  suspend fun fetchLibraryItemProgressUncached(
+    @Path("itemId") itemId: String,
+    @Header("Cache-Control") cacheControl: String = "no-store",
+  ): Response<MediaProgressResponse>
+
   @PATCH("api/me/progress/{libraryItemId}")
   suspend fun updateMediaProgress(
     @Path("libraryItemId") libraryItemId: String,
@@ -121,6 +127,7 @@ interface AudiobookshelfApiClient {
     @Query("minified") minified: String = "1",
     @Query("filter") filter: String?,
     @Query("collapseseries") collapseSeries: String = "0",
+    @Query("progressVersion") progressVersion: Long? = null,
     @Tag cacheable: Cacheable = Cacheable(),
   ): Response<LibraryItemsResponse>
 

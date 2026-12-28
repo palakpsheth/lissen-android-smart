@@ -30,6 +30,7 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import timber.log.Timber
 import javax.inject.Inject
@@ -62,6 +63,7 @@ class AccountDataResetterImpl
     private val contentCachingManager: ContentCachingManager,
     private val contentCachingNotificationService: ContentCachingNotificationService,
     private val progressChangeNotifier: ProgressChangeNotifier,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
     @param:ApplicationContext private val context: Context,
   ) : AccountDataResetter {
     private val resetMutex = Mutex()
@@ -86,6 +88,7 @@ class AccountDataResetterImpl
           playbackSynchronizationService.cancelSynchronization()
         }
         pendingActionProcessor.cancelDrain()
+        cachedFinishedMarkProvider.cancelPendingAndReset()
         catalogSyncServiceProvider.get().cancelAndJoin()
         downloadCoordinator.stopAllAndJoin(suppressPersist = true)
 
@@ -100,6 +103,7 @@ class AccountDataResetterImpl
               bookmarks.dropPending()
               bookmarks.dropNonDownloaded()
               localCache.dropAllMediaProgress()
+              localCache.dropAllFinishedMarks()
             }
           }
         }

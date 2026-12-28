@@ -9,6 +9,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookmarkDao
+import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedLibraryDao
 import org.grakovne.lissen.content.cache.persistent.dao.CatalogDao
 import org.grakovne.lissen.content.cache.persistent.dao.DownloadQueueDao
@@ -59,6 +60,7 @@ object LocalCacheModule {
       .addMigrations(MIGRATION_24_25)
       .addMigrations(MIGRATION_25_26)
       .addMigrations(MIGRATION_26_27)
+      .addMigrations(MIGRATION_27_28)
       .build()
   }
 
@@ -69,6 +71,10 @@ object LocalCacheModule {
   @Provides
   @Singleton
   fun provideCachedBookmarkDao(appDatabase: LocalCacheStorage): CachedBookmarkDao = appDatabase.cachedBookmarkDao()
+
+  @Provides
+  @Singleton
+  fun provideCachedFinishedMarkDao(appDatabase: LocalCacheStorage): CachedFinishedMarkDao = appDatabase.cachedFinishedMarkDao()
 
   @Provides
   @Singleton

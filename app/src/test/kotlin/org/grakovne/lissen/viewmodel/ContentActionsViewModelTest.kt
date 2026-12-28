@@ -11,8 +11,10 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.channel.common.OperationError
@@ -36,6 +38,8 @@ import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.DownloadQueueItem
 import org.grakovne.lissen.domain.DownloadQueueState
+import org.grakovne.lissen.domain.FinishedMark
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PagedItems
@@ -85,7 +89,10 @@ class ContentActionsViewModelTest {
     every { downloadCoordinator.statuses } returns coordinatorStatuses
     every { pendingActionRepository.observeCount(any()) } returns flowOf(0)
     every { localCacheRepository.observeMediaProgress(any()) } returns flowOf(null)
+    every { localCacheRepository.observeFinishedMark(any()) } returns flowOf(null)
     every { downloadCoordinator.statusOf(any()) } returns CacheState(CacheStatus.Idle)
+    coEvery { pendingActionRepository.fetchById(any()) } returns null
+    coEvery { localCacheRepository.fetchFinishedMark(any()) } returns null
 
     viewModel =
       ContentActionsViewModel(
@@ -198,23 +205,38 @@ class ContentActionsViewModelTest {
     }
 
   @Test
-  fun `marking the playing book resets sync and restarts playback before persisting and draining outbox`() =
+  fun `marking the playing book persists progress before resetting sync, restarting playback and draining outbox`() =
     runTest {
       playingBook.value = detailedItem("b1")
 
       viewModel.applyProgressMark(listOf("b1"), isFinished = true)
 
       coVerifyOrder {
-        playbackSynchronizationService.resetForManualMark("b1")
-        mediaRepository.restartFromBeginning(isFinished = true)
         localCacheRepository.applyProgressMark(
           bookIds = listOf("b1"),
           isFinished = true,
           outboxPayloads = listOf(ProgressUpdatePayload(libraryItemId = "b1", isFinished = true)),
           now = any(),
         )
+        playbackSynchronizationService.resetForManualMark("b1")
+        mediaRepository.restartFromBeginning(isFinished = true)
         pendingActionProcessor.requestDrain()
       }
+    }
+
+  @Test
+  fun `switching playing book during applyProgressMark skips sync reset and restart`() =
+    runTest {
+      playingBook.value = detailedItem("b1")
+      coEvery { localCacheRepository.applyProgressMark(any(), any(), any<List<ProgressUpdatePayload>>(), any()) } coAnswers {
+        playingBook.value = detailedItem("b2")
+      }
+
+      viewModel.applyProgressMark(listOf("b1"), isFinished = true)
+
+      verify(exactly = 0) { playbackSynchronizationService.resetForManualMark(any()) }
+      verify(exactly = 0) { mediaRepository.restartFromBeginning(any()) }
+      verify(exactly = 1) { pendingActionProcessor.requestDrain() }
     }
 
   @Test
@@ -402,6 +424,56 @@ class ContentActionsViewModelTest {
 
       assertTrue(state.pendingSync)
       assertFalse(state.syncFailed)
+    }
+
+  @Test
+  fun `bookActionState sets pendingSync true for PENDING_CREATE and PENDING_DELETE marks and false for SYNCED`() =
+    runTest {
+      coEvery { pendingActionRepository.fetchById("progress:b1") } returns null
+
+      coEvery { localCacheRepository.fetchFinishedMark("b1") } returns
+        FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.PENDING_CREATE)
+      val pendingCreate = viewModel.bookActionState("b1")
+      assertTrue(pendingCreate.pendingSync)
+      assertFalse(pendingCreate.syncFailed)
+
+      coEvery { localCacheRepository.fetchFinishedMark("b1") } returns
+        FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+      val pendingDelete = viewModel.bookActionState("b1")
+      assertTrue(pendingDelete.pendingSync)
+      assertFalse(pendingDelete.syncFailed)
+
+      coEvery { localCacheRepository.fetchFinishedMark("b1") } returns
+        FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.SYNCED)
+      val synced = viewModel.bookActionState("b1")
+      assertFalse(synced.pendingSync)
+      assertFalse(synced.syncFailed)
+    }
+
+  @Test
+  fun `observeBookState re-emits when cached_finished_mark transitions PENDING_CREATE to SYNCED without progressChangeNotifier`() =
+    runTest {
+      val markFlow =
+        MutableStateFlow<FinishedMark?>(
+          FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.PENDING_CREATE),
+        )
+      coEvery { downloadQueueRepository.fetchById("b1") } returns null
+      every { localCacheRepository.observeFinishedMark("b1") } returns markFlow
+      coEvery { localCacheRepository.fetchFinishedMark("b1") } answers { markFlow.value }
+
+      val observedPendingSync = mutableListOf<Boolean>()
+      val job =
+        launch {
+          viewModel.observeBookState("b1").collect { observedPendingSync += it.pendingSync }
+        }
+      runCurrent()
+      assertEquals(listOf(true), observedPendingSync)
+
+      markFlow.value = FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.SYNCED)
+      runCurrent()
+      assertEquals(listOf(true, false), observedPendingSync)
+
+      job.cancel()
     }
 
   @Test

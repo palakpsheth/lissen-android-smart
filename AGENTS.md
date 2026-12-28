@@ -3,12 +3,12 @@
 `CLAUDE.md` symlinks here. This file holds only high-signal commands, invariants, and gotchas an agent cannot infer from reading a single source file (keep `< 150` lines; prune stale rules).
 
 ## 1. Identity & Upstream Lineage
-- **Fork:** `palakpsheth/lissen-android-smart` — MIT fork of `GrakovNe/lissen-android` (`1.13.11-release`, Kotlin `2.5.0`, AGP `9.5.3`, Media3 `1.11.1`, Hilt `2.61`, Compose BOM `2026.12.00`, Room `2.8.5`, Moshi `1.15.2`).
+- **Fork:** `palakpsheth/lissen-android-smart` — MIT fork of `GrakovNe/lissen-android` (`1.14.4-release`, Kotlin `2.5.0`, AGP `9.5.3`, Media3 `1.11.2`, Hilt `2.61`, Compose BOM `2026.12.00`, Room `2.8.5`, Moshi `1.15.2`).
 - **Packaging:** `applicationId = "com.triplicatebio.lissen"` (`minifiedTest` -> `com.triplicatebio.lissen.minified`), `app_name = "Lissen Smart"`, OAuth scheme `lissensmart://oauth`, monotonic `versionCode = upstreamVersionCode * 100 + forkPatch`.
 - **Play Store:** `com.triplicatebio.lissen` on Google Play under Play App Signing (Google holds the app signing key). Local signing identities: the GitHub-release APK key (`RELEASE_*` GitHub secrets) and the Play upload key (`PLAY_UPLOAD_*` secrets; local copy `~/.config/lissen/play-upload.jks`). Tags `v*` run `.github/workflows/release_smart.yml` -> GitHub Release + Play `internal` and closed testing (`alpha`) tracks. Setup, tracks and API commands: `docs/release-publishing.md`.
-- **Upstream Sync Discipline:** `origin` = fork, `upstream` = `GrakovNe/lissen-android`. Keep fork additions isolated in modular files (`playback/smart/`, dedicated Compose sheets) so syncs stay conflict-free. `main` is protected (no force-push): sync it via a PR from a branch containing `upstream/main`, merged with a merge commit (never squash) so upstream commits become ancestors of fork main. Rebase only short-lived feature branches meant for upstream. Tag the pre-sync state (`backup/pre-sync-<date>`), verify rebases with `git range-diff`, and run `scripts/pr_check.sh` after every sync.
+- **Upstream Sync Discipline:** `origin` = fork, `upstream` = `GrakovNe/lissen-android`. Keep fork additions isolated in modular files (`playback/smart/`, dedicated Compose sheets) so syncs stay conflict-free. **Mandatory pre-release check:** always check upstream (`git fetch upstream && git log --oneline upstream/main ^HEAD`) before cutting any fork release and sync/reconcile new upstream commits first. `main` is protected (no force-push): sync it via a PR from a branch containing `upstream/main`, merged with a merge commit (never squash) so upstream commits become ancestors of fork main. Rebase only short-lived feature branches meant for upstream. Tag the pre-sync state (`backup/pre-sync-<date>`), verify rebases with `git range-diff`, and run `scripts/pr_check.sh` after every sync.
 - **Upstream Contributions (cherry-pick back):** Branch from `upstream/main`, cherry-pick only fork commits containing no fork-only packaging (`applicationId`, OAuth scheme, Play signing, ACRA), verify with `git range-diff`, and open a PR against `GrakovNe/lissen-android` from a fork branch. Never push to upstream `main`, and never include fork credentials, store listing metadata, or Play configuration in an upstream PR.
-- **Upstream Sync Log:** Last sync: `upstream/main` `03839204` on 2026-12-24 (sleep timer by chapter count #622, Croatian Weblate, VBR MP3 chapter ending seek fix #595/#625, 1.14.2-release; fork `1.14.2-smart.1`). Previous: `432554fe` on 2026-12-22.
+- **Upstream Sync Log:** Last sync: `upstream/main` `47933292` on 2026-12-27 (manual mark-as-finished #627, Glance trampoline crash fix #628, dependency updates #629, external-host ProbeKey fix #631/#632, Weblate translations, 1.14.4-release; fork `1.14.4-smart.1`). Previous: `03839204` on 2026-12-24.
 
 ## 2. Behavioral Discipline (Karpathy + Cherny Rules)
 1. **Think Before Coding:** Never guess ambiguous playback, sensor, sync, or Media3 behavior. Read callers first, state assumptions and tradeoffs up front, and enter Plan Mode before multi-file changes.
@@ -24,7 +24,7 @@
   ```bash
   ./gradlew :app:testDebugUnitTest --tests "org.grakovne.lissen.path.MyTest" 2>&1 | tail -c 4000
   ```
-- **Format & Strict Lint (`kotlinter 5.7.1` — 2-space indent, trailing commas, zero tolerance):**
+- **Format & Strict Lint (`kotlinter 6.0.0` — 2-space indent, trailing commas, zero tolerance):**
   ```bash
   ./gradlew formatKotlin lintKotlin 2>&1 | tail -c 4000
   ```

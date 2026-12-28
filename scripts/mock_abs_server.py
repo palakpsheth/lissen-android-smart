@@ -643,16 +643,54 @@ def etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
-def decode_series_filter(filter_value: str) -> str | None:
-    if not filter_value.startswith("series."):
+VALID_PROGRESS_FILTERS = frozenset(
+    {"not-finished", "finished", "in-progress", "not-started"}
+)
+
+
+def _decode_prefixed_b64_filter(filter_value: str, prefix: str) -> str | None:
+    if not filter_value.startswith(prefix):
         return None
-    raw_b64 = filter_value[len("series.") :].strip().replace(" ", "+")
+    raw_b64 = filter_value[len(prefix) :].strip().replace(" ", "+")
     raw_b64 = raw_b64.replace("-", "+").replace("_", "/")
     padded = raw_b64 + "=" * (-len(raw_b64) % 4)
     try:
         return base64.b64decode(padded).decode("utf-8")
     except Exception:
         return None
+
+
+def decode_series_filter(filter_value: str) -> str | None:
+    return _decode_prefixed_b64_filter(filter_value, "series.")
+
+
+def decode_progress_filter(filter_value: str) -> str | None:
+    decoded = _decode_prefixed_b64_filter(filter_value, "progress.")
+    if decoded is None:
+        return None
+    stripped = decoded.strip()
+    return stripped if stripped in VALID_PROGRESS_FILTERS else None
+
+
+def matches_progress_filter(
+    book_id: str,
+    progress_filter: str,
+    progress_snapshot: dict[str, dict],
+) -> bool:
+    entry = progress_snapshot.get(book_id)
+    if entry is None:
+        return progress_filter in ("not-finished", "not-started")
+    is_finished = bool(entry.get("isFinished", False))
+    current_time = float(entry.get("currentTime", 0.0))
+    if progress_filter == "finished":
+        return is_finished
+    if progress_filter == "not-finished":
+        return not is_finished
+    if progress_filter == "in-progress":
+        return (not is_finished) and current_time > 0.0
+    if progress_filter == "not-started":
+        return (not is_finished) and current_time <= 0.0
+    return True
 
 
 class MockAbsState:
@@ -774,6 +812,120 @@ class MockAbsState:
             self.sessions[sid] = item_id
             return {"id": sid, "libraryItemId": item_id}
 
+    def _update_progress_locked(
+        self,
+        item_id: str,
+        current_time: float | None = None,
+        is_finished: bool | None = None,
+        progress: float | None = None,
+        duration: float | None = None,
+        hide_from_continue_listening: bool | None = None,
+        finished_at: int | None = None,
+        recompute_progress: bool = False,
+        last_update: int | None = None,
+    ) -> dict:
+        now_ms = int(time.time() * 1000)
+        explicit_last_update = (
+            int(last_update)
+            if last_update is not None and int(last_update) > 0
+            else None
+        )
+        effective_ms = (
+            explicit_last_update if explicit_last_update is not None else now_ms
+        )
+        default_duration = float(
+            BOOKS_BY_ID.get(item_id, {}).get("duration", AUDIO_DURATION_SEC)
+        )
+        entry = self.progress.setdefault(
+            item_id,
+            {
+                "id": f"prog-{item_id}",
+                "libraryItemId": item_id,
+                "episodeId": None,
+                "duration": default_duration,
+                "currentTime": 0.0,
+                "isFinished": False,
+                "hideFromContinueListening": False,
+                "lastUpdate": effective_ms,
+                "startedAt": effective_ms,
+                "finishedAt": None,
+                "progress": 0.0,
+            },
+        )
+        if duration is not None:
+            entry["duration"] = float(duration)
+
+        # ABS 2.37.1 MediaProgress.js:193-214
+        unfinished_transition = False
+        if is_finished is not None:
+            new_finished = bool(is_finished)
+            if entry["isFinished"] != new_finished:
+                entry["isFinished"] = new_finished
+                if new_finished:
+                    entry["progress"] = 1.0
+                    entry["finishedAt"] = (
+                        int(finished_at) if finished_at is not None else effective_ms
+                    )
+                else:
+                    unfinished_transition = True
+                    entry["progress"] = 0.0
+                    entry["currentTime"] = 0.0
+                    entry["finishedAt"] = None
+            elif new_finished:
+                entry["progress"] = 1.0
+                if finished_at is not None:
+                    entry["finishedAt"] = int(finished_at)
+                elif entry.get("finishedAt") is None:
+                    entry["finishedAt"] = effective_ms
+
+        # ABS 2.37.1 MediaProgress.js:216-235
+        if progress is not None and not unfinished_transition:
+            new_progress = min(1.0, max(0.0, float(progress)))
+            if entry["progress"] != new_progress:
+                entry["progress"] = new_progress
+                if is_finished is None:
+                    if new_progress >= 1.0:
+                        entry["isFinished"] = True
+                        entry["finishedAt"] = effective_ms
+                    elif entry["isFinished"]:
+                        entry["isFinished"] = False
+                        entry["finishedAt"] = None
+
+        # Real-data provenance: ABS 2.37.1 MediaProgress.js:237-248 ignores currentTime
+        # on a True->False unfinish transition, auto-finishes within 10s of duration when
+        # isFinished is omitted, reverts isFinished if currentTime changes < duration, and
+        # NEVER recomputes progress on PATCH (only playback session sync recomputes
+        # progress from currentTime / duration).
+        if current_time is not None and not unfinished_transition:
+            new_time = float(current_time)
+            if entry["currentTime"] != new_time:
+                entry["currentTime"] = new_time
+                if recompute_progress and progress is None and entry["duration"] > 0:
+                    entry["progress"] = min(
+                        1.0, max(0.0, new_time / entry["duration"])
+                    )
+                if (
+                    is_finished is None
+                    and entry["duration"] > 0
+                    and entry["duration"] - new_time < 10.0
+                ):
+                    entry["isFinished"] = True
+                    entry["progress"] = 1.0
+                    if entry.get("finishedAt") is None:
+                        entry["finishedAt"] = effective_ms
+                elif entry["isFinished"] and new_time < entry["duration"]:
+                    entry["isFinished"] = False
+                    entry["finishedAt"] = None
+
+        if hide_from_continue_listening is not None:
+            entry["hideFromContinueListening"] = bool(hide_from_continue_listening)
+
+        if explicit_last_update is not None:
+            entry["lastUpdate"] = explicit_last_update
+        else:
+            entry["lastUpdate"] = max(now_ms, int(entry.get("lastUpdate", 0)) + 1)
+        return dict(entry)
+
     def update_progress(
         self,
         item_id: str,
@@ -786,83 +938,36 @@ class MockAbsState:
         recompute_progress: bool = False,
     ) -> dict:
         with self.lock:
-            now_ms = int(time.time() * 1000)
-            default_duration = float(
-                BOOKS_BY_ID.get(item_id, {}).get("duration", AUDIO_DURATION_SEC)
-            )
-            entry = self.progress.setdefault(
+            return self._update_progress_locked(
                 item_id,
-                {
-                    "id": f"prog-{item_id}",
-                    "libraryItemId": item_id,
-                    "episodeId": None,
-                    "duration": default_duration,
-                    "currentTime": 0.0,
-                    "isFinished": False,
-                    "hideFromContinueListening": False,
-                    "lastUpdate": now_ms,
-                    "startedAt": now_ms,
-                    "finishedAt": None,
-                    "progress": 0.0,
-                },
+                current_time=current_time,
+                is_finished=is_finished,
+                progress=progress,
+                duration=duration,
+                hide_from_continue_listening=hide_from_continue_listening,
+                finished_at=finished_at,
+                recompute_progress=recompute_progress,
             )
-            if duration is not None:
-                entry["duration"] = float(duration)
 
-            # ABS 2.37.1 MediaProgress.js:193-214
-            if is_finished is not None:
-                new_finished = bool(is_finished)
-                if entry["isFinished"] != new_finished:
-                    entry["isFinished"] = new_finished
-                    if new_finished:
-                        entry["progress"] = 1.0
-                        entry["finishedAt"] = (
-                            int(finished_at) if finished_at is not None else now_ms
-                        )
-                    else:
-                        entry["progress"] = 0.0
-                        entry["currentTime"] = 0.0
-                        entry["finishedAt"] = None
-                elif new_finished:
-                    entry["progress"] = 1.0
-                    if entry.get("finishedAt") is None:
-                        entry["finishedAt"] = (
-                            int(finished_at) if finished_at is not None else now_ms
-                        )
-
-            # ABS 2.37.1 MediaProgress.js:216-235
-            if progress is not None:
-                new_progress = min(1.0, max(0.0, float(progress)))
-                if entry["progress"] != new_progress:
-                    entry["progress"] = new_progress
-                    if is_finished is None:
-                        if new_progress >= 1.0:
-                            entry["isFinished"] = True
-                            entry["finishedAt"] = now_ms
-                        elif entry["isFinished"]:
-                            entry["isFinished"] = False
-                            entry["finishedAt"] = None
-
-            # Real-data provenance: ABS 2.37.1 MediaProgress.js:237-248 reverts isFinished if
-            # currentTime changes < duration and NEVER recomputes progress on PATCH (only playback
-            # session sync recomputes progress from currentTime / duration).
-            if current_time is not None:
-                new_time = float(current_time)
-                if entry["currentTime"] != new_time:
-                    entry["currentTime"] = new_time
-                    if recompute_progress and progress is None and entry["duration"] > 0:
-                        entry["progress"] = min(
-                            1.0, max(0.0, new_time / entry["duration"])
-                        )
-                    if entry["isFinished"] and new_time < entry["duration"]:
-                        entry["isFinished"] = False
-                        entry["finishedAt"] = None
-
-            if hide_from_continue_listening is not None:
-                entry["hideFromContinueListening"] = bool(hide_from_continue_listening)
-
-            entry["lastUpdate"] = max(now_ms, int(entry.get("lastUpdate", 0)) + 1)
-            return dict(entry)
+    def sync_local_session(self, session: dict) -> bool:
+        item_id = session.get("libraryItemId")
+        if not item_id or "currentTime" not in session:
+            return False
+        raw_updated_at = session.get("updatedAt", 0)
+        session_updated_at = int(raw_updated_at) if raw_updated_at is not None else 0
+        with self.lock:
+            entry = self.progress.get(item_id)
+            if entry is not None and session_updated_at < int(
+                entry.get("lastUpdate", 0)
+            ):
+                return False
+            self._update_progress_locked(
+                str(item_id),
+                current_time=session.get("currentTime"),
+                recompute_progress=True,
+                last_update=session_updated_at if session_updated_at > 0 else None,
+            )
+            return True
 
     def delete_progress(self, progress_id: str) -> bool:
         with self.lock:
@@ -1433,6 +1538,23 @@ def make_handler(state: MockAbsState):
                 series_filter_id = (
                     decode_series_filter(filter_val) if filter_val else None
                 )
+                progress_filter = (
+                    decode_progress_filter(filter_val) if filter_val else None
+                )
+                if progress_filter is not None:
+                    with state.lock:
+                        progress_snapshot = {
+                            k: dict(v) for k, v in state.progress.items()
+                        }
+                    eligible_books = [
+                        b
+                        for b in BOOKS
+                        if matches_progress_filter(
+                            b["id"], progress_filter, progress_snapshot
+                        )
+                    ]
+                else:
+                    eligible_books = list(BOOKS)
 
                 def _book_sort_key(b: dict, target_series_id: str | None = None):
                     if sort_field in ("sequence", "book.series.sequence"):
@@ -1460,7 +1582,7 @@ def make_handler(state: MockAbsState):
                 if series_filter_id is not None:
                     filtered = [
                         b
-                        for b in BOOKS
+                        for b in eligible_books
                         if any(
                             s["id"] == series_filter_id for s in series_entries_for(b)
                         )
@@ -1472,7 +1594,7 @@ def make_handler(state: MockAbsState):
                 elif collapse_series:
                     series_groups: dict[str, tuple[str, list[tuple[str, dict]]]] = {}
                     standalones: list[dict] = []
-                    for b in BOOKS:
+                    for b in eligible_books:
                         entries = series_entries_for(b)
                         if not entries:
                             standalones.append(b)
@@ -1522,7 +1644,7 @@ def make_handler(state: MockAbsState):
                     combined.sort(key=lambda pair: pair[0], reverse=desc)
                     results = [pair[1] for pair in combined]
                 else:
-                    items = list(BOOKS)
+                    items = list(eligible_books)
                     items.sort(key=lambda b: _book_sort_key(b), reverse=desc)
                     results = [book_to_library_item(b) for b in items]
 
@@ -1748,15 +1870,13 @@ def make_handler(state: MockAbsState):
                 sessions = payload.get("sessions", [])
                 results = []
                 for sess in sessions:
+                    if not isinstance(sess, dict):
+                        continue
                     sid = str(sess.get("id", "local"))
-                    item_id = sess.get("libraryItemId")
-                    if item_id and "currentTime" in sess:
-                        state.update_progress(
-                            item_id,
-                            current_time=sess.get("currentTime"),
-                            recompute_progress=True,
-                        )
-                    results.append({"id": sid, "success": True})
+                    synced = state.sync_local_session(sess)
+                    results.append(
+                        {"id": sid, "success": True, "progressSynced": synced}
+                    )
                 self._send_json({"results": results})
                 return
 
@@ -2285,7 +2405,12 @@ def run_selftest() -> None:
             "/api/session/local-all",
             {"sessions": [{"id": "local-1", "libraryItemId": "book-4", "currentTime": 60.0}]},
         )
-        assert st == 200 and json.loads(raw)["results"][0]["success"] is True
+        local_res1 = json.loads(raw)["results"][0]
+        assert (
+            st == 200
+            and local_res1["success"] is True
+            and local_res1["progressSynced"] is True
+        )
         st, raw, _ = req("GET", "/api/me/progress/book-4")
         local_prog = json.loads(raw)
         assert (
@@ -2293,6 +2418,280 @@ def run_selftest() -> None:
             and abs(local_prog["currentTime"] - 60.0) < 1e-6
             and abs(local_prog["progress"] - (60.0 / AUDIO_DURATION_SEC)) < 1e-6
         )
+        # Stale offline session (updatedAt < lastUpdate) MUST be ignored; newer session applies
+        last_upd = local_prog["lastUpdate"]
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-stale",
+                        "libraryItemId": "book-4",
+                        "currentTime": 15.0,
+                        "updatedAt": last_upd - 1000,
+                    }
+                ]
+            },
+        )
+        stale_res = json.loads(raw)["results"][0]
+        assert (
+            st == 200
+            and stale_res["success"] is True
+            and stale_res["progressSynced"] is False
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-4")
+        stale_check = json.loads(raw)
+        assert (
+            st == 200
+            and abs(stale_check["currentTime"] - 60.0) < 1e-6
+            and stale_check["lastUpdate"] == last_upd
+        )
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-fresh",
+                        "libraryItemId": "book-4",
+                        "currentTime": 90.0,
+                        "updatedAt": last_upd + 1000,
+                    }
+                ]
+            },
+        )
+        fresh_res = json.loads(raw)["results"][0]
+        assert (
+            st == 200
+            and fresh_res["success"] is True
+            and fresh_res["progressSynced"] is True
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-4")
+        fresh_check = json.loads(raw)
+        assert (
+            st == 200
+            and abs(fresh_check["currentTime"] - 90.0) < 1e-6
+            and abs(fresh_check["progress"] - (90.0 / AUDIO_DURATION_SEC)) < 1e-6
+            and fresh_check["lastUpdate"] == last_upd + 1000
+        )
+        # Past-timestamped chronological multi-session batch applies in order without wall-clock rejection
+        past_base_ms = int(time.time() * 1000) - 600_000
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-past-1",
+                        "libraryItemId": "book-3",
+                        "currentTime": 30.0,
+                        "startedAt": past_base_ms,
+                        "updatedAt": past_base_ms + 60_000,
+                    },
+                    {
+                        "id": "local-past-2",
+                        "libraryItemId": "book-3",
+                        "currentTime": 75.0,
+                        "startedAt": past_base_ms + 120_000,
+                        "updatedAt": past_base_ms + 540_000,
+                    },
+                ]
+            },
+        )
+        past_batch_results = json.loads(raw)["results"]
+        assert (
+            st == 200
+            and len(past_batch_results) == 2
+            and past_batch_results[0]["progressSynced"] is True
+            and past_batch_results[1]["progressSynced"] is True
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-3")
+        past_prog = json.loads(raw)
+        assert (
+            st == 200
+            and abs(past_prog["currentTime"] - 75.0) < 1e-6
+            and past_prog["lastUpdate"] == past_base_ms + 540_000
+        )
+
+        # Progress filter wire parity (all 4 values, collapseseries=1, progressVersion + ETag,
+        # 1-PATCH True->False zeroing currentTime, <10s auto-finish, finishedAt overwrite)
+        st, _, _ = req("POST", "/__reset")
+        assert st == 200
+
+        def _prog_filter(value: str) -> str:
+            return "progress." + base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+        not_finished_f = _prog_filter("not-finished")
+        finished_f = _prog_filter("finished")
+        in_progress_f = _prog_filter("in-progress")
+        not_started_f = _prog_filter("not-started")
+        all_book_ids = {b["id"] for b in BOOKS}
+
+        # Baseline after reset: book-1/book-5 primed at 0.0, others untouched -> all not-finished & not-started
+        st, raw, nf_hdrs1 = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={not_finished_f}&progressVersion=1001",
+        )
+        assert st == 200
+        assert {i["id"] for i in json.loads(raw)["results"]} == all_book_ids
+        etag_nf1 = nf_hdrs1["ETag"]
+        st_304, _, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={not_finished_f}&progressVersion=1001",
+            headers={"If-None-Match": etag_nf1},
+        )
+        assert st_304 == 304
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={not_started_f}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == all_book_ids
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={finished_f}",
+        )
+        assert st == 200 and json.loads(raw)["results"] == []
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={in_progress_f}",
+        )
+        assert st == 200 and json.loads(raw)["results"] == []
+
+        # Mark book-3 finished (sole member of series-2) and set book-2 in-progress (40s, member of series-1)
+        st, _, _ = req("PATCH", "/api/me/progress/book-3", {"currentTime": 40.0})
+        assert st == 200
+        st, _, _ = req("PATCH", "/api/me/progress/book-3", {"isFinished": True})
+        assert st == 200
+        st, _, _ = req("PATCH", "/api/me/progress/book-2", {"currentTime": 40.0})
+        assert st == 200
+
+        # progressVersion + ETag invalidation after PATCH
+        st, raw, nf_hdrs2 = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={not_finished_f}&progressVersion=1002",
+            headers={"If-None-Match": etag_nf1},
+        )
+        assert st == 200 and nf_hdrs2["ETag"] != etag_nf1
+        assert {i["id"] for i in json.loads(raw)["results"]} == all_book_ids - {"book-3"}
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={finished_f}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == {"book-3"}
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={in_progress_f}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == {"book-2"}
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={not_started_f}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == all_book_ids - {
+            "book-2",
+            "book-3",
+        }
+
+        # collapseseries=1 + progress filter drops series whose members all fail the filter
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&collapseseries=1&filter={not_finished_f}",
+        )
+        assert st == 200
+        nf_collapsed = json.loads(raw)["results"]
+        nf_series_ids = {
+            i["collapsedSeries"]["id"]
+            for i in nf_collapsed
+            if i.get("collapsedSeries") is not None
+        }
+        assert "series-2" not in nf_series_ids and "series-1" in nf_series_ids
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&collapseseries=1&filter={finished_f}",
+        )
+        assert st == 200
+        fin_collapsed = json.loads(raw)["results"]
+        assert len(fin_collapsed) == 1
+        assert fin_collapsed[0]["collapsedSeries"]["id"] == "series-2"
+        assert fin_collapsed[0]["collapsedSeries"]["libraryItemIds"] == ["book-3"]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&collapseseries=1&filter={in_progress_f}",
+        )
+        assert st == 200
+        ip_collapsed = json.loads(raw)["results"]
+        assert len(ip_collapsed) == 1
+        assert ip_collapsed[0]["collapsedSeries"]["id"] == "series-1"
+        assert ip_collapsed[0]["collapsedSeries"]["libraryItemIds"] == ["book-2"]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&collapseseries=1&filter={not_started_f}",
+        )
+        assert st == 200
+        ns_collapsed = {
+            i["collapsedSeries"]["id"]: i["collapsedSeries"]
+            for i in json.loads(raw)["results"]
+            if i.get("collapsedSeries") is not None
+        }
+        assert "series-2" not in ns_collapsed
+        assert ns_collapsed["series-1"]["libraryItemIds"] == ["book-1", "book-4"]
+
+        # 1-PATCH {"isFinished": false, "currentTime": 40} on finished book zeroes currentTime & ignores finishedAt
+        st, _, _ = req(
+            "PATCH",
+            "/api/me/progress/book-3",
+            {"isFinished": False, "currentTime": 40.0, "finishedAt": 1700000000000},
+        )
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-3")
+        unfin_one_patch = json.loads(raw)
+        assert (
+            st == 200
+            and unfin_one_patch["isFinished"] is False
+            and unfin_one_patch["currentTime"] == 0.0
+            and unfin_one_patch["progress"] == 0.0
+            and unfin_one_patch["finishedAt"] is None
+        )
+
+        # <10s auto-finish on currentTime update when isFinished is omitted (290s stays unfinished, 291s finishes)
+        st, _, _ = req("PATCH", "/api/me/progress/book-2", {"currentTime": 290.0})
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 200 and json.loads(raw)["isFinished"] is False
+        st, _, _ = req("PATCH", "/api/me/progress/book-2", {"currentTime": 291.0})
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        auto_fin = json.loads(raw)
+        assert (
+            st == 200
+            and auto_fin["isFinished"] is True
+            and auto_fin["progress"] == 1.0
+            and auto_fin["finishedAt"] is not None
+        )
+
+        # finishedAt overwrite while already finished
+        st, _, _ = req(
+            "PATCH",
+            "/api/me/progress/book-2",
+            {"isFinished": True, "finishedAt": 1712345678901},
+        )
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        fin_overwrite = json.loads(raw)
+        assert (
+            st == 200
+            and fin_overwrite["isFinished"] is True
+            and fin_overwrite["finishedAt"] == 1712345678901
+        )
+        st, _, _ = req(
+            "PATCH",
+            "/api/me/progress/book-2",
+            {"isFinished": True, "finishedAt": 1723456789012},
+        )
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-2")
+        assert st == 200 and json.loads(raw)["finishedAt"] == 1723456789012
         st, raw, _ = req("GET", "/api/items/book-1/cover")
         assert st == 200 and raw.startswith(b"\x89PNG")
         st, raw, hdrs = req("HEAD", "/api/items/book-1/file/file-book-1-main")

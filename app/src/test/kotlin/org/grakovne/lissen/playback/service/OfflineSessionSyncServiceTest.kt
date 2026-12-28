@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test
 
 class OfflineSessionSyncServiceTest {
   private val offlineSessions = mockk<OfflineSessionRepository>(relaxUnitFun = true)
-  private val mediaProvider = mockk<LissenMediaProvider>()
+  private val mediaProvider = mockk<LissenMediaProvider>(relaxUnitFun = true)
   private val outboxGate = OutboxGate()
   private val sessionPreferences =
     mockk<SessionPreferences>(relaxed = true) {
@@ -191,6 +191,7 @@ class OfflineSessionSyncServiceTest {
       service.dropAllSessions().join()
 
       coVerify(exactly = 1) { offlineSessions.dropAll() }
+      coVerify(exactly = 1) { mediaProvider.dropFinishedMarks() }
     }
 
   private fun session(

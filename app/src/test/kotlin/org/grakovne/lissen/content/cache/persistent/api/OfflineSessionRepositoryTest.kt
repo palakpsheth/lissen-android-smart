@@ -14,6 +14,8 @@ import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class OfflineSessionRepositoryTest {
@@ -115,6 +117,24 @@ class OfflineSessionRepositoryTest {
       repository.dropAll()
 
       coVerify(exactly = 1) { pendingActions.dropOfflineSessions() }
+    }
+
+  @Test
+  fun `pendingLibraryItemIds and hasSessions count only pending offline session rows`() =
+    runTest {
+      coEvery { pendingActions.fetchPending() } returns
+        listOf(
+          offlineAction(session(id = "s1").copy(libraryItemId = "book-1")),
+          offlineAction(session(id = "s2").copy(libraryItemId = "book-blocked")).copy(state = PendingActionState.BLOCKED),
+          offlineAction(session(id = "s3").copy(libraryItemId = "   ")),
+          PendingAction("progress:book-2", PendingActionType.PROGRESS_UPDATE, "{}", 1L, 1L, 0, null, PendingActionState.PENDING),
+        )
+
+      assertEquals(setOf("book-1"), repository.pendingLibraryItemIds())
+      assertTrue(repository.hasSessions("book-1"))
+      assertFalse(repository.hasSessions("book-blocked"))
+      assertFalse(repository.hasSessions("book-2"))
+      assertFalse(repository.hasSessions(""))
     }
 
   private fun item() =

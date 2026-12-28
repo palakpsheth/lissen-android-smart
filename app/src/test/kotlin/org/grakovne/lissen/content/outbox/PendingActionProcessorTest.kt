@@ -5,11 +5,17 @@ import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
@@ -18,6 +24,7 @@ import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkPayload
 import org.grakovne.lissen.domain.BookmarkSyncState
@@ -37,8 +44,10 @@ import org.grakovne.lissen.playback.service.retryDelayMillis
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PendingActionProcessorTest {
@@ -53,6 +62,7 @@ class PendingActionProcessorTest {
   private val progressChangeNotifier = mockk<ProgressChangeNotifier>(relaxed = true)
   private val syncState = SyncStateStore()
   private val outboxGate = OutboxGate()
+  private val cachedFinishedMarkProvider = mockk<CachedFinishedMarkProvider>(relaxed = true)
 
   private lateinit var processor: PendingActionProcessor
 
@@ -64,7 +74,14 @@ class PendingActionProcessorTest {
     every { sessionPreferences.authenticatedFlow } returns flowOf(true)
     coEvery { localCacheRepository.fetchBookmarks(any()) } returns emptyList()
     coEvery { mediaChannel.fetchBookmarks(any()) } returns OperationResult.Success(emptyList())
+    coEvery { mediaProvider.uploadFinishedMarks() } returns emptyList()
     coEvery { pendingActions.deleteIfUnchanged(any(), any()) } returns true
+    coEvery { pendingActions.fetchById(any()) } coAnswers {
+      pendingActions.fetchPending().firstOrNull { it.id == firstArg<String>() }
+    }
+    coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(any(), any()) } coAnswers {
+      secondArg<suspend () -> Any?>().invoke()
+    }
 
     processor =
       PendingActionProcessor(
@@ -77,6 +94,7 @@ class PendingActionProcessorTest {
         progressChangeNotifier = progressChangeNotifier,
         syncState = syncState,
         outboxGate = outboxGate,
+        cachedFinishedMarkProvider = cachedFinishedMarkProvider,
       )
   }
 
@@ -514,5 +532,232 @@ class PendingActionProcessorTest {
       processor.cancelDrain()
 
       assertEquals(1, attempts)
+    }
+
+  @Test
+  fun `pending marks upload after offline sessions and retry with exponential backoff reset on clean pass or cancelDrain`() =
+    runTest {
+      val offlineAction =
+        PendingAction(
+          id = "offline_session:s1",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 1L,
+          updatedAt = 1L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      coEvery { pendingActions.fetchPending() } returnsMany
+        listOf(
+          listOf(offlineAction),
+          emptyList(),
+          emptyList(),
+          emptyList(),
+          emptyList(),
+          emptyList(),
+        )
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } returns OfflineSessionUploadResult.Acknowledged
+      coEvery { mediaProvider.uploadFinishedMarks() } returnsMany
+        listOf(
+          listOf(OperationError.NetworkError),
+          listOf(OperationError.HttpError(503)),
+          listOf(OperationError.NotFoundError),
+          listOf(OperationError.NetworkError),
+          emptyList(),
+          listOf(OperationError.NetworkError),
+        )
+
+      assertEquals(retryDelayMillis(0), processor.drainOnce())
+      coVerifyOrder {
+        offlineSessionSyncService.uploadOnce(excluding = null)
+        mediaProvider.uploadFinishedMarks()
+      }
+
+      // Second consecutive transient failure backs off to attempt 1 even when pending_actions is empty
+      assertEquals(retryDelayMillis(1), processor.drainOnce())
+
+      // Permanent error does not retry and resets finishedMarkAttempts back to 0
+      assertNull(processor.drainOnce())
+      assertEquals(retryDelayMillis(0), processor.drainOnce())
+
+      // Clean pass resets finishedMarkAttempts back to 0
+      assertNull(processor.drainOnce())
+      assertEquals(retryDelayMillis(0), processor.drainOnce())
+
+      // cancelDrain resets finishedMarkAttempts back to 0
+      processor.cancelDrain()
+      coEvery { pendingActions.fetchPending() } returns emptyList()
+      coEvery { mediaProvider.uploadFinishedMarks() } returns listOf(OperationError.NetworkError)
+      assertEquals(retryDelayMillis(0), processor.drainOnce())
+    }
+
+  @Test
+  fun `onCreate wires finished mark retry callback and drains finished marks on reconnect when pending_actions is empty`() =
+    runTest {
+      val retrySlot = slot<() -> Unit>()
+      every { cachedFinishedMarkProvider.setOnRetryNeeded(capture(retrySlot)) } returns Unit
+      networkAvailable.value = false
+      coEvery { pendingActions.fetchPending() } returns emptyList()
+
+      val reconnectDrained = CompletableDeferred<Unit>()
+      val callbackDrained = CompletableDeferred<Unit>()
+      val uploadCalls = AtomicInteger(0)
+      coEvery { mediaProvider.uploadFinishedMarks() } answers {
+        if (uploadCalls.incrementAndGet() == 1) reconnectDrained.complete(Unit) else callbackDrained.complete(Unit)
+        emptyList()
+      }
+
+      processor.onCreate()
+      assertTrue(retrySlot.isCaptured)
+
+      networkAvailable.value = true
+      withContext(Dispatchers.Default) {
+        withTimeout(2_000) { reconnectDrained.await() }
+      }
+
+      retrySlot.captured.invoke()
+      withContext(Dispatchers.Default) {
+        withTimeout(2_000) { callbackDrained.await() }
+      }
+      processor.cancelDrain()
+
+      assertEquals(2, uploadCalls.get())
+    }
+
+  @Test
+  fun `processProgressSlice serializes patch and delete slices through cachedFinishedMarkProvider withBookProgressAccess`() =
+    runTest {
+      val realMarkProvider = CachedFinishedMarkProvider(mockk(relaxed = true), mockk(relaxed = true))
+      val realProcessor =
+        PendingActionProcessor(
+          pendingActions = pendingActions,
+          mediaProvider = mediaProvider,
+          offlineSessionSyncService = offlineSessionSyncService,
+          localCacheRepository = localCacheRepository,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          progressChangeNotifier = progressChangeNotifier,
+          syncState = syncState,
+          outboxGate = outboxGate,
+          cachedFinishedMarkProvider = realMarkProvider,
+        )
+
+      val b1LockHeld = CompletableDeferred<Unit>()
+      val releaseB1Lock = CompletableDeferred<Unit>()
+      val b2LockHeld = CompletableDeferred<Unit>()
+      val releaseB2Lock = CompletableDeferred<Unit>()
+      val drainStarted = CompletableDeferred<Unit>()
+      val deleteCompleted = CompletableDeferred<Unit>()
+      val patchStarted = CompletableDeferred<Unit>()
+      val rows =
+        listOf(
+          progressAction(ProgressUpdatePayload("b1", deleteProgressId = "mp-1")),
+          progressAction(ProgressUpdatePayload("b2", isFinished = true)),
+        )
+      coEvery { pendingActions.fetchPending() } answers {
+        drainStarted.complete(Unit)
+        rows
+      }
+      coEvery { mediaProvider.deleteMediaProgress("mp-1") } answers {
+        OperationResult.Success(Unit).also { deleteCompleted.complete(Unit) }
+      }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } answers {
+        patchStarted.complete(Unit)
+        OperationResult.Success(Unit)
+      }
+
+      withContext(Dispatchers.Default) {
+        val b1Holder =
+          launch {
+            realMarkProvider.withBookProgressAccess(listOf("b1")) {
+              b1LockHeld.complete(Unit)
+              releaseB1Lock.await()
+            }
+          }
+        val b2Holder =
+          launch {
+            realMarkProvider.withBookProgressAccess(listOf("b2")) {
+              b2LockHeld.complete(Unit)
+              releaseB2Lock.await()
+            }
+          }
+        withTimeout(2_000) {
+          b1LockHeld.await()
+          b2LockHeld.await()
+        }
+
+        val drain = launch { assertNull(realProcessor.drainOnce()) }
+        withTimeout(2_000) { drainStarted.await() }
+        delay(50)
+        assertFalse(deleteCompleted.isCompleted)
+        coVerify(exactly = 0) { mediaProvider.deleteMediaProgress(any()) }
+        coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
+
+        releaseB1Lock.complete(Unit)
+        withTimeout(2_000) { deleteCompleted.await() }
+        delay(50)
+        assertFalse(patchStarted.isCompleted)
+        coVerify(exactly = 1) { mediaProvider.deleteMediaProgress("mp-1") }
+        coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
+
+        releaseB2Lock.complete(Unit)
+        withTimeout(2_000) {
+          b1Holder.join()
+          b2Holder.join()
+          drain.join()
+        }
+      }
+
+      coVerify(exactly = 1) { mediaProvider.deleteMediaProgress("mp-1") }
+      coVerify(exactly = 1) { mediaProvider.batchUpdateMediaProgress(listOf(UpdateMediaProgressRequest("b2", isFinished = true))) }
+    }
+
+  @Test
+  fun `processProgressSlice skips stale patch and delete rows whose updatedAt or state changed before HTTP dispatch`() =
+    runTest {
+      val initialDelete = progressAction(ProgressUpdatePayload("b1", deleteProgressId = "mp-1"), updatedAt = 1L)
+      val blockedDelete = initialDelete.copy(state = PendingActionState.BLOCKED)
+      val initialPatch = progressAction(ProgressUpdatePayload("b2", isFinished = true), updatedAt = 1L)
+      val supersededPatch = progressAction(ProgressUpdatePayload("b2", isFinished = false), updatedAt = 2L)
+
+      coEvery { pendingActions.fetchPending() } returnsMany
+        listOf(
+          listOf(initialDelete, initialPatch),
+          listOf(supersededPatch),
+        )
+      coEvery { pendingActions.fetchById("progress:b1") } returns blockedDelete
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) { pendingActions.fetchById("progress:b1") }
+      coVerify(exactly = 2) { pendingActions.fetchPending() }
+      coVerify(exactly = 0) { mediaProvider.deleteMediaProgress(any()) }
+      coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
+      coVerify(exactly = 0) { mediaProvider.updateMediaProgress(any(), any()) }
+      coVerify(exactly = 0) { pendingActions.deleteIfUnchanged(any(), any()) }
+    }
+
+  @Test
+  fun `single-row fallback skips rows whose updatedAt changed mid-fallback`() =
+    runTest {
+      val row1 = progressAction(ProgressUpdatePayload("b1", isFinished = true), updatedAt = 1L)
+      val row2 = progressAction(ProgressUpdatePayload("b2", isFinished = true), updatedAt = 1L)
+      val row2Updated = progressAction(ProgressUpdatePayload("b2", isFinished = false), updatedAt = 2L)
+      var currentPending = listOf(row1, row2)
+
+      coEvery { pendingActions.fetchPending() } answers { currentPending }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns OperationResult.Error(OperationError.NotFoundError)
+      coEvery { mediaProvider.updateMediaProgress("b1", any()) } answers {
+        currentPending = listOf(row2Updated)
+        OperationResult.Success(Unit)
+      }
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) { mediaProvider.updateMediaProgress("b1", UpdateMediaProgressRequest(isFinished = true)) }
+      coVerify(exactly = 0) { mediaProvider.updateMediaProgress("b2", any()) }
+      coVerify(exactly = 1) { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
+      coVerify(exactly = 0) { pendingActions.deleteIfUnchanged("progress:b2", any()) }
     }
 }

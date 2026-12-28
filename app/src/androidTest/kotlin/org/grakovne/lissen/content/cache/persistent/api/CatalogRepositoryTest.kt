@@ -27,6 +27,7 @@ import org.grakovne.lissen.content.cache.persistent.converter.MediaProgressEntit
 import org.grakovne.lissen.content.cache.persistent.entity.BookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.BookSeriesDto
 import org.grakovne.lissen.content.cache.persistent.entity.CachedBookmarkEntity
+import org.grakovne.lissen.content.cache.persistent.entity.CachedFinishedMarkEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogSeriesEntity
 import org.grakovne.lissen.content.cache.persistent.entity.MediaProgressEntity
@@ -34,6 +35,7 @@ import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
 import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookProgress
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
@@ -66,7 +68,15 @@ class CatalogRepositoryTest {
         .allowMainThreadQueries()
         .build()
     converter = CatalogBookEntityConverter()
-    repository = CatalogRepository(database.catalogDao(), converter, database.cachedBookDao())
+    repository =
+      CatalogRepository(
+        dao = database.catalogDao(),
+        converter = converter,
+        cachedBookDao = database.cachedBookDao(),
+        outboxGate = OutboxGate(),
+        cachedFinishedMarkDao = database.cachedFinishedMarkDao(),
+        database = database,
+      )
   }
 
   @After
@@ -519,12 +529,23 @@ class CatalogRepositoryTest {
           cachedBookRepository = cachedBookRepository,
           cachedLibraryRepository = mockk(relaxed = true),
           cachedBookmarkRepository = mockk(relaxed = true),
+          cachedFinishedMarkRepository = CachedFinishedMarkRepository(database.cachedFinishedMarkDao()),
           offlineSessionRepository = mockk(relaxed = true),
           catalogRepository = repository,
           database = database,
           pendingActionDao = database.pendingActionDao(),
           outboxGate = outboxGate,
         )
+
+      database.cachedFinishedMarkDao().upsert(
+        CachedFinishedMarkEntity(
+          libraryItemId = "b1",
+          currentTime = 40.0,
+          duration = 100.0,
+          markedAt = 10L,
+          syncState = FinishedMarkSyncState.SYNCED,
+        ),
+      )
 
       val sessionAdapter = moshi.adapter(OfflineSession::class.java)
       val staleSession =
@@ -567,6 +588,7 @@ class CatalogRepositoryTest {
       assertEquals(0.0, progress?.currentTime)
       assertEquals(999L, progress?.lastUpdate)
       assertNotNull(database.pendingActionDao().fetchById("progress:b1"))
+      assertNull(database.cachedFinishedMarkDao().fetchByLibraryItemId("b1"))
       assertNull(database.pendingActionDao().fetchById("offline_session:s-stale"))
 
       repository.upsertBooks(listOf(Book("b1", null, null, "Book 1", "Author")), "lib-1", 1000L)
@@ -728,5 +750,98 @@ class CatalogRepositoryTest {
 
       assertEquals(listOf("dl-book:10"), bookmarkDao.fetchByLibraryItemId("dl-book").map { it.id })
       assertTrue(bookmarkDao.fetchByLibraryItemId("remote-book").isEmpty())
+    }
+
+  @Test
+  fun applyRemoteProgressProtectsUnsyncedFinishedMarksAndClearsStaleSyncedMarks() =
+    runBlocking {
+      val catalogDao = database.catalogDao()
+      val cachedDao = database.cachedBookDao()
+      val markDao = database.cachedFinishedMarkDao()
+      val outboxGate = OutboxGate()
+      val localCacheRepository =
+        LocalCacheRepository(
+          cachedBookRepository = mockk(relaxed = true),
+          cachedLibraryRepository = mockk(relaxed = true),
+          cachedBookmarkRepository = mockk(relaxed = true),
+          cachedFinishedMarkRepository = CachedFinishedMarkRepository(markDao),
+          offlineSessionRepository = mockk(relaxed = true),
+          catalogRepository = repository,
+          database = database,
+          pendingActionDao = database.pendingActionDao(),
+          outboxGate = outboxGate,
+        )
+
+      catalogDao.upsertBooks(
+        listOf(
+          catalogBook("b-pending-create", "lib-1", null, null),
+          catalogBook("b-pending-delete", "lib-1", null, null),
+          catalogBook("b-synced-reopened", "lib-1", null, null),
+          catalogBook("b-synced-older-remote", "lib-1", null, null),
+          catalogBook("b-synced-stale", "lib-1", null, null),
+          catalogBook("b-synced-finished", "lib-1", null, null),
+          catalogBook("b-other-lib", "lib-2", null, null),
+        ),
+      )
+
+      cachedDao.upsertMediaProgress(
+        listOf(
+          MediaProgressEntity("b-pending-create", 0.0, true, 100L),
+          MediaProgressEntity("b-pending-delete", 20.0, false, 100L),
+          MediaProgressEntity("b-synced-reopened", 100.0, true, 100L),
+          MediaProgressEntity("b-synced-older-remote", 100.0, true, 1_000L),
+          MediaProgressEntity("b-synced-stale", 100.0, true, 100L),
+          MediaProgressEntity("b-synced-finished", 100.0, true, 100L),
+          MediaProgressEntity("b-other-lib", 100.0, true, 100L),
+        ),
+      )
+
+      markDao.upsert(CachedFinishedMarkEntity("b-pending-create", 0.0, 100.0, 100L, FinishedMarkSyncState.PENDING_CREATE))
+      markDao.upsert(CachedFinishedMarkEntity("b-pending-delete", 20.0, 100.0, 100L, FinishedMarkSyncState.PENDING_DELETE))
+      markDao.upsert(CachedFinishedMarkEntity("b-synced-reopened", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
+      markDao.upsert(CachedFinishedMarkEntity("b-synced-older-remote", 100.0, 100.0, 1_000L, FinishedMarkSyncState.SYNCED))
+      markDao.upsert(CachedFinishedMarkEntity("b-synced-stale", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
+      markDao.upsert(CachedFinishedMarkEntity("b-synced-finished", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
+      markDao.upsert(CachedFinishedMarkEntity("b-other-lib", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
+
+      val pendingBookIds = localCacheRepository.fetchPendingSyncBookIds()
+      assertEquals(setOf("b-pending-create", "b-pending-delete"), pendingBookIds)
+
+      repository.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress =
+          listOf(
+            BookProgress("b-pending-create", 10.0, 0.1, isFinished = false, lastUpdate = 500L),
+            BookProgress("b-pending-delete", 100.0, 1.0, isFinished = true, lastUpdate = 500L),
+            BookProgress("b-synced-reopened", 30.0, 0.3, isFinished = false, lastUpdate = 500L),
+            BookProgress("b-synced-older-remote", 15.0, 0.15, isFinished = false, lastUpdate = 500L),
+            BookProgress("b-synced-finished", 100.0, 1.0, isFinished = true, lastUpdate = 500L),
+          ),
+        pendingBookIds = pendingBookIds,
+      )
+
+      assertEquals(true, cachedDao.fetchMediaProgress("b-pending-create")?.isFinished)
+      assertEquals(FinishedMarkSyncState.PENDING_CREATE, markDao.fetchByLibraryItemId("b-pending-create")?.syncState)
+
+      assertEquals(false, cachedDao.fetchMediaProgress("b-pending-delete")?.isFinished)
+      assertEquals(20.0, cachedDao.fetchMediaProgress("b-pending-delete")?.currentTime)
+      assertEquals(FinishedMarkSyncState.PENDING_DELETE, markDao.fetchByLibraryItemId("b-pending-delete")?.syncState)
+
+      assertEquals(false, cachedDao.fetchMediaProgress("b-synced-reopened")?.isFinished)
+      assertEquals(30.0, cachedDao.fetchMediaProgress("b-synced-reopened")?.currentTime)
+      assertNull(markDao.fetchByLibraryItemId("b-synced-reopened"))
+
+      assertEquals(true, cachedDao.fetchMediaProgress("b-synced-older-remote")?.isFinished)
+      assertEquals(100.0, cachedDao.fetchMediaProgress("b-synced-older-remote")?.currentTime)
+      assertEquals(FinishedMarkSyncState.SYNCED, markDao.fetchByLibraryItemId("b-synced-older-remote")?.syncState)
+
+      assertNull(cachedDao.fetchMediaProgress("b-synced-stale"))
+      assertNull(markDao.fetchByLibraryItemId("b-synced-stale"))
+
+      assertEquals(true, cachedDao.fetchMediaProgress("b-synced-finished")?.isFinished)
+      assertEquals(FinishedMarkSyncState.SYNCED, markDao.fetchByLibraryItemId("b-synced-finished")?.syncState)
+
+      assertEquals(true, cachedDao.fetchMediaProgress("b-other-lib")?.isFinished)
+      assertEquals(FinishedMarkSyncState.SYNCED, markDao.fetchByLibraryItemId("b-other-lib")?.syncState)
     }
 }

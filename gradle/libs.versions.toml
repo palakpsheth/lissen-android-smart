@@ -16,14 +16,14 @@ activityCompose = "1.13.1"
 composeBom = "2026.12.00"
 loggingInterceptor = "5.5.1"
 materialVersion = "1.14.0"
-media3Exoplayer = "1.11.1"
+media3Exoplayer = "1.11.2"
 navigationCompose = "2.10.2"
 okhttp = "5.5.1"
 pagingCompose = "3.5.3"
 retrofit = "3.0.0"
 roomRuntime = "2.8.5"
-media3Session = "1.11.1"
-media3DatasourceOkhttp = "1.11.1"
+media3Session = "1.11.2"
+media3DatasourceOkhttp = "1.11.2"
 lifecycleService = "2.11.1"
 lifecycleProcess = "2.11.1"
 timber = "5.0.1"
@@ -59,6 +59,7 @@ androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", versi
 androidx-media3-exoplayer-dash = { module = "androidx.media3:media3-exoplayer-dash", version.ref = "media3Exoplayer" }
 androidx-media3-exoplayer-hls = { module = "androidx.media3:media3-exoplayer-hls", version.ref = "media3Exoplayer" }
 androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigationCompose" }
+androidx-paging-testing = { module = "androidx.paging:paging-testing", version.ref = "pagingCompose" }
 androidx-paging-compose = { module = "androidx.paging:paging-compose", version.ref = "pagingCompose" }
 androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "roomRuntime" }
 androidx-room-ktx = { module = "androidx.room:room-ktx", version.ref = "roomRuntime" }

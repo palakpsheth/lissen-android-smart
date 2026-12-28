@@ -36,8 +36,7 @@ import javax.inject.Singleton
 
 @Singleton
 class CatalogSyncService
-  @Inject
-  constructor(
+  private constructor(
     private val mediaProvider: LissenMediaProvider,
     private val catalogRepository: CatalogRepository,
     private val libraryPreferences: LibraryPreferences,
@@ -45,8 +44,53 @@ class CatalogSyncService
     private val sessionPreferences: SessionPreferences,
     private val pendingActionRepository: PendingActionRepository,
     private val refreshScope: RefreshScope,
+    private val localCacheRepository: LocalCacheRepository?,
     private val outboxGate: OutboxGate,
   ) : RunningComponent {
+    @Inject
+    constructor(
+      mediaProvider: LissenMediaProvider,
+      catalogRepository: CatalogRepository,
+      libraryPreferences: LibraryPreferences,
+      networkService: NetworkService,
+      sessionPreferences: SessionPreferences,
+      pendingActionRepository: PendingActionRepository,
+      refreshScope: RefreshScope,
+      outboxGate: OutboxGate,
+      localCacheRepository: LocalCacheRepository,
+    ) : this(
+      mediaProvider,
+      catalogRepository,
+      libraryPreferences,
+      networkService,
+      sessionPreferences,
+      pendingActionRepository,
+      refreshScope,
+      localCacheRepository,
+      outboxGate,
+    )
+
+    constructor(
+      mediaProvider: LissenMediaProvider,
+      catalogRepository: CatalogRepository,
+      libraryPreferences: LibraryPreferences,
+      networkService: NetworkService,
+      sessionPreferences: SessionPreferences,
+      pendingActionRepository: PendingActionRepository,
+      refreshScope: RefreshScope,
+      outboxGate: OutboxGate,
+    ) : this(
+      mediaProvider,
+      catalogRepository,
+      libraryPreferences,
+      networkService,
+      sessionPreferences,
+      pendingActionRepository,
+      refreshScope,
+      null,
+      outboxGate,
+    )
+
     constructor(
       mediaProvider: LissenMediaProvider,
       catalogRepository: CatalogRepository,
@@ -56,14 +100,15 @@ class CatalogSyncService
       pendingActionRepository: PendingActionRepository,
       refreshScope: RefreshScope,
     ) : this(
-      mediaProvider = mediaProvider,
-      catalogRepository = catalogRepository,
-      libraryPreferences = libraryPreferences,
-      networkService = networkService,
-      sessionPreferences = sessionPreferences,
-      pendingActionRepository = pendingActionRepository,
-      refreshScope = refreshScope,
-      outboxGate = OutboxGate(),
+      mediaProvider,
+      catalogRepository,
+      libraryPreferences,
+      networkService,
+      sessionPreferences,
+      pendingActionRepository,
+      refreshScope,
+      null,
+      OutboxGate(),
     )
 
     private val syncMutex = Mutex()
@@ -179,7 +224,7 @@ class CatalogSyncService
                 return@withDbLockIfGeneration false
               }
               val commitNow = nowProvider()
-              val pendingIds = pendingActionRepository.pendingBookIds()
+              val pendingIds = localCacheRepository?.fetchPendingSyncBookIds() ?: pendingActionRepository.pendingBookIds()
               catalogRepository.replaceCatalog(
                 libraryId = library.id,
                 items = fetched.items,

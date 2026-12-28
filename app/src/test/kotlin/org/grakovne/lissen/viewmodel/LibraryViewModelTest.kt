@@ -5,12 +5,14 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -48,11 +50,13 @@ class LibraryViewModelTest {
   private val mediaChannel = mockk<LissenMediaProvider>(relaxed = true)
   private val progressChangeNotifier = ProgressChangeNotifier()
   private val catalogSyncService = mockk<CatalogSyncService>(relaxed = true)
+  private val finishedChanges = MutableStateFlow(3L)
   private lateinit var viewModel: LibraryViewModel
 
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(testDispatcher)
+    every { mediaChannel.finishedChanges } returns finishedChanges
     viewModel =
       LibraryViewModel(
         mediaChannel = mediaChannel,
@@ -67,6 +71,95 @@ class LibraryViewModelTest {
   fun teardown() {
     Dispatchers.resetMain()
   }
+
+  @Test
+  fun `the library is refreshed once per finished change`() =
+    runTest {
+      every { preferences.getPreferredLibrary() } returns Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
+      val updatingDuringRefresh = mutableListOf<Boolean>()
+      coEvery { mediaChannel.fetchContinueListening("lib-1") } coAnswers {
+        updatingDuringRefresh += viewModel.recentBookUpdating.value
+        OperationResult.Success(ContinueListening())
+      }
+
+      var refreshes = 0
+      viewModel.refreshOnFinishedChange { refreshes++ }
+      assertEquals(0, refreshes)
+      assertEquals(3L, viewModel.finishedChanges.value)
+
+      finishedChanges.value++
+      runCurrent()
+      repeat(2) { viewModel.refreshOnFinishedChange { refreshes++ } }
+
+      assertEquals(4L, viewModel.finishedChanges.value)
+      assertEquals(1, refreshes)
+      assertEquals(listOf(false), updatingDuringRefresh)
+      assertFalse(viewModel.recentBookUpdating.value)
+      coVerify(exactly = 1) { mediaChannel.fetchContinueListening("lib-1") }
+    }
+
+  @Test
+  fun `progressChangeNotifier bumps merged finishedChanges silently without recentBookUpdating flicker or concurrent double calls`() =
+    runTest {
+      every { preferences.getPreferredLibrary() } returns Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
+      val firstGate = CompletableDeferred<OperationResult<ContinueListening>>()
+      val secondFeed = ContinueListening(books = listOf(RecentBook("b2", "Book 2", null, "Author", 10, 2_000L)))
+      var calls = 0
+      var firstCancelled = false
+      val observedUpdating = mutableListOf<Boolean>()
+      val updatingCollector = launch { viewModel.recentBookUpdating.collect { observedUpdating += it } }
+
+      coEvery { mediaChannel.fetchContinueListening("lib-1") } coAnswers {
+        calls++
+        if (calls == 1) {
+          try {
+            firstGate.await()
+          } catch (e: CancellationException) {
+            firstCancelled = true
+            throw e
+          }
+        } else {
+          OperationResult.Success(secondFeed)
+        }
+      }
+
+      var pagingRefreshes = 0
+      progressChangeNotifier.notify(setOf("b1"))
+      runCurrent()
+      assertEquals(4L, viewModel.finishedChanges.value)
+      viewModel.refreshOnFinishedChange { pagingRefreshes++ }
+      assertEquals(1, pagingRefreshes)
+
+      // A second change cancels the in-flight continue-listening call instead of running a concurrent duplicate
+      finishedChanges.value++
+      runCurrent()
+      assertEquals(5L, viewModel.finishedChanges.value)
+      assertTrue(firstCancelled)
+      assertEquals(secondFeed, viewModel.continueListening.value)
+      repeat(2) { viewModel.refreshOnFinishedChange { pagingRefreshes++ } }
+      assertEquals(2, pagingRefreshes)
+      assertEquals(listOf(false), observedUpdating)
+      assertFalse(viewModel.recentBookUpdating.value)
+
+      updatingCollector.cancel()
+    }
+
+  @Test
+  fun `a finished mark emitting finishedChanges and fromFinishedMark notification refreshes once`() =
+    runTest {
+      every { preferences.getPreferredLibrary() } returns Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
+      coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(ContinueListening())
+
+      var pagingRefreshes = 0
+      finishedChanges.value++
+      progressChangeNotifier.notify(setOf("b1"), fromFinishedMark = true)
+      runCurrent()
+      viewModel.refreshOnFinishedChange { pagingRefreshes++ }
+
+      assertEquals(4L, viewModel.finishedChanges.value)
+      assertEquals(1, pagingRefreshes)
+      coVerify(exactly = 1) { mediaChannel.fetchContinueListening("lib-1") }
+    }
 
   @Nested
   inner class SearchState {

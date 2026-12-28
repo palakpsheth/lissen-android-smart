@@ -8,7 +8,6 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
-import io.mockk.slot
 import io.mockk.unmockkAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -19,18 +18,23 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedFinishedMarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
+import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
 import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
 import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.Book
+import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.FinishedMark
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
@@ -46,6 +50,7 @@ import org.grakovne.lissen.domain.SeriesInProgress
 import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -59,25 +64,35 @@ class LocalCacheRepositoryTest {
   private val cachedBookRepository = mockk<CachedBookRepository>(relaxed = true)
   private val cachedLibraryRepository = mockk<CachedLibraryRepository>(relaxed = true)
   private val cachedBookmarkRepository = mockk<CachedBookmarkRepository>(relaxed = true)
+  private val cachedFinishedMarkRepository = mockk<CachedFinishedMarkRepository>(relaxed = true)
   private val offlineSessionRepository = mockk<OfflineSessionRepository>(relaxed = true)
   private val catalogRepository = mockk<CatalogRepository>(relaxed = true)
   private val database = mockk<LocalCacheStorage>(relaxed = true)
   private val pendingActionDao = mockk<PendingActionDao>(relaxed = true)
+  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
   private val outboxGate = OutboxGate()
 
   private lateinit var repository: LocalCacheRepository
 
   @BeforeEach
   fun setUp() {
+    coEvery { cachedFinishedMarkRepository.fetchMark(any()) } returns null
+    coEvery { pendingActionDao.fetchById(any()) } returns null
+    mockkStatic("androidx.room.RoomDatabaseKt")
+    coEvery { database.withTransaction(captureCoroutine<suspend () -> Any?>()) } coAnswers
+      { coroutine<suspend () -> Any?>().captured.invoke() }
+
     repository =
       LocalCacheRepository(
         cachedBookRepository = cachedBookRepository,
         cachedLibraryRepository = cachedLibraryRepository,
         cachedBookmarkRepository = cachedBookmarkRepository,
+        cachedFinishedMarkRepository = cachedFinishedMarkRepository,
         offlineSessionRepository = offlineSessionRepository,
         catalogRepository = catalogRepository,
         database = database,
         pendingActionDao = pendingActionDao,
+        pendingActionRepository = pendingActionRepository,
         outboxGate = outboxGate,
       )
   }
@@ -508,7 +523,7 @@ class LocalCacheRepositoryTest {
         val result = repository.syncProgress(item, progress)
 
         assertInstanceOfSuccess(result)
-        coVerify { cachedBookRepository.syncProgress(item, progress) }
+        coVerify { cachedBookRepository.syncProgress(item, progress, markedFinished = false) }
       }
 
     @Test
@@ -643,12 +658,8 @@ class LocalCacheRepositoryTest {
   @Nested
   inner class ApplyProgressMark {
     @Test
-    fun `upserts progress, enqueues outbox row and removes stale offline sessions in one transaction`() =
+    fun `upserts progress, enqueues outbox row, drops cached marks and removes stale offline sessions in one transaction`() =
       runBlocking {
-        mockkStatic("androidx.room.RoomDatabaseKt")
-        val blockSlot = slot<suspend () -> Unit>()
-        coEvery { database.withTransaction(capture(blockSlot)) } coAnswers { blockSlot.captured.invoke() }
-
         val offlineSession =
           OfflineSession(
             id = "sess-1",
@@ -703,16 +714,34 @@ class LocalCacheRepositoryTest {
           pendingActionDao
             .upsert(match { it.id == "progress:b1" && it.type == PendingActionType.PROGRESS_UPDATE.name && it.updatedAt == 500L })
         }
+        coVerify { cachedFinishedMarkRepository.deleteByIds(listOf("b1")) }
         coVerify { pendingActionDao.deleteByIds(listOf("offline_session:sess-1")) }
+      }
+
+    @Test
+    fun `chunk-deletes cached_finished_mark rows in batches of 500`() =
+      runBlocking {
+        val ids = (1..505).map { "b$it" }
+        val deletedChunks = mutableListOf<List<String>>()
+        coEvery { pendingActionDao.fetchByType(PendingActionType.OFFLINE_SESSION.name) } returns emptyList()
+        coEvery { cachedFinishedMarkRepository.deleteByIds(capture(deletedChunks)) } answers {
+          firstArg<List<String>>().size
+        }
+
+        repository.applyProgressMark(
+          bookIds = ids,
+          isFinished = true,
+          outboxPayloads = emptyList(),
+          now = 500L,
+        )
+
+        assertEquals(listOf(500, 5), deletedChunks.map { it.size })
+        assertEquals(ids.toSet(), deletedChunks.flatten().toSet())
       }
 
     @Test
     fun `same-millisecond replacement applyProgressMark advances outbox updatedAt monotonically`() =
       runBlocking {
-        mockkStatic("androidx.room.RoomDatabaseKt")
-        val blockSlot = slot<suspend () -> Unit>()
-        coEvery { database.withTransaction(capture(blockSlot)) } coAnswers { blockSlot.captured.invoke() }
-
         val rows = linkedMapOf<String, PendingActionEntity>()
         coEvery { pendingActionDao.fetchById(any()) } answers { rows[firstArg()] }
         coEvery { pendingActionDao.upsert(any()) } answers {
@@ -750,5 +779,319 @@ class LocalCacheRepositoryTest {
   private fun assertInstanceOfError(result: OperationResult<*>) {
     assertTrue(result is OperationResult.Error, "expected error, got $result")
     assertEquals(OperationError.InternalError, (result as OperationResult.Error).code)
+  }
+
+  @Nested
+  inner class Finished {
+    private val item = cachedItem(listOf(chapter("c0", 0.0, 60.0), chapter("c1", 60.0, 100.0)))
+    private val progress = PlaybackProgress(currentTotalTime = 5.0, currentChapterTime = 5.0)
+
+    @Test
+    fun `setting the mark stores it as pending and writes the position`() =
+      runBlocking {
+        val before = System.currentTimeMillis()
+
+        repository.setFinished(item, finished = true, totalPosition = 5.0)
+
+        coVerify {
+          cachedFinishedMarkRepository.upsertMark(
+            match {
+              it == FinishedMark("book", 5.0, 100.0, it.markedAt, FinishedMarkSyncState.PENDING_CREATE) &&
+                it.markedAt in before..System.currentTimeMillis()
+            },
+          )
+        }
+        coVerify { cachedBookRepository.syncProgress(item, match { it.currentTotalTime == 5.0 }, markedFinished = true) }
+      }
+
+    @Test
+    fun `dropping the mark is stored as pending too`() =
+      runBlocking {
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } returns true
+
+        repository.setFinished(item, finished = false, totalPosition = 5.0)
+
+        coVerify {
+          cachedFinishedMarkRepository.upsertMark(
+            match { it == FinishedMark("book", 5.0, 100.0, it.markedAt, FinishedMarkSyncState.PENDING_DELETE) },
+          )
+        }
+        coVerify { cachedBookRepository.syncProgress(item, match { it.currentTotalTime == 5.0 }, markedFinished = false) }
+        coVerify(exactly = 0) { cachedFinishedMarkRepository.deleteMark(any(), any()) }
+      }
+
+    @Test
+    fun `only listening to the end again cancels a mark drop that has not reached the server`() =
+      runBlocking {
+        val dropped =
+          FinishedMark("book", currentTime = 99.5, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns dropped
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } answers { secondArg<PlaybackProgress>().currentTotalTime >= 99.0 }
+
+        repository.syncProgress(item, progress.copy(currentTotalTime = 99.5))
+        repository.syncProgress(item, progress.copy(currentTotalTime = 99.9))
+        coVerify(exactly = 0) { cachedFinishedMarkRepository.deleteMark(any(), any()) }
+        coVerify(exactly = 2) { cachedBookRepository.clearFinished("book") }
+
+        repository.syncProgress(item, progress.copy(currentTotalTime = 40.0))
+        coVerify(exactly = 1) { cachedFinishedMarkRepository.upsertMark(dropped.copy(currentTime = 40.0)) }
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns dropped.copy(currentTime = 40.0)
+
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 1) { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE) }
+      }
+
+    @Test
+    fun `a mark dropped while a sync is being stored is kept`() =
+      runBlocking {
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns
+          FinishedMark("book", currentTime = 5.0, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.SYNCED)
+        coEvery { cachedBookRepository.syncProgress(item, progress, any()) } returns true
+
+        repository.syncProgress(item, progress)
+
+        coVerify(exactly = 0) { cachedFinishedMarkRepository.deleteMark(any(), any()) }
+      }
+
+    @Test
+    fun `a server answer older than the user's tap is not adopted`() =
+      runBlocking {
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns
+          FinishedMark("book", currentTime = 5.0, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.PENDING_CREATE)
+
+        repository.adoptProgress("book", MediaProgress(currentTime = 5.0, isFinished = false, lastUpdate = 1L))
+        repository.adoptProgress("book", null)
+
+        coVerify(exactly = 0) { cachedBookRepository.adoptProgress(any(), any()) }
+        coVerify(exactly = 0) { cachedBookRepository.clearFinished(any()) }
+      }
+
+    @Test
+    fun `a book without progress on the server is not finished`() =
+      runBlocking {
+        repository.adoptProgress("book", null)
+
+        coVerify(exactly = 1) { cachedBookRepository.clearFinished("book") }
+      }
+
+    @Test
+    fun `a regular sync keeps a marked book finished`() =
+      runBlocking {
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns
+          FinishedMark("book", currentTime = 5.0, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.SYNCED)
+
+        repository.syncProgress(item, progress)
+
+        coVerify { cachedBookRepository.syncProgress(item, progress, markedFinished = true) }
+      }
+
+    @Test
+    fun `the stored progress is unfinished only together with its mark`() =
+      runBlocking {
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE) } returnsMany listOf(false, true)
+
+        repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE)
+        coVerify(exactly = 0) { cachedBookRepository.clearFinished(any()) }
+
+        repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE)
+        coVerify(exactly = 1) { cachedBookRepository.clearFinished("book") }
+      }
+
+    @Test
+    fun `setFinished uses file duration fallback, guards non-finite position and deletes pending progress`() =
+      runBlocking {
+        val chapterless =
+          cachedItem(emptyList()).copy(
+            files =
+              listOf(
+                BookFile("f1", "part1.mp3", 120.0, 0L, "audio/mpeg"),
+                BookFile("f2", "part2.mp3", 80.0, 0L, "audio/mpeg"),
+              ),
+          )
+        val capturedMarks = mutableListOf<FinishedMark>()
+        coEvery { cachedFinishedMarkRepository.upsertMark(capture(capturedMarks)) } returns Unit
+
+        repository.setFinished(chapterless, finished = true, totalPosition = Double.NaN)
+        repository.setFinished(chapterless, finished = true, totalPosition = Double.POSITIVE_INFINITY)
+        repository.setFinished(chapterless, finished = true, totalPosition = -15.0)
+        repository.setFinished(cachedItem(emptyList()), finished = true, totalPosition = 12.0)
+
+        assertEquals(listOf(200.0, 200.0, 200.0, 0.0), capturedMarks.map { it.duration })
+        assertEquals(listOf(0.0, 0.0, 0.0, 12.0), capturedMarks.map { it.currentTime })
+        coVerify(exactly = 4) { pendingActionDao.delete("progress:book") }
+        coVerify(exactly = 3) {
+          cachedBookRepository.syncProgress(chapterless, PlaybackProgress(currentTotalTime = 0.0, currentChapterTime = 0.0), true)
+        }
+      }
+
+    @Test
+    fun `adoptProgress bails out when a pending progress action exists in outbox`() =
+      runBlocking {
+        coEvery { pendingActionDao.fetchById("progress:book") } returns
+          PendingActionEntity(
+            id = "progress:book",
+            type = PendingActionType.PROGRESS_UPDATE.name,
+            payload = "{}",
+            createdAt = 1L,
+            updatedAt = 1L,
+            attempts = 0,
+            lastError = null,
+            state = PendingActionState.PENDING.name,
+          )
+
+        assertTrue(repository.hasPendingProgressAction("book"))
+        repository.adoptProgress("book", MediaProgress(currentTime = 50.0, isFinished = false, lastUpdate = 999L))
+        repository.adoptProgress("book", null)
+
+        coVerify(exactly = 0) { cachedBookRepository.adoptProgress(any(), any()) }
+        coVerify(exactly = 0) { cachedBookRepository.clearFinished(any()) }
+
+        coEvery { pendingActionDao.fetchById("progress:book") } returns null
+        assertFalse(repository.hasPendingProgressAction("book"))
+      }
+
+    @Test
+    fun `fetchUnsentFinishedIds unions pending finished marks with outbox finished progress updates`() =
+      runBlocking {
+        val adapter = moshi.adapter(ProgressUpdatePayload::class.java)
+        coEvery { cachedFinishedMarkRepository.fetchUnsentIds() } returns setOf("mark-1", "shared")
+        coEvery { pendingActionDao.fetchByType(PendingActionType.PROGRESS_UPDATE.name) } returns
+          listOf(
+            PendingActionEntity(
+              "progress:outbox-done",
+              PendingActionType.PROGRESS_UPDATE.name,
+              adapter.toJson(ProgressUpdatePayload("outbox-done", isFinished = true)),
+              1L,
+              1L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+            PendingActionEntity(
+              "progress:shared",
+              PendingActionType.PROGRESS_UPDATE.name,
+              adapter.toJson(ProgressUpdatePayload("shared", isFinished = true)),
+              1L,
+              1L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+            PendingActionEntity(
+              "progress:outbox-reset",
+              PendingActionType.PROGRESS_UPDATE.name,
+              adapter.toJson(ProgressUpdatePayload("outbox-reset", isFinished = false)),
+              1L,
+              1L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+            PendingActionEntity(
+              "progress:outbox-delete",
+              PendingActionType.PROGRESS_UPDATE.name,
+              adapter.toJson(ProgressUpdatePayload("outbox-delete", deleteProgressId = "mp-1")),
+              1L,
+              1L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+            PendingActionEntity(
+              "progress:bad",
+              PendingActionType.PROGRESS_UPDATE.name,
+              "not-json",
+              1L,
+              1L,
+              0,
+              null,
+              PendingActionState.PENDING.name,
+            ),
+          )
+
+        assertEquals(setOf("mark-1", "shared", "outbox-done"), repository.fetchUnsentFinishedIds())
+      }
+
+    @Test
+    fun `fetchPendingSyncBookIds unions outbox pending books with non-synced finished marks`() =
+      runBlocking {
+        coEvery { pendingActionRepository.pendingBookIds() } returns setOf("b1", "b2")
+        coEvery { cachedFinishedMarkRepository.fetchNonSyncedIds() } returns setOf("b2", "b3")
+
+        assertEquals(setOf("b1", "b2", "b3"), repository.fetchPendingSyncBookIds())
+      }
+
+    @Test
+    fun `fetchPendingFinishedMarks excludes books with pending offline sessions`() =
+      runBlocking {
+        coEvery { cachedFinishedMarkRepository.fetchNonSyncedIds() } returns setOf("b1", "b2", "b3")
+        coEvery { offlineSessionRepository.pendingLibraryItemIds() } returns setOf("b2")
+
+        assertEquals(listOf("b1", "b3"), repository.fetchPendingFinishedMarks())
+      }
+
+    @Test
+    fun `online unmark at the end suppresses re-finishing on subsequent syncProgress at the end until position moves back`() =
+      runBlocking {
+        var storedMark: FinishedMark? =
+          FinishedMark("book", currentTime = 99.8, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } answers { storedMark }
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 7L) } answers {
+          val matched = storedMark?.syncState == FinishedMarkSyncState.PENDING_DELETE && storedMark?.markedAt == 7L
+          if (matched) storedMark = null
+          matched
+        }
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 99L) } returns false
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } answers {
+          secondArg<PlaybackProgress>().currentTotalTime >= 99.0
+        }
+
+        // Mismatched markedAt neither drops the mark nor clears finished
+        assertFalse(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 99L))
+        coVerify(exactly = 0) { cachedBookRepository.clearFinished(any()) }
+
+        assertTrue(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 7L))
+        coVerify(exactly = 1) { cachedBookRepository.clearFinished("book") }
+
+        // Playback stays at the end after online unmark acknowledgement: must NOT re-finish
+        repository.syncProgress(item, progress.copy(currentTotalTime = 99.9))
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // Moving away from the end clears the unmarked-at-end guard
+        repository.syncProgress(item, progress.copy(currentTotalTime = 40.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // Listening to the end again now finishes normally
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // dropAllFinishedMarks also clears the unmarked-at-end guard
+        storedMark =
+          FinishedMark("book", currentTime = 99.8, duration = 100.0, markedAt = 8L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 8L) } answers {
+          storedMark = null
+          true
+        }
+        assertTrue(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 8L))
+        coVerify(exactly = 4) { cachedBookRepository.clearFinished("book") }
+        repository.dropAllFinishedMarks()
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 4) { cachedBookRepository.clearFinished("book") }
+      }
+
+    @Test
+    fun `setFinished assigns strictly monotonic markedAt when existing mark timestamp is at or ahead of wall clock`() =
+      runBlocking {
+        val futureMarkedAt = System.currentTimeMillis() + 60_000L
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns
+          FinishedMark("book", currentTime = 10.0, duration = 100.0, markedAt = futureMarkedAt, syncState = FinishedMarkSyncState.SYNCED)
+        val captured = mutableListOf<FinishedMark>()
+        coEvery { cachedFinishedMarkRepository.upsertMark(capture(captured)) } returns Unit
+
+        repository.setFinished(item, finished = false, totalPosition = 10.0)
+
+        assertEquals(futureMarkedAt + 1L, captured.single().markedAt)
+      }
   }
 }

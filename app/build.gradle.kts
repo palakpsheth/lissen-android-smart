@@ -97,10 +97,10 @@ android {
     applicationId = "com.triplicatebio.lissen"
     minSdk = 28
     targetSdk = 37
-    val upstreamVersionCode = 11402
-    val forkPatch = 2
+    val upstreamVersionCode = 11404
+    val forkPatch = 1
     versionCode = upstreamVersionCode * 100 + forkPatch
-    versionName = "1.14.2-smart.2"
+    versionName = "1.14.4-smart.1"
 
     manifestPlaceholders["oauthScheme"] = "lissensmart"
     buildConfigField("String", "OAUTH_SCHEME", "\"lissensmart\"")
@@ -256,6 +256,7 @@ dependencies {
   
   testImplementation(libs.junit.jupiter)
   testImplementation(libs.mockk)
+  testImplementation(libs.androidx.paging.testing)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.mockwebserver)
   testRuntimeOnly(libs.junit.platform.launcher)

@@ -15,6 +15,14 @@ How fork builds are signed, released on GitHub and published to Google Play. Cre
 - Play App Signing re-signs the app, so Play installs and GitHub APKs have different signatures. Users switching between the two sources must uninstall first.
 - Back up the Play upload key and its password. If lost, Play Console can reset the upload key; the app signing key is Google-held.
 
+## Pre-release upstream check (mandatory)
+
+Before cutting any fork release or pushing a `v*` tag, **always check upstream first** and sync any new upstream commits via a merge-commit PR (`AGENTS.md §1`):
+
+```bash
+git fetch upstream && git log --oneline upstream/main ^HEAD
+```
+
 ## GitHub Actions
 
 `.github/workflows/release_smart.yml` runs on tag `v*` (e.g. `v1.13.12-smart.1`) or manually:

@@ -4,6 +4,7 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookmarkDao
+import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedLibraryDao
 import org.grakovne.lissen.content.cache.persistent.dao.CatalogDao
 import org.grakovne.lissen.content.cache.persistent.dao.DownloadQueueDao
@@ -14,6 +15,7 @@ import org.grakovne.lissen.content.cache.persistent.entity.BookFileEntity
 import org.grakovne.lissen.content.cache.persistent.entity.BookGenreEntity
 import org.grakovne.lissen.content.cache.persistent.entity.BookPlaylistEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CachedBookmarkEntity
+import org.grakovne.lissen.content.cache.persistent.entity.CachedFinishedMarkEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CachedLibraryEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookEntity
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookSeriesEntity
@@ -33,6 +35,7 @@ import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
     MediaProgressEntity::class,
     CachedLibraryEntity::class,
     CachedBookmarkEntity::class,
+    CachedFinishedMarkEntity::class,
     PendingActionEntity::class,
     DownloadQueueEntity::class,
     CatalogBookEntity::class,
@@ -40,13 +43,15 @@ import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
     CatalogSeriesEntity::class,
     CatalogStateEntity::class,
   ],
-  version = 27,
+  version = 28,
   exportSchema = true,
 )
 abstract class LocalCacheStorage : RoomDatabase() {
   abstract fun cachedBookDao(): CachedBookDao
 
   abstract fun cachedBookmarkDao(): CachedBookmarkDao
+
+  abstract fun cachedFinishedMarkDao(): CachedFinishedMarkDao
 
   abstract fun cachedLibraryDao(): CachedLibraryDao
 

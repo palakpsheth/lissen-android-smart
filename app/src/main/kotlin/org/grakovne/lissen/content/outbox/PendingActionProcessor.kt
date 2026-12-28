@@ -26,6 +26,7 @@ import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkPayload
 import org.grakovne.lissen.domain.BookmarkSyncState
@@ -41,6 +42,7 @@ import org.grakovne.lissen.playback.service.OfflineSessionUploadResult
 import org.grakovne.lissen.playback.service.SyncStateStore
 import org.grakovne.lissen.playback.service.retryDelayMillis
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -57,28 +59,8 @@ class PendingActionProcessor
     private val progressChangeNotifier: ProgressChangeNotifier,
     private val syncState: SyncStateStore,
     private val outboxGate: OutboxGate,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
   ) : RunningComponent {
-    constructor(
-      pendingActions: PendingActionRepository,
-      mediaProvider: LissenMediaProvider,
-      offlineSessionSyncService: OfflineSessionSyncService,
-      localCacheRepository: LocalCacheRepository,
-      networkService: NetworkService,
-      sessionPreferences: SessionPreferences,
-      progressChangeNotifier: ProgressChangeNotifier,
-      syncState: SyncStateStore,
-    ) : this(
-      pendingActions = pendingActions,
-      mediaProvider = mediaProvider,
-      offlineSessionSyncService = offlineSessionSyncService,
-      localCacheRepository = localCacheRepository,
-      networkService = networkService,
-      sessionPreferences = sessionPreferences,
-      progressChangeNotifier = progressChangeNotifier,
-      syncState = syncState,
-      outboxGate = OutboxGate(),
-    )
-
     private val progressAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
 
@@ -94,11 +76,13 @@ class PendingActionProcessor
     private var drainJob: Job? = null
     private var drainRequested = false
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val finishedMarkAttempts = AtomicInteger(0)
 
     internal var retryDelayProvider: (Int) -> Long = ::retryDelayMillis
 
     override fun onCreate() {
       pendingActions.setOnEnqueued { requestDrain() }
+      cachedFinishedMarkProvider.setOnRetryNeeded { requestDrain() }
       scope.launch {
         pendingActions.resetBlocked()
         combine(
@@ -111,6 +95,8 @@ class PendingActionProcessor
           .collect { readyKey ->
             if (readyKey != null) {
               requestDrain()
+            } else {
+              finishedMarkAttempts.set(0)
             }
           }
       }
@@ -136,12 +122,14 @@ class PendingActionProcessor
     }
 
     suspend fun cancelDrain() {
+      finishedMarkAttempts.set(0)
       val jobToCancel =
         synchronized(jobLock) {
           drainRequested = false
           drainJob.also { drainJob = null }
         }
       jobToCancel?.cancelAndJoin()
+      finishedMarkAttempts.set(0)
     }
 
     suspend fun dropAll() {
@@ -160,8 +148,14 @@ class PendingActionProcessor
 
           val delayMs = drainOnce()
           if (delayMs != null) {
-            if (!isNetworkOnline()) break
-            if (!waitForBackoffOrWake(delayMs)) break
+            if (!isNetworkOnline()) {
+              finishedMarkAttempts.set(0)
+              break
+            }
+            if (!waitForBackoffOrWake(delayMs)) {
+              finishedMarkAttempts.set(0)
+              break
+            }
             continue
           }
 
@@ -221,7 +215,6 @@ class PendingActionProcessor
         outboxGate.withDbLock {
           outboxGate.generation() to pendingActions.fetchPending()
         }
-      if (actions.isEmpty()) return null
 
       var offlineSessionsAttempted = false
       var index = 0
@@ -263,7 +256,16 @@ class PendingActionProcessor
         }
       }
 
-      return null
+      if (outboxGate.generation() != generation) return null
+      val markErrors = mediaProvider.uploadFinishedMarks()
+      if (outboxGate.generation() != generation) return null
+
+      return if (markErrors.any { it.isTransientFailure() }) {
+        retryDelayProvider(finishedMarkAttempts.getAndIncrement())
+      } else {
+        finishedMarkAttempts.set(0)
+        null
+      }
     }
 
     private fun findConsecutiveProgressEnd(
@@ -304,23 +306,50 @@ class PendingActionProcessor
       val succeededIds = linkedSetOf<String>()
 
       for ((row, payload) in deleteRows) {
-        if (outboxGate.generation() != generation) return null
+        if (outboxGate.generation() != generation) {
+          flushProgressInvalidation(succeededIds, generation)
+          return null
+        }
         val progressId = payload.deleteProgressId ?: continue
-        val result = mediaProvider.deleteMediaProgress(progressId)
-        if (result.isDeleteSuccess()) {
-          val committed =
-            outboxGate.withDbLockIfGeneration(generation) {
-              pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
-              true
+        var aborted = false
+        val delay =
+          withProgressAccess(listOf(payload.libraryItemId)) {
+            val stillCurrent = isRowStillCurrent(row, generation)
+            if (stillCurrent == null) {
+              aborted = true
+              return@withProgressAccess null
             }
-          if (committed == null) return null
-          succeededIds += payload.libraryItemId
-        } else if (result is OperationResult.Error) {
-          val delay = handleFailure(row, result.code, generation)
-          if (delay != null) {
-            flushProgressInvalidation(succeededIds, generation)
-            return delay
+            if (!stillCurrent) {
+              return@withProgressAccess null
+            }
+
+            val result = mediaProvider.deleteMediaProgress(progressId)
+            if (result.isDeleteSuccess()) {
+              val deleted =
+                outboxGate.withDbLockIfGeneration(generation) {
+                  pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
+                }
+              if (deleted == null) {
+                aborted = true
+                return@withProgressAccess null
+              }
+              if (deleted) {
+                succeededIds += payload.libraryItemId
+              }
+              null
+            } else if (result is OperationResult.Error) {
+              handleFailure(row, result.code, generation)
+            } else {
+              null
+            }
           }
+        if (aborted) {
+          flushProgressInvalidation(succeededIds, generation)
+          return null
+        }
+        if (delay != null) {
+          flushProgressInvalidation(succeededIds, generation)
+          return delay
         }
       }
 
@@ -330,68 +359,122 @@ class PendingActionProcessor
           return null
         }
 
-        val requests = patchRows.map { (_, payload) -> payload.toBatchUpdateRequest() }
-        when (val batchResult = mediaProvider.batchUpdateMediaProgress(requests)) {
-          is OperationResult.Success -> {
-            val committed =
+        var aborted = false
+        val delay =
+          withProgressAccess(patchRows.map { (_, payload) -> payload.libraryItemId }) {
+            val activePatchRows =
               outboxGate.withDbLockIfGeneration(generation) {
-                patchRows.forEach { (row, _) ->
-                  pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
-                }
-                true
+                val currentById = pendingActions.fetchPending().associateBy { it.id }
+                patchRows.filter { (row, _) -> currentById[row.id]?.updatedAt == row.updatedAt }
               }
-            if (committed == null) return null
-            patchRows.forEach { (_, payload) -> succeededIds += payload.libraryItemId }
-          }
+            if (activePatchRows == null) {
+              aborted = true
+              return@withProgressAccess null
+            }
+            if (activePatchRows.isEmpty()) {
+              return@withProgressAccess null
+            }
 
-          is OperationResult.Error -> {
-            if (shouldFallbackToSingleProgress(batchResult.code, patchRows.size)) {
-              for ((row, payload) in patchRows) {
-                if (outboxGate.generation() != generation) {
-                  flushProgressInvalidation(succeededIds, generation)
-                  return null
-                }
-                val singleResult =
-                  mediaProvider.updateMediaProgress(
-                    payload.libraryItemId,
-                    payload.toSingleUpdateRequest(),
-                  )
-                when (singleResult) {
-                  is OperationResult.Success -> {
-                    val committed =
-                      outboxGate.withDbLockIfGeneration(generation) {
-                        pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
-                        true
+            val requests = activePatchRows.map { (_, payload) -> payload.toBatchUpdateRequest() }
+            when (val batchResult = mediaProvider.batchUpdateMediaProgress(requests)) {
+              is OperationResult.Success -> {
+                val deletedIds =
+                  outboxGate.withDbLockIfGeneration(generation) {
+                    activePatchRows.mapNotNull { (row, payload) ->
+                      if (pendingActions.deleteIfUnchanged(row.id, row.updatedAt)) {
+                        payload.libraryItemId
+                      } else {
+                        null
                       }
-                    if (committed == null) return null
-                    succeededIds += payload.libraryItemId
-                  }
-
-                  is OperationResult.Error -> {
-                    val delay = handleFailure(row, singleResult.code, generation)
-                    if (delay != null) {
-                      flushProgressInvalidation(succeededIds, generation)
-                      return delay
                     }
                   }
+                if (deletedIds == null) {
+                  aborted = true
+                  return@withProgressAccess null
                 }
+                succeededIds += deletedIds
+                null
               }
-            } else if (batchResult.code.isTransientFailure()) {
-              val delay = handleFailure(patchRows.first().first, batchResult.code, generation)
-              flushProgressInvalidation(succeededIds, generation)
-              return delay
-            } else {
-              for ((row, _) in patchRows) {
-                handleFailure(row, batchResult.code, generation)
+
+              is OperationResult.Error -> {
+                if (shouldFallbackToSingleProgress(batchResult.code, activePatchRows.size)) {
+                  for ((row, payload) in activePatchRows) {
+                    val stillCurrent = isRowStillCurrent(row, generation)
+                    if (stillCurrent == null) {
+                      aborted = true
+                      return@withProgressAccess null
+                    }
+                    if (!stillCurrent) continue
+
+                    val singleResult =
+                      mediaProvider.updateMediaProgress(
+                        payload.libraryItemId,
+                        payload.toSingleUpdateRequest(),
+                      )
+                    when (singleResult) {
+                      is OperationResult.Success -> {
+                        val deleted =
+                          outboxGate.withDbLockIfGeneration(generation) {
+                            pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
+                          }
+                        if (deleted == null) {
+                          aborted = true
+                          return@withProgressAccess null
+                        }
+                        if (deleted) {
+                          succeededIds += payload.libraryItemId
+                        }
+                      }
+
+                      is OperationResult.Error -> {
+                        val singleDelay = handleFailure(row, singleResult.code, generation)
+                        if (singleDelay != null) {
+                          return@withProgressAccess singleDelay
+                        }
+                      }
+                    }
+                  }
+                  null
+                } else if (batchResult.code.isTransientFailure()) {
+                  handleFailure(activePatchRows.first().first, batchResult.code, generation)
+                } else {
+                  for ((row, _) in activePatchRows) {
+                    handleFailure(row, batchResult.code, generation)
+                  }
+                  null
+                }
               }
             }
           }
+
+        if (aborted) {
+          flushProgressInvalidation(succeededIds, generation)
+          return null
+        }
+        if (delay != null) {
+          flushProgressInvalidation(succeededIds, generation)
+          return delay
         }
       }
 
       flushProgressInvalidation(succeededIds, generation)
       return null
     }
+
+    private suspend fun <T> withProgressAccess(
+      bookIds: Collection<String>,
+      block: suspend () -> T,
+    ): T = cachedFinishedMarkProvider.withBookProgressAccess(bookIds, block)
+
+    private suspend fun isRowStillCurrent(
+      row: PendingAction,
+      generation: Long,
+    ): Boolean? =
+      outboxGate.withDbLockIfGeneration(generation) {
+        pendingActions.fetchById(row.id)?.let { current ->
+          current.state == PendingActionState.PENDING && current.updatedAt == row.updatedAt
+        } == true
+      }
 
     private suspend fun flushProgressInvalidation(
       succeededIds: Set<String>,

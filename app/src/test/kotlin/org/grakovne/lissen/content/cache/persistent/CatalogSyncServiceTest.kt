@@ -343,4 +343,36 @@ class CatalogSyncServiceTest {
       coVerify(exactly = 1) { catalogRepository.replaceCatalog(any(), any(), any(), any()) }
       coVerify(exactly = 1) { catalogRepository.applyRemoteProgress(any(), any(), any()) }
     }
+
+  @Test
+  fun `syncOnce passes union of pending outbox actions and pending finished marks to applyRemoteProgress`() =
+    runTest {
+      val localCacheRepository = mockk<LocalCacheRepository>()
+      coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("mark-book", "pending-book")
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+          outboxGate = OutboxGate(),
+          localCacheRepository = localCacheRepository,
+        )
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+
+      assertTrue(service.syncOnce(force = true))
+
+      coVerify(exactly = 1) { localCacheRepository.fetchPendingSyncBookIds() }
+      coVerify(exactly = 0) { pendingActionRepository.pendingBookIds() }
+      coVerify(exactly = 1) {
+        catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book", "mark-book"))
+      }
+    }
 }

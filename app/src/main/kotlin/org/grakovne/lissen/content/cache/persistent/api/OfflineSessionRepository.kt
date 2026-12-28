@@ -4,6 +4,7 @@ import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
+import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.PendingActionType
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.accumulateOfflineSession
@@ -58,10 +59,20 @@ class OfflineSessionRepository
       pendingActions
         .fetchPending()
         .asSequence()
-        .filter { it.type == PendingActionType.OFFLINE_SESSION }
+        .filter { it.type == PendingActionType.OFFLINE_SESSION && it.state == PendingActionState.PENDING }
         .mapNotNull { decodeSession(it.payload) }
         .sortedBy { it.startedAt }
         .toList()
+
+    suspend fun pendingLibraryItemIds(): Set<String> =
+      pendingActions
+        .fetchPending()
+        .asSequence()
+        .filter { it.type == PendingActionType.OFFLINE_SESSION && it.state == PendingActionState.PENDING }
+        .mapNotNull { decodeSession(it.payload)?.libraryItemId?.takeIf(String::isNotBlank) }
+        .toSet()
+
+    suspend fun hasSessions(libraryItemId: String): Boolean = libraryItemId.isNotBlank() && libraryItemId in pendingLibraryItemIds()
 
     suspend fun drop(ids: Collection<String>) {
       if (ids.isEmpty()) return

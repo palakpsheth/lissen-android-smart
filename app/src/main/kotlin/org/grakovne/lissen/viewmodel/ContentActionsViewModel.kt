@@ -35,6 +35,7 @@ import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.DownloadOption
 import org.grakovne.lissen.domain.DownloadQueueState
+import org.grakovne.lissen.domain.FinishedMarkSyncState
 import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.SeriesActionTarget
@@ -95,7 +96,9 @@ class ContentActionsViewModel
         }
       val pendingAction =
         pendingActionRepository.fetchById(PendingActionRepository.progressActionId(bookId))
-      val pendingSync = pendingAction != null
+      val pendingSync =
+        pendingAction != null ||
+          localCacheRepository.fetchFinishedMark(bookId)?.let { it.syncState != FinishedMarkSyncState.SYNCED } == true
       val syncFailed = pendingAction?.state == PendingActionState.BLOCKED
 
       return BookActionState(
@@ -119,6 +122,7 @@ class ContentActionsViewModel
           .map { Unit },
         pendingActionRepository.observeCount(PendingActionRepository.progressActionId(bookId)).map { Unit },
         localCacheRepository.observeMediaProgress(bookId).map { Unit },
+        localCacheRepository.observeFinishedMark(bookId).distinctUntilChanged().map { Unit },
       ).map { bookActionState(bookId) }
         .distinctUntilChanged()
 
@@ -158,15 +162,6 @@ class ContentActionsViewModel
           normalizedIds.filter { bookId -> existingProgress[bookId].hasRemovableProgress() }
         }
       if (targetIds.isEmpty()) return
-
-      val playingId = mediaRepository.playingBook.value?.id
-      val marksPlayingBook = playingId != null && playingId in targetIds
-      if (marksPlayingBook) {
-        withContext(Dispatchers.Main.immediate) {
-          playbackSynchronizationService.resetForManualMark(playingId)
-          mediaRepository.restartFromBeginning(isFinished = isFinished)
-        }
-      }
 
       val payloads =
         targetIds.map { bookId ->
@@ -209,6 +204,17 @@ class ContentActionsViewModel
         isFinished = isFinished,
         outboxPayloads = payloads,
       )
+
+      val playingId = mediaRepository.playingBook.value?.id
+      if (playingId != null && playingId in targetIds) {
+        withContext(Dispatchers.Main.immediate) {
+          if (mediaRepository.playingBook.value?.id == playingId) {
+            playbackSynchronizationService.resetForManualMark(playingId)
+            mediaRepository.restartFromBeginning(isFinished = isFinished)
+          }
+        }
+      }
+
       pendingActionProcessor.requestDrain()
       progressChangeNotifier.notify(targetIds.toSet())
     }

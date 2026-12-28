@@ -23,7 +23,6 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
-import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.AllItemsDownloadOption
 import org.grakovne.lissen.domain.Book
@@ -52,7 +51,6 @@ class SeriesViewModelTest {
   private val downloadQueueRepository = mockk<DownloadQueueRepository>(relaxed = true)
   private val downloadCoordinator = mockk<DownloadCoordinator>(relaxed = true)
   private val progressNotifier = ProgressChangeNotifier()
-  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
   private val libraryPreferences = mockk<LibraryPreferences>(relaxed = true)
 
   private val queueFlow = MutableStateFlow<List<DownloadQueueItem>>(emptyList())
@@ -110,7 +108,7 @@ class SeriesViewModelTest {
     coEvery { localCacheRepository.fetchDownloadedIds(any()) } returns emptySet()
     coEvery { localCacheRepository.fetchBookProgressMap(any()) } returns emptyMap()
     coEvery { localCacheRepository.fetchBook(any()) } returns null
-    coEvery { pendingActionRepository.pendingBookIds() } returns emptySet()
+    coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns emptySet()
     coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
     coEvery { mediaChannel.revalidating(any<suspend () -> Any?>()) } coAnswers {
       firstArg<suspend () -> Any?>().invoke()
@@ -124,7 +122,6 @@ class SeriesViewModelTest {
         downloadQueueRepository = downloadQueueRepository,
         downloadCoordinator = downloadCoordinator,
         progressChangeNotifier = progressNotifier,
-        pendingActionRepository = pendingActionRepository,
         libraryPreferences = libraryPreferences,
       )
   }
@@ -365,6 +362,7 @@ class SeriesViewModelTest {
 
       coEvery { localCacheRepository.fetchBookProgressMap(any()) } returns
         mapOf("b1" to BookProgress("b1", 0.0, 0.0, true, 5_000L))
+      coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("b1")
       progressNotifier.notify(setOf("b1"))
       testScheduler.advanceUntilIdle()
 
@@ -373,6 +371,7 @@ class SeriesViewModelTest {
         viewModel.state.value.books[0]
           .progressState,
       )
+      coVerify(atLeast = 2) { localCacheRepository.fetchPendingSyncBookIds() }
     }
 
   @Test
@@ -502,7 +501,7 @@ class SeriesViewModelTest {
         OperationResult.Success(
           listOf(BookProgress("b1", currentTime = 50.0, progress = 0.5, isFinished = false, lastUpdate = 9_000L)),
         )
-      coEvery { pendingActionRepository.pendingBookIds() } returns setOf("b1")
+      coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("b1")
       coEvery { localCacheRepository.fetchBookProgressMap(any()) } returns
         mapOf("b1" to BookProgress("b1", currentTime = 0.0, progress = 0.0, isFinished = true, lastUpdate = 1_000L))
 

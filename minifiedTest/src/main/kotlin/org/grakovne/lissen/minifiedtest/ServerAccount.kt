@@ -1,10 +1,12 @@
 package org.grakovne.lissen.minifiedtest
 
+import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
 
 data class ServerBook(
   val id: String,
@@ -15,6 +17,7 @@ data class ServerProgress(
   val isFinished: Boolean,
   val currentTime: Double,
   val lastUpdate: Long,
+  val finishedAt: Long?,
 )
 
 class ServerAccount private constructor(
@@ -37,6 +40,7 @@ class ServerAccount private constructor(
       isFinished = json.getBoolean("isFinished"),
       currentTime = json.getDouble("currentTime"),
       lastUpdate = json.getLong("lastUpdate"),
+      finishedAt = json.optLong("finishedAt").takeIf { it > 0 },
     )
   }
 
@@ -47,6 +51,15 @@ class ServerAccount private constructor(
   ) {
     patch("/api/me/progress/$itemId", """{"currentTime":$currentTime}""")
     patch("/api/me/progress/$itemId", """{"isFinished":true}""")
+  }
+
+  /** Dropping the mark resets the position, so the position goes in a second request. */
+  fun unfinishAt(
+    itemId: String,
+    currentTime: Double,
+  ) {
+    patch("/api/me/progress/$itemId", """{"isFinished":false}""")
+    patch("/api/me/progress/$itemId", """{"currentTime":$currentTime}""")
   }
 
   private fun request(path: String) = Request.Builder().url(host + path).header("Authorization", "Bearer $token")
@@ -63,6 +76,8 @@ class ServerAccount private constructor(
   companion object {
     private val JSON = "application/json".toMediaType()
 
+    private const val MAX_QUOTA_WAIT_SECONDS = 600L
+
     private val client = OkHttpClient()
 
     private fun Request.send(): String =
@@ -72,10 +87,44 @@ class ServerAccount private constructor(
         body
       }
 
-    fun login(): ServerAccount {
+    private fun loginRequest(): Request {
       val body = JSONObject().put("username", E2E_USERNAME).put("password", E2E_PASSWORD).toString()
+      return Request
+        .Builder()
+        .url("${E2E_HOST.trimEnd('/')}/login")
+        .post(body.toRequestBody(JSON))
+        .build()
+    }
+
+    /** Sleeps until the next quota window if the server rejects logins as too many; false if it does not. */
+    fun awaitLoginQuota(): Boolean {
+      val resetSeconds =
+        try {
+          client.newCall(loginRequest()).execute().use { response ->
+            if (response.code != 429) return false
+            (response.header("RateLimit-Reset") ?: response.header("Retry-After"))?.toLongOrNull()
+          }
+        } catch (ex: IOException) {
+          Log.w(E2E_TAG, "could not check the login quota", ex)
+          return false
+        }
+      val waitSeconds = (resetSeconds ?: MAX_QUOTA_WAIT_SECONDS).coerceIn(1, MAX_QUOTA_WAIT_SECONDS)
+      Log.w(E2E_TAG, "the server login quota is used up, waiting ${waitSeconds}s")
+      Thread.sleep((waitSeconds + 1) * 1_000)
+      return true
+    }
+
+    fun login(): ServerAccount {
       val host = E2E_HOST.trimEnd('/')
-      val json = JSONObject(Request.Builder().url("$host/login").post(body.toRequestBody(JSON)).build().send())
+      val json =
+        JSONObject(
+          try {
+            loginRequest().send()
+          } catch (ex: AssertionError) {
+            if (!awaitLoginQuota()) throw ex
+            loginRequest().send()
+          },
+        )
       return ServerAccount(
         host = host,
         token = json.getJSONObject("user").getString("accessToken"),

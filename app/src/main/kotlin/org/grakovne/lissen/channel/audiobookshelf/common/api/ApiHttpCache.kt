@@ -11,6 +11,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -83,4 +84,46 @@ class RefreshScope
         activeCount.decrementAndGet()
       }
     }
+  }
+
+@Singleton
+class ProgressVersionTracker
+  @Inject
+  constructor() {
+    private val committed = AtomicLong(0L)
+    private val invalidatedEpoch = AtomicLong(0L)
+    private val handledEpoch = AtomicLong(0L)
+
+    fun invalidate() {
+      invalidatedEpoch.incrementAndGet()
+    }
+
+    fun snapshot(): Snapshot {
+      val currentCommitted = committed.get()
+      val epoch = invalidatedEpoch.get()
+      return Snapshot(
+        committed = currentCommitted,
+        epoch = epoch,
+        isInvalidated = epoch > handledEpoch.get(),
+      )
+    }
+
+    fun commit(
+      candidate: Long,
+      epoch: Long,
+    ) {
+      committed.accumulateAndGet(candidate, ::maxOf)
+      handledEpoch.accumulateAndGet(epoch, ::maxOf)
+    }
+
+    fun reset() {
+      committed.set(0L)
+      handledEpoch.set(invalidatedEpoch.get())
+    }
+
+    data class Snapshot(
+      val committed: Long,
+      val epoch: Long,
+      val isInvalidated: Boolean,
+    )
   }

@@ -1,5 +1,6 @@
 package org.grakovne.lissen.content.cache.persistent.api
 
+import androidx.room.withTransaction
 import androidx.sqlite.db.SimpleSQLiteQuery
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.common.LibraryGrouping
@@ -10,7 +11,9 @@ import org.grakovne.lissen.common.parseSeriesLabels
 import org.grakovne.lissen.common.seriesSequence
 import org.grakovne.lissen.common.seriesSequenceValue
 import org.grakovne.lissen.content.cache.persistent.CatalogBookEntityConverter
+import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
+import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.dao.CatalogDao
 import org.grakovne.lissen.content.cache.persistent.entity.BookSeriesDto
 import org.grakovne.lissen.content.cache.persistent.entity.CatalogBookEntity
@@ -42,18 +45,59 @@ private const val CATALOG_BULK_UPSERT_CHUNK_SIZE = 500
 
 @Singleton
 class CatalogRepository
-  @Inject
-  constructor(
+  private constructor(
     private val dao: CatalogDao,
     private val converter: CatalogBookEntityConverter,
     private val cachedBookDao: CachedBookDao,
+    private val database: LocalCacheStorage?,
+    private val cachedFinishedMarkDao: CachedFinishedMarkDao?,
     private val outboxGate: OutboxGate,
   ) {
+    @Inject
     constructor(
       dao: CatalogDao,
       converter: CatalogBookEntityConverter,
       cachedBookDao: CachedBookDao,
-    ) : this(dao, converter, cachedBookDao, OutboxGate())
+      outboxGate: OutboxGate,
+      cachedFinishedMarkDao: CachedFinishedMarkDao,
+      database: LocalCacheStorage,
+    ) : this(
+      dao,
+      converter,
+      cachedBookDao,
+      database,
+      cachedFinishedMarkDao,
+      outboxGate,
+    )
+
+    constructor(
+      dao: CatalogDao,
+      converter: CatalogBookEntityConverter,
+      cachedBookDao: CachedBookDao,
+    ) : this(
+      dao,
+      converter,
+      cachedBookDao,
+      null,
+      null,
+      OutboxGate(),
+    )
+
+    constructor(
+      dao: CatalogDao,
+      converter: CatalogBookEntityConverter,
+      cachedBookDao: CachedBookDao,
+      cachedFinishedMarkDao: CachedFinishedMarkDao,
+      database: LocalCacheStorage? = null,
+      outboxGate: OutboxGate = OutboxGate(),
+    ) : this(
+      dao,
+      converter,
+      cachedBookDao,
+      database,
+      cachedFinishedMarkDao,
+      outboxGate,
+    )
 
     suspend fun replaceCatalog(
       libraryId: String,
@@ -799,56 +843,75 @@ class CatalogRepository
           .toList()
 
       outboxGate.withDbLock {
-        val toUpsert =
-          if (candidates.isEmpty()) {
-            emptyList()
-          } else {
-            val existingById =
-              candidates
-                .map { it.libraryItemId }
-                .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
-                .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
-                .associateBy { it.bookId }
+        val applyBlock: suspend () -> Unit = {
+          val toUpsert =
+            if (candidates.isEmpty()) {
+              emptyList()
+            } else {
+              val existingById =
+                candidates
+                  .map { it.libraryItemId }
+                  .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
+                  .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
+                  .associateBy { it.bookId }
 
-            candidates.mapNotNull { remote ->
-              val existing = existingById[remote.libraryItemId]
-              if (existing == null || remote.lastUpdate >= existing.lastUpdate) {
-                MediaProgressEntity(
-                  bookId = remote.libraryItemId,
-                  currentTime = remote.currentTime,
-                  isFinished = remote.isFinished,
-                  lastUpdate = remote.lastUpdate,
-                  progressId = remote.progressId ?: existing?.progressId,
-                )
-              } else {
-                null
+              candidates.mapNotNull { remote ->
+                val existing = existingById[remote.libraryItemId]
+                if (existing == null || remote.lastUpdate >= existing.lastUpdate) {
+                  MediaProgressEntity(
+                    bookId = remote.libraryItemId,
+                    currentTime = remote.currentTime,
+                    isFinished = remote.isFinished,
+                    lastUpdate = remote.lastUpdate,
+                    progressId = remote.progressId ?: existing?.progressId,
+                  )
+                } else {
+                  null
+                }
               }
             }
+
+          toUpsert.chunked(CATALOG_BULK_UPSERT_CHUNK_SIZE).forEach { chunk ->
+            cachedBookDao.upsertMediaProgress(chunk)
           }
 
-        toUpsert.chunked(CATALOG_BULK_UPSERT_CHUNK_SIZE).forEach { chunk ->
-          cachedBookDao.upsertMediaProgress(chunk)
-        }
-
-        val staleIds =
-          if (libraryId.isBlank()) {
-            emptyList()
-          } else {
-            val knownLibraryBookIds =
-              buildSet {
-                addAll(dao.fetchBookIdsForLibrary(libraryId))
-                addAll(cachedBookDao.fetchBookIdsForLibrary(libraryId))
+          val staleIds =
+            if (libraryId.isBlank()) {
+              emptyList()
+            } else {
+              val knownLibraryBookIds =
+                buildSet {
+                  addAll(dao.fetchBookIdsForLibrary(libraryId))
+                  addAll(cachedBookDao.fetchBookIdsForLibrary(libraryId))
+                }
+              knownLibraryBookIds.filter { bookId ->
+                bookId !in remoteBookIds && bookId !in pendingBookIds
               }
-            knownLibraryBookIds.filter { bookId ->
-              bookId !in remoteBookIds && bookId !in pendingBookIds
             }
+
+          staleIds.chunked(CATALOG_SQLITE_VARIABLES_LIMIT).forEach { chunk ->
+            cachedBookDao.deleteMediaProgress(chunk)
           }
 
-        staleIds.chunked(CATALOG_SQLITE_VARIABLES_LIMIT).forEach { chunk ->
-          cachedBookDao.deleteMediaProgress(chunk)
+          val clearedFinishedMarkIds =
+            buildSet {
+              toUpsert.forEach { entity ->
+                if (!entity.isFinished) add(entity.bookId)
+              }
+              addAll(staleIds)
+            }
+          clearedFinishedMarkIds.chunked(CATALOG_BULK_UPSERT_CHUNK_SIZE).forEach { chunk ->
+            cachedFinishedMarkDao?.deleteSyncedByIds(chunk)
+          }
+
+          Timber.d("Applied ${toUpsert.size} remote progress row(s) and cleared ${staleIds.size} stale row(s) for library $libraryId")
         }
 
-        Timber.d("Applied ${toUpsert.size} remote progress row(s) and cleared ${staleIds.size} stale row(s) for library $libraryId")
+        if (database != null) {
+          database.withTransaction { applyBlock() }
+        } else {
+          applyBlock()
+        }
       }
     }
 
