@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -39,6 +40,7 @@ import org.grakovne.lissen.playback.SleepTimerFadeService
 import org.grakovne.lissen.playback.service.DefaultTimerActivator
 import org.grakovne.lissen.playback.service.PlaybackTimer
 import org.grakovne.lissen.playback.smart.AmbientTailController
+import org.grakovne.lissen.playback.smart.SmartSleepChimePlayer
 import org.grakovne.lissen.playback.smart.SmartSleepTimerService
 import org.grakovne.lissen.ui.activity.AppActivity
 import org.junit.Assert.assertEquals
@@ -89,6 +91,9 @@ class DefaultTimerActivationE2ETest {
   lateinit var smartSleepTimerService: SmartSleepTimerService
 
   @Inject
+  lateinit var smartSleepChimePlayer: SmartSleepChimePlayer
+
+  @Inject
   lateinit var sleepTimerFadeService: SleepTimerFadeService
 
   @Inject
@@ -116,6 +121,7 @@ class DefaultTimerActivationE2ETest {
 
       override fun after() {
         runOnMain {
+          smartSleepChimePlayer.stop()
           smartSleepTimerService.destroy()
           playbackTimer.stopTimer()
           sleepTimerFadeService.cancelFadeAndRestore()
@@ -396,13 +402,17 @@ class DefaultTimerActivationE2ETest {
     openBook(BOOK_1_ID, play = true)
     composeRule.waitUntil(TIMEOUT_MS) { mediaRepository.timerOption.value == SmartTimerOption }
 
+    val beforeChimeCount = smartSleepChimePlayer.playStartedCount.get()
     var volumeBeforeFade = 1f
     runOnMain { volumeBeforeFade = exoPlayer.volume }
 
-    triggerSmartCanaryExpiry(fadeSeconds = 10)
+    triggerSmartCanaryExpiry(fadeSeconds = 3)
     composeRule.waitUntil(TIMEOUT_MS) {
+      var currentVolume = volumeBeforeFade
+      runOnMain { currentVolume = exoPlayer.volume }
       smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING &&
-        sleepTimerFadeService.isFading.value
+        sleepTimerFadeService.isFading.value &&
+        currentVolume < volumeBeforeFade - 0.05f
     }
 
     var rescued = false
@@ -415,11 +425,25 @@ class DefaultTimerActivationE2ETest {
       smartSleepTimerService.smartSleepPhase.value != SmartSleepPhase.CANARY_FADING &&
         !sleepTimerFadeService.isFading.value
     }
-    // Allow the real SmartSleepChimePlayer AudioTrack worker to execute without disturbing ExoPlayer.
-    Thread.sleep(300L)
+    composeRule.waitUntil(5_000L) {
+      smartSleepChimePlayer.playStartedCount.get() > beforeChimeCount
+    }
 
     var volumeAfterRescue = 0f
-    runOnMain { volumeAfterRescue = exoPlayer.volume }
+    var suppressionReason = -1
+    runOnMain {
+      volumeAfterRescue = exoPlayer.volume
+      suppressionReason = exoPlayer.playbackSuppressionReason
+    }
+    assertTrue(
+      "Real SmartSleepChimePlayer must start chime playback on Canary Fade rescue",
+      smartSleepChimePlayer.playStartedCount.get() > beforeChimeCount,
+    )
+    assertEquals(
+      "Chime playback must not trigger audio-focus suppression on ExoPlayer",
+      Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+      suppressionReason,
+    )
     assertTrue("playback must stay playing after Canary Fade rescue", mediaRepository.isPlaying.value)
     assertEquals(SmartTimerOption, mediaRepository.timerOption.value)
     assertTrue(

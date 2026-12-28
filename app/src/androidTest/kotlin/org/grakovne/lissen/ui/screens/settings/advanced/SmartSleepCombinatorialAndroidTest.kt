@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -20,6 +21,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -54,6 +57,7 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalTestApi::class)
 class SmartSleepCombinatorialAndroidTest {
@@ -538,7 +542,8 @@ class SmartSleepCombinatorialAndroidTest {
     )
     val enabledChanges = mutableListOf<Boolean>()
     val selectedSounds = mutableListOf<ResetChimeSound>()
-    val previews = mutableListOf<Pair<ResetChimeSound, Float>>()
+    val volumeChanges = mutableListOf<Float>()
+    val previews = mutableListOf<Pair<ResetChimeSound?, Float?>>()
     var stopPreviewCalls = 0
 
     composeRule.setContent {
@@ -554,6 +559,7 @@ class SmartSleepCombinatorialAndroidTest {
             currentSettings = currentSettings.copy(resetChimeSound = sound)
           },
           onVolumeChange = { volume ->
+            volumeChanges += volume
             currentSettings = currentSettings.copy(resetChimeVolume = volume)
           },
           onPreview = { sound, volume ->
@@ -566,7 +572,11 @@ class SmartSleepCombinatorialAndroidTest {
     }
 
     composeRule.waitUntilAtLeastOneExists(hasText("Play chime on fade reset"), WAIT_MS)
-    composeRule.onNodeWithText("5%").performScrollTo().assertIsDisplayed()
+    composeRule
+      .onAllNodesWithText("5%")
+      .onFirst()
+      .performScrollTo()
+      .assertIsDisplayed()
 
     // Toggle off and verify sound controls stay visible and interactive while disabled
     composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().performClick()
@@ -591,15 +601,16 @@ class SmartSleepCombinatorialAndroidTest {
       listOf(ResetChimeSound.WARM_BELL, ResetChimeSound.WOOD_TAP, ResetChimeSound.SOFT_CHIME),
       selectedSounds,
     )
-    assertEquals(3, previews.size)
-    assertEquals(ResetChimeSound.WARM_BELL, previews[0].first)
-    assertEquals(0.05f, previews[0].second, 0.001f)
-    assertEquals(ResetChimeSound.WOOD_TAP, previews[1].first)
-    assertEquals(0.05f, previews[1].second, 0.001f)
-    assertEquals(ResetChimeSound.SOFT_CHIME, previews[2].first)
-    assertEquals(0.05f, previews[2].second, 0.001f)
+    assertEquals(
+      listOf(
+        ResetChimeSound.WARM_BELL to null,
+        ResetChimeSound.WOOD_TAP to null,
+        ResetChimeSound.SOFT_CHIME to null,
+      ),
+      previews,
+    )
 
-    // Max volume boundary (100%) + Preview chime button dispatches current sound and volume
+    // Max volume boundary (100%) + Preview chime button dispatches persisted-default preview (null, null)
     composeRule.runOnIdle {
       currentSettings =
         currentSettings.copy(
@@ -608,7 +619,11 @@ class SmartSleepCombinatorialAndroidTest {
         )
     }
     composeRule.waitForIdle()
-    composeRule.onNodeWithText("100%").performScrollTo().assertIsDisplayed()
+    composeRule
+      .onAllNodesWithText("100%")
+      .onFirst()
+      .performScrollTo()
+      .assertIsDisplayed()
 
     composeRule
       .onNode(hasText("Preview chime") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
@@ -616,8 +631,38 @@ class SmartSleepCombinatorialAndroidTest {
       .performClick()
     composeRule.waitForIdle()
     assertEquals(4, previews.size)
-    assertEquals(ResetChimeSound.WARM_BELL, previews[3].first)
-    assertEquals(1.00f, previews[3].second, 0.001f)
+    assertNull(previews[3].first)
+    assertNull(previews[3].second)
+
+    // Drag chime volume slider and verify onVolumeChange emits 5% stepped values within 0.05..1.00
+    val maxVolumeSliderMatcher = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "100%")
+    composeRule.waitUntilAtLeastOneExists(maxVolumeSliderMatcher, WAIT_MS)
+    volumeChanges.clear()
+    val volumeSlider = composeRule.onNode(maxVolumeSliderMatcher)
+    volumeSlider.performScrollTo().assertIsDisplayed()
+    volumeSlider.performTouchInput {
+      swipe(
+        start = Offset(width * 0.25f, centerY),
+        end = Offset(width * 0.75f, centerY),
+        durationMillis = 300L,
+      )
+    }
+    composeRule.waitUntil(WAIT_MS) { volumeChanges.isNotEmpty() }
+    composeRule.waitForIdle()
+    assertTrue("Dragging chime volume slider must emit at least one stepped volume", volumeChanges.isNotEmpty())
+    volumeChanges.forEach { emitted ->
+      assertTrue(
+        "Emitted chime volume $emitted must be in 0.05..1.00",
+        emitted in SleepTimerSettings.MIN_RESET_CHIME_VOLUME..SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+      )
+      val percent = (emitted * 100f).roundToInt()
+      assertEquals("Emitted chime volume $emitted must be a multiple of 5%", 0, percent % 5)
+      assertEquals(percent / 100f, emitted, 0.0001f)
+    }
+    assertTrue(
+      "Dragging right from 100% must lower chime volume (got ${volumeChanges.last()})",
+      volumeChanges.last() < SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+    )
 
     // Leaving composition invokes onStopPreview via DisposableEffect
     assertEquals(0, stopPreviewCalls)

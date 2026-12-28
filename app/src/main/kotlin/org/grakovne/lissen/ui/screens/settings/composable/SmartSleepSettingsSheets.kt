@@ -988,13 +988,7 @@ fun resetChimeSummary(settings: SleepTimerSettings): String {
       ResetChimeSound.WARM_BELL -> stringResource(R.string.reset_chime_sound_warm_bell)
       ResetChimeSound.WOOD_TAP -> stringResource(R.string.reset_chime_sound_wood_tap)
     }
-  val clampedVolume =
-    settings.resetChimeVolume
-      .takeIf { it.isFinite() }
-      ?.coerceIn(
-        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
-        SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
-      ) ?: SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME
+  val clampedVolume = SleepTimerSettings.clampResetChimeVolume(settings.resetChimeVolume)
   return stringResource(
     R.string.smart_sleep_reset_chime_summary,
     styleLabel,
@@ -1008,19 +1002,15 @@ fun SmartSleepResetChimeBottomSheet(
   onEnabledChange: (Boolean) -> Unit,
   onSoundChange: (ResetChimeSound) -> Unit,
   onVolumeChange: (Float) -> Unit,
-  onPreview: (ResetChimeSound, Float) -> Unit,
+  onPreview: (ResetChimeSound?, Float?) -> Unit,
   onStopPreview: () -> Unit,
   onDismissRequest: () -> Unit,
 ) {
-  val latestSound by rememberUpdatedState(settings.resetChimeSound)
-  val safeVolume =
-    settings.resetChimeVolume
-      .takeIf { it.isFinite() }
-      ?.coerceIn(
-        SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
-        SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
-      ) ?: SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME
-  val initialStep = (safeVolume * 20f).roundToInt().coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP)
+  val safeVolume = SleepTimerSettings.clampResetChimeVolume(settings.resetChimeVolume)
+  val initialStep =
+    (safeVolume * (100f / RESET_CHIME_STEP_PERCENT))
+      .roundToInt()
+      .coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP)
   val latestStep by rememberUpdatedState(initialStep)
   val latestOnVolumeChange by rememberUpdatedState(onVolumeChange)
   val latestOnPreview by rememberUpdatedState(onPreview)
@@ -1065,7 +1055,7 @@ fun SmartSleepResetChimeBottomSheet(
         trailing = Icons.Outlined.Check,
         onClick = {
           onSoundChange(ResetChimeSound.SOFT_CHIME)
-          latestOnPreview(ResetChimeSound.SOFT_CHIME, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+          latestOnPreview(ResetChimeSound.SOFT_CHIME, null)
         },
       )
 
@@ -1076,7 +1066,7 @@ fun SmartSleepResetChimeBottomSheet(
         trailing = Icons.Outlined.Check,
         onClick = {
           onSoundChange(ResetChimeSound.WARM_BELL)
-          latestOnPreview(ResetChimeSound.WARM_BELL, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+          latestOnPreview(ResetChimeSound.WARM_BELL, null)
         },
       )
 
@@ -1087,7 +1077,7 @@ fun SmartSleepResetChimeBottomSheet(
         trailing = Icons.Outlined.Check,
         onClick = {
           onSoundChange(ResetChimeSound.WOOD_TAP)
-          latestOnPreview(ResetChimeSound.WOOD_TAP, latestStep * RESET_CHIME_STEP_PERCENT / 100f)
+          latestOnPreview(ResetChimeSound.WOOD_TAP, null)
         },
       )
 
@@ -1115,7 +1105,7 @@ fun SmartSleepResetChimeBottomSheet(
           formatHeader = {
             "${it.roundToInt().coerceIn(RESET_CHIME_MIN_STEP, RESET_CHIME_MAX_STEP) * RESET_CHIME_STEP_PERCENT}%"
           },
-          formatIndex = { it * RESET_CHIME_STEP_PERCENT },
+          formatIndex = { "${it * RESET_CHIME_STEP_PERCENT}%" },
           labeledIndexes = resetChimeLabeledSteps,
           modifier =
             Modifier
@@ -1132,7 +1122,7 @@ fun SmartSleepResetChimeBottomSheet(
         Spacer(modifier = Modifier.height(8.dp))
 
         FilledTonalButton(
-          onClick = { latestOnPreview(latestSound, latestStep * RESET_CHIME_STEP_PERCENT / 100f) },
+          onClick = { latestOnPreview(null, null) },
           modifier = Modifier.fillMaxWidth(),
         ) {
           Icon(

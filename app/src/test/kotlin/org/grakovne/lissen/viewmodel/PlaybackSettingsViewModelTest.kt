@@ -174,6 +174,8 @@ class PlaybackSettingsViewModelTest {
     every { playback.getEqualizer() } returns EqualizerSettings.Default
     every { playback.getSoftwareCodecsEnabled() } returns false
     every { playback.wasSmartSleepPermissionsPromptedOnce() } returns false
+    var nextChimeToken = 0L
+    every { chimePlayer.play(any(), any()) } answers { ++nextChimeToken }
     coEvery { equalizerBandProvider.getCapabilities() } returns EqualizerCapabilities.Unavailable
     every { telemetryStore.getStorageStats(any(), any(), any()) } answers {
       TelemetryStorageStats(
@@ -1144,11 +1146,22 @@ class PlaybackSettingsViewModelTest {
   @Nested
   inner class ResetChimePreferences {
     @Test
-    fun `preferResetChimeEnabled disables chime and stops active preview`() {
+    fun `preferResetChimeEnabled disables chime and stops active preview token`() {
+      viewModel.previewResetChime()
       viewModel.preferResetChimeEnabled(false)
 
       assertFalse(viewModel.sleepTimerSettings.value.resetChimeEnabled)
-      verify(exactly = 1) { chimePlayer.stop() }
+      verify(exactly = 1) { chimePlayer.stopIfCurrent(1L) }
+      verify(exactly = 0) { chimePlayer.stop() }
+    }
+
+    @Test
+    fun `preferResetChimeEnabled disables chime without unconditionally stopping external chimes`() {
+      viewModel.preferResetChimeEnabled(false)
+
+      assertFalse(viewModel.sleepTimerSettings.value.resetChimeEnabled)
+      verify(exactly = 1) { chimePlayer.stopIfCurrent(0L) }
+      verify(exactly = 0) { chimePlayer.stop() }
       verify(exactly = 0) { chimePlayer.play(any(), any()) }
     }
 
@@ -1159,6 +1172,7 @@ class PlaybackSettingsViewModelTest {
       viewModel.preferResetChimeEnabled(true)
 
       assertTrue(viewModel.sleepTimerSettings.value.resetChimeEnabled)
+      verify(exactly = 0) { chimePlayer.stopIfCurrent(any()) }
       verify(exactly = 0) { chimePlayer.stop() }
       verify(exactly = 0) { chimePlayer.play(any(), any()) }
     }
@@ -1169,6 +1183,7 @@ class PlaybackSettingsViewModelTest {
 
       assertEquals(ResetChimeSound.WARM_BELL, viewModel.sleepTimerSettings.value.resetChimeSound)
       verify(exactly = 0) { chimePlayer.play(any(), any()) }
+      verify(exactly = 0) { chimePlayer.stopIfCurrent(any()) }
       verify(exactly = 0) { chimePlayer.stop() }
     }
 
@@ -1287,27 +1302,50 @@ class PlaybackSettingsViewModelTest {
     }
 
     @Test
-    fun `stopResetChimePreview stops active preview playback`() {
+    fun `stopResetChimePreview stops current preview token and resets token to zero`() {
+      viewModel.previewResetChime()
+      viewModel.stopResetChimePreview()
       viewModel.stopResetChimePreview()
 
-      verify(exactly = 1) { chimePlayer.stop() }
+      verify(exactly = 1) { chimePlayer.stopIfCurrent(1L) }
+      verify(exactly = 1) { chimePlayer.stopIfCurrent(0L) }
+      verify(exactly = 0) { chimePlayer.stop() }
     }
 
     @Test
-    fun `onCleared stops active chime preview`() {
+    fun `onCleared without preview stops token zero and never kills live chimes`() {
       val localChimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
       val vm = buildViewModel(chimePlayer = localChimePlayer)
       val store = ViewModelStore()
       val factory =
         object : ViewModelProvider.Factory {
-          @Suppress("UNCHECKED_CAST")
-          override fun <T : ViewModel> create(modelClass: Class<T>): T = vm as T
+          override fun <T : ViewModel> create(modelClass: Class<T>): T = requireNotNull(modelClass.cast(vm))
         }
       ViewModelProvider.create(store, factory)[PlaybackSettingsViewModel::class.java]
 
       store.clear()
 
-      verify(exactly = 1) { localChimePlayer.stop() }
+      verify(exactly = 1) { localChimePlayer.stopIfCurrent(0L) }
+      verify(exactly = 0) { localChimePlayer.stop() }
+    }
+
+    @Test
+    fun `onCleared after preview stops active preview token`() {
+      val localChimePlayer = mockk<SmartSleepChimePlayer>(relaxed = true)
+      every { localChimePlayer.play(any(), any()) } returns 1L
+      val vm = buildViewModel(chimePlayer = localChimePlayer)
+      val store = ViewModelStore()
+      val factory =
+        object : ViewModelProvider.Factory {
+          override fun <T : ViewModel> create(modelClass: Class<T>): T = requireNotNull(modelClass.cast(vm))
+        }
+      ViewModelProvider.create(store, factory)[PlaybackSettingsViewModel::class.java]
+
+      vm.previewResetChime()
+      store.clear()
+
+      verify(exactly = 1) { localChimePlayer.stopIfCurrent(1L) }
+      verify(exactly = 0) { localChimePlayer.stop() }
     }
   }
 }

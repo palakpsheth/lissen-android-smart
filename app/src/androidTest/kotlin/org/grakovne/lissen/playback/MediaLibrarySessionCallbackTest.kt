@@ -746,6 +746,7 @@ class MediaLibrarySessionCallbackTest {
     var nowMs = 20_000L
     callback.elapsedRealtimeProvider = { nowMs }
     smartSleepPhase.value = SmartSleepPhase.CANARY_FADING
+    every { smartSleepTimerService.hasPendingEarbudRescue } returns true
     every { smartSleepTimerService.rescueFade(any(), any()) } answers {
       smartSleepPhase.value = SmartSleepPhase.ARMED_NIGHTSTAND
       true
@@ -781,6 +782,35 @@ class MediaLibrarySessionCallbackTest {
     // Wait past the 700 ms deferred rescue commit window to verify double-tap cancelled it.
     Thread.sleep(850L)
     verify(exactly = 0) { smartSleepTimerService.commitDeferredEarbudRescue() }
+  }
+
+  @Test
+  fun onMediaButtonEvent_mediaPauseSingleTapDuringCanaryFade_commitsDeferredEarbudRescue() {
+    val nowMs = 30_000L
+    callback.elapsedRealtimeProvider = { nowMs }
+    smartSleepPhase.value = SmartSleepPhase.CANARY_FADING
+    every { smartSleepTimerService.hasPendingEarbudRescue } returns true
+    every { smartSleepTimerService.rescueFade(any(), any()) } answers {
+      smartSleepPhase.value = SmartSleepPhase.ARMED_NIGHTSTAND
+      true
+    }
+
+    var downHandled = false
+    var upHandled = false
+    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+      downHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+      upHandled =
+        callback.onMediaButtonEvent(session, controller, mediaButtonIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+    }
+
+    assertTrue("Single KEYCODE_MEDIA_PAUSE ACTION_DOWN must rescue during CANARY_FADING", downHandled)
+    assertTrue("Single KEYCODE_MEDIA_PAUSE ACTION_UP must be consumed", upHandled)
+    verify(exactly = 1) { smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, false) }
+    verify(timeout = 1_500, exactly = 1) { smartSleepTimerService.commitDeferredEarbudRescue() }
+    verify(exactly = 0) { smartSleepTimerService.stopResetChime() }
+    verify(exactly = 0) { sessionPlayer.pause() }
+    verify(exactly = 0) { smartSleepTelemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
   }
 
   private fun mediaButtonIntent(

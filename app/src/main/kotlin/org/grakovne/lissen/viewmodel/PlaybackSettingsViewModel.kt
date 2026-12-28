@@ -147,6 +147,7 @@ class PlaybackSettingsViewModel internal constructor(
   val liveSignals: StateFlow<SmartSleepSignalSnapshot?> = _liveSignals.asStateFlow()
   private var liveSignalsJob: Job? = null
   private var liveSignalsGeneration = 0
+  private var previewToken: Long = 0L
 
   private val _softwareCodecsEnabled = MutableStateFlow(playback.getSoftwareCodecsEnabled())
   val softwareCodecsEnabled: StateFlow<Boolean> = _softwareCodecsEnabled.asStateFlow()
@@ -293,7 +294,7 @@ class PlaybackSettingsViewModel internal constructor(
     Timber.d("User action: preferResetChimeEnabled $enabled")
     updateSleepTimerSettings { it.copy(resetChimeEnabled = enabled) }
     if (!enabled) {
-      chimePlayer.stop()
+      stopResetChimePreview()
     }
   }
 
@@ -315,12 +316,13 @@ class PlaybackSettingsViewModel internal constructor(
     val targetSound = sound ?: current.resetChimeSound
     val targetVolume = volume ?: current.resetChimeVolume
     Timber.d("User action: previewResetChime sound=$targetSound volume=$targetVolume")
-    chimePlayer.play(targetSound, targetVolume)
+    previewToken = chimePlayer.play(targetSound, targetVolume)
   }
 
   fun stopResetChimePreview() {
     Timber.d("User action: stopResetChimePreview")
-    chimePlayer.stop()
+    chimePlayer.stopIfCurrent(previewToken)
+    previewToken = 0L
   }
 
   fun preferLocalTelemetryEnabled(enabled: Boolean) {
@@ -714,7 +716,7 @@ class PlaybackSettingsViewModel internal constructor(
 
   override fun onCleared() {
     super.onCleared()
-    chimePlayer.stop()
+    stopResetChimePreview()
   }
 
   private inline fun updateSleepTimerSettings(transform: (SleepTimerSettings) -> SleepTimerSettings) {

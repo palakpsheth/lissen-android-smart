@@ -345,13 +345,13 @@ class SleepTimerSettingsScreenTest {
     composeRule.waitForIdle()
     verify(exactly = 1) { viewModel.preferResetChimeSound(ResetChimeSound.WARM_BELL) }
     verify(exactly = 1) {
-      viewModel.previewResetChime(ResetChimeSound.WARM_BELL, SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME)
+      viewModel.previewResetChime(ResetChimeSound.WARM_BELL, null)
     }
 
     composeRule.onNodeWithText("Preview chime").performScrollTo().performClick()
     composeRule.waitForIdle()
-    verify(exactly = 2) {
-      viewModel.previewResetChime(ResetChimeSound.WARM_BELL, SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME)
+    verify(exactly = 1) {
+      viewModel.previewResetChime(null, null)
     }
   }
 
