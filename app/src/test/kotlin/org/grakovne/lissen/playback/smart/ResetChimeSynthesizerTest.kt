@@ -13,6 +13,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class ResetChimeSynthesizerTest {
@@ -20,16 +21,10 @@ class ResetChimeSynthesizerTest {
   inner class DurationsAndDeterminism {
     @Test
     fun `reuses 24 kHz smart playback sample rate and produces exact sample counts`() {
-      assertEquals(24_000, CHIME_SAMPLE_RATE_HZ)
-      assertEquals(SAMPLE_RATE_HZ, CHIME_SAMPLE_RATE_HZ)
+      assertEquals(24_000, SAMPLE_RATE_HZ)
 
-      assertEquals(340L, ResetChimeSynthesizer.durationMs(ResetChimeSound.SOFT_CHIME))
       assertEquals(8_160, ResetChimeSynthesizer.synthesize(ResetChimeSound.SOFT_CHIME).size)
-
-      assertEquals(360L, ResetChimeSynthesizer.durationMs(ResetChimeSound.WARM_BELL))
       assertEquals(8_640, ResetChimeSynthesizer.synthesize(ResetChimeSound.WARM_BELL).size)
-
-      assertEquals(220L, ResetChimeSynthesizer.durationMs(ResetChimeSound.WOOD_TAP))
       assertEquals(5_280, ResetChimeSynthesizer.synthesize(ResetChimeSound.WOOD_TAP).size)
     }
 
@@ -56,9 +51,11 @@ class ResetChimeSynthesizerTest {
   @Nested
   inner class EnvelopeAndClickSafety {
     @Test
-    fun `every chime starts and ends at exact zero with near-zero DC offset, safe peak headroom, and bounded slew`() {
+    fun `every chime starts and ends at exact zero with gentle opening and closing RMS, safe peak headroom, and bounded slew`() {
       val maxAllowedPeak = (0.50 * Short.MAX_VALUE.toDouble()).toInt()
       val minExpectedPeak = (0.30 * Short.MAX_VALUE.toDouble()).toInt()
+      val openingSamples = (1 * SAMPLE_RATE_HZ) / 1_000
+      val closingSamples = (2 * SAMPLE_RATE_HZ) / 1_000
 
       ResetChimeSound.entries.forEach { sound ->
         val pcm = ResetChimeSynthesizer.synthesize(sound)
@@ -83,6 +80,19 @@ class ResetChimeSynthesizerTest {
         assertTrue(
           maxAbs in minExpectedPeak..maxAllowedPeak,
           "$sound peak ($maxAbs) must stay within [$minExpectedPeak..$maxAllowedPeak] (<= 0.50 * Short.MAX_VALUE)",
+        )
+
+        val normalizedPeak = maxAbs.toDouble() / Short.MAX_VALUE.toDouble()
+        val openingRms = sliceRms(pcm, startInclusive = 0, endExclusive = openingSamples)
+        assertTrue(
+          openingRms < 0.10 * normalizedPeak,
+          "$sound opening 1 ms RMS ($openingRms) must be < 0.10 * peak ($normalizedPeak)",
+        )
+
+        val closingRms = sliceRms(pcm, startInclusive = pcm.size - closingSamples, endExclusive = pcm.size)
+        assertTrue(
+          closingRms < 0.01 * normalizedPeak,
+          "$sound closing 2 ms RMS ($closingRms) must be < 0.01 * peak ($normalizedPeak)",
         )
 
         var maxDelta = 0
@@ -159,7 +169,7 @@ class ResetChimeSynthesizerTest {
     @Test
     fun `WOOD_TAP steps from E4 330 Hz first pulse to A4 440 Hz second pulse`() {
       val pcm = ResetChimeSynthesizer.synthesize(ResetChimeSound.WOOD_TAP)
-      val pulseSplit = (95 * CHIME_SAMPLE_RATE_HZ) / 1_000
+      val pulseSplit = (95 * SAMPLE_RATE_HZ) / 1_000
       val pulse1 = pcm.copyOfRange(0, pulseSplit)
       val pulse2 = pcm.copyOfRange(pulseSplit, pcm.size)
 
@@ -179,20 +189,51 @@ class ResetChimeSynthesizerTest {
     }
 
     @Test
-    fun `all chime styles suppress harsh energy above 4 kHz`() {
+    fun `all chime styles suppress harsh energy above 4 kHz across full zero-padded 16384-point FFT`() {
+      val fftSize = 16_384
+      val nyquistBin = fftSize / 2
+
       ResetChimeSound.entries.forEach { sound ->
         val pcm = ResetChimeSynthesizer.synthesize(sound)
-        val totalMeanSquare = wholeRms(pcm).let { it * it }
-        var highFreqPowerSum = 0.0
-        var freq = 4_200.0
-        while (freq <= 11_400.0) {
-          highFreqPowerSum += goertzelPower(pcm, freq)
-          freq += 200.0
+        assertTrue(pcm.size <= fftSize, "$sound sample count (${pcm.size}) must fit in $fftSize-point FFT")
+
+        val real = DoubleArray(fftSize)
+        val imag = DoubleArray(fftSize)
+        var timeDomainEnergy = 0.0
+        for (i in pcm.indices) {
+          val normalized = pcm[i].toDouble() / Short.MAX_VALUE.toDouble()
+          real[i] = normalized
+          timeDomainEnergy += normalized * normalized
         }
 
+        radix2Fft(real, imag)
+
+        var totalPower = 0.0
+        var highBandPower = 0.0
+        for (bin in 0..nyquistBin) {
+          val magSq = real[bin] * real[bin] + imag[bin] * imag[bin]
+          val binPower =
+            if (bin == 0 || bin == nyquistBin) {
+              magSq / fftSize.toDouble()
+            } else {
+              (2.0 * magSq) / fftSize.toDouble()
+            }
+          totalPower += binPower
+          val freqHz = (bin.toDouble() * SAMPLE_RATE_HZ.toDouble()) / fftSize.toDouble()
+          if (freqHz in 4_000.0..12_000.0) {
+            highBandPower += binPower
+          }
+        }
+
+        assertEquals(
+          timeDomainEnergy,
+          totalPower,
+          1e-7,
+          "$sound Parseval FFT energy ($totalPower) must match time-domain energy ($timeDomainEnergy)",
+        )
         assertTrue(
-          highFreqPowerSum < totalMeanSquare * 1e-4,
-          "$sound energy > 4 kHz ($highFreqPowerSum) must stay negligible vs total power ($totalMeanSquare)",
+          highBandPower < totalPower * 1e-4,
+          "$sound [4_000, 12_000] Hz Parseval energy ($highBandPower) must be < 1e-4 * totalPower ($totalPower)",
         )
       }
     }
@@ -235,17 +276,21 @@ class ResetChimeSynthesizerTest {
     }
   }
 
-  private fun wholeRms(pcm: ShortArray): Double {
+  private fun sliceRms(
+    pcm: ShortArray,
+    startInclusive: Int,
+    endExclusive: Int,
+  ): Double {
     var sumSq = 0.0
-    for (sample in pcm) {
-      val v = sample.toDouble() / Short.MAX_VALUE.toDouble()
+    for (i in startInclusive until endExclusive) {
+      val v = pcm[i].toDouble() / Short.MAX_VALUE.toDouble()
       sumSq += v * v
     }
-    return sqrt(sumSq / pcm.size.toDouble())
+    return sqrt(sumSq / (endExclusive - startInclusive).toDouble())
   }
 
   private fun activeRms(pcm: ShortArray): Double {
-    val frameSamples = (10 * CHIME_SAMPLE_RATE_HZ) / 1_000
+    val frameSamples = (10 * SAMPLE_RATE_HZ) / 1_000
     val activeGateRms = 0.02
     var activeSumSq = 0.0
     var activeCount = 0
@@ -273,7 +318,7 @@ class ResetChimeSynthesizerTest {
     frequencyHz: Double,
   ): Double {
     val n = pcm.size
-    val omega = 2.0 * PI * frequencyHz / CHIME_SAMPLE_RATE_HZ.toDouble()
+    val omega = 2.0 * PI * frequencyHz / SAMPLE_RATE_HZ.toDouble()
     val coeff = 2.0 * cos(omega)
     var s1 = 0.0
     var s2 = 0.0
@@ -285,5 +330,62 @@ class ResetChimeSynthesizerTest {
     }
     val power = s1 * s1 + s2 * s2 - coeff * s1 * s2
     return power / (n.toDouble() * n.toDouble())
+  }
+
+  private fun radix2Fft(
+    real: DoubleArray,
+    imag: DoubleArray,
+  ) {
+    val n = real.size
+    require(n > 0 && (n and (n - 1)) == 0 && imag.size == n)
+
+    var j = 0
+    for (i in 1 until n) {
+      var bit = n shr 1
+      while (j and bit != 0) {
+        j = j xor bit
+        bit = bit shr 1
+      }
+      j = j xor bit
+      if (i < j) {
+        val tmpRe = real[i]
+        real[i] = real[j]
+        real[j] = tmpRe
+        val tmpIm = imag[i]
+        imag[i] = imag[j]
+        imag[j] = tmpIm
+      }
+    }
+
+    var len = 2
+    while (len <= n) {
+      val halfLen = len shr 1
+      val angle = -2.0 * PI / len.toDouble()
+      val wLenRe = cos(angle)
+      val wLenIm = sin(angle)
+      var start = 0
+      while (start < n) {
+        var wRe = 1.0
+        var wIm = 0.0
+        for (k in 0 until halfLen) {
+          val evenIdx = start + k
+          val oddIdx = evenIdx + halfLen
+          val uRe = real[evenIdx]
+          val uIm = imag[evenIdx]
+          val vRe = real[oddIdx] * wRe - imag[oddIdx] * wIm
+          val vIm = real[oddIdx] * wIm + imag[oddIdx] * wRe
+          real[evenIdx] = uRe + vRe
+          imag[evenIdx] = uIm + vIm
+          real[oddIdx] = uRe - vRe
+          imag[oddIdx] = uIm - vIm
+          val nextWRe = wRe * wLenRe - wIm * wLenIm
+          val nextWIm = wRe * wLenIm + wIm * wLenRe
+          wRe = nextWRe
+          wIm = nextWIm
+        }
+        start += len
+      }
+      len = len shl 1
+    }
   }
 }

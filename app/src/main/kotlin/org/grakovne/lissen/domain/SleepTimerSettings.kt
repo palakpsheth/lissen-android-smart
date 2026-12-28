@@ -100,12 +100,7 @@ data class SleepTimerSettings(
     return copy(
       fadeSeconds = fadeSeconds.coerceIn(MIN_FADE_SECONDS, MAX_FADE_SECONDS),
       maxProjectionMinutes = maxProjectionMinutes.coerceIn(MIN_MAX_PROJECTION_MINUTES, MAX_MAX_PROJECTION_MINUTES),
-      resetChimeVolume =
-        resetChimeVolume.finiteOrDefault(
-          default = DEFAULT_RESET_CHIME_VOLUME,
-          min = MIN_RESET_CHIME_VOLUME,
-          max = MAX_RESET_CHIME_VOLUME,
-        ),
+      resetChimeVolume = clampResetChimeVolume(resetChimeVolume),
       ambientSoundMinutes = ambientSoundMinutes.coerceIn(MIN_AMBIENT_SOUND_MINUTES, MAX_AMBIENT_SOUND_MINUTES),
       ambientSoundVolume =
         ambientSoundVolume.finiteOrDefault(
@@ -525,6 +520,13 @@ data class SleepTimerSettings(
     const val MIN_RESET_CHIME_VOLUME = 0.05f
     const val MAX_RESET_CHIME_VOLUME = 1.00f
     const val DEFAULT_RESET_CHIME_VOLUME = 0.35f
+
+    fun clampResetChimeVolume(volume: Float): Float =
+      volume.finiteOrDefault(
+        default = DEFAULT_RESET_CHIME_VOLUME,
+        min = MIN_RESET_CHIME_VOLUME,
+        max = MAX_RESET_CHIME_VOLUME,
+      )
 
     const val MIN_LOCAL_TELEMETRY_MAX_STORAGE_MB = 25
     const val MAX_LOCAL_TELEMETRY_MAX_STORAGE_MB = 1024

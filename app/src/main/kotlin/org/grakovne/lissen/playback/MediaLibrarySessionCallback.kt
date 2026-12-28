@@ -209,9 +209,16 @@ class MediaLibrarySessionCallback
       if (keyEvent.action != KeyEvent.ACTION_DOWN) return null
 
       val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
-      val inDoubleTapWindow =
+      val withinDoubleTapWindow =
         lastRescueTapElapsedMs != Long.MIN_VALUE &&
           (nowMs - lastRescueTapElapsedMs) in 0L..DOUBLE_TAP_PAUSE_WINDOW_MS
+      val hasPendingEarbudRescue = smartSleepTimerService.hasPendingEarbudRescue
+      if (withinDoubleTapWindow && !hasPendingEarbudRescue) {
+        deferredRescueCommitJob?.cancel()
+        deferredRescueCommitJob = null
+        lastRescueTapElapsedMs = Long.MIN_VALUE
+      }
+      val inDoubleTapWindow = withinDoubleTapWindow && hasPendingEarbudRescue
       val ambientActive = ambientTailController.isAmbientTailPlaying.value
       val canaryFadingActive = smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING
 
@@ -243,7 +250,9 @@ class MediaLibrarySessionCallback
       if (canaryFadingActive) {
         val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false)
         if (!rescued) {
-          consumedDownKeyCode = null
+          if (consumedDownKeyCode == keyEvent.keyCode) {
+            consumedDownKeyCode = null
+          }
           return null
         }
         consumedDownKeyCode = keyEvent.keyCode
@@ -259,7 +268,9 @@ class MediaLibrarySessionCallback
         return true
       }
 
-      consumedDownKeyCode = null
+      if (consumedDownKeyCode == keyEvent.keyCode) {
+        consumedDownKeyCode = null
+      }
       return null
     }
 
@@ -287,14 +298,18 @@ class MediaLibrarySessionCallback
       if (canaryFadingActive) {
         val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = true)
         if (!rescued) {
-          consumedDownKeyCode = null
+          if (consumedDownKeyCode == keyEvent.keyCode) {
+            consumedDownKeyCode = null
+          }
           return null
         }
         consumedDownKeyCode = KEYCODE_MEDIA_PLAY
         return true
       }
 
-      consumedDownKeyCode = null
+      if (consumedDownKeyCode == keyEvent.keyCode) {
+        consumedDownKeyCode = null
+      }
       return null
     }
 

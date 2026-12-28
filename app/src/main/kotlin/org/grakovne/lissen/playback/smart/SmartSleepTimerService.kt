@@ -120,6 +120,12 @@ class SmartSleepTimerService
     var isActive: Boolean = false
       private set
 
+    @Volatile
+    private var pendingEarbudRescueSessionId: String? = null
+
+    val hasPendingEarbudRescue: Boolean
+      get() = isActive && pendingEarbudRescueSessionId == sessionId && sessionId.isNotEmpty()
+
     private var scope: CoroutineScope? = null
     private var busJob: Job? = null
     private var tickJob: Job? = null
@@ -155,6 +161,8 @@ class SmartSleepTimerService
 
     private var engine: SmartSleepScoreEngine? = null
     private var activationSource: TimerActivationSource = TimerActivationSource.MANUAL
+
+    @Volatile
     private var sessionId: String = ""
     private var sessionStartMinuteOfDay: Int = 0
     private var sessionMonitoringStarted = false
@@ -190,6 +198,7 @@ class SmartSleepTimerService
           if (playWhenReady && !isAmbientPlaying()) {
             cancelPendingExpiry()
           } else if (!playWhenReady && !isAmbientPlaying() && !playbackTimer.isSmartTimerExpiring) {
+            pendingEarbudRescueSessionId = null
             chimePlayer.stop()
           }
         }
@@ -337,6 +346,7 @@ class SmartSleepTimerService
       val learned = preferences.getSmartSleepLearnedState()
 
       activationSource = source
+      pendingEarbudRescueSessionId = null
       sessionId = UUID.randomUUID().toString()
       sessionStartMinuteOfDay = ZonedDateTime.now(clock).let { it.hour * 60 + it.minute }
       sessionMonitoringStarted = false
@@ -374,6 +384,7 @@ class SmartSleepTimerService
       val wasActive = isActive
       val wasFading = inCanaryFade
       isActive = false
+      pendingEarbudRescueSessionId = null
       inCanaryFade = false
       awaitingCanaryExpiry = false
       engine = null
@@ -435,8 +446,12 @@ class SmartSleepTimerService
           if (!ambientTailController.isAmbientTailPlaying.value) return@launch
           Timber.d("Waking from ambient tail via shake; restoring book and resuming playback")
           ambientTailController.stopAndRestorePausedBook(earlyStop = true)
-          exoPlayer.play()
-          playResetChimeIfEnabled()
+          if (exoPlayer.mediaItemCount > 0) {
+            exoPlayer.play()
+            if (exoPlayer.playWhenReady) {
+              playResetChimeIfEnabled()
+            }
+          }
         } finally {
           waking = false
         }
@@ -447,7 +462,7 @@ class SmartSleepTimerService
       reason: SmartSleepEventType,
       recordLearner: Boolean = true,
     ): Boolean {
-      if (!isActive || !inCanaryFade || playbackTimer.isSmartTimerExpiring) return false
+      if (!isActive || !inCanaryFade || playbackTimer.isSmartTimerExpiring || !exoPlayer.playWhenReady) return false
 
       inCanaryFade = false
       awaitingCanaryExpiry = false
@@ -465,12 +480,18 @@ class SmartSleepTimerService
       }
 
       if (recordLearner) {
+        pendingEarbudRescueSessionId = null
         recordRescueFeedback(reason)
+      } else {
+        pendingEarbudRescueSessionId = sessionId
       }
       return true
     }
 
     fun commitDeferredEarbudRescue() {
+      val pendingId = pendingEarbudRescueSessionId ?: return
+      pendingEarbudRescueSessionId = null
+      if (!isActive || !exoPlayer.playWhenReady || pendingId != sessionId) return
       recordRescueFeedback(SmartSleepEventType.EARBUD_RESCUE_TAP)
     }
 
@@ -576,6 +597,7 @@ class SmartSleepTimerService
       if (inCanaryFade) return
 
       val clampedFadeSeconds = fadeSeconds.coerceAtLeast(1)
+      pendingEarbudRescueSessionId = null
       inCanaryFade = true
       awaitingCanaryExpiry = true
       _smartSleepPhase.value = SmartSleepPhase.CANARY_FADING

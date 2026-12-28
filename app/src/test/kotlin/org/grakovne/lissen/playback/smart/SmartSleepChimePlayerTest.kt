@@ -1,6 +1,9 @@
 package org.grakovne.lissen.playback.smart
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -15,6 +18,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SmartSleepChimePlayerTest {
@@ -26,28 +30,31 @@ class SmartSleepChimePlayerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val factory = FakeChimeTrackFactory(minBufferBytes = 0)
         val player = SmartSleepChimePlayer(trackFactory = factory, audioDispatcher = dispatcher)
+        val leadingSilenceSamples = (18 * SAMPLE_RATE_HZ) / 1_000
+        val trailingSilenceSamples = (40 * SAMPLE_RATE_HZ) / 1_000
 
-        player.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+        val token = player.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+        assertTrue(token >= 1L)
         runCurrent()
 
         assertEquals(1, factory.createdTracks.size)
         val track = factory.createdTracks.single()
         val expectedMusical = ResetChimeSynthesizer.synthesize(ResetChimeSound.SOFT_CHIME)
-        val expectedSamples = 432 + expectedMusical.size + 960
+        val expectedSamples = leadingSilenceSamples + expectedMusical.size + trailingSilenceSamples
         assertEquals(expectedSamples * 2, track.requestedBufferSizeBytes)
 
         val written = track.writtenBuffer
         assertNotNull(written)
         written!!
         assertEquals(expectedSamples, written.size)
-        assertTrue(written.slice(0 until 432).all { it == 0.toShort() }, "Leading 18 ms must be silence")
+        assertTrue(written.slice(0 until leadingSilenceSamples).all { it == 0.toShort() }, "Leading 18 ms must be silence")
         assertArrayEquals(
           expectedMusical,
-          written.copyOfRange(432, 432 + expectedMusical.size),
+          written.copyOfRange(leadingSilenceSamples, leadingSilenceSamples + expectedMusical.size),
           "Musical body must match ResetChimeSynthesizer output bit-for-bit",
         )
         assertTrue(
-          written.slice((432 + expectedMusical.size) until written.size).all { it == 0.toShort() },
+          written.slice((leadingSilenceSamples + expectedMusical.size) until written.size).all { it == 0.toShort() },
           "Trailing 40 ms must be silence",
         )
 
@@ -61,6 +68,8 @@ class SmartSleepChimePlayerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val oddMinFactory = FakeChimeTrackFactory(minBufferBytes = 25_001)
         val oddPlayer = SmartSleepChimePlayer(trackFactory = oddMinFactory, audioDispatcher = dispatcher)
+        val leadingSilenceSamples = (18 * SAMPLE_RATE_HZ) / 1_000
+        val trailingSilenceSamples = (40 * SAMPLE_RATE_HZ) / 1_000
 
         oddPlayer.play(ResetChimeSound.WOOD_TAP, volume = 0.35f)
         runCurrent()
@@ -70,9 +79,9 @@ class SmartSleepChimePlayerTest {
         val oddWritten = oddTrack.writtenBuffer!!
         assertEquals(12_501, oddWritten.size)
         val woodTapPcm = ResetChimeSynthesizer.synthesize(ResetChimeSound.WOOD_TAP)
-        assertTrue(oddWritten.slice(0 until 432).all { it == 0.toShort() })
-        assertArrayEquals(woodTapPcm, oddWritten.copyOfRange(432, 432 + woodTapPcm.size))
-        assertTrue(oddWritten.slice((432 + woodTapPcm.size) until oddWritten.size).all { it == 0.toShort() })
+        assertTrue(oddWritten.slice(0 until leadingSilenceSamples).all { it == 0.toShort() })
+        assertArrayEquals(woodTapPcm, oddWritten.copyOfRange(leadingSilenceSamples, leadingSilenceSamples + woodTapPcm.size))
+        assertTrue(oddWritten.slice((leadingSilenceSamples + woodTapPcm.size) until oddWritten.size).all { it == 0.toShort() })
 
         val errorMinFactory = FakeChimeTrackFactory(minBufferBytes = -2)
         val errorPlayer = SmartSleepChimePlayer(trackFactory = errorMinFactory, audioDispatcher = dispatcher)
@@ -81,7 +90,7 @@ class SmartSleepChimePlayerTest {
         runCurrent()
 
         val fallbackTrack = errorMinFactory.createdTracks.single()
-        assertEquals((432 + woodTapPcm.size + 960) * 2, fallbackTrack.requestedBufferSizeBytes)
+        assertEquals((leadingSilenceSamples + woodTapPcm.size + trailingSilenceSamples) * 2, fallbackTrack.requestedBufferSizeBytes)
 
         advanceUntilIdle()
       }
@@ -103,6 +112,7 @@ class SmartSleepChimePlayerTest {
             },
           )
         val player = SmartSleepChimePlayer(trackFactory = factory, audioDispatcher = dispatcher)
+        val leadingSilenceSamples = (18 * SAMPLE_RATE_HZ) / 1_000
 
         player.play(ResetChimeSound.WARM_BELL, volume = 0.35f)
         runCurrent()
@@ -114,7 +124,7 @@ class SmartSleepChimePlayerTest {
         val expectedWarmBell = ResetChimeSynthesizer.synthesize(ResetChimeSound.WARM_BELL)
         assertArrayEquals(
           expectedWarmBell,
-          secondWritten.copyOfRange(432, 432 + expectedWarmBell.size),
+          secondWritten.copyOfRange(leadingSilenceSamples, leadingSilenceSamples + expectedWarmBell.size),
         )
 
         advanceUntilIdle()
@@ -225,6 +235,67 @@ class SmartSleepChimePlayerTest {
         advanceUntilIdle()
         assertEquals(0, factory.liveTrackCount)
       }
+
+    @Test
+    fun `playStartedCount increments only after track play succeeds`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var mode = "uninitialized"
+        lateinit var player: SmartSleepChimePlayer
+        val factory =
+          FakeChimeTrackFactory(
+            onCreate = {
+              if (mode == "throw_create") {
+                throw UnsupportedOperationException("HAL exhausted")
+              }
+              if (mode == "cancel_create") {
+                player.stop()
+              }
+            },
+            onWrite = { pcm ->
+              when (mode) {
+                "short_write" -> pcm.size - 1
+                "throw_write" -> throw IllegalStateException("write failed")
+                else -> pcm.size
+              }
+            },
+            onPlay = {
+              if (mode == "throw_play") {
+                throw IllegalStateException("play failed")
+              }
+            },
+          )
+        player = SmartSleepChimePlayer(trackFactory = factory, audioDispatcher = dispatcher)
+        assertEquals(0, player.playStartedCount.get())
+
+        // Uninitialized track
+        val uninitFactory = FakeChimeTrackFactory(initialInitialized = false)
+        val uninitPlayer = SmartSleepChimePlayer(trackFactory = uninitFactory, audioDispatcher = dispatcher)
+        uninitPlayer.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+        runCurrent()
+        assertEquals(0, uninitPlayer.playStartedCount.get())
+
+        // Failures before or inside track.play()
+        listOf("throw_create", "cancel_create", "short_write", "throw_write", "throw_play").forEach { failureMode ->
+          mode = failureMode
+          player.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+          runCurrent()
+          assertEquals(0, player.playStartedCount.get(), "playStartedCount must not increment on $failureMode")
+        }
+
+        // Healthy play: still 0 while queued, 1 after track.play() succeeds, 2 after second play
+        mode = "ok"
+        player.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+        assertEquals(0, player.playStartedCount.get())
+        runCurrent()
+        assertEquals(1, player.playStartedCount.get())
+
+        player.play(ResetChimeSound.WARM_BELL, volume = 0.45f)
+        runCurrent()
+        assertEquals(2, player.playStartedCount.get())
+
+        advanceUntilIdle()
+      }
   }
 
   @Nested
@@ -301,6 +372,117 @@ class SmartSleepChimePlayerTest {
           ),
           track.ops,
         )
+        assertEquals(0, factory.liveTrackCount)
+      }
+
+    @Test
+    fun `stop preempted behind a newer play does not kill the newer track`() =
+      runTest {
+        val delegate = StandardTestDispatcher(testScheduler)
+        val dispatcher = HoldableCoroutineDispatcher(delegate)
+        val factory = FakeChimeTrackFactory()
+        val player = SmartSleepChimePlayer(trackFactory = factory, audioDispatcher = dispatcher)
+
+        // 1. Start initial chime track
+        player.play(ResetChimeSound.SOFT_CHIME, volume = 0.35f)
+        runCurrent()
+        val firstTrack = factory.createdTracks[0]
+        assertFalse(firstTrack.released)
+
+        // 2. Simulate Thread A calling stop(), incrementing generation, and getting preempted before dispatch runs
+        dispatcher.holdNextDispatch = true
+        player.stop()
+        assertEquals(1, dispatcher.heldCount)
+
+        // 3. Thread B calls play() -> increments generation past stopGen, tears down firstTrack, and starts newerTrack
+        player.play(ResetChimeSound.WARM_BELL, volume = 0.55f)
+        runCurrent()
+        assertTrue(firstTrack.released)
+        val newerTrack = factory.createdTracks[1]
+        assertFalse(newerTrack.released)
+        assertEquals(1, factory.liveTrackCount)
+
+        // 4. Delayed stop() coroutine now executes on audioDispatcher -> must NOT kill newerTrack!
+        dispatcher.releaseHeld()
+        runCurrent()
+        assertFalse(newerTrack.released, "Superseded stop() must not release a newer play() track")
+        assertFalse(newerTrack.ops.contains("setVolume(0.0)"), "Superseded stop() must not mute a newer play() track")
+        assertEquals(1, factory.liveTrackCount)
+
+        advanceUntilIdle()
+        assertTrue(newerTrack.released)
+        assertEquals(0, factory.liveTrackCount)
+      }
+
+    @Test
+    fun `stopIfCurrent cancels matching active track, ignores zero or stale tokens, and ignores superseded stop behind newer play`() =
+      runTest {
+        val delegate = StandardTestDispatcher(testScheduler)
+        val dispatcher = HoldableCoroutineDispatcher(delegate)
+        val factory = FakeChimeTrackFactory()
+        val player = SmartSleepChimePlayer(trackFactory = factory, audioDispatcher = dispatcher)
+
+        // 1. Ignores 0L (and negative tokens) without touching active track
+        val token1 = player.play(ResetChimeSound.SOFT_CHIME, volume = 0.40f)
+        runCurrent()
+        val track1 = factory.createdTracks[0]
+        assertFalse(track1.released)
+
+        player.stopIfCurrent(0L)
+        player.stopIfCurrent(-5L)
+        runCurrent()
+        assertFalse(track1.released, "stopIfCurrent(<= 0L) must be a no-op")
+
+        // 2. Matching token cancels active track immediately
+        player.stopIfCurrent(token1)
+        runCurrent()
+        assertTrue(track1.released, "Matching token must stop and release active track")
+        assertTrue(track1.ops.contains("setVolume(0.0)"))
+
+        // 3. Stale token after newer play() is ignored (e.g. ViewModel preview cleared after rescue chime starts)
+        val previewToken = player.play(ResetChimeSound.WOOD_TAP, volume = 0.30f)
+        runCurrent()
+        val previewTrack = factory.createdTracks[1]
+
+        val rescueToken = player.play(ResetChimeSound.WARM_BELL, volume = 0.50f)
+        runCurrent()
+        val rescueTrack = factory.createdTracks[2]
+        assertTrue(rescueToken > previewToken)
+        assertTrue(previewTrack.released)
+        assertFalse(rescueTrack.released)
+
+        player.stopIfCurrent(previewToken)
+        runCurrent()
+        assertFalse(rescueTrack.released, "Stale preview token must not stop newer rescue chime")
+
+        // 4. Superseded stopIfCurrent behind queued / preempted newer play() does not kill newer track
+        dispatcher.holdNextDispatch = true
+        player.stopIfCurrent(rescueToken)
+        assertEquals(1, dispatcher.heldCount)
+
+        val newestToken = player.play(ResetChimeSound.SOFT_CHIME, volume = 0.65f)
+        assertTrue(newestToken > rescueToken + 1L)
+        runCurrent()
+        assertTrue(rescueTrack.released)
+        val newestTrack = factory.createdTracks[3]
+        assertFalse(newestTrack.released)
+
+        dispatcher.releaseHeld()
+        runCurrent()
+        assertFalse(newestTrack.released, "Superseded stopIfCurrent must not release newer track")
+        assertFalse(newestTrack.ops.contains("setVolume(0.0)"))
+
+        // Queued back-to-back stopIfCurrent(newestToken) + play() before dispatcher runs
+        player.stopIfCurrent(newestToken)
+        val queuedToken = player.play(ResetChimeSound.WOOD_TAP, volume = 0.45f)
+        assertTrue(queuedToken > newestToken + 1L)
+        runCurrent()
+        val queuedTrack = factory.createdTracks[4]
+        assertTrue(newestTrack.released)
+        assertFalse(queuedTrack.released)
+
+        advanceUntilIdle()
+        assertTrue(queuedTrack.released)
         assertEquals(0, factory.liveTrackCount)
       }
 
@@ -389,6 +571,7 @@ class SmartSleepChimePlayerTest {
           )
 
         cases.forEach { (inputVolume, expectedVolume) ->
+          assertEquals(expectedVolume, SleepTimerSettings.clampResetChimeVolume(inputVolume), 0.0001f)
           player.play(ResetChimeSound.WOOD_TAP, volume = inputVolume)
           runCurrent()
           val latestTrack = factory.createdTracks.last()
@@ -403,6 +586,37 @@ class SmartSleepChimePlayerTest {
         advanceUntilIdle()
         assertEquals(0, factory.liveTrackCount)
       }
+  }
+
+  @OptIn(InternalCoroutinesApi::class)
+  private class HoldableCoroutineDispatcher(
+    private val delegate: CoroutineDispatcher,
+  ) : CoroutineDispatcher(),
+    Delay by (delegate as Delay) {
+    var holdNextDispatch: Boolean = false
+    private val held = ArrayDeque<Pair<CoroutineContext, Runnable>>()
+
+    val heldCount: Int
+      get() = held.size
+
+    override fun dispatch(
+      context: CoroutineContext,
+      block: Runnable,
+    ) {
+      if (holdNextDispatch) {
+        holdNextDispatch = false
+        held.addLast(context to block)
+      } else {
+        delegate.dispatch(context, block)
+      }
+    }
+
+    fun releaseHeld() {
+      while (held.isNotEmpty()) {
+        val (ctx, runnable) = held.removeFirst()
+        delegate.dispatch(ctx, runnable)
+      }
+    }
   }
 
   private class FakeChimeTrackFactory(

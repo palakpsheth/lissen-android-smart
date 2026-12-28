@@ -1,7 +1,6 @@
 package org.grakovne.lissen.playback.smart
 
 import android.content.Context
-import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -2595,13 +2594,14 @@ class SmartSleepInteractionTest {
           )
 
         // 0. Raw IMU SHAKE_RESCUE through SmartSleepScoreEngine
-        clearMocks(chimePlayer, answers = false)
+        clearMocks(exoPlayer, chimePlayer, answers = false)
         playerVolume = 0.9f
         enterEngineCanaryFade(30)
         advanceTimeBy(5_000L)
         currentElapsedMs += 5_000L
         runCurrent()
         assertTrue(playerVolume < 0.9f)
+        clearMocks(exoPlayer, chimePlayer, answers = false)
         val shakeSample = ImuSample20Hz(50, 7000, 0, 0, 0, 0, 0, 9800, 0)
         signalListeners.toList().forEach {
           it.onRawImuSample(currentElapsedMs + 100L, shakeSample, 7.0f)
@@ -2610,6 +2610,10 @@ class SmartSleepInteractionTest {
         runCurrent()
         assertFalse(fadeService.isFading.value)
         assertEquals(0.9f, playerVolume, 0.001f)
+        verifyOrder {
+          exoPlayer.volume = 0.9f
+          chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f)
+        }
         verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
         service.stopSmartTimer()
 
@@ -2643,19 +2647,23 @@ class SmartSleepInteractionTest {
           )
 
         directActions.forEach { (label, trigger) ->
-          clearMocks(chimePlayer, answers = false)
           playerVolume = 0.9f
           enterActiveCanaryFade(30)
           advanceTimeBy(5_000L)
           currentElapsedMs += 5_000L
           runCurrent()
           assertTrue(playerVolume < 0.9f, "Volume should be fading before $label")
+          clearMocks(exoPlayer, chimePlayer, answers = false)
 
           trigger()
           runCurrent()
 
           assertFalse(fadeService.isFading.value, "Fade should be cancelled on $label")
           assertEquals(0.9f, playerVolume, 0.001f, "Volume should be restored on $label")
+          verifyOrder {
+            exoPlayer.volume = 0.9f
+            chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f)
+          }
           verify(exactly = 1) { chimePlayer.play(ResetChimeSound.WOOD_TAP, 1.0f) }
           service.stopSmartTimer()
         }
@@ -2853,8 +2861,8 @@ class SmartSleepInteractionTest {
         assertTrue(ambientTailController.isAmbientTailPlaying.value)
         val session = mockk<MediaSession>(relaxed = true) { every { player } returns exoPlayer }
         val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HEADSETHOOK)))
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HEADSETHOOK)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HEADSETHOOK)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HEADSETHOOK)))
         assertFalse(ambientTailController.isAmbientTailPlaying.value)
         verify(exactly = 0) { chimePlayer.play(any(), any()) }
 
@@ -2922,15 +2930,15 @@ class SmartSleepInteractionTest {
         // 1. BT double-tap within 600 ms calls stopResetChime() before exoPlayer.pause()
         clearMocks(chimePlayer, answers = false)
         enterActiveCanaryFade(30)
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
         verify(exactly = 1) { chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.35f) }
 
         currentElapsedMs += 350L
         advanceTimeBy(350L)
         runCurrent()
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
 
         verifyOrder {
           chimePlayer.play(ResetChimeSound.SOFT_CHIME, 0.35f)
@@ -3010,8 +3018,8 @@ class SmartSleepInteractionTest {
         runCurrent()
         assertTrue(playerVolume < 0.85f)
 
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
-        assertTrue(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)))
 
         // Rescued immediately: volume restored, chime played, learner & telemetry committed at t=0 without waiting 700 ms
         assertFalse(fadeService.isFading.value)
@@ -3025,28 +3033,244 @@ class SmartSleepInteractionTest {
         currentElapsedMs += 250L
         advanceTimeBy(250L)
         runCurrent()
-        assertFalse(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
-        assertFalse(callback.onMediaButtonEvent(session, controller, mediaKeyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
         verify(exactly = 0) { chimePlayer.stop() }
         verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
       }
 
-    @Suppress("DEPRECATION")
-    private fun mediaKeyIntent(
-      action: Int,
-      keyCode: Int,
-      repeatCount: Int = 0,
-    ): Intent {
-      val event =
-        mockk<KeyEvent> {
-          every { this@mockk.action } returns action
-          every { this@mockk.keyCode } returns keyCode
-          every { this@mockk.repeatCount } returns repeatCount
+    @Test
+    fun `rescueFade rejects late rescue when onEvents clears expiring flag before TimerExpired`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-sync-on-events-expiry", progress = progress(60.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.SOFT_CHIME,
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+          )
+
+        val pauseEvents =
+          mockk<Player.Events> {
+            every { contains(any()) } answers { firstArg<Int>() == Player.EVENT_PLAY_WHEN_READY_CHANGED }
+          }
+        every { exoPlayer.pause() } answers {
+          playerPlayWhenReady = false
+          playerIsPlaying = false
+          playerListeners.toList().forEach {
+            it.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            it.onIsPlayingChanged(false)
+          }
+          playerListeners.toList().forEach {
+            it.onEvents(exoPlayer, pauseEvents)
+          }
         }
-      return mockk<Intent> {
-        every { getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) } returns event
+
+        clearMocks(chimePlayer, telemetryRecorder, answers = false)
+        enterActiveCanaryFade(30)
+
+        // Finish countdown without running busJob yet: real ExoPlayer.pause() already fired onEvents and cleared isSmartTimerExpiring!
+        countdowns.last().finish()
+        assertFalse(playbackTimer.isSmartTimerExpiring)
+        assertFalse(exoPlayer.playWhenReady)
+        assertTrue(service.isActive)
+
+        // Racing rescue in the post-pause / pre-TimerExpired window must be rejected silently
+        assertFalse(service.rescueFade(SmartSleepEventType.SHAKE_RESCUE))
+        assertFalse(service.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false))
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+        verify(exactly = 0) { telemetryRecorder.recordAwakeRescue(any(), any()) }
+
+        // Now busJob collects TimerExpired and completes unrescued expiry normally
+        advanceUntilIdle()
+        assertFalse(service.isActive)
+        verify(exactly = 1) {
+          telemetryRecorder.recordDiscreteEvent(
+            type = SmartSleepEventType.CANARY_EXPIRED,
+            valueFloat = any(),
+            bookPositionSec = any(),
+          )
+        }
       }
-    }
+
+    @Test
+    fun `non-media-button pause or timer stop invalidates pending earbud rescue session before deferred commit or stale double-tap`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-pending-earbud-invalidation", progress = progress(60.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.SOFT_CHIME,
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = true),
+          )
+
+        val callback =
+          MediaLibrarySessionCallback(
+            context = context,
+            preferences = preferences,
+            mediaRepository = mockk<MediaRepository>(relaxed = true),
+            lissenMediaProvider = mediaProvider,
+            libraryTree = mockk<MediaLibraryTree>(relaxed = true),
+            playbackSynchronizationService = syncService,
+            activeMediaControllers = ActiveMediaControllers(),
+            ambientTailController = ambientTailController,
+            smartSleepTimerService = service,
+            smartSleepTelemetryRecorder = telemetryRecorder,
+          ).apply {
+            elapsedRealtimeProvider = { currentElapsedMs }
+          }
+        val session = mockk<MediaSession>(relaxed = true) { every { player } returns exoPlayer }
+        val controller = mockk<MediaSession.ControllerInfo>(relaxed = true)
+
+        // 1. UI pause + resume within 600 ms invalidates pendingEarbudRescueSessionId, hasPendingEarbudRescue, and commitDeferredEarbudRescue()
+        clearMocks(chimePlayer, telemetryRecorder, answers = false)
+        currentLearned = SmartSleepLearnedState.Empty
+        enterActiveCanaryFade(30)
+        assertFalse(service.hasPendingEarbudRescue)
+
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(service.hasPendingEarbudRescue)
+
+        currentElapsedMs += 200L
+        advanceTimeBy(200L)
+        runCurrent()
+        exoPlayer.pause()
+        assertFalse(service.hasPendingEarbudRescue)
+
+        // Resume via UI while still inside original 600 ms window
+        playerPlayWhenReady = true
+        playerIsPlaying = true
+        playerListeners.toList().forEach {
+          it.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+          it.onIsPlayingChanged(true)
+        }
+        assertFalse(service.hasPendingEarbudRescue)
+        service.commitDeferredEarbudRescue()
+        verify(exactly = 0) { telemetryRecorder.recordAwakeRescue(any(), any()) }
+
+        // Earbud tap at +350 ms passes through instead of firing EARBUD_DOUBLE_TAP_PAUSE
+        currentElapsedMs += 150L
+        advanceTimeBy(150L)
+        runCurrent()
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+
+        advanceTimeBy(600L)
+        runCurrent()
+        verify(exactly = 0) { telemetryRecorder.recordAwakeRescue(any(), any()) }
+        assertNull(currentLearned.canaryFadeSeconds)
+        service.stopSmartTimer()
+
+        // 2. stopSmartTimer (and subsequent startSmartTimer) invalidates pendingEarbudRescueSessionId
+        clearMocks(chimePlayer, telemetryRecorder, answers = false)
+        enterActiveCanaryFade(30)
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(service.hasPendingEarbudRescue)
+
+        currentElapsedMs += 150L
+        advanceTimeBy(150L)
+        runCurrent()
+        service.stopSmartTimer()
+        assertFalse(service.hasPendingEarbudRescue)
+
+        service.startSmartTimer(TimerActivationSource.MANUAL)
+        assertFalse(service.hasPendingEarbudRescue)
+        service.commitDeferredEarbudRescue()
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertFalse(callback.onMediaButtonEvent(session, controller, keyIntent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE)))
+
+        advanceTimeBy(800L)
+        runCurrent()
+        verify(exactly = 0) { telemetryRecorder.recordAwakeRescue(any(), any()) }
+        verify(exactly = 0) { telemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE) }
+        assertNull(currentLearned.canaryFadeSeconds)
+        service.stopSmartTimer()
+      }
+
+    @Test
+    fun `wakeFromAmbientTail stays silent when restored playlist is empty or audio focus rejects play`() =
+      runTest(scheduler) {
+        val book = podcast(id = "book-ambient-wake-guards", progress = progress(40.0))
+        syncState.update { it.start(book) }
+        currentSettings =
+          currentSettings.copy(
+            ambientSoundMode = AmbientSoundMode.BROWN_NOISE,
+            canaryFadeSeconds = LearnableInt(30, learnEnabled = false),
+            resetChimeEnabled = true,
+            resetChimeSound = ResetChimeSound.WARM_BELL,
+          )
+        val playWhenReadyEvents =
+          mockk<Player.Events> {
+            every { contains(any()) } answers { firstArg<Int>() == Player.EVENT_PLAY_WHEN_READY_CHANGED }
+          }
+
+        // 1. mediaItemCount == 0 after stopAndRestorePausedBook -> neither exoPlayer.play() nor chimePlayer.play() is called
+        every { exoPlayer.setMediaItems(any(), any(), any()) } answers {
+          playerMediaItems = emptyList()
+        }
+        clearMocks(exoPlayer, chimePlayer, answers = false)
+        enterEngineCanaryFade(30)
+        countdowns.last().finish()
+        playerListeners.toList().forEach { it.onEvents(exoPlayer, playWhenReadyEvents) }
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+        clearMocks(exoPlayer, chimePlayer, answers = false)
+
+        repeat(4) { index ->
+          val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+          val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
+          signalListeners.toList().forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        assertEquals(0, exoPlayer.mediaItemCount)
+        verify(exactly = 0) { exoPlayer.play() }
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+
+        // 2. mediaItemCount > 0, but audio focus rejection leaves playWhenReady == false -> exoPlayer.play() called, chime stays silent
+        playerMediaItems = listOf(MediaItem.Builder().setMediaId("ch0").build(), MediaItem.Builder().setMediaId("ch1").build())
+        playerIsPlaying = true
+        playerPlayWhenReady = true
+        every { exoPlayer.setMediaItems(any(), any(), any()) } answers {
+          playerMediaItems = firstArg()
+          playerIndex = secondArg()
+          playerPosMs = thirdArg()
+        }
+        every { exoPlayer.play() } answers {
+          playerPlayWhenReady = false
+          playerIsPlaying = false
+        }
+
+        enterEngineCanaryFade(30)
+        countdowns.last().finish()
+        playerListeners.toList().forEach { it.onEvents(exoPlayer, playWhenReadyEvents) }
+        advanceUntilIdle()
+        assertTrue(ambientTailController.isAmbientTailPlaying.value)
+        clearMocks(exoPlayer, chimePlayer, answers = false)
+
+        currentElapsedMs += 5_000L
+        repeat(4) { index ->
+          val ax = if (index % 2 == 0) 7000.toShort() else (-7000).toShort()
+          val sample = ImuSample20Hz(50, ax, 0, 0, 0, 0, 0, 9810, 0)
+          signalListeners.toList().forEach {
+            it.onRawImuSample(currentElapsedMs + 100L + index * 250L, sample, 7.0f)
+          }
+        }
+        runCurrent()
+
+        assertFalse(ambientTailController.isAmbientTailPlaying.value)
+        verify(exactly = 1) { exoPlayer.play() }
+        assertFalse(exoPlayer.playWhenReady)
+        verify(exactly = 0) { chimePlayer.play(any(), any()) }
+      }
   }
 
   private fun fakeSensorEvent(

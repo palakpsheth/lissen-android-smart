@@ -15,6 +15,7 @@ import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
 import timber.log.Timber
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -69,6 +70,8 @@ class SmartSleepChimePlayer
     private val generation = AtomicLong(0L)
     private val synthesizedCache = ConcurrentHashMap<ResetChimeSound, ShortArray>()
 
+    internal val playStartedCount = AtomicInteger(0)
+
     // Strictly confined to audioDispatcher.
     private var activeTrack: ChimeTrackHandle? = null
     private var cleanupJob: Job? = null
@@ -76,14 +79,8 @@ class SmartSleepChimePlayer
     fun play(
       sound: ResetChimeSound,
       volume: Float,
-    ) {
-      val safeVolume =
-        volume
-          .takeIf { it.isFinite() }
-          ?.coerceIn(
-            SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
-            SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
-          ) ?: SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME
+    ): Long {
+      val safeVolume = SleepTimerSettings.clampResetChimeVolume(volume)
       val expectedGen = generation.incrementAndGet()
       scope.launch {
         playInternal(
@@ -92,12 +89,27 @@ class SmartSleepChimePlayer
           expectedGen = expectedGen,
         )
       }
+      return expectedGen
     }
 
     fun stop() {
-      generation.incrementAndGet()
+      val stopGen = generation.incrementAndGet()
       scope.launch {
-        stopAndReleaseActive(muteBeforeStop = true)
+        if (generation.get() == stopGen) {
+          stopAndReleaseActive(muteBeforeStop = true)
+        }
+      }
+    }
+
+    fun stopIfCurrent(token: Long) {
+      if (token <= 0L) return
+      if (generation.compareAndSet(token, token + 1L)) {
+        val stopGen = token + 1L
+        scope.launch {
+          if (generation.get() == stopGen) {
+            stopAndReleaseActive(muteBeforeStop = true)
+          }
+        }
       }
     }
 
@@ -158,8 +170,9 @@ class SmartSleepChimePlayer
         return
       }
 
+      playStartedCount.incrementAndGet()
       activeTrack = track
-      val paddedDurationMs = (buffer.size.toLong() * MILLIS_PER_SECOND) / CHIME_SAMPLE_RATE_HZ
+      val paddedDurationMs = (buffer.size.toLong() * MILLIS_PER_SECOND) / SAMPLE_RATE_HZ
       cleanupJob =
         scope.launch {
           delay(paddedDurationMs + cleanupGraceMs)
@@ -218,16 +231,16 @@ class SmartSleepChimePlayer
 
       internal const val LEADING_SILENCE_MS = 18
       internal const val TRAILING_SILENCE_MS = 40
-      internal const val LEADING_SILENCE_SAMPLES = (LEADING_SILENCE_MS * CHIME_SAMPLE_RATE_HZ) / 1_000
-      internal const val TRAILING_SILENCE_SAMPLES = (TRAILING_SILENCE_MS * CHIME_SAMPLE_RATE_HZ) / 1_000
+      internal const val LEADING_SILENCE_SAMPLES = (LEADING_SILENCE_MS * SAMPLE_RATE_HZ) / 1_000
+      internal const val TRAILING_SILENCE_SAMPLES = (TRAILING_SILENCE_MS * SAMPLE_RATE_HZ) / 1_000
       internal const val DEFAULT_CLEANUP_GRACE_MS = 1_000L
     }
   }
 
-private object AndroidChimeTrackFactory : ChimeTrackFactory {
+internal object AndroidChimeTrackFactory : ChimeTrackFactory {
   override fun minBufferSizeBytes(): Int =
     AudioTrack.getMinBufferSize(
-      CHIME_SAMPLE_RATE_HZ,
+      SAMPLE_RATE_HZ,
       AudioFormat.CHANNEL_OUT_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
     )
@@ -243,7 +256,7 @@ private object AndroidChimeTrackFactory : ChimeTrackFactory {
     val format =
       AudioFormat
         .Builder()
-        .setSampleRate(CHIME_SAMPLE_RATE_HZ)
+        .setSampleRate(SAMPLE_RATE_HZ)
         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
         .build()

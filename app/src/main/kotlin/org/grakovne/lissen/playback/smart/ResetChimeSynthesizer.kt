@@ -7,12 +7,10 @@ import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-const val CHIME_SAMPLE_RATE_HZ = SAMPLE_RATE_HZ
-
 /**
  * Pure-Kotlin procedural PCM16 synthesizer for quiet bedtime timer-reset confirmation chimes.
  *
- * All waveforms are synthesized deterministically at [CHIME_SAMPLE_RATE_HZ] (`24 kHz` mono) with
+ * All waveforms are synthesized deterministically at [SAMPLE_RATE_HZ] (`24 kHz` mono) with
  * raised-cosine attacks, smooth cosine releases (never hard-truncated), matched bedtime active RMS,
  * `<= -6 dBFS` peak headroom, and negligible energy above `4 kHz`.
  */
@@ -26,13 +24,6 @@ object ResetChimeSynthesizer {
   private const val SOFT_CHIME_GAIN = 0.555
   private const val WARM_BELL_GAIN = 0.695
   private const val WOOD_TAP_GAIN = 0.535
-
-  fun durationMs(sound: ResetChimeSound): Long =
-    when (sound) {
-      ResetChimeSound.SOFT_CHIME -> SOFT_CHIME_DURATION_MS
-      ResetChimeSound.WARM_BELL -> WARM_BELL_DURATION_MS
-      ResetChimeSound.WOOD_TAP -> WOOD_TAP_DURATION_MS
-    }
 
   fun synthesize(sound: ResetChimeSound): ShortArray =
     when (sound) {
@@ -56,7 +47,7 @@ object ResetChimeSynthesizer {
     val note1Attack = msToSamples(12)
     val note1Release = msToSamples(25)
     for (k in 0 until note1Samples) {
-      val t = k.toDouble() / CHIME_SAMPLE_RATE_HZ.toDouble()
+      val t = k.toDouble() / SAMPLE_RATE_HZ.toDouble()
       val env = raisedCosineEnvelope(k, note1Samples, note1Attack, note1Release)
       val voice =
         0.82 * exp(-t / 0.075) * sin(2.0 * PI * 392.0 * t) +
@@ -69,7 +60,7 @@ object ResetChimeSynthesizer {
     val note2Attack = msToSamples(14)
     val note2Taper = msToSamples(25)
     for (k in 0 until note2Samples) {
-      val t = k.toDouble() / CHIME_SAMPLE_RATE_HZ.toDouble()
+      val t = k.toDouble() / SAMPLE_RATE_HZ.toDouble()
       val env = raisedCosineEnvelope(k, note2Samples, note2Attack, note2Taper)
       val voice =
         0.85 * exp(-t / 0.095) * sin(2.0 * PI * 523.25 * t) +
@@ -92,7 +83,7 @@ object ResetChimeSynthesizer {
     val mix = DoubleArray(totalSamples)
 
     for (k in 0 until totalSamples) {
-      val t = k.toDouble() / CHIME_SAMPLE_RATE_HZ.toDouble()
+      val t = k.toDouble() / SAMPLE_RATE_HZ.toDouble()
       val env = raisedCosineEnvelope(k, totalSamples, attackSamples, taperSamples)
       val voice =
         0.78 * exp(-t / 0.115) * sin(2.0 * PI * 440.0 * t) +
@@ -119,7 +110,7 @@ object ResetChimeSynthesizer {
     val pulseAttack = msToSamples(4)
     val pulseRelease = msToSamples(15)
     for (k in 0 until pulse1Samples) {
-      val t = k.toDouble() / CHIME_SAMPLE_RATE_HZ.toDouble()
+      val t = k.toDouble() / SAMPLE_RATE_HZ.toDouble()
       val env = raisedCosineEnvelope(k, pulse1Samples, pulseAttack, pulseRelease)
       val voice =
         exp(-t / 0.024) * sin(2.0 * PI * 330.0 * t) +
@@ -130,7 +121,7 @@ object ResetChimeSynthesizer {
     val pulse2Start = pulse1Samples
     val pulse2Samples = totalSamples - pulse2Start
     for (k in 0 until pulse2Samples) {
-      val t = k.toDouble() / CHIME_SAMPLE_RATE_HZ.toDouble()
+      val t = k.toDouble() / SAMPLE_RATE_HZ.toDouble()
       val env = raisedCosineEnvelope(k, pulse2Samples, pulseAttack, pulseRelease)
       val voice =
         exp(-t / 0.032) * sin(2.0 * PI * 440.0 * t) +
@@ -186,5 +177,5 @@ object ResetChimeSynthesizer {
     return pcm
   }
 
-  private fun msToSamples(durationMs: Int): Int = (durationMs * CHIME_SAMPLE_RATE_HZ) / MILLIS_PER_SECOND
+  private fun msToSamples(durationMs: Int): Int = (durationMs * SAMPLE_RATE_HZ) / MILLIS_PER_SECOND
 }
