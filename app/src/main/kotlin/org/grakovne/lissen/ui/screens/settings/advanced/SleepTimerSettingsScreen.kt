@@ -39,6 +39,7 @@ import org.grakovne.lissen.ui.screens.settings.composable.SettingsSectionHeaderC
 import org.grakovne.lissen.ui.screens.settings.composable.SettingsTopAppBar
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepAmbientTailBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepPermissionPromptEffect
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepResetChimeBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepSignalMultipliersBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTelemetryBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTravelContextBottomSheet
@@ -46,6 +47,7 @@ import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTuningBottom
 import org.grakovne.lissen.ui.screens.settings.composable.formatMegabytes
 import org.grakovne.lissen.ui.screens.settings.composable.formatMinuteOfDay
 import org.grakovne.lissen.ui.screens.settings.composable.multiplierSummary
+import org.grakovne.lissen.ui.screens.settings.composable.resetChimeSummary
 import org.grakovne.lissen.viewmodel.LibrarySettingsViewModel
 import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
 import java.util.Locale
@@ -55,6 +57,7 @@ private enum class SmartSleepSettingsSheet {
   TUNING,
   MULTIPLIERS,
   AMBIENT_TAIL,
+  RESET_CHIME,
   TRAVEL_CONTEXT,
   TELEMETRY,
 }
@@ -277,6 +280,12 @@ internal fun SleepTimerSettingsScreenContent(
         )
 
         AdvancedSettingsSimpleItemComposable(
+          title = stringResource(R.string.smart_sleep_reset_chime_title),
+          description = resetChimeSummary(settings),
+          onclick = { activeSheet = SmartSleepSettingsSheet.RESET_CHIME },
+        )
+
+        AdvancedSettingsSimpleItemComposable(
           title = stringResource(R.string.smart_sleep_travel_context_title),
           description = travelDescription,
           onclick = { activeSheet = SmartSleepSettingsSheet.TRAVEL_CONTEXT },
@@ -370,6 +379,18 @@ internal fun SleepTimerSettingsScreenContent(
         onModeChange = viewModel::preferAmbientSoundMode,
         onMinutesChange = viewModel::preferAmbientSoundMinutes,
         onVolumeChange = viewModel::preferAmbientSoundVolume,
+        onDismissRequest = { activeSheet = null },
+      )
+    }
+
+    SmartSleepSettingsSheet.RESET_CHIME -> {
+      SmartSleepResetChimeBottomSheet(
+        settings = settings,
+        onEnabledChange = viewModel::preferResetChimeEnabled,
+        onSoundChange = viewModel::preferResetChimeSound,
+        onVolumeChange = viewModel::preferResetChimeVolume,
+        onPreview = viewModel::previewResetChime,
+        onStopPreview = viewModel::stopResetChimePreview,
         onDismissRequest = { activeSheet = null },
       )
     }

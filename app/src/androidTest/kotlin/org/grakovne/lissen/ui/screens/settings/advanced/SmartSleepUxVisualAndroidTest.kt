@@ -62,6 +62,7 @@ import org.grakovne.lissen.ui.screens.player.composable.placeholder.NavigationBa
 import org.grakovne.lissen.ui.screens.settings.composable.GitHubLinkComposable
 import org.grakovne.lissen.ui.screens.settings.composable.LicenseFooterComposable
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepAmbientTailBottomSheet
+import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepResetChimeBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepSignalMultipliersBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTelemetryBottomSheet
 import org.grakovne.lissen.ui.screens.settings.composable.SmartSleepTravelContextBottomSheet
@@ -275,6 +276,7 @@ class SmartSleepUxVisualAndroidTest {
       composeRule.onNodeWithText("Signal multipliers").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("signals learning", substring = true).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Ambient tail").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Fade-reset chime").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Driving, flight & steps").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("On-device telemetry & optimizer").performScrollTo().assertIsDisplayed()
     }
@@ -620,6 +622,60 @@ class SmartSleepUxVisualAndroidTest {
       composeRule.waitUntilAtLeastOneExists(smartButtonMatcher, WAIT_MS)
       composeRule.onNode(smartButtonMatcher).performScrollTo().assertIsDisplayed()
       captureScreenshot("12_player_timer_landscape_black_font130")
+    }
+  }
+
+  @Test
+  fun audit12_resetChimeSheet_lightDarkOledLandscapeFont130() {
+    val sheetContent: @Composable () -> Unit = {
+      SmartSleepResetChimeBottomSheet(
+        settings = SleepTimerSettings.Default,
+        onEnabledChange = {},
+        onSoundChange = {},
+        onVolumeChange = {},
+        onPreview = { _, _ -> },
+        onStopPreview = {},
+        onDismissRequest = {},
+      )
+    }
+
+    val assertResetChimeSheet: () -> Unit = {
+      composeRule.waitUntilAtLeastOneExists(hasText("Play chime on fade reset"), WAIT_MS)
+      composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Soft chime").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Warm bell").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Wood tap").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Preview chime").performScrollTo().assertIsDisplayed()
+    }
+
+    withThemedActivity(fontScale = 1.0f, content = sheetContent) { schemeState ->
+      listOf(
+        ColorScheme.LIGHT to "26_sheet_reset_chime_light",
+        ColorScheme.DARK to "26_sheet_reset_chime_dark",
+      ).forEach { (scheme, filename) ->
+        switchScheme(schemeState, scheme)
+        assertResetChimeSheet()
+        captureScreenshot(filename)
+      }
+    }
+
+    withThemedActivity(
+      fontScale = 1.3f,
+      initialScheme = ColorScheme.LIGHT,
+      content = sheetContent,
+    ) {
+      assertResetChimeSheet()
+      captureScreenshot("26_sheet_reset_chime_font130")
+    }
+
+    withThemedActivity(
+      fontScale = 1.3f,
+      orientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+      initialScheme = ColorScheme.BLACK,
+      content = sheetContent,
+    ) {
+      assertResetChimeSheet()
+      captureScreenshot("26_sheet_reset_chime_landscape_black_font130")
     }
   }
 

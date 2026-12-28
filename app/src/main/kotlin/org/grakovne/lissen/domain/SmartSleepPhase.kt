@@ -10,6 +10,13 @@ enum class AmbientSoundMode {
 }
 
 @Keep
+enum class ResetChimeSound {
+  SOFT_CHIME,
+  WARM_BELL,
+  WOOD_TAP,
+}
+
+@Keep
 enum class SmartSleepSurface {
   UNKNOWN,
   NIGHTSTAND,

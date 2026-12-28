@@ -226,8 +226,19 @@ class SettingsGapsE2ETest {
       pressBack()
       waitForElement(By.text("Brown noise · 10 min · 15%"), 15_000)
 
-      waitForElement(By.text("Driving, flight & steps"))
+      scrollUntilVisible(By.text("Fade-reset chime"))
+      clickUntil(By.text("Fade-reset chime"), By.text("Play chime on fade reset"))
+      clickElement(By.text("Warm bell"))
+      Thread.sleep(400)
+      scrollUntilVisible(By.text("Preview chime"))
+      clickElement(By.text("Preview chime"))
+      Thread.sleep(600)
+      dumpScreen("e2e_09_reset_chime_sheet")
+      pressBack()
+      waitUntilAbsent(By.text("Play chime on fade reset"), 15_000)
+
       scrollUntilVisible(By.text("Driving, flight & steps"))
+      waitForElement(By.text("Warm bell · 35%"), 15_000)
       clickElement(By.text("Driving, flight & steps"))
       val acceptedCount = handlePendingPermissionDialogs(allow = true, expectedCount = 2, waitMs = 20_000L)
       assertEquals("Expected both Location and Activity permission prompts on first Travel sheet entry", 2, acceptedCount)
@@ -236,8 +247,8 @@ class SettingsGapsE2ETest {
       assertTrue("Activity recognition should show Granted", elementExists(By.text("Activity recognition: Granted"), 10_000))
       dumpScreen("e2e_05_travel_sheet")
       pressBack()
+      waitUntilAbsent(By.text("Suppress in Android Auto"), 15_000)
 
-      waitForElement(By.text("On-device telemetry & optimizer"))
       scrollUntilVisible(By.text("On-device telemetry & optimizer"))
       clickUntil(By.text("On-device telemetry & optimizer"), By.text("Optimize Now"))
       assertTrue(elementExists(By.text("Wipe Local Telemetry")))
@@ -261,6 +272,11 @@ class SettingsGapsE2ETest {
       assertTrue(
         "Brown noise ambient tail must persist across process restart under R8",
         elementExists(By.text("Brown noise · 10 min · 15%"), 10_000),
+      )
+      scrollUntilVisible(By.text("Driving, flight & steps"))
+      assertTrue(
+        "Warm bell reset chime must persist across process restart under R8",
+        elementExists(By.text("Warm bell · 35%"), 10_000),
       )
 
       backToLibrary()

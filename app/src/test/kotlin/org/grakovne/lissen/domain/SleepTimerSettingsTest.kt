@@ -101,4 +101,98 @@ class SleepTimerSettingsTest {
     assertEquals(90, settings.maxProjectionMinutes)
     assertNull(settings.resolve().maxProjectionSeconds)
   }
+
+  @Test
+  fun `reset chime defaults to enabled with soft chime at 35 percent volume`() {
+    assertEquals(0.05f, SleepTimerSettings.MIN_RESET_CHIME_VOLUME, 1e-6f)
+    assertEquals(1.00f, SleepTimerSettings.MAX_RESET_CHIME_VOLUME, 1e-6f)
+    assertEquals(0.35f, SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME, 1e-6f)
+    assertTrue(SleepTimerSettings.Default.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, SleepTimerSettings.Default.resetChimeSound)
+    assertEquals(0.35f, SleepTimerSettings.Default.resetChimeVolume, 1e-6f)
+  }
+
+  @Test
+  fun `reset chime volume clamping handles non-finite and out-of-range values`() {
+    val nanClamped = SleepTimerSettings(resetChimeVolume = Float.NaN).clamped()
+    assertEquals(SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME, nanClamped.resetChimeVolume, 1e-6f)
+    assertTrue(moshi.adapter(SleepTimerSettings::class.java).toJson(nanClamped).contains("\"resetChimeVolume\":0.35"))
+
+    assertEquals(
+      SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+      SleepTimerSettings(resetChimeVolume = Float.POSITIVE_INFINITY).clamped().resetChimeVolume,
+      1e-6f,
+    )
+    assertEquals(
+      SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME,
+      SleepTimerSettings(resetChimeVolume = Float.NEGATIVE_INFINITY).clamped().resetChimeVolume,
+      1e-6f,
+    )
+    assertEquals(
+      SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+      SleepTimerSettings(resetChimeVolume = -1f).clamped().resetChimeVolume,
+      1e-6f,
+    )
+    assertEquals(
+      SleepTimerSettings.MIN_RESET_CHIME_VOLUME,
+      SleepTimerSettings(resetChimeVolume = 0f).clamped().resetChimeVolume,
+      1e-6f,
+    )
+    assertEquals(
+      SleepTimerSettings.MAX_RESET_CHIME_VOLUME,
+      SleepTimerSettings(resetChimeVolume = 5f).clamped().resetChimeVolume,
+      1e-6f,
+    )
+    assertEquals(
+      0.70f,
+      SleepTimerSettings(resetChimeVolume = 0.70f).clamped().resetChimeVolume,
+      1e-6f,
+    )
+  }
+
+  @Test
+  fun `legacy json without reset chime fields reads defaults`() {
+    val legacy = """{"scheduleEnabled":true,"fadeEnabled":false}"""
+    val parsed = moshi.adapter(SleepTimerSettings::class.java).fromJson(legacy)!!
+
+    assertTrue(parsed.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, parsed.resetChimeSound)
+    assertEquals(0.35f, parsed.resetChimeVolume, 1e-6f)
+  }
+
+  @Test
+  fun `explicit disabled reset chime flag retains sound and volume`() {
+    val json = """{"resetChimeEnabled":false,"resetChimeSound":"WARM_BELL","resetChimeVolume":0.70}"""
+    val parsed = moshi.adapter(SleepTimerSettings::class.java).fromJson(json)!!
+
+    assertFalse(parsed.resetChimeEnabled)
+    assertEquals(ResetChimeSound.WARM_BELL, parsed.resetChimeSound)
+    assertEquals(0.70f, parsed.resetChimeVolume, 1e-6f)
+
+    val resolved = parsed.resolve()
+    assertFalse(resolved.resetChimeEnabled)
+    assertEquals(ResetChimeSound.WARM_BELL, resolved.resetChimeSound)
+    assertEquals(0.70f, resolved.resetChimeVolume, 1e-6f)
+  }
+
+  @Test
+  fun `resolve propagates reset chime fields and clamps volume`() {
+    val defaultResolved = SleepTimerSettings.Default.resolve()
+    assertTrue(defaultResolved.resetChimeEnabled)
+    assertEquals(ResetChimeSound.SOFT_CHIME, defaultResolved.resetChimeSound)
+    assertEquals(0.35f, defaultResolved.resetChimeVolume, 1e-6f)
+
+    val customResolved =
+      SleepTimerSettings(
+        resetChimeEnabled = false,
+        resetChimeSound = ResetChimeSound.WOOD_TAP,
+        resetChimeVolume = 5f,
+      ).resolve()
+    assertFalse(customResolved.resetChimeEnabled)
+    assertEquals(ResetChimeSound.WOOD_TAP, customResolved.resetChimeSound)
+    assertEquals(SleepTimerSettings.MAX_RESET_CHIME_VOLUME, customResolved.resetChimeVolume, 1e-6f)
+
+    val nanResolved = SleepTimerSettings(resetChimeVolume = Float.NaN).resolve()
+    assertEquals(SleepTimerSettings.DEFAULT_RESET_CHIME_VOLUME, nanResolved.resetChimeVolume, 1e-6f)
+  }
 }

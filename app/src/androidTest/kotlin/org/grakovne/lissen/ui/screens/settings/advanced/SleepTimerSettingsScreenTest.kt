@@ -18,6 +18,7 @@ import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.ChaptersTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartTimerOption
@@ -291,6 +292,67 @@ class SleepTimerSettingsScreenTest {
     composeRule.onNodeWithText("Smart sleep").performClick()
 
     verify { viewModel.saveDefaultTimerOption(SmartTimerOption) }
+  }
+
+  @Test
+  fun timerSettingsScreen_showsFadeResetChimeRowWithDefaultSummary() {
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel = viewModelWith(null),
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule
+      .onNode(hasText("Fade-reset chime") and hasText("Soft chime · 35%"))
+      .performScrollTo()
+      .assertIsDisplayed()
+  }
+
+  @Test
+  fun timerSettingsScreen_fadeResetChimeSheetTogglesSelectsSoundAndPreviews() {
+    val settingsFlow = MutableStateFlow(SleepTimerSettings.Default)
+    val viewModel = viewModelWith(null)
+    every { viewModel.sleepTimerSettings } returns settingsFlow
+    every { viewModel.preferResetChimeEnabled(any()) } answers {
+      settingsFlow.value = settingsFlow.value.copy(resetChimeEnabled = firstArg())
+    }
+    every { viewModel.preferResetChimeSound(any()) } answers {
+      settingsFlow.value = settingsFlow.value.copy(resetChimeSound = firstArg())
+    }
+
+    composeRule.setContent {
+      SleepTimerSettingsScreenContent(
+        viewModel = viewModel,
+        libraryType = LibraryType.LIBRARY,
+        onBack = {},
+      )
+    }
+
+    composeRule.onNodeWithText("Fade-reset chime").performScrollTo().performClick()
+
+    composeRule.waitUntilAtLeastOneExists(
+      matcher = hasText("Play chime on fade reset"),
+      timeoutMillis = WAIT_MS,
+    )
+
+    composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().performClick()
+    composeRule.waitForIdle()
+    verify(exactly = 1) { viewModel.preferResetChimeEnabled(false) }
+
+    composeRule.onNodeWithText("Warm bell").performScrollTo().performClick()
+    composeRule.waitForIdle()
+    verify(exactly = 1) { viewModel.preferResetChimeSound(ResetChimeSound.WARM_BELL) }
+    verify(exactly = 1) {
+      viewModel.previewResetChime(ResetChimeSound.WARM_BELL, null)
+    }
+
+    composeRule.onNodeWithText("Preview chime").performScrollTo().performClick()
+    composeRule.waitForIdle()
+    verify(exactly = 1) {
+      viewModel.previewResetChime(null, null)
+    }
   }
 
   private companion object {

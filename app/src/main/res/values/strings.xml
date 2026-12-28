@@ -366,6 +366,16 @@
     <string name="smart_sleep_ambient_tail_title">Ambient tail</string>
     <string name="smart_sleep_ambient_tail_off">Off</string>
     <string name="smart_sleep_ambient_tail_summary">%1$s · %2$d min · %3$d%%</string>
+    <string name="smart_sleep_reset_chime_title">Fade-reset chime</string>
+    <string name="smart_sleep_reset_chime_off">Off</string>
+    <string name="smart_sleep_reset_chime_summary">%1$s · %2$d%%</string>
+    <string name="smart_sleep_reset_chime_enabled_title">Play chime on fade reset</string>
+    <string name="smart_sleep_reset_chime_enabled_description">Play a gentle tone when fade-out is cancelled or ambient tail wakes</string>
+    <string name="reset_chime_sound_soft_chime">Soft chime</string>
+    <string name="reset_chime_sound_warm_bell">Warm bell</string>
+    <string name="reset_chime_sound_wood_tap">Wood tap</string>
+    <string name="smart_sleep_reset_chime_volume_title">Chime volume</string>
+    <string name="smart_sleep_reset_chime_preview">Preview chime</string>
     <string name="smart_sleep_travel_context_title">Driving, flight &amp; steps</string>
     <string name="smart_sleep_travel_summary_auto_on">Android Auto</string>
     <string name="smart_sleep_travel_summary_speed">&gt; %1$s</string>

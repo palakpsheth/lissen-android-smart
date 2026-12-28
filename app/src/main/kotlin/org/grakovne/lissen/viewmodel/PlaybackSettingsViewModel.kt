@@ -23,6 +23,7 @@ import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.domain.LearnableFloat
 import org.grakovne.lissen.domain.LearnableInt
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -33,6 +34,7 @@ import org.grakovne.lissen.domain.TimerOption
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.EqualizerBandProvider
 import org.grakovne.lissen.playback.EqualizerCapabilities
+import org.grakovne.lissen.playback.smart.SmartSleepChimePlayer
 import org.grakovne.lissen.playback.smart.SmartSleepReplayOptimizer
 import org.grakovne.lissen.playback.smart.SmartSleepSignalCollector
 import org.grakovne.lissen.playback.smart.SmartSleepSignalSnapshot
@@ -67,6 +69,7 @@ class PlaybackSettingsViewModel internal constructor(
   private val replayOptimizer: SmartSleepReplayOptimizer,
   private val travelContextProvider: TravelContextProvider,
   private val signalCollector: SmartSleepSignalCollector,
+  private val chimePlayer: SmartSleepChimePlayer,
   private val clock: Clock,
   private val ioDispatcher: CoroutineDispatcher,
   private val computeDispatcher: CoroutineDispatcher,
@@ -80,6 +83,7 @@ class PlaybackSettingsViewModel internal constructor(
     replayOptimizer: SmartSleepReplayOptimizer,
     travelContextProvider: TravelContextProvider,
     signalCollector: SmartSleepSignalCollector,
+    chimePlayer: SmartSleepChimePlayer,
     clock: Clock,
   ) : this(
     playback = playback,
@@ -88,6 +92,7 @@ class PlaybackSettingsViewModel internal constructor(
     replayOptimizer = replayOptimizer,
     travelContextProvider = travelContextProvider,
     signalCollector = signalCollector,
+    chimePlayer = chimePlayer,
     clock = clock,
     ioDispatcher = Dispatchers.IO,
     computeDispatcher = Dispatchers.Default,
@@ -142,6 +147,7 @@ class PlaybackSettingsViewModel internal constructor(
   val liveSignals: StateFlow<SmartSleepSignalSnapshot?> = _liveSignals.asStateFlow()
   private var liveSignalsJob: Job? = null
   private var liveSignalsGeneration = 0
+  private var previewToken: Long = 0L
 
   private val _softwareCodecsEnabled = MutableStateFlow(playback.getSoftwareCodecsEnabled())
   val softwareCodecsEnabled: StateFlow<Boolean> = _softwareCodecsEnabled.asStateFlow()
@@ -282,6 +288,41 @@ class PlaybackSettingsViewModel internal constructor(
   fun preferAmbientSoundVolume(volume: Float) {
     Timber.d("User action: preferAmbientSoundVolume $volume")
     updateSleepTimerSettings { it.copy(ambientSoundVolume = volume) }
+  }
+
+  fun preferResetChimeEnabled(enabled: Boolean) {
+    Timber.d("User action: preferResetChimeEnabled $enabled")
+    updateSleepTimerSettings { it.copy(resetChimeEnabled = enabled) }
+    if (!enabled) {
+      stopResetChimePreview()
+    }
+  }
+
+  fun preferResetChimeSound(sound: ResetChimeSound) {
+    Timber.d("User action: preferResetChimeSound $sound")
+    updateSleepTimerSettings { it.copy(resetChimeSound = sound) }
+  }
+
+  fun preferResetChimeVolume(volume: Float) {
+    Timber.d("User action: preferResetChimeVolume $volume")
+    updateSleepTimerSettings { it.copy(resetChimeVolume = volume) }
+  }
+
+  fun previewResetChime(
+    sound: ResetChimeSound? = null,
+    volume: Float? = null,
+  ) {
+    val current = playback.getSleepTimerSettings().clamped()
+    val targetSound = sound ?: current.resetChimeSound
+    val targetVolume = volume ?: current.resetChimeVolume
+    Timber.d("User action: previewResetChime sound=$targetSound volume=$targetVolume")
+    previewToken = chimePlayer.play(targetSound, targetVolume)
+  }
+
+  fun stopResetChimePreview() {
+    Timber.d("User action: stopResetChimePreview")
+    chimePlayer.stopIfCurrent(previewToken)
+    previewToken = 0L
   }
 
   fun preferLocalTelemetryEnabled(enabled: Boolean) {
@@ -671,6 +712,11 @@ class PlaybackSettingsViewModel internal constructor(
     Timber.d("User action: preferAudioFocusLossPolicy $policy")
     _audioFocusLossPolicy.value = policy
     playback.saveAudioFocusLossPolicy(policy)
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    stopResetChimePreview()
   }
 
   private inline fun updateSleepTimerSettings(transform: (SleepTimerSettings) -> SleepTimerSettings) {

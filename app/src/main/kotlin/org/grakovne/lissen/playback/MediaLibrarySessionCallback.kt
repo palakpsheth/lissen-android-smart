@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.KeyEvent.KEYCODE_HEADSETHOOK
 import android.view.KeyEvent.KEYCODE_MEDIA_NEXT
 import android.view.KeyEvent.KEYCODE_MEDIA_PAUSE
+import android.view.KeyEvent.KEYCODE_MEDIA_PLAY
 import android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
 import android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
 import androidx.annotation.OptIn
@@ -163,6 +164,10 @@ class MediaLibrarySessionCallback
         handleEarbudPauseKey(session, keyEvent)?.let { return it }
       }
 
+      if (keyEvent.keyCode == KEYCODE_MEDIA_PLAY) {
+        handleEarbudPlayKey(keyEvent)?.let { return it }
+      }
+
       if (keyEvent.action != KeyEvent.ACTION_DOWN) {
         return super.onMediaButtonEvent(session, controllerInfo, intent)
       }
@@ -204,9 +209,16 @@ class MediaLibrarySessionCallback
       if (keyEvent.action != KeyEvent.ACTION_DOWN) return null
 
       val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
-      val inDoubleTapWindow =
+      val withinDoubleTapWindow =
         lastRescueTapElapsedMs != Long.MIN_VALUE &&
           (nowMs - lastRescueTapElapsedMs) in 0L..DOUBLE_TAP_PAUSE_WINDOW_MS
+      val hasPendingEarbudRescue = smartSleepTimerService.hasPendingEarbudRescue
+      if (withinDoubleTapWindow && !hasPendingEarbudRescue) {
+        deferredRescueCommitJob?.cancel()
+        deferredRescueCommitJob = null
+        lastRescueTapElapsedMs = Long.MIN_VALUE
+      }
+      val inDoubleTapWindow = withinDoubleTapWindow && hasPendingEarbudRescue
       val ambientActive = ambientTailController.isAmbientTailPlaying.value
       val canaryFadingActive = smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING
 
@@ -230,6 +242,7 @@ class MediaLibrarySessionCallback
         deferredRescueCommitJob = null
         lastRescueTapElapsedMs = Long.MIN_VALUE
         smartSleepTelemetryRecorder.recordDiscreteEvent(SmartSleepEventType.EARBUD_DOUBLE_TAP_PAUSE)
+        smartSleepTimerService.stopResetChime()
         session.player.pause()
         return true
       }
@@ -237,6 +250,9 @@ class MediaLibrarySessionCallback
       if (canaryFadingActive) {
         val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = false)
         if (!rescued) {
+          if (consumedDownKeyCode == keyEvent.keyCode) {
+            consumedDownKeyCode = null
+          }
           return null
         }
         consumedDownKeyCode = keyEvent.keyCode
@@ -252,6 +268,48 @@ class MediaLibrarySessionCallback
         return true
       }
 
+      if (consumedDownKeyCode == keyEvent.keyCode) {
+        consumedDownKeyCode = null
+      }
+      return null
+    }
+
+    private fun handleEarbudPlayKey(keyEvent: KeyEvent): Boolean? {
+      if (keyEvent.action == KeyEvent.ACTION_UP) {
+        if (consumedDownKeyCode == KEYCODE_MEDIA_PLAY) {
+          consumedDownKeyCode = null
+          return true
+        }
+        return null
+      }
+
+      if (keyEvent.action != KeyEvent.ACTION_DOWN) return null
+
+      val canaryFadingActive = smartSleepTimerService.smartSleepPhase.value == SmartSleepPhase.CANARY_FADING
+
+      if (keyEvent.repeatCount > 0) {
+        return if (canaryFadingActive || consumedDownKeyCode == KEYCODE_MEDIA_PLAY) {
+          true
+        } else {
+          null
+        }
+      }
+
+      if (canaryFadingActive) {
+        val rescued = smartSleepTimerService.rescueFade(SmartSleepEventType.EARBUD_RESCUE_TAP, recordLearner = true)
+        if (!rescued) {
+          if (consumedDownKeyCode == keyEvent.keyCode) {
+            consumedDownKeyCode = null
+          }
+          return null
+        }
+        consumedDownKeyCode = KEYCODE_MEDIA_PLAY
+        return true
+      }
+
+      if (consumedDownKeyCode == keyEvent.keyCode) {
+        consumedDownKeyCode = null
+      }
       return null
     }
 

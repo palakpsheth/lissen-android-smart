@@ -22,6 +22,7 @@ import org.grakovne.lissen.domain.LastUnrescuedExpiry
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
+import org.grakovne.lissen.domain.ResetChimeSound
 import org.grakovne.lissen.domain.RewindOnPauseSettings
 import org.grakovne.lissen.domain.SeekTime
 import org.grakovne.lissen.domain.SleepTimerSettings
@@ -734,11 +735,58 @@ class SettingsBackupManagerTest {
       assertEquals(SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30), backup.sleepTimerSettings)
       verify { editor.putString("preferred_color_scheme", "DARK") }
       verify { editor.putString("sleep_timer_settings", capture(settingsSlot)) }
-      assertEquals(
-        SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30),
-        moshi.adapter(SleepTimerSettings::class.java).fromJson(settingsSlot.captured),
-      )
+      val saved = moshi.adapter(SleepTimerSettings::class.java).fromJson(settingsSlot.captured)!!
+      assertEquals(SleepTimerSettings(fadeEnabled = true, fadeSeconds = 30), saved)
+      assertTrue(saved.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, saved.resetChimeSound)
+      assertEquals(0.35f, saved.resetChimeVolume, 1e-6f)
       verify(exactly = 0) { editor.putString("smart_sleep_learned_state", any()) }
+    }
+
+    @Test
+    fun `unknown resetChimeSound in backup json falls back to SOFT_CHIME`() {
+      val backupJson =
+        """{"schemaVersion":1,"colorScheme":"DARK","sleepTimerSettings":{"fadeEnabled":true,"fadeSeconds":30,"resetChimeEnabled":false,"resetChimeSound":"FUTURE_GONG","resetChimeVolume":0.55}}"""
+      val backup = moshi.adapter(SettingsBackup::class.java).fromJson(backupJson)!!
+      val decodedSettings = requireNotNull(backup.sleepTimerSettings)
+      val settingsSlot = slot<String>()
+
+      assertFalse(decodedSettings.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, decodedSettings.resetChimeSound)
+      assertEquals(0.55f, decodedSettings.resetChimeVolume, 1e-6f)
+
+      preferences.importSettings(backup)
+      verify { editor.putString("preferred_color_scheme", "DARK") }
+      verify { editor.putString("sleep_timer_settings", capture(settingsSlot)) }
+      val saved = moshi.adapter(SleepTimerSettings::class.java).fromJson(settingsSlot.captured)!!
+      assertFalse(saved.resetChimeEnabled)
+      assertEquals(ResetChimeSound.SOFT_CHIME, saved.resetChimeSound)
+      assertEquals(0.55f, saved.resetChimeVolume, 1e-6f)
+    }
+
+    @Test
+    fun `round trips non-default reset chime settings through backup json`() {
+      val custom =
+        SleepTimerSettings(
+          resetChimeEnabled = false,
+          resetChimeSound = ResetChimeSound.WOOD_TAP,
+          resetChimeVolume = 0.70f,
+        )
+      every { sharedPreferences.getString("sleep_timer_settings", null) } returns
+        moshi.adapter(SleepTimerSettings::class.java).toJson(custom)
+
+      val exported = preferences.exportSettings()
+      val backupAdapter = moshi.adapter(SettingsBackup::class.java)
+      val decoded = backupAdapter.fromJson(backupAdapter.toJson(exported))!!
+      val settingsSlot = slot<String>()
+
+      preferences.importSettings(decoded)
+
+      verify { editor.putString("sleep_timer_settings", capture(settingsSlot)) }
+      val restored = moshi.adapter(SleepTimerSettings::class.java).fromJson(settingsSlot.captured)!!
+      assertFalse(restored.resetChimeEnabled)
+      assertEquals(ResetChimeSound.WOOD_TAP, restored.resetChimeSound)
+      assertEquals(0.70f, restored.resetChimeVolume, 1e-6f)
     }
 
     @Test
