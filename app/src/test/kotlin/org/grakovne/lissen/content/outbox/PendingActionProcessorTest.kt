@@ -76,6 +76,9 @@ class PendingActionProcessorTest {
     coEvery { mediaChannel.fetchBookmarks(any()) } returns OperationResult.Success(emptyList())
     coEvery { mediaProvider.uploadFinishedMarks() } returns emptyList()
     coEvery { pendingActions.deleteIfUnchanged(any(), any()) } returns true
+    coEvery { pendingActions.fetchById(any()) } coAnswers {
+      pendingActions.fetchPending().firstOrNull { it.id == firstArg<String>() }
+    }
     coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(any(), any()) } coAnswers {
       secondArg<suspend () -> Any?>().invoke()
     }
@@ -640,10 +643,13 @@ class PendingActionProcessorTest {
           cachedFinishedMarkProvider = realMarkProvider,
         )
 
-      val lockHeld = CompletableDeferred<Unit>()
-      val releaseLock = CompletableDeferred<Unit>()
+      val b1LockHeld = CompletableDeferred<Unit>()
+      val releaseB1Lock = CompletableDeferred<Unit>()
+      val b2LockHeld = CompletableDeferred<Unit>()
+      val releaseB2Lock = CompletableDeferred<Unit>()
       val drainStarted = CompletableDeferred<Unit>()
-      val httpStarted = CompletableDeferred<Unit>()
+      val deleteCompleted = CompletableDeferred<Unit>()
+      val patchStarted = CompletableDeferred<Unit>()
       val rows =
         listOf(
           progressAction(ProgressUpdatePayload("b1", deleteProgressId = "mp-1")),
@@ -654,30 +660,51 @@ class PendingActionProcessorTest {
         rows
       }
       coEvery { mediaProvider.deleteMediaProgress("mp-1") } answers {
-        httpStarted.complete(Unit)
+        OperationResult.Success(Unit).also { deleteCompleted.complete(Unit) }
+      }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } answers {
+        patchStarted.complete(Unit)
         OperationResult.Success(Unit)
       }
-      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns OperationResult.Success(Unit)
 
       withContext(Dispatchers.Default) {
-        val holder =
+        val b1Holder =
           launch {
             realMarkProvider.withBookProgressAccess(listOf("b1")) {
-              lockHeld.complete(Unit)
-              releaseLock.await()
+              b1LockHeld.complete(Unit)
+              releaseB1Lock.await()
             }
           }
-        withTimeout(2_000) { lockHeld.await() }
+        val b2Holder =
+          launch {
+            realMarkProvider.withBookProgressAccess(listOf("b2")) {
+              b2LockHeld.complete(Unit)
+              releaseB2Lock.await()
+            }
+          }
+        withTimeout(2_000) {
+          b1LockHeld.await()
+          b2LockHeld.await()
+        }
 
         val drain = launch { assertNull(realProcessor.drainOnce()) }
         withTimeout(2_000) { drainStarted.await() }
         delay(50)
-        assertFalse(httpStarted.isCompleted)
+        assertFalse(deleteCompleted.isCompleted)
         coVerify(exactly = 0) { mediaProvider.deleteMediaProgress(any()) }
+        coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
 
-        releaseLock.complete(Unit)
+        releaseB1Lock.complete(Unit)
+        withTimeout(2_000) { deleteCompleted.await() }
+        delay(50)
+        assertFalse(patchStarted.isCompleted)
+        coVerify(exactly = 1) { mediaProvider.deleteMediaProgress("mp-1") }
+        coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
+
+        releaseB2Lock.complete(Unit)
         withTimeout(2_000) {
-          holder.join()
+          b1Holder.join()
+          b2Holder.join()
           drain.join()
         }
       }
@@ -687,21 +714,24 @@ class PendingActionProcessorTest {
     }
 
   @Test
-  fun `processProgressSlice skips stale patch and delete rows whose updatedAt changed before HTTP dispatch`() =
+  fun `processProgressSlice skips stale patch and delete rows whose updatedAt or state changed before HTTP dispatch`() =
     runTest {
       val initialDelete = progressAction(ProgressUpdatePayload("b1", deleteProgressId = "mp-1"), updatedAt = 1L)
+      val blockedDelete = initialDelete.copy(state = PendingActionState.BLOCKED)
       val initialPatch = progressAction(ProgressUpdatePayload("b2", isFinished = true), updatedAt = 1L)
       val supersededPatch = progressAction(ProgressUpdatePayload("b2", isFinished = false), updatedAt = 2L)
 
       coEvery { pendingActions.fetchPending() } returnsMany
         listOf(
           listOf(initialDelete, initialPatch),
-          emptyList(),
           listOf(supersededPatch),
         )
+      coEvery { pendingActions.fetchById("progress:b1") } returns blockedDelete
 
       assertNull(processor.drainOnce())
 
+      coVerify(exactly = 1) { pendingActions.fetchById("progress:b1") }
+      coVerify(exactly = 2) { pendingActions.fetchPending() }
       coVerify(exactly = 0) { mediaProvider.deleteMediaProgress(any()) }
       coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
       coVerify(exactly = 0) { mediaProvider.updateMediaProgress(any(), any()) }

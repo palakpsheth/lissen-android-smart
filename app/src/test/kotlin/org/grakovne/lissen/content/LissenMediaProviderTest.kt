@@ -6,11 +6,13 @@ import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ProgressVersionTracker
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.channel.common.ChannelAuthService
@@ -24,7 +26,6 @@ import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
-import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
@@ -78,7 +79,7 @@ class LissenMediaProviderTest {
   private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
   private val accountDataResetter = mockk<AccountDataResetter>(relaxed = true)
   private val outboxGate = OutboxGate()
-  private val pendingActionRepository = mockk<PendingActionRepository>(relaxed = true)
+  private val progressVersionTracker = spyk(ProgressVersionTracker())
   private val mediaChannel = mockk<MediaChannel>(relaxed = true)
 
   private lateinit var provider: LissenMediaProvider
@@ -86,9 +87,9 @@ class LissenMediaProviderTest {
   @BeforeEach
   fun setup() {
     coEvery { localCacheRepository.fetchFinishedMark(any()) } returns null
+    coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns emptySet()
     every { channelProvider.provideMediaChannel() } returns mediaChannel
     every { channelProvider.provideMediaChannel(any()) } returns mediaChannel
-    coEvery { pendingActionRepository.pendingBookIds() } returns emptySet()
     provider =
       LissenMediaProvider(
         preferences,
@@ -103,7 +104,7 @@ class LissenMediaProviderTest {
         apiHttpCache,
         Provider { accountDataResetter },
         outboxGate,
-        pendingActionRepository,
+        progressVersionTracker,
       )
   }
 
@@ -1570,7 +1571,7 @@ class LissenMediaProviderTest {
             ),
           )
         coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(remoteProgress)
-        coEvery { pendingActionRepository.pendingBookIds() } returns setOf("pending-1")
+        coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("pending-1")
         coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns
           OperationResult.Success(listOf(localBook, localSeriesBook))
 
@@ -1599,10 +1600,10 @@ class LissenMediaProviderTest {
         val feed = ContinueListening()
         coEvery { mediaChannel.fetchContinueListening("l1") } returns OperationResult.Success(feed)
         coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
-        coEvery { pendingActionRepository.pendingBookIds() } returns setOf("pending-offline")
-        coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("pending-mark")
+        coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("pending-offline", "pending-mark")
 
         assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
+        coVerify(exactly = 1) { localCacheRepository.fetchPendingSyncBookIds() }
         coVerify(exactly = 1) {
           catalogRepository.applyRemoteProgress("l1", emptyList(), setOf("pending-offline", "pending-mark"))
         }
@@ -2079,6 +2080,18 @@ class LissenMediaProviderTest {
         provider.setFinished(untyped, finished = true, totalPosition = 1.0)
 
         coVerify(exactly = 1) { localCacheRepository.setFinished(untyped, true, 1.0) }
+      }
+
+    @Test
+    fun `invalidateProgressCache invalidates progressVersionTracker, conditionalCache, and apiHttpCache`() =
+      runBlocking {
+        provider.invalidateProgressCache()
+
+        coVerifyOrder {
+          progressVersionTracker.invalidate()
+          conditionalCache.invalidateAll()
+          apiHttpCache.evictProgressPaths()
+        }
       }
   }
 }

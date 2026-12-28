@@ -13,16 +13,10 @@ interface CachedFinishedMarkDao {
   @Query("SELECT * FROM cached_finished_mark WHERE libraryItemId = :libraryItemId")
   suspend fun fetchByLibraryItemId(libraryItemId: String): CachedFinishedMarkEntity?
 
-  /** Returns all marks that have not reached the server yet; callers filter out books with pending offline sessions. */
-  @Query(
-    """
-    SELECT libraryItemId
-    FROM cached_finished_mark
-    WHERE syncState != 'SYNCED'
-    """,
-  )
-  suspend fun fetchPendingIds(): List<String>
+  @Query("SELECT * FROM cached_finished_mark WHERE libraryItemId = :libraryItemId")
+  fun observeByLibraryItemId(libraryItemId: String): Flow<CachedFinishedMarkEntity?>
 
+  /** Returns all marks that have not reached the server yet; callers filter out books with pending offline sessions. */
   @Query("SELECT libraryItemId FROM cached_finished_mark WHERE syncState != 'SYNCED'")
   suspend fun fetchNonSyncedIds(): List<String>
 
@@ -61,10 +55,18 @@ interface CachedFinishedMarkDao {
     markedAt: Long? = null,
   ): Int
 
-  @Query("DELETE FROM cached_finished_mark WHERE libraryItemId = :libraryItemId AND syncState = :syncState")
+  @Query(
+    """
+    DELETE FROM cached_finished_mark
+    WHERE libraryItemId = :libraryItemId
+      AND syncState = :syncState
+      AND (:markedAt IS NULL OR markedAt = :markedAt)
+    """,
+  )
   suspend fun delete(
     libraryItemId: String,
     syncState: FinishedMarkSyncState,
+    markedAt: Long? = null,
   ): Int
 
   @Query("DELETE FROM cached_finished_mark WHERE libraryItemId IN (:libraryItemIds)")

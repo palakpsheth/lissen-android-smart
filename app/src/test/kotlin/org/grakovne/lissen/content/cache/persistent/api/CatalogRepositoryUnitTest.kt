@@ -491,4 +491,39 @@ class CatalogRepositoryUnitTest {
       assertTrue("pending-unfinished" !in clearedSet)
       assertTrue("pending-stale" !in clearedSet)
     }
+
+  @Test
+  fun `applyRemoteProgress preserves synced finished mark when remote unfinished snapshot is older than local progress`() =
+    runBlocking {
+      val finishedMarkDao = mockk<CachedFinishedMarkDao>(relaxed = true)
+      val repoWithMarks = CatalogRepository(catalogDao, converter, cachedBookDao, finishedMarkDao)
+
+      coEvery { catalogDao.fetchBookIdsForLibrary("lib-1") } returns
+        listOf("older-unfinished-remote", "newer-unfinished-remote", "stale-synced")
+      coEvery { cachedBookDao.fetchBookIdsForLibrary("lib-1") } returns emptyList()
+      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns
+        listOf(
+          MediaProgressEntity("older-unfinished-remote", currentTime = 100.0, isFinished = true, lastUpdate = 3000L),
+          MediaProgressEntity("newer-unfinished-remote", currentTime = 100.0, isFinished = true, lastUpdate = 1000L),
+        )
+
+      val clearedChunks = mutableListOf<List<String>>()
+      coEvery { finishedMarkDao.deleteSyncedByIds(capture(clearedChunks)) } answers {
+        firstArg<List<String>>().size
+      }
+
+      repoWithMarks.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress =
+          listOf(
+            BookProgress("older-unfinished-remote", 20.0, 0.2, isFinished = false, lastUpdate = 1500L),
+            BookProgress("newer-unfinished-remote", 20.0, 0.2, isFinished = false, lastUpdate = 2500L),
+          ),
+        pendingBookIds = emptySet(),
+      )
+
+      val clearedSet = clearedChunks.flatten().toSet()
+      assertEquals(setOf("newer-unfinished-remote", "stale-synced"), clearedSet)
+      assertTrue("older-unfinished-remote" !in clearedSet)
+    }
 }

@@ -20,6 +20,8 @@ import org.grakovne.lissen.channel.audiobookshelf.Host
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
 import org.grakovne.lissen.channel.audiobookshelf.common.model.metadata.LibrariesResponse
+import org.grakovne.lissen.channel.audiobookshelf.common.model.playback.ProgressSyncRequest
+import org.grakovne.lissen.channel.common.ApiClient
 import org.grakovne.lissen.channel.common.LibraryFilters
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
@@ -411,6 +413,99 @@ class AudioBookshelfRepositoryIntegrationTest {
       server.takeRequest()
 
       assertEquals(OperationResult.Error<Unit>(OperationError.HttpError(500)), repository.deleteMediaProgress("prog-err"))
+    }
+
+  @Test
+  fun `publishLibraryItemProgress invalidates progressVersion and failed refresh falls back to committed version`() =
+    runBlocking {
+      var online = true
+      every { networkService.isNetworkAvailable() } answers { online }
+      every { hostProvider.hasAlternateHost() } returns false
+      val diskCache = Cache(File(cacheDir, "fallback_http_cache"), 10L * 1024 * 1024)
+      val cachedService =
+        AudioBookShelfApiService(
+          context = context,
+          hostProvider = hostProvider,
+          session = session,
+          connection = connection,
+          requestHeadersProvider = requestHeadersProvider,
+          loginResponseConverter = loginResponseConverter,
+          conditionalCache = ConditionalCache(),
+          networkService = networkService,
+          apiHttpCache = ApiHttpCache(diskCache),
+          refreshScope = refreshScope,
+        )
+      cachedService.clientFactory = { resolvedHost ->
+        val apiClient =
+          ApiClient(
+            host = resolvedHost!!.url,
+            requestHeaders = emptyList(),
+            session = session,
+            connection = connection,
+            context = context,
+            cache = diskCache,
+            refreshScope = refreshScope,
+            networkAvailable = { online },
+            hasAlternateHost = { false },
+            cacheResponses = true,
+          )
+        AudioBookShelfApiService.ChannelClients(
+          api = apiClient.retrofit!!.create(AudiobookshelfApiClient::class.java),
+          http = apiClient.httpClient,
+        )
+      }
+      val cachedRepo = AudioBookshelfRepository(context, cachedService, networkService, refreshScope)
+      val byProgress = encodeLibraryFilter(LibraryFilters.PROGRESS, LibraryFilters.NOT_FINISHED)
+
+      // 1. Initial online load commits v1 and caches response in disk cache
+      server.enqueue(json("""{"results":[],"page":0,"total":11}"""))
+      val firstLoad = cachedRepo.fetchLibraryItems("lib-1", 20, 0, "title", "0", byProgress)
+      assertEquals(11, (firstLoad as OperationResult.Success).data.total)
+      val v1 = server.takeRequest().url.queryParameter("progressVersion")
+      assertNotNull(v1)
+
+      // 2. publishLibraryItemProgress invalidates progressVersion on success
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(200)
+          .body("{}")
+          .build(),
+      )
+      assertEquals(
+        OperationResult.Success(Unit),
+        cachedRepo.publishLibraryItemProgress("sess-1", ProgressSyncRequest(timeListened = 5.0, currentTime = 100.0)),
+      )
+      assertEquals("/api/session/sess-1/sync", server.takeRequest().url.encodedPath)
+
+      server.enqueue(json("""{"results":[],"page":0,"total":7}"""))
+      val afterPublish = cachedRepo.fetchLibraryItems("lib-1", 20, 0, "title", "0", byProgress)
+      assertEquals(7, (afterPublish as OperationResult.Success).data.total)
+      val v2 = server.takeRequest().url.queryParameter("progressVersion")
+      assertNotNull(v2)
+      assertNotEquals(v1, v2)
+
+      // 3. Failed 503 refresh must NOT commit a bumped candidate version
+      server.enqueue(MockResponse.Builder().code(503).build())
+      val failedRefresh =
+        refreshScope.revalidating {
+          cachedRepo.fetchLibraryItems("lib-1", 20, 0, "title", "0", byProgress)
+        }
+      assertEquals(OperationResult.Error<Any>(OperationError.HttpError(503)), failedRefresh)
+      val attempted503Version = server.takeRequest().url.queryParameter("progressVersion")
+      assertNotEquals(v2, attempted503Version)
+
+      // Offline load right after failed 503 refresh still hits disk cache under committed v2
+      online = false
+      val offlineHit = cachedRepo.fetchLibraryItems("lib-1", 20, 0, "title", "0", byProgress)
+      assertEquals(7, (offlineHit as OperationResult.Success).data.total)
+
+      // 4. Online refresh encountering NetworkError (unreachable server) falls back to committed v2 in disk cache
+      online = true
+      cachedRepo.invalidateProgressVersion()
+      server.close()
+      val fallbackHit = cachedRepo.fetchLibraryItems("lib-1", 20, 0, "title", "0", byProgress)
+      assertEquals(7, (fallbackHit as OperationResult.Success).data.total)
     }
 
   private fun mockDisk(availableBytes: Long) {

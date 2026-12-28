@@ -11,8 +11,10 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.channel.common.OperationError
@@ -87,6 +89,7 @@ class ContentActionsViewModelTest {
     every { downloadCoordinator.statuses } returns coordinatorStatuses
     every { pendingActionRepository.observeCount(any()) } returns flowOf(0)
     every { localCacheRepository.observeMediaProgress(any()) } returns flowOf(null)
+    every { localCacheRepository.observeFinishedMark(any()) } returns flowOf(null)
     every { downloadCoordinator.statusOf(any()) } returns CacheState(CacheStatus.Idle)
     coEvery { pendingActionRepository.fetchById(any()) } returns null
     coEvery { localCacheRepository.fetchFinishedMark(any()) } returns null
@@ -445,6 +448,32 @@ class ContentActionsViewModelTest {
       val synced = viewModel.bookActionState("b1")
       assertFalse(synced.pendingSync)
       assertFalse(synced.syncFailed)
+    }
+
+  @Test
+  fun `observeBookState re-emits when cached_finished_mark transitions PENDING_CREATE to SYNCED without progressChangeNotifier`() =
+    runTest {
+      val markFlow =
+        MutableStateFlow<FinishedMark?>(
+          FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.PENDING_CREATE),
+        )
+      coEvery { downloadQueueRepository.fetchById("b1") } returns null
+      every { localCacheRepository.observeFinishedMark("b1") } returns markFlow
+      coEvery { localCacheRepository.fetchFinishedMark("b1") } answers { markFlow.value }
+
+      val observedPendingSync = mutableListOf<Boolean>()
+      val job =
+        launch {
+          viewModel.observeBookState("b1").collect { observedPendingSync += it.pendingSync }
+        }
+      runCurrent()
+      assertEquals(listOf(true), observedPendingSync)
+
+      markFlow.value = FinishedMark("b1", currentTime = 10.0, duration = 100.0, markedAt = 1L, syncState = FinishedMarkSyncState.SYNCED)
+      runCurrent()
+      assertEquals(listOf(true, false), observedPendingSync)
+
+      job.cancel()
     }
 
   @Test

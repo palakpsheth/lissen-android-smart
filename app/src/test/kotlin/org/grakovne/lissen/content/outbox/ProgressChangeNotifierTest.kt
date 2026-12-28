@@ -10,16 +10,21 @@ import org.junit.jupiter.api.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProgressChangeNotifierTest {
   @Test
-  fun `delivers the changed book ids to collectors`() =
+  fun `delivers the changed book ids to collectors and filters finished mark events from nonMarkChanges`() =
     runTest {
       val notifier = ProgressChangeNotifier()
-      val received = mutableListOf<Set<String>>()
-      val job = launch(UnconfinedTestDispatcher(testScheduler)) { notifier.changes.collect { received += it } }
+      val allChanges = mutableListOf<Set<String>>()
+      val nonMarkChanges = mutableListOf<Set<String>>()
+      val allJob = launch(UnconfinedTestDispatcher(testScheduler)) { notifier.changes.collect { allChanges += it } }
+      val nonMarkJob = launch(UnconfinedTestDispatcher(testScheduler)) { notifier.nonMarkChanges.collect { nonMarkChanges += it } }
 
       notifier.notify(setOf("b1", "b2"))
+      notifier.notify(setOf("b3"), fromFinishedMark = true)
 
-      assertEquals(listOf(setOf("b1", "b2")), received)
-      job.cancel()
+      assertEquals(listOf(setOf("b1", "b2"), setOf("b3")), allChanges)
+      assertEquals(listOf(setOf("b1", "b2")), nonMarkChanges)
+      allJob.cancel()
+      nonMarkJob.cancel()
     }
 
   @Test

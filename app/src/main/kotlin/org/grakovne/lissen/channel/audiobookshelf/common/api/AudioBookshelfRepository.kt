@@ -47,8 +47,6 @@ import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import timber.log.Timber
 import java.io.File
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -59,6 +57,7 @@ class AudioBookshelfRepository
     private val audioBookShelfApiService: AudioBookShelfApiService,
     private val networkAvailable: () -> Boolean,
     private val refreshScope: RefreshScope = RefreshScope(),
+    private val progressVersionTracker: ProgressVersionTracker = ProgressVersionTracker(),
   ) {
     @Inject
     constructor(
@@ -66,13 +65,15 @@ class AudioBookshelfRepository
       audioBookShelfApiService: AudioBookShelfApiService,
       networkService: NetworkService,
       refreshScope: RefreshScope,
-    ) : this(context, audioBookShelfApiService, networkService::isNetworkAvailable, refreshScope)
+      progressVersionTracker: ProgressVersionTracker,
+    ) : this(context, audioBookShelfApiService, networkService::isNetworkAvailable, refreshScope, progressVersionTracker)
 
     internal constructor(
       context: Context,
       audioBookShelfApiService: AudioBookShelfApiService,
       networkService: NetworkService,
-    ) : this(context, audioBookShelfApiService, networkService::isNetworkAvailable, RefreshScope())
+      refreshScope: RefreshScope,
+    ) : this(context, audioBookShelfApiService, networkService::isNetworkAvailable, refreshScope)
 
     internal constructor(
       context: Context,
@@ -83,11 +84,8 @@ class AudioBookshelfRepository
      * The server caches a list by its URL and does not renew it when the progress changes, so
      * revalidating or invalidated loads of a list filtered by the progress get a new URL online.
      */
-    private val progressVersion = AtomicLong(0L)
-    private val progressVersionInvalidated = AtomicBoolean(false)
-
     fun invalidateProgressVersion() {
-      progressVersionInvalidated.set(true)
+      progressVersionTracker.invalidate()
     }
 
     suspend fun provideHttpClient(): OkHttpClient? = audioBookShelfApiService.provideHttpClient()
@@ -156,18 +154,82 @@ class AudioBookshelfRepository
       collapseSeries: Boolean = false,
     ): OperationResult<LibraryItemsResponse> {
       val byProgress = filter?.startsWith("${LibraryFilters.PROGRESS}.") == true
-      if (byProgress && pageNumber == 0 && networkAvailable()) {
-        val invalidated = progressVersionInvalidated.compareAndSet(true, false)
-        progressVersion.updateAndGet { current ->
-          if (current == 0L || refreshScope.isActive || invalidated) {
-            maxOf(current + 1, System.currentTimeMillis())
-          } else {
-            current
-          }
-        }
+      if (!byProgress) {
+        return requestLibraryItems(
+          libraryId = libraryId,
+          pageSize = pageSize,
+          pageNumber = pageNumber,
+          sort = sort,
+          direction = direction,
+          filter = filter,
+          collapseSeries = collapseSeries,
+          progressVersion = null,
+        )
       }
 
-      return audioBookShelfApiService.makeRequest {
+      val snapshot = progressVersionTracker.snapshot()
+      val shouldAdvance =
+        pageNumber == 0 &&
+          networkAvailable() &&
+          (snapshot.committed == 0L || refreshScope.isActive || snapshot.isInvalidated)
+      val candidate =
+        if (shouldAdvance) {
+          maxOf(snapshot.committed + 1L, System.currentTimeMillis())
+        } else {
+          snapshot.committed
+        }
+
+      val result =
+        requestLibraryItems(
+          libraryId = libraryId,
+          pageSize = pageSize,
+          pageNumber = pageNumber,
+          sort = sort,
+          direction = direction,
+          filter = filter,
+          collapseSeries = collapseSeries,
+          progressVersion = candidate.takeIf { it > 0L },
+        )
+
+      return when {
+        result is OperationResult.Success && shouldAdvance -> {
+          progressVersionTracker.commit(candidate, snapshot.epoch)
+          result
+        }
+
+        result is OperationResult.Error &&
+          result.code == OperationError.NetworkError &&
+          snapshot.committed > 0L &&
+          candidate != snapshot.committed -> {
+          requestLibraryItems(
+            libraryId = libraryId,
+            pageSize = pageSize,
+            pageNumber = pageNumber,
+            sort = sort,
+            direction = direction,
+            filter = filter,
+            collapseSeries = collapseSeries,
+            progressVersion = snapshot.committed,
+          )
+        }
+
+        else -> {
+          result
+        }
+      }
+    }
+
+    private suspend fun requestLibraryItems(
+      libraryId: String,
+      pageSize: Int,
+      pageNumber: Int,
+      sort: String,
+      direction: String,
+      filter: String?,
+      collapseSeries: Boolean,
+      progressVersion: Long?,
+    ): OperationResult<LibraryItemsResponse> =
+      audioBookShelfApiService.makeRequest {
         it.fetchLibraryItems(
           libraryId = libraryId,
           pageSize = pageSize,
@@ -176,10 +238,9 @@ class AudioBookshelfRepository
           desc = direction,
           filter = filter,
           collapseSeries = if (collapseSeries) "1" else "0",
-          progressVersion = progressVersion.get().takeIf { byProgress && it > 0L },
+          progressVersion = progressVersion,
         )
       }
-    }
 
     suspend fun fetchLibraryAuthors(
       libraryId: String,
@@ -401,12 +462,13 @@ class AudioBookshelfRepository
       itemId: String,
       progress: ProgressSyncRequest,
     ): OperationResult<Unit> =
-      audioBookShelfApiService.makeRequest {
-        it.publishLibraryItemProgress(
-          itemId = itemId,
-          syncProgressRequest = progress,
-        )
-      }
+      audioBookShelfApiService
+        .makeRequest {
+          it.publishLibraryItemProgress(
+            itemId = itemId,
+            syncProgressRequest = progress,
+          )
+        }.also { if (it is OperationResult.Success) invalidateProgressVersion() }
 
     suspend fun fetchBookCover(
       itemId: String,

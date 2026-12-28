@@ -859,7 +859,14 @@ class CachedBookRepository
       progress: PlaybackProgress,
       markedFinished: Boolean = false,
     ): Boolean {
-      val totalDuration = playingItem.chapters.sumOf { it.duration }
+      val totalDuration =
+        playingItem.chapters
+          .sumOf { it.duration }
+          .takeIf { it.isFinite() && it > 0.0 }
+          ?: playingItem.files
+            .sumOf { it.duration }
+            .takeIf { it.isFinite() && it > 0.0 }
+          ?: 0.0
       val canonicalTime = ChapterOrdering.toCanonicalPosition(playingItem, progress.currentTotalTime)
       val existingProgressId =
         bookDao
@@ -871,7 +878,9 @@ class CachedBookRepository
         MediaProgressEntity(
           bookId = playingItem.id,
           currentTime = canonicalTime,
-          isFinished = markedFinished || progress.currentTotalTime >= totalDuration - FINISHED_POSITION_EPSILON,
+          isFinished =
+            markedFinished ||
+              (totalDuration > 0.0 && progress.currentTotalTime >= totalDuration - FINISHED_POSITION_EPSILON),
           lastUpdate = Instant.now().toEpochMilli(),
           progressId = existingProgressId,
         )

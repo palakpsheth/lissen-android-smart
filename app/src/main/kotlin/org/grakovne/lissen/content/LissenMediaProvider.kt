@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ProgressVersionTracker
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryItem
 import org.grakovne.lissen.channel.common.ChannelAuthService
@@ -22,7 +23,6 @@ import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.withFileAvailability
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
-import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedBookmarkProvider
 import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
@@ -74,7 +74,7 @@ class LissenMediaProvider
     private val apiHttpCache: ApiHttpCache,
     private val accountDataResetter: Provider<AccountDataResetter>,
     private val outboxGate: OutboxGate,
-    private val pendingActionRepository: PendingActionRepository,
+    private val progressVersionTracker: ProgressVersionTracker,
   ) {
     suspend fun dropBookmark(bookmark: Bookmark) {
       Timber.d("Dropping bookmark for ${bookmark.libraryItemId} at position=${bookmark.totalPosition.toInt()}s")
@@ -552,8 +552,7 @@ class LissenMediaProvider
                   }
                 if (remoteProgressResult is OperationResult.Success) {
                   runCatalogWrite("fetchContinueListeningProgress", gen) {
-                    val pendingIds =
-                      pendingActionRepository.pendingBookIds() + localCacheRepository.fetchPendingSyncBookIds()
+                    val pendingIds = localCacheRepository.fetchPendingSyncBookIds()
                     catalogRepository.applyRemoteProgress(
                       libraryId = libraryId,
                       progress = remoteProgressResult.data,
@@ -615,6 +614,7 @@ class LissenMediaProvider
     suspend fun <T> revalidating(block: suspend () -> T): T = refreshScope.revalidating { block() }
 
     suspend fun invalidateProgressCache() {
+      progressVersionTracker.invalidate()
       conditionalCache.invalidateAll()
       apiHttpCache.evictProgressPaths()
     }

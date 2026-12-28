@@ -48,7 +48,8 @@ import javax.inject.Singleton
 
 @Singleton
 class PendingActionProcessor
-  private constructor(
+  @Inject
+  constructor(
     private val pendingActions: PendingActionRepository,
     private val mediaProvider: LissenMediaProvider,
     private val offlineSessionSyncService: OfflineSessionSyncService,
@@ -57,79 +58,9 @@ class PendingActionProcessor
     private val sessionPreferences: SessionPreferences,
     private val progressChangeNotifier: ProgressChangeNotifier,
     private val syncState: SyncStateStore,
-    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider?,
     private val outboxGate: OutboxGate,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
   ) : RunningComponent {
-    @Inject
-    constructor(
-      pendingActions: PendingActionRepository,
-      mediaProvider: LissenMediaProvider,
-      offlineSessionSyncService: OfflineSessionSyncService,
-      localCacheRepository: LocalCacheRepository,
-      networkService: NetworkService,
-      sessionPreferences: SessionPreferences,
-      progressChangeNotifier: ProgressChangeNotifier,
-      syncState: SyncStateStore,
-      outboxGate: OutboxGate,
-      cachedFinishedMarkProvider: CachedFinishedMarkProvider,
-    ) : this(
-      pendingActions,
-      mediaProvider,
-      offlineSessionSyncService,
-      localCacheRepository,
-      networkService,
-      sessionPreferences,
-      progressChangeNotifier,
-      syncState,
-      cachedFinishedMarkProvider,
-      outboxGate,
-    )
-
-    constructor(
-      pendingActions: PendingActionRepository,
-      mediaProvider: LissenMediaProvider,
-      offlineSessionSyncService: OfflineSessionSyncService,
-      localCacheRepository: LocalCacheRepository,
-      networkService: NetworkService,
-      sessionPreferences: SessionPreferences,
-      progressChangeNotifier: ProgressChangeNotifier,
-      syncState: SyncStateStore,
-      outboxGate: OutboxGate,
-    ) : this(
-      pendingActions,
-      mediaProvider,
-      offlineSessionSyncService,
-      localCacheRepository,
-      networkService,
-      sessionPreferences,
-      progressChangeNotifier,
-      syncState,
-      null,
-      outboxGate,
-    )
-
-    constructor(
-      pendingActions: PendingActionRepository,
-      mediaProvider: LissenMediaProvider,
-      offlineSessionSyncService: OfflineSessionSyncService,
-      localCacheRepository: LocalCacheRepository,
-      networkService: NetworkService,
-      sessionPreferences: SessionPreferences,
-      progressChangeNotifier: ProgressChangeNotifier,
-      syncState: SyncStateStore,
-    ) : this(
-      pendingActions,
-      mediaProvider,
-      offlineSessionSyncService,
-      localCacheRepository,
-      networkService,
-      sessionPreferences,
-      progressChangeNotifier,
-      syncState,
-      null,
-      OutboxGate(),
-    )
-
     private val progressAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
 
@@ -151,7 +82,7 @@ class PendingActionProcessor
 
     override fun onCreate() {
       pendingActions.setOnEnqueued { requestDrain() }
-      cachedFinishedMarkProvider?.setOnRetryNeeded { requestDrain() }
+      cachedFinishedMarkProvider.setOnRetryNeeded { requestDrain() }
       scope.launch {
         pendingActions.resetBlocked()
         combine(
@@ -533,20 +464,16 @@ class PendingActionProcessor
     private suspend fun <T> withProgressAccess(
       bookIds: Collection<String>,
       block: suspend () -> T,
-    ): T {
-      val provider = cachedFinishedMarkProvider ?: return block()
-      return provider.withBookProgressAccess(bookIds, block)
-    }
+    ): T = cachedFinishedMarkProvider.withBookProgressAccess(bookIds, block)
 
     private suspend fun isRowStillCurrent(
       row: PendingAction,
       generation: Long,
     ): Boolean? =
       outboxGate.withDbLockIfGeneration(generation) {
-        pendingActions
-          .fetchPending()
-          .firstOrNull { it.id == row.id }
-          ?.updatedAt == row.updatedAt
+        pendingActions.fetchById(row.id)?.let { current ->
+          current.state == PendingActionState.PENDING && current.updatedAt == row.updatedAt
+        } == true
       }
 
     private suspend fun flushProgressInvalidation(

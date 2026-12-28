@@ -134,7 +134,7 @@ class CachedFinishedMarkDaoTest {
       dao.upsert(mark(PENDING_CREATE, id = "created"))
       dao.upsert(mark(PENDING_DELETE, id = "deleted"))
 
-      assertEquals(setOf("created", "deleted"), dao.fetchPendingIds().toSet())
+      assertEquals(setOf("created", "deleted"), dao.fetchNonSyncedIds().toSet())
       assertEquals(setOf("created"), dao.fetchUnsentIds().toSet())
     }
 
@@ -217,10 +217,92 @@ class CachedFinishedMarkDaoTest {
       assertEquals(5.0, bookDao.fetchMediaProgress(BOOK)?.currentTime)
     }
 
+  @Test
+  fun aStalePendingDeleteDoesNotRemoveAReplacementPendingDeleteWithNewerMarkedAt() =
+    runBlocking {
+      dao.upsert(mark(PENDING_DELETE, markedAt = 20L))
+
+      assertEquals(0, dao.delete(BOOK, PENDING_DELETE, markedAt = 10L))
+      assertEquals(mark(PENDING_DELETE, markedAt = 20L), dao.fetchByLibraryItemId(BOOK))
+
+      assertEquals(1, dao.delete(BOOK, PENDING_DELETE, markedAt = 20L))
+      assertNull(dao.fetchByLibraryItemId(BOOK))
+    }
+
+  @Test
+  fun adoptMediaProgressPreservesStoredProgressIdWhenIncomingProgressIdIsNullAndOverridesWhenNonNull() =
+    runBlocking {
+      bookDao.upsertMediaProgress(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 10.0,
+          isFinished = false,
+          lastUpdate = 10L,
+          progressId = "mp-server-1",
+        ),
+      )
+
+      // Newer lastUpdate with progressId = null preserves stored progressId
+      bookDao.adoptMediaProgress(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 45.0,
+          isFinished = false,
+          lastUpdate = 20L,
+          progressId = null,
+        ),
+      )
+      assertEquals(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 45.0,
+          isFinished = false,
+          lastUpdate = 20L,
+          progressId = "mp-server-1",
+        ),
+        bookDao.fetchMediaProgress(BOOK),
+      )
+
+      // Older lastUpdate updates only isFinished while preserving currentTime, lastUpdate, and progressId
+      bookDao.adoptMediaProgress(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 5.0,
+          isFinished = true,
+          lastUpdate = 15L,
+          progressId = null,
+        ),
+      )
+      assertEquals(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 45.0,
+          isFinished = true,
+          lastUpdate = 20L,
+          progressId = "mp-server-1",
+        ),
+        bookDao.fetchMediaProgress(BOOK),
+      )
+
+      // Newer lastUpdate with explicit non-null progressId replaces stored progressId
+      bookDao.adoptMediaProgress(
+        MediaProgressEntity(
+          bookId = BOOK,
+          currentTime = 60.0,
+          isFinished = false,
+          lastUpdate = 30L,
+          progressId = "mp-server-2",
+        ),
+      )
+      assertEquals("mp-server-2", bookDao.fetchMediaProgress(BOOK)?.progressId)
+      assertEquals(60.0, bookDao.fetchMediaProgress(BOOK)?.currentTime)
+    }
+
   private fun mark(
     syncState: FinishedMarkSyncState,
     id: String = BOOK,
-  ) = CachedFinishedMarkEntity(libraryItemId = id, currentTime = 10.0, duration = 100.0, markedAt = 7L, syncState = syncState)
+    markedAt: Long = 7L,
+  ) = CachedFinishedMarkEntity(libraryItemId = id, currentTime = 10.0, duration = 100.0, markedAt = markedAt, syncState = syncState)
 
   private fun offlineSessionAction(
     sessionId: String,

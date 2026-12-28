@@ -122,6 +122,7 @@ class ContentActionsViewModel
           .map { Unit },
         pendingActionRepository.observeCount(PendingActionRepository.progressActionId(bookId)).map { Unit },
         localCacheRepository.observeMediaProgress(bookId).map { Unit },
+        localCacheRepository.observeFinishedMark(bookId).distinctUntilChanged().map { Unit },
       ).map { bookActionState(bookId) }
         .distinctUntilChanged()
 

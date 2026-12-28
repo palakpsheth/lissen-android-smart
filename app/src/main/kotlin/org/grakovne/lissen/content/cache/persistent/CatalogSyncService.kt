@@ -224,7 +224,7 @@ class CatalogSyncService
                 return@withDbLockIfGeneration false
               }
               val commitNow = nowProvider()
-              val pendingIds = pendingActionRepository.pendingBookIds() + localCacheRepository?.fetchPendingSyncBookIds().orEmpty()
+              val pendingIds = localCacheRepository?.fetchPendingSyncBookIds() ?: pendingActionRepository.pendingBookIds()
               catalogRepository.replaceCatalog(
                 libraryId = library.id,
                 items = fetched.items,

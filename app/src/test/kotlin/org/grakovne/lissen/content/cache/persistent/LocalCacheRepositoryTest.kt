@@ -1024,10 +1024,74 @@ class LocalCacheRepositoryTest {
     @Test
     fun `fetchPendingFinishedMarks excludes books with pending offline sessions`() =
       runBlocking {
-        coEvery { cachedFinishedMarkRepository.fetchPendingIds() } returns listOf("b1", "b2", "b3")
+        coEvery { cachedFinishedMarkRepository.fetchNonSyncedIds() } returns setOf("b1", "b2", "b3")
         coEvery { offlineSessionRepository.pendingLibraryItemIds() } returns setOf("b2")
 
         assertEquals(listOf("b1", "b3"), repository.fetchPendingFinishedMarks())
+      }
+
+    @Test
+    fun `online unmark at the end suppresses re-finishing on subsequent syncProgress at the end until position moves back`() =
+      runBlocking {
+        var storedMark: FinishedMark? =
+          FinishedMark("book", currentTime = 99.8, duration = 100.0, markedAt = 7L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } answers { storedMark }
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 7L) } answers {
+          val matched = storedMark?.syncState == FinishedMarkSyncState.PENDING_DELETE && storedMark?.markedAt == 7L
+          if (matched) storedMark = null
+          matched
+        }
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 99L) } returns false
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } answers {
+          secondArg<PlaybackProgress>().currentTotalTime >= 99.0
+        }
+
+        // Mismatched markedAt neither drops the mark nor clears finished
+        assertFalse(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 99L))
+        coVerify(exactly = 0) { cachedBookRepository.clearFinished(any()) }
+
+        assertTrue(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 7L))
+        coVerify(exactly = 1) { cachedBookRepository.clearFinished("book") }
+
+        // Playback stays at the end after online unmark acknowledgement: must NOT re-finish
+        repository.syncProgress(item, progress.copy(currentTotalTime = 99.9))
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // Moving away from the end clears the unmarked-at-end guard
+        repository.syncProgress(item, progress.copy(currentTotalTime = 40.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // Listening to the end again now finishes normally
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 3) { cachedBookRepository.clearFinished("book") }
+
+        // dropAllFinishedMarks also clears the unmarked-at-end guard
+        storedMark =
+          FinishedMark("book", currentTime = 99.8, duration = 100.0, markedAt = 8L, syncState = FinishedMarkSyncState.PENDING_DELETE)
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, 8L) } answers {
+          storedMark = null
+          true
+        }
+        assertTrue(repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE, markedAt = 8L))
+        coVerify(exactly = 4) { cachedBookRepository.clearFinished("book") }
+        repository.dropAllFinishedMarks()
+        repository.syncProgress(item, progress.copy(currentTotalTime = 100.0))
+        coVerify(exactly = 4) { cachedBookRepository.clearFinished("book") }
+      }
+
+    @Test
+    fun `setFinished assigns strictly monotonic markedAt when existing mark timestamp is at or ahead of wall clock`() =
+      runBlocking {
+        val futureMarkedAt = System.currentTimeMillis() + 60_000L
+        coEvery { cachedFinishedMarkRepository.fetchMark("book") } returns
+          FinishedMark("book", currentTime = 10.0, duration = 100.0, markedAt = futureMarkedAt, syncState = FinishedMarkSyncState.SYNCED)
+        val captured = mutableListOf<FinishedMark>()
+        coEvery { cachedFinishedMarkRepository.upsertMark(capture(captured)) } returns Unit
+
+        repository.setFinished(item, finished = false, totalPosition = 10.0)
+
+        assertEquals(futureMarkedAt + 1L, captured.single().markedAt)
       }
   }
 }

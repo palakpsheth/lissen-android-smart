@@ -66,7 +66,7 @@ class LibraryViewModel
       }
 
       viewModelScope.launch {
-        progressChangeNotifier.changes.collect {
+        progressChangeNotifier.nonMarkChanges.collect {
           _finishedChanges.update { it + 1 }
         }
       }

@@ -1,6 +1,7 @@
 package org.grakovne.lissen.content.cache.persistent.api
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.entity.CachedFinishedMarkEntity
 import org.grakovne.lissen.domain.FinishedMark
@@ -16,20 +17,12 @@ class CachedFinishedMarkRepository
   ) {
     fun finishedFlow(libraryItemId: String): Flow<Boolean> = dao.finishedFlow(libraryItemId)
 
+    fun observeMark(libraryItemId: String): Flow<FinishedMark?> = dao.observeByLibraryItemId(libraryItemId).map { it?.toDomain() }
+
     suspend fun fetchMark(libraryItemId: String): FinishedMark? =
       dao
         .fetchByLibraryItemId(libraryItemId)
-        ?.let {
-          FinishedMark(
-            libraryItemId = it.libraryItemId,
-            currentTime = it.currentTime,
-            duration = it.duration,
-            markedAt = it.markedAt,
-            syncState = it.syncState,
-          )
-        }
-
-    suspend fun fetchPendingIds(): List<String> = dao.fetchPendingIds()
+        ?.toDomain()
 
     suspend fun fetchNonSyncedIds(): Set<String> = dao.fetchNonSyncedIds().toSet()
 
@@ -57,11 +50,19 @@ class CachedFinishedMarkRepository
     suspend fun deleteMark(
       libraryItemId: String,
       syncState: FinishedMarkSyncState,
-    ): Boolean = dao.delete(libraryItemId, syncState) > 0
+      markedAt: Long? = null,
+    ): Boolean = dao.delete(libraryItemId = libraryItemId, syncState = syncState, markedAt = markedAt) > 0
 
     suspend fun deleteByIds(libraryItemIds: List<String>): Int = dao.deleteByIds(libraryItemIds)
 
-    suspend fun deleteSyncedByIds(libraryItemIds: List<String>): Int = dao.deleteSyncedByIds(libraryItemIds)
-
     suspend fun dropAll() = dao.deleteAll()
+
+    private fun CachedFinishedMarkEntity.toDomain() =
+      FinishedMark(
+        libraryItemId = libraryItemId,
+        currentTime = currentTime,
+        duration = duration,
+        markedAt = markedAt,
+        syncState = syncState,
+      )
   }

@@ -42,6 +42,7 @@ import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.domain.asLibraryEntries
 import java.io.File
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -87,6 +88,7 @@ class LocalCacheRepository
 
     private val progressPayloadAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
+    private val unmarkedAtEndBooks = ConcurrentHashMap.newKeySet<String>()
 
     fun provideFileUri(
       libraryItemId: String,
@@ -105,6 +107,9 @@ class LocalCacheRepository
         database.withTransaction {
           val mark = cachedFinishedMarkRepository.fetchMark(detailedItem.id)
           val dropped = mark?.takeIf { it.syncState == FinishedMarkSyncState.PENDING_DELETE }
+          if (mark != null) {
+            unmarkedAtEndBooks.remove(detailedItem.id)
+          }
 
           val finished =
             cachedBookRepository.syncProgress(
@@ -113,7 +118,19 @@ class LocalCacheRepository
               markedFinished = mark != null && dropped == null,
             )
 
-          if (dropped != null) followDroppedMark(dropped, progress.currentTotalTime, finished)
+          when {
+            dropped != null -> {
+              followDroppedMark(dropped, progress.currentTotalTime, finished)
+            }
+
+            mark == null && detailedItem.id in unmarkedAtEndBooks -> {
+              if (finished) {
+                cachedBookRepository.clearFinished(detailedItem.id)
+              } else {
+                unmarkedAtEndBooks.remove(detailedItem.id)
+              }
+            }
+          }
         }
       }
 
@@ -413,6 +430,7 @@ class LocalCacheRepository
           }
 
           if (bookIdSet.isNotEmpty()) {
+            unmarkedAtEndBooks.removeAll(bookIdSet)
             bookIdSet.chunked(LOCAL_CACHE_SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
               cachedFinishedMarkRepository.deleteByIds(chunk)
             }
@@ -495,13 +513,15 @@ class LocalCacheRepository
 
     fun finishedFlow(libraryItemId: String): Flow<Boolean> = cachedFinishedMarkRepository.finishedFlow(libraryItemId)
 
+    fun observeFinishedMark(libraryItemId: String): Flow<FinishedMark?> = cachedFinishedMarkRepository.observeMark(libraryItemId)
+
     suspend fun fetchFinishedMark(libraryItemId: String): FinishedMark? = cachedFinishedMarkRepository.fetchMark(libraryItemId)
 
     suspend fun fetchPendingFinishedMarks(): List<String> =
       outboxGate.withDbLock {
         val offlinePendingIds = offlineSessionRepository.pendingLibraryItemIds()
         cachedFinishedMarkRepository
-          .fetchPendingIds()
+          .fetchNonSyncedIds()
           .filterNot { it in offlinePendingIds }
       }
 
@@ -547,21 +567,23 @@ class LocalCacheRepository
           ?: 0.0
       val safePosition = totalPosition.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
 
-      val mark =
-        FinishedMark(
-          libraryItemId = detailedItem.id,
-          currentTime = safePosition,
-          duration = duration,
-          markedAt = Instant.now().toEpochMilli(),
-          syncState =
-            when (finished) {
-              true -> FinishedMarkSyncState.PENDING_CREATE
-              false -> FinishedMarkSyncState.PENDING_DELETE
-            },
-        )
-
       outboxGate.withDbLock {
         database.withTransaction {
+          val existing = cachedFinishedMarkRepository.fetchMark(detailedItem.id)
+          val nextMarkedAt = maxOf(Instant.now().toEpochMilli(), (existing?.markedAt ?: 0L) + 1L)
+          val mark =
+            FinishedMark(
+              libraryItemId = detailedItem.id,
+              currentTime = safePosition,
+              duration = duration,
+              markedAt = nextMarkedAt,
+              syncState =
+                when (finished) {
+                  true -> FinishedMarkSyncState.PENDING_CREATE
+                  false -> FinishedMarkSyncState.PENDING_DELETE
+                },
+            )
+          unmarkedAtEndBooks.remove(detailedItem.id)
           pendingActionDao.delete(PendingActionRepository.progressActionId(detailedItem.id))
           cachedFinishedMarkRepository.upsertMark(mark)
           cachedBookRepository.syncProgress(
@@ -587,19 +609,42 @@ class LocalCacheRepository
     suspend fun dropFinishedMark(
       libraryItemId: String,
       syncState: FinishedMarkSyncState,
+      markedAt: Long? = null,
     ): Boolean =
       outboxGate.withDbLock {
         database.withTransaction {
+          val existing =
+            if (syncState == FinishedMarkSyncState.PENDING_DELETE) {
+              cachedFinishedMarkRepository.fetchMark(libraryItemId)
+            } else {
+              null
+            }
           cachedFinishedMarkRepository
-            .deleteMark(libraryItemId, syncState)
-            .also { dropped -> if (dropped) cachedBookRepository.clearFinished(libraryItemId) }
+            .deleteMark(libraryItemId = libraryItemId, syncState = syncState, markedAt = markedAt)
+            .also { dropped ->
+              if (dropped) {
+                if (
+                  existing != null &&
+                  existing.syncState == FinishedMarkSyncState.PENDING_DELETE &&
+                  (markedAt == null || existing.markedAt == markedAt) &&
+                  existing.duration > 0.0 &&
+                  existing.currentTime >= existing.duration - FINISHED_POSITION_EPSILON
+                ) {
+                  unmarkedAtEndBooks.add(libraryItemId)
+                }
+                cachedBookRepository.clearFinished(libraryItemId)
+              }
+            }
         }
       }
 
     suspend fun isFinishedMarkDropPending(libraryItemId: String): Boolean =
       fetchFinishedMark(libraryItemId)?.syncState == FinishedMarkSyncState.PENDING_DELETE
 
-    suspend fun dropAllFinishedMarks() = cachedFinishedMarkRepository.dropAll()
+    suspend fun dropAllFinishedMarks() {
+      unmarkedAtEndBooks.clear()
+      cachedFinishedMarkRepository.dropAll()
+    }
 
     /**
      * [progress] is null when the server has none. A mark still to be uploaded was set while the
@@ -617,9 +662,20 @@ class LocalCacheRepository
           val mark = cachedFinishedMarkRepository.fetchMark(libraryItemId)
 
           when {
-            mark != null && mark.syncState != FinishedMarkSyncState.SYNCED -> Unit
-            progress == null -> cachedBookRepository.clearFinished(libraryItemId)
-            else -> cachedBookRepository.adoptProgress(libraryItemId, progress)
+            mark != null && mark.syncState != FinishedMarkSyncState.SYNCED -> {
+              Unit
+            }
+
+            progress == null -> {
+              cachedBookRepository.clearFinished(libraryItemId)
+            }
+
+            else -> {
+              if (progress.isFinished) {
+                unmarkedAtEndBooks.remove(libraryItemId)
+              }
+              cachedBookRepository.adoptProgress(libraryItemId, progress)
+            }
           }
         }
       }

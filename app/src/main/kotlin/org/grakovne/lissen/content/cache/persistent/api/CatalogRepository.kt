@@ -895,8 +895,8 @@ class CatalogRepository
 
           val clearedFinishedMarkIds =
             buildSet {
-              candidates.forEach { remote ->
-                if (!remote.isFinished) add(remote.libraryItemId)
+              toUpsert.forEach { entity ->
+                if (!entity.isFinished) add(entity.bookId)
               }
               addAll(staleIds)
             }

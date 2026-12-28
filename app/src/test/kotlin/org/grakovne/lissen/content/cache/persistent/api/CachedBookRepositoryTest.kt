@@ -1102,6 +1102,57 @@ class CachedBookRepositoryTest {
       assertEquals("2", result[1].sequence)
     }
 
+  @Test
+  fun `syncProgress uses file duration fallback for chapterless books and keeps zero-duration books unfinished`() =
+    runBlocking {
+      val entities = mutableListOf<MediaProgressEntity>()
+      coEvery { bookDao.upsertMediaProgress(capture(entities)) } returns Unit
+
+      val chapterless =
+        DetailedItem(
+          id = "b-files",
+          title = "Chapterless",
+          subtitle = null,
+          author = null,
+          narrator = null,
+          publisher = null,
+          series = emptyList(),
+          year = null,
+          abstract = null,
+          files =
+            listOf(
+              BookFile("f1", "part1.mp3", 120.0, 0L, "audio/mpeg"),
+              BookFile("f2", "part2.mp3", 80.0, 0L, "audio/mpeg"),
+            ),
+          chapters = emptyList(),
+          progress = null,
+          libraryId = LIBRARY_ID,
+          localProvided = false,
+          createdAt = 0L,
+          updatedAt = 0L,
+        )
+
+      assertFalse(repository.syncProgress(chapterless, PlaybackProgress(currentTotalTime = 50.0, currentChapterTime = 50.0)))
+      assertFalse(entities.last().isFinished)
+
+      assertTrue(repository.syncProgress(chapterless, PlaybackProgress(currentTotalTime = 199.5, currentChapterTime = 79.5)))
+      assertTrue(entities.last().isFinished)
+
+      val zeroDuration = chapterless.copy(id = "b-zero", files = emptyList())
+      assertFalse(repository.syncProgress(zeroDuration, PlaybackProgress(currentTotalTime = 0.0, currentChapterTime = 0.0)))
+      assertFalse(entities.last().isFinished)
+      assertFalse(repository.syncProgress(zeroDuration, PlaybackProgress(currentTotalTime = 25.0, currentChapterTime = 25.0)))
+      assertFalse(entities.last().isFinished)
+      assertTrue(
+        repository.syncProgress(
+          zeroDuration,
+          PlaybackProgress(currentTotalTime = 0.0, currentChapterTime = 0.0),
+          markedFinished = true,
+        ),
+      )
+      assertTrue(entities.last().isFinished)
+    }
+
   companion object {
     private const val LIBRARY_ID = "lib-1"
   }

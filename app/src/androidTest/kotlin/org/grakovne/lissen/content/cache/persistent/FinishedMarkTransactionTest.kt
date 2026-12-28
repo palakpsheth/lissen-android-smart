@@ -129,6 +129,26 @@ class FinishedMarkTransactionTest {
       assertEquals(true, repository.finishedFlow(BOOK).first())
     }
 
+  @Test
+  fun anOnlineUnmarkAtTheVeryEndIsNotRefinishedUntilPlaybackMovesBack() =
+    runBlocking {
+      repository.setFinished(book, finished = false, totalPosition = 99.5)
+      val dropped = db.cachedFinishedMarkDao().fetchByLibraryItemId(BOOK)!!
+      assertEquals(true, repository.dropFinishedMark(BOOK, FinishedMarkSyncState.PENDING_DELETE, dropped.markedAt))
+      assertNull(db.cachedFinishedMarkDao().fetchByLibraryItemId(BOOK))
+
+      syncAt(99.9)
+      assertEquals(false, db.cachedBookDao().fetchMediaProgress(BOOK)?.isFinished)
+      assertEquals(false, repository.finishedFlow(BOOK).first())
+
+      syncAt(40.0)
+      assertEquals(false, repository.finishedFlow(BOOK).first())
+
+      syncAt(100.0)
+      assertEquals(true, db.cachedBookDao().fetchMediaProgress(BOOK)?.isFinished)
+      assertEquals(true, repository.finishedFlow(BOOK).first())
+    }
+
   private suspend fun syncAt(position: Double) =
     repository.syncProgress(book, PlaybackProgress(currentChapterTime = position, currentTotalTime = position))
 
@@ -177,6 +197,7 @@ class FinishedMarkTransactionTest {
   ) = coroutineScope {
     var tap: Job? = null
     onMarkRead = {
+      onMarkRead = {}
       tap = this@coroutineScope.launch(Dispatchers.IO) { repository.setFinished(book, finished, totalPosition = 10.0) }
       // long enough for the tap to be stored first if nothing holds it
       delay(TAP_MS)

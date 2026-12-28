@@ -777,6 +777,7 @@ class CatalogRepositoryTest {
           catalogBook("b-pending-create", "lib-1", null, null),
           catalogBook("b-pending-delete", "lib-1", null, null),
           catalogBook("b-synced-reopened", "lib-1", null, null),
+          catalogBook("b-synced-older-remote", "lib-1", null, null),
           catalogBook("b-synced-stale", "lib-1", null, null),
           catalogBook("b-synced-finished", "lib-1", null, null),
           catalogBook("b-other-lib", "lib-2", null, null),
@@ -788,6 +789,7 @@ class CatalogRepositoryTest {
           MediaProgressEntity("b-pending-create", 0.0, true, 100L),
           MediaProgressEntity("b-pending-delete", 20.0, false, 100L),
           MediaProgressEntity("b-synced-reopened", 100.0, true, 100L),
+          MediaProgressEntity("b-synced-older-remote", 100.0, true, 1_000L),
           MediaProgressEntity("b-synced-stale", 100.0, true, 100L),
           MediaProgressEntity("b-synced-finished", 100.0, true, 100L),
           MediaProgressEntity("b-other-lib", 100.0, true, 100L),
@@ -797,6 +799,7 @@ class CatalogRepositoryTest {
       markDao.upsert(CachedFinishedMarkEntity("b-pending-create", 0.0, 100.0, 100L, FinishedMarkSyncState.PENDING_CREATE))
       markDao.upsert(CachedFinishedMarkEntity("b-pending-delete", 20.0, 100.0, 100L, FinishedMarkSyncState.PENDING_DELETE))
       markDao.upsert(CachedFinishedMarkEntity("b-synced-reopened", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
+      markDao.upsert(CachedFinishedMarkEntity("b-synced-older-remote", 100.0, 100.0, 1_000L, FinishedMarkSyncState.SYNCED))
       markDao.upsert(CachedFinishedMarkEntity("b-synced-stale", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
       markDao.upsert(CachedFinishedMarkEntity("b-synced-finished", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
       markDao.upsert(CachedFinishedMarkEntity("b-other-lib", 100.0, 100.0, 100L, FinishedMarkSyncState.SYNCED))
@@ -811,6 +814,7 @@ class CatalogRepositoryTest {
             BookProgress("b-pending-create", 10.0, 0.1, isFinished = false, lastUpdate = 500L),
             BookProgress("b-pending-delete", 100.0, 1.0, isFinished = true, lastUpdate = 500L),
             BookProgress("b-synced-reopened", 30.0, 0.3, isFinished = false, lastUpdate = 500L),
+            BookProgress("b-synced-older-remote", 15.0, 0.15, isFinished = false, lastUpdate = 500L),
             BookProgress("b-synced-finished", 100.0, 1.0, isFinished = true, lastUpdate = 500L),
           ),
         pendingBookIds = pendingBookIds,
@@ -826,6 +830,10 @@ class CatalogRepositoryTest {
       assertEquals(false, cachedDao.fetchMediaProgress("b-synced-reopened")?.isFinished)
       assertEquals(30.0, cachedDao.fetchMediaProgress("b-synced-reopened")?.currentTime)
       assertNull(markDao.fetchByLibraryItemId("b-synced-reopened"))
+
+      assertEquals(true, cachedDao.fetchMediaProgress("b-synced-older-remote")?.isFinished)
+      assertEquals(100.0, cachedDao.fetchMediaProgress("b-synced-older-remote")?.currentTime)
+      assertEquals(FinishedMarkSyncState.SYNCED, markDao.fetchByLibraryItemId("b-synced-older-remote")?.syncState)
 
       assertNull(cachedDao.fetchMediaProgress("b-synced-stale"))
       assertNull(markDao.fetchByLibraryItemId("b-synced-stale"))

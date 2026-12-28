@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ProgressVersionTracker
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
@@ -44,6 +45,7 @@ class CachedFinishedMarkProvider
     private val outboxGate: OutboxGate,
     private val apiHttpCache: ApiHttpCache?,
     private val networkService: NetworkService?,
+    private val progressVersionTracker: ProgressVersionTracker,
   ) {
     @Inject
     constructor(
@@ -55,6 +57,7 @@ class CachedFinishedMarkProvider
       progressChangeNotifier: ProgressChangeNotifier,
       outboxGate: OutboxGate,
       networkService: NetworkService,
+      progressVersionTracker: ProgressVersionTracker,
     ) : this(
       channelProvider,
       localCacheRepository,
@@ -64,6 +67,7 @@ class CachedFinishedMarkProvider
       outboxGate,
       apiHttpCache,
       networkService,
+      progressVersionTracker,
     )
 
     constructor(
@@ -78,6 +82,7 @@ class CachedFinishedMarkProvider
       OutboxGate(),
       null,
       null,
+      ProgressVersionTracker(),
     )
 
     private val supervisorJob = SupervisorJob()
@@ -117,6 +122,7 @@ class CachedFinishedMarkProvider
         children.forEach { it.join() }
       }
       restored.clear()
+      progressVersionTracker.reset()
     }
 
     suspend fun <T> withBookProgressAccess(
@@ -235,13 +241,17 @@ class CachedFinishedMarkProvider
           return@withBookProgressAccess OperationResult.Error(OperationError.InternalError, "session reset")
         }
 
-        // a sync cancelled by a switch to another book may have reached the server too; a failed one
-        // is about to become an offline session, which has to reach the server before the mark
-        var delivered = true
+        // a sync cancelled by a switch to another book may have reached the server too; only NetworkError or
+        // NotFoundError becomes an offline session in PlaybackSynchronizationService, which uploads before the mark
+        var deferredToOfflineSession = false
         try {
-          sync().also { delivered = it is OperationResult.Success }
+          sync().also { result ->
+            deferredToOfflineSession =
+              result is OperationResult.Error &&
+              (result.code == OperationError.NetworkError || result.code == OperationError.NotFoundError)
+          }
         } finally {
-          if (delivered && outboxGate.generation() == generation) {
+          if (!deferredToOfflineSession && outboxGate.generation() == generation) {
             uploadAsync(libraryItemId, generation)
           }
         }
@@ -366,15 +376,24 @@ class CachedFinishedMarkProvider
 
       val fetchedLocal =
         outboxGate.withDbLockIfGeneration(generation) {
-          localCacheRepository.fetchPlayingItemProgress(mark.libraryItemId) to true
+          val stillCurrent =
+            localCacheRepository.fetchFinishedMark(mark.libraryItemId)?.let { current ->
+              current.syncState == FinishedMarkSyncState.PENDING_DELETE && current.markedAt == mark.markedAt
+            } == true
+          if (!stillCurrent) {
+            null to false
+          } else {
+            localCacheRepository.fetchPlayingItemProgress(mark.libraryItemId) to true
+          }
         } ?: return UploadOutcome.Aborted
+      if (!fetchedLocal.second) return UploadOutcome.Done
       val localProgress = fetchedLocal.first
 
       // listened to elsewhere since: the server has dropped the mark itself and knows a newer position
       if (serverProgress != null && serverProgress.isResumedAfter(localProgress)) {
         val dropped =
           outboxGate.withDbLockIfGeneration(generation) {
-            val wasDropped = localCacheRepository.dropFinishedMark(mark.libraryItemId, mark.syncState)
+            val wasDropped = localCacheRepository.dropFinishedMark(mark.libraryItemId, mark.syncState, mark.markedAt)
             if (wasDropped) {
               localCacheRepository.adoptProgress(mark.libraryItemId, serverProgress)
             }
@@ -406,7 +425,7 @@ class CachedFinishedMarkProvider
         is OperationResult.Success -> {
           val dropped =
             outboxGate.withDbLockIfGeneration(generation) {
-              localCacheRepository.dropFinishedMark(mark.libraryItemId, mark.syncState)
+              localCacheRepository.dropFinishedMark(mark.libraryItemId, mark.syncState, mark.markedAt)
             } ?: return UploadOutcome.Aborted
 
           invalidateProgressCaches()
@@ -465,13 +484,14 @@ class CachedFinishedMarkProvider
     }
 
     private suspend fun invalidateProgressCaches() {
+      progressVersionTracker.invalidate()
       conditionalCache.invalidateAll()
       apiHttpCache?.evictProgressPaths()
     }
 
     private fun notifyMarkChanged(libraryItemId: String) {
       _changes.update { it + 1 }
-      progressChangeNotifier.notify(setOf(libraryItemId))
+      progressChangeNotifier.notify(setOf(libraryItemId), fromFinishedMark = true)
     }
 
     private sealed interface UploadOutcome {

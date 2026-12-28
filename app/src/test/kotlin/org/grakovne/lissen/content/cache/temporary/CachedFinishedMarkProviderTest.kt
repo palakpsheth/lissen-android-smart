@@ -23,6 +23,7 @@ import kotlinx.coroutines.yield
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
+import org.grakovne.lissen.channel.audiobookshelf.common.api.ProgressVersionTracker
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RefreshScope
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
@@ -60,6 +61,7 @@ class CachedFinishedMarkProviderTest {
   private val progressChangeNotifier = spyk(ProgressChangeNotifier())
   private val outboxGate = OutboxGate()
   private val networkService = mockk<NetworkService>(relaxed = true)
+  private val progressVersionTracker = spyk(ProgressVersionTracker())
 
   private val marks = mutableMapOf<String, FinishedMark>()
 
@@ -111,8 +113,11 @@ class CachedFinishedMarkProviderTest {
       if (stored != null && expected) mark(thirdArg(), stored.markedAt)
       expected
     }
-    coEvery { localCacheRepository.dropFinishedMark(any(), any()) } answers {
-      (marks[firstArg()]?.syncState == secondArg<FinishedMarkSyncState>()).also { if (it) marks.remove(firstArg()) }
+    coEvery { localCacheRepository.dropFinishedMark(any(), any(), any()) } answers {
+      val stored = marks[firstArg()]
+      val expectedMark = arg<Long?>(2)
+      (stored?.syncState == secondArg<FinishedMarkSyncState>() && expectedMark in listOf(null, stored.markedAt))
+        .also { if (it) marks.remove(firstArg()) }
     }
 
     provider =
@@ -125,6 +130,7 @@ class CachedFinishedMarkProviderTest {
         progressChangeNotifier = progressChangeNotifier,
         outboxGate = outboxGate,
         networkService = networkService,
+        progressVersionTracker = progressVersionTracker,
       )
   }
 
@@ -227,6 +233,49 @@ class CachedFinishedMarkProviderTest {
 
         provider.uploadPending()
         assertFalse(serverFinished)
+        assertNull(marks[BOOK])
+      }
+
+    @Test
+    fun `a stale PENDING_DELETE upload superseded during fetchProgress or dropFinishedMark leaves the newer PENDING_DELETE intact`() =
+      runBlocking {
+        // 1. Superseded during fetchProgress: skips dropFinishedMark PATCH altogether
+        marks[BOOK] = FinishedMark(BOOK, currentTime = 17.0, duration = 1_000.0, markedAt = 10L, syncState = PENDING_DELETE)
+        coEvery { channel.fetchProgress(BOOK) } answers {
+          marks[BOOK] = FinishedMark(BOOK, currentTime = 88.0, duration = 1_000.0, markedAt = 20L, syncState = PENDING_DELETE)
+          OperationResult.Success(MediaProgress(100.0, true, 1L))
+        }
+
+        assertEquals(emptyList<OperationError>(), provider.uploadPending())
+        coVerify(exactly = 0) { channel.dropFinishedMark(any(), any(), any()) }
+        assertEquals(20L, marks[BOOK]?.markedAt)
+        assertEquals(PENDING_DELETE, marks[BOOK]?.syncState)
+
+        // 2. Superseded during dropFinishedMark HTTP call: stale T=20 ACK does NOT delete replacement T=30 row
+        coEvery { localCacheRepository.fetchPlayingItemProgress(BOOK) } returns null
+        coEvery { channel.fetchProgress(BOOK) } answers {
+          OperationResult.Success(MediaProgress(100.0, true, 1L))
+        }
+        val droppedPositions = mutableListOf<Double>()
+        coEvery { channel.dropFinishedMark(BOOK, any(), any()) } answers {
+          val pos = secondArg<Double>()
+          droppedPositions += pos
+          if (droppedPositions.size == 1) {
+            marks[BOOK] = FinishedMark(BOOK, currentTime = 95.0, duration = 1_000.0, markedAt = 30L, syncState = PENDING_DELETE)
+          }
+          serverFinished = false
+          serverPosition = pos
+          OperationResult.Success(Unit)
+        }
+
+        assertEquals(emptyList<OperationError>(), provider.uploadPending())
+        assertEquals(30L, marks[BOOK]?.markedAt)
+        assertEquals(95.0, marks[BOOK]?.currentTime)
+        assertEquals(PENDING_DELETE, marks[BOOK]?.syncState)
+
+        // Subsequent drain uploads the replacement T=30 position and removes T=30
+        assertEquals(emptyList<OperationError>(), provider.uploadPending())
+        assertEquals(listOf(88.0, 95.0), droppedPositions)
         assertNull(marks[BOOK])
       }
   }
@@ -400,11 +449,33 @@ class CachedFinishedMarkProviderTest {
       runBlocking {
         mark(SYNCED)
 
-        val result = provider.keepingMark(BOOK) { OperationResult.Error<Unit>(OperationError.NotFoundError) }
-
-        assertEquals(OperationError.NotFoundError, (result as OperationResult.Error).code)
+        val notFound = provider.keepingMark(BOOK) { OperationResult.Error<Unit>(OperationError.NotFoundError) }
+        assertEquals(OperationError.NotFoundError, (notFound as OperationResult.Error).code)
         assertEquals(PENDING_CREATE, marks[BOOK]?.syncState)
         coVerify(exactly = 0) { channel.createFinishedMark(any(), any()) }
+
+        mark(SYNCED)
+        val networkErr = provider.keepingMark(BOOK) { OperationResult.Error<Unit>(OperationError.NetworkError) }
+        assertEquals(OperationError.NetworkError, (networkErr as OperationResult.Error).code)
+        assertEquals(PENDING_CREATE, marks[BOOK]?.syncState)
+        coVerify(exactly = 0) { channel.createFinishedMark(any(), any()) }
+      }
+
+    @Test
+    fun `a non-offline failed sync schedules background mark restoration instead of stranding PENDING_CREATE`() =
+      runBlocking {
+        mark(SYNCED)
+
+        val serverErr = provider.keepingMark(BOOK) { OperationResult.Error<Unit>(OperationError.HttpError(503)) }
+
+        assertEquals(OperationError.HttpError(503), (serverErr as OperationResult.Error).code)
+        coVerify(timeout = 1_000, exactly = 1) { channel.createFinishedMark(BOOK, any()) }
+        withTimeout(1_000) {
+          while (marks[BOOK]?.syncState != SYNCED) {
+            delay(10)
+          }
+        }
+        assertTrue(serverFinished)
       }
 
     @Test
@@ -560,7 +631,7 @@ class CachedFinishedMarkProviderTest {
 
         coVerify(exactly = 0) { channel.fetchProgress(any()) }
         coVerify(exactly = 0) { localCacheRepository.adoptProgress(any(), any()) }
-        coVerify(exactly = 0) { localCacheRepository.dropFinishedMark(any(), any()) }
+        coVerify(exactly = 0) { localCacheRepository.dropFinishedMark(any(), any(), any()) }
       }
 
     @Test
@@ -578,7 +649,7 @@ class CachedFinishedMarkProviderTest {
 
         assertEquals(SYNCED, marks[BOOK]?.syncState)
         assertEquals(0L, provider.changes.value)
-        coVerify(exactly = 0) { localCacheRepository.dropFinishedMark(any(), any()) }
+        coVerify(exactly = 0) { localCacheRepository.dropFinishedMark(any(), any(), any()) }
         coVerify(exactly = 0) { localCacheRepository.adoptProgress(any(), any()) }
       }
   }
@@ -621,7 +692,14 @@ class CachedFinishedMarkProviderTest {
     fun `outboxGate generation bump mid-request aborts post-reset db writes, cache invalidation and notifications`() =
       runBlocking {
         mark(PENDING_CREATE)
-        clearMocks(conditionalCache, apiHttpCache, progressChangeNotifier, answers = false, recordedCalls = true)
+        clearMocks(
+          progressVersionTracker,
+          conditionalCache,
+          apiHttpCache,
+          progressChangeNotifier,
+          answers = false,
+          recordedCalls = true,
+        )
         coEvery { channel.createFinishedMark(BOOK, any()) } coAnswers {
           outboxGate.nextGeneration()
           OperationResult.Success(Unit)
@@ -631,9 +709,10 @@ class CachedFinishedMarkProviderTest {
 
         assertEquals(PENDING_CREATE, marks[BOOK]?.syncState)
         assertEquals(0L, provider.changes.value)
+        verify(exactly = 0) { progressVersionTracker.invalidate() }
         verify(exactly = 0) { conditionalCache.invalidateAll() }
         coVerify(exactly = 0) { apiHttpCache.evictProgressPaths() }
-        verify(exactly = 0) { progressChangeNotifier.notify(any()) }
+        verify(exactly = 0) { progressChangeNotifier.notify(any(), any()) }
 
         // Generation bump during adoptServerState also aborts drop/adopt/notify
         mark(SYNCED)
@@ -647,6 +726,17 @@ class CachedFinishedMarkProviderTest {
         assertEquals(SYNCED, marks[BOOK]?.syncState)
         assertEquals(0L, provider.changes.value)
         coVerify(exactly = 0) { localCacheRepository.adoptProgress(any(), any()) }
+
+        // Generation bump inside keepingMark sync lambda aborts background createFinishedMark restoration
+        mark(SYNCED)
+        clearMocks(channel, answers = false, recordedCalls = true)
+        provider.keepingMark(BOOK) {
+          outboxGate.nextGeneration()
+          OperationResult.Success(Unit)
+        }
+        delay(50)
+        provider.cancelPendingAndReset()
+        coVerify(exactly = 0) { channel.createFinishedMark(any(), any()) }
       }
 
     @Test
@@ -819,7 +909,14 @@ class CachedFinishedMarkProviderTest {
           assertEquals(1L, provider.changes.value)
           assertEquals(listOf(setOf(BOOK)), notified)
 
-          clearMocks(conditionalCache, apiHttpCache, progressChangeNotifier, answers = false, recordedCalls = true)
+          clearMocks(
+            progressVersionTracker,
+            conditionalCache,
+            apiHttpCache,
+            progressChangeNotifier,
+            answers = false,
+            recordedCalls = true,
+          )
           online = true
           provider.uploadPending()
           yield()
@@ -827,9 +924,10 @@ class CachedFinishedMarkProviderTest {
           assertEquals(2L, provider.changes.value)
           assertEquals(listOf(setOf(BOOK), setOf(BOOK)), notified)
           coVerifyOrder {
+            progressVersionTracker.invalidate()
             conditionalCache.invalidateAll()
             apiHttpCache.evictProgressPaths()
-            progressChangeNotifier.notify(setOf(BOOK))
+            progressChangeNotifier.notify(setOf(BOOK), fromFinishedMark = true)
           }
 
           // Restoring a mark after keepingMark must NOT bump changes or emit progressChangeNotifier
@@ -841,7 +939,14 @@ class CachedFinishedMarkProviderTest {
           assertEquals(2, notified.size)
 
           // Synced mark dropped elsewhere invalidates caches and emits progressChangeNotifier
-          clearMocks(conditionalCache, apiHttpCache, progressChangeNotifier, answers = false, recordedCalls = true)
+          clearMocks(
+            progressVersionTracker,
+            conditionalCache,
+            apiHttpCache,
+            progressChangeNotifier,
+            answers = false,
+            recordedCalls = true,
+          )
           serverFinished = false
           provider.refresh(BOOK)
           yield()
@@ -849,9 +954,10 @@ class CachedFinishedMarkProviderTest {
           assertEquals(3L, provider.changes.value)
           assertEquals(3, notified.size)
           coVerifyOrder {
+            progressVersionTracker.invalidate()
             conditionalCache.invalidateAll()
             apiHttpCache.evictProgressPaths()
-            progressChangeNotifier.notify(setOf(BOOK))
+            progressChangeNotifier.notify(setOf(BOOK), fromFinishedMark = true)
           }
         } finally {
           collector.cancel()

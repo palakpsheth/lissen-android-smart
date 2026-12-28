@@ -144,6 +144,23 @@ class LibraryViewModelTest {
       updatingCollector.cancel()
     }
 
+  @Test
+  fun `a finished mark emitting finishedChanges and fromFinishedMark notification refreshes once`() =
+    runTest {
+      every { preferences.getPreferredLibrary() } returns Library(id = "lib-1", title = "Books", type = LibraryType.LIBRARY)
+      coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(ContinueListening())
+
+      var pagingRefreshes = 0
+      finishedChanges.value++
+      progressChangeNotifier.notify(setOf("b1"), fromFinishedMark = true)
+      runCurrent()
+      viewModel.refreshOnFinishedChange { pagingRefreshes++ }
+
+      assertEquals(4L, viewModel.finishedChanges.value)
+      assertEquals(1, pagingRefreshes)
+      coVerify(exactly = 1) { mediaChannel.fetchContinueListening("lib-1") }
+    }
+
   @Nested
   inner class SearchState {
     @Test

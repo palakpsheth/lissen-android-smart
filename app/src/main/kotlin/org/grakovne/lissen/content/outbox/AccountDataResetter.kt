@@ -45,7 +45,8 @@ interface AccountDataResetter {
 
 @Singleton
 class AccountDataResetterImpl
-  private constructor(
+  @Inject
+  constructor(
     private val outboxGate: OutboxGate,
     private val playbackSynchronizationService: PlaybackSynchronizationService,
     private val pendingActionProcessor: PendingActionProcessor,
@@ -62,89 +63,9 @@ class AccountDataResetterImpl
     private val contentCachingManager: ContentCachingManager,
     private val contentCachingNotificationService: ContentCachingNotificationService,
     private val progressChangeNotifier: ProgressChangeNotifier,
-    private val context: Context,
-    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider?,
+    private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
+    @param:ApplicationContext private val context: Context,
   ) : AccountDataResetter {
-    @Inject
-    constructor(
-      outboxGate: OutboxGate,
-      playbackSynchronizationService: PlaybackSynchronizationService,
-      pendingActionProcessor: PendingActionProcessor,
-      catalogSyncServiceProvider: Provider<CatalogSyncService>,
-      downloadCoordinator: DownloadCoordinator,
-      database: LocalCacheStorage,
-      pendingActions: PendingActionRepository,
-      downloadQueue: DownloadQueueRepository,
-      catalogRepository: CatalogRepository,
-      localCache: LocalCacheRepository,
-      bookmarks: CachedBookmarkRepository,
-      conditionalCache: ConditionalCache,
-      apiHttpCache: ApiHttpCache,
-      contentCachingManager: ContentCachingManager,
-      contentCachingNotificationService: ContentCachingNotificationService,
-      progressChangeNotifier: ProgressChangeNotifier,
-      cachedFinishedMarkProvider: CachedFinishedMarkProvider,
-      @ApplicationContext context: Context,
-    ) : this(
-      outboxGate,
-      playbackSynchronizationService,
-      pendingActionProcessor,
-      catalogSyncServiceProvider,
-      downloadCoordinator,
-      database,
-      pendingActions,
-      downloadQueue,
-      catalogRepository,
-      localCache,
-      bookmarks,
-      conditionalCache,
-      apiHttpCache,
-      contentCachingManager,
-      contentCachingNotificationService,
-      progressChangeNotifier,
-      context,
-      cachedFinishedMarkProvider,
-    )
-
-    constructor(
-      outboxGate: OutboxGate,
-      playbackSynchronizationService: PlaybackSynchronizationService,
-      pendingActionProcessor: PendingActionProcessor,
-      catalogSyncServiceProvider: Provider<CatalogSyncService>,
-      downloadCoordinator: DownloadCoordinator,
-      database: LocalCacheStorage,
-      pendingActions: PendingActionRepository,
-      downloadQueue: DownloadQueueRepository,
-      catalogRepository: CatalogRepository,
-      localCache: LocalCacheRepository,
-      bookmarks: CachedBookmarkRepository,
-      conditionalCache: ConditionalCache,
-      apiHttpCache: ApiHttpCache,
-      contentCachingManager: ContentCachingManager,
-      contentCachingNotificationService: ContentCachingNotificationService,
-      progressChangeNotifier: ProgressChangeNotifier,
-      context: Context,
-    ) : this(
-      outboxGate,
-      playbackSynchronizationService,
-      pendingActionProcessor,
-      catalogSyncServiceProvider,
-      downloadCoordinator,
-      database,
-      pendingActions,
-      downloadQueue,
-      catalogRepository,
-      localCache,
-      bookmarks,
-      conditionalCache,
-      apiHttpCache,
-      contentCachingManager,
-      contentCachingNotificationService,
-      progressChangeNotifier,
-      context,
-      null,
-    )
-
     private val resetMutex = Mutex()
     private val scope =
       CoroutineScope(
@@ -167,7 +88,7 @@ class AccountDataResetterImpl
           playbackSynchronizationService.cancelSynchronization()
         }
         pendingActionProcessor.cancelDrain()
-        cachedFinishedMarkProvider?.cancelPendingAndReset()
+        cachedFinishedMarkProvider.cancelPendingAndReset()
         catalogSyncServiceProvider.get().cancelAndJoin()
         downloadCoordinator.stopAllAndJoin(suppressPersist = true)
 

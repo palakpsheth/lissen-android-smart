@@ -369,6 +369,8 @@ class CatalogSyncServiceTest {
 
       assertTrue(service.syncOnce(force = true))
 
+      coVerify(exactly = 1) { localCacheRepository.fetchPendingSyncBookIds() }
+      coVerify(exactly = 0) { pendingActionRepository.pendingBookIds() }
       coVerify(exactly = 1) {
         catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book", "mark-book"))
       }
