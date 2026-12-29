@@ -81,6 +81,16 @@ class AudiobookshelfHostProvider
       decision = null
     }
 
+    fun fallbackToExternalHost() {
+      val current = decision ?: return
+      if (current.host.type != HostType.INTERNAL) return
+      if (!networkService.isNetworkAvailable()) return
+      val external = externalHost() ?: return
+
+      Timber.d("Falling back from internal host ${current.host.url} to external host ${external.url}")
+      decision = Decision(probeKey(external), external)
+    }
+
     fun hasAlternateHost(): Boolean = externalHost() != null && decision?.host?.type == HostType.INTERNAL
 
     private fun decidedHost(key: ProbeKey): Host? = decision?.takeIf { it.key == key }?.host

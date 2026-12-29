@@ -2,16 +2,20 @@ package org.grakovne.lissen.content.outbox
 
 import android.content.Context
 import android.content.Intent
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.Cache
 import androidx.room.withTransaction
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifyOrder
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.unmockkConstructor
 import io.mockk.unmockkStatic
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -32,10 +36,12 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -45,7 +51,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, UnstableApi::class)
 class AccountDataResetterTest {
   private val outboxGate = OutboxGate()
   private val syncService = mockk<PlaybackSynchronizationService>(relaxed = true)
@@ -58,6 +64,9 @@ class AccountDataResetterTest {
   private val catalog = mockk<CatalogRepository>(relaxed = true)
   private val localCache = mockk<LocalCacheRepository>(relaxed = true)
   private val bookmarks = mockk<CachedBookmarkRepository>(relaxed = true)
+  private val cachedLibraries = mockk<CachedLibraryRepository>(relaxed = true)
+  private val playbackPreferences = mockk<PlaybackPreferences>(relaxed = true)
+  private val mediaCache = mockk<Cache>(relaxed = true)
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
   private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
@@ -95,6 +104,9 @@ class AccountDataResetterTest {
         contentCachingNotificationService = notificationService,
         progressChangeNotifier = notifier,
         cachedFinishedMarkProvider = cachedFinishedMarkProvider,
+        cachedLibraries = cachedLibraries,
+        playbackPreferences = playbackPreferences,
+        mediaCacheProvider = { mediaCache },
         context = context,
       )
   }
@@ -238,5 +250,30 @@ class AccountDataResetterTest {
       } finally {
         mainSingleThread.shutdownNow()
       }
+    }
+
+  @Test
+  fun `reset clears cached libraries playing items and all Media3 cache keys even if eviction throws`() =
+    runTest {
+      val liveKeys = linkedSetOf("lissen:hostA:b1:f1", "lissen:hostA:b2:f2")
+      every { mediaCache.keys } returns liveKeys
+      every { mediaCache.removeResource("lissen:hostA:b1:f1") } answers {
+        liveKeys.remove("lissen:hostA:b1:f1")
+      }
+      every { mediaCache.removeResource("lissen:hostA:b2:f2") } throws RuntimeException("cache io failure")
+
+      var librariesClearedInsideTx = false
+      coEvery { cachedLibraries.cacheLibraries(emptyList()) } coAnswers {
+        librariesClearedInsideTx = outboxGate.dbMutex.isLocked
+      }
+
+      resetter.reset()
+
+      assertTrue(librariesClearedInsideTx)
+      coVerify(exactly = 1) { cachedLibraries.cacheLibraries(emptyList()) }
+      verify(exactly = 1) { playbackPreferences.clearPlayingItems() }
+      verify(exactly = 1) { mediaCache.removeResource("lissen:hostA:b1:f1") }
+      verify(exactly = 1) { mediaCache.removeResource("lissen:hostA:b2:f2") }
+      coVerify(exactly = 1) { notifier.clear() }
     }
 }

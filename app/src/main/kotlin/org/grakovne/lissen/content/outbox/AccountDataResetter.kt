@@ -2,6 +2,9 @@ package org.grakovne.lissen.content.outbox
 
 import android.content.Context
 import android.content.Intent
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.Cache
 import androidx.room.withTransaction
 import dagger.Binds
 import dagger.Module
@@ -27,10 +30,12 @@ import org.grakovne.lissen.content.cache.persistent.DownloadCoordinator
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import timber.log.Timber
 import javax.inject.Inject
@@ -44,9 +49,9 @@ interface AccountDataResetter {
 }
 
 @Singleton
+@OptIn(UnstableApi::class)
 class AccountDataResetterImpl
-  @Inject
-  constructor(
+  internal constructor(
     private val outboxGate: OutboxGate,
     private val playbackSynchronizationService: PlaybackSynchronizationService,
     private val pendingActionProcessor: PendingActionProcessor,
@@ -64,8 +69,58 @@ class AccountDataResetterImpl
     private val contentCachingNotificationService: ContentCachingNotificationService,
     private val progressChangeNotifier: ProgressChangeNotifier,
     private val cachedFinishedMarkProvider: CachedFinishedMarkProvider,
-    @param:ApplicationContext private val context: Context,
+    private val context: Context,
+    private val cachedLibraries: CachedLibraryRepository? = null,
+    private val playbackPreferences: PlaybackPreferences? = null,
+    private val mediaCacheProvider: Provider<Cache>? = null,
   ) : AccountDataResetter {
+    @Inject
+    constructor(
+      outboxGate: OutboxGate,
+      playbackSynchronizationService: PlaybackSynchronizationService,
+      pendingActionProcessor: PendingActionProcessor,
+      catalogSyncServiceProvider: Provider<CatalogSyncService>,
+      downloadCoordinator: DownloadCoordinator,
+      database: LocalCacheStorage,
+      pendingActions: PendingActionRepository,
+      downloadQueue: DownloadQueueRepository,
+      catalogRepository: CatalogRepository,
+      localCache: LocalCacheRepository,
+      bookmarks: CachedBookmarkRepository,
+      conditionalCache: ConditionalCache,
+      apiHttpCache: ApiHttpCache,
+      contentCachingManager: ContentCachingManager,
+      contentCachingNotificationService: ContentCachingNotificationService,
+      progressChangeNotifier: ProgressChangeNotifier,
+      cachedFinishedMarkProvider: CachedFinishedMarkProvider,
+      cachedLibraries: CachedLibraryRepository,
+      playbackPreferences: PlaybackPreferences,
+      mediaCacheProvider: Provider<Cache>,
+      @ApplicationContext context: Context,
+    ) : this(
+      outboxGate,
+      playbackSynchronizationService,
+      pendingActionProcessor,
+      catalogSyncServiceProvider,
+      downloadCoordinator,
+      database,
+      pendingActions,
+      downloadQueue,
+      catalogRepository,
+      localCache,
+      bookmarks,
+      conditionalCache,
+      apiHttpCache,
+      contentCachingManager,
+      contentCachingNotificationService,
+      progressChangeNotifier,
+      cachedFinishedMarkProvider,
+      context,
+      cachedLibraries,
+      playbackPreferences,
+      mediaCacheProvider,
+    )
+
     private val resetMutex = Mutex()
     private val scope =
       CoroutineScope(
@@ -92,13 +147,29 @@ class AccountDataResetterImpl
         catalogSyncServiceProvider.get().cancelAndJoin()
         downloadCoordinator.stopAllAndJoin(suppressPersist = true)
 
+        playbackPreferences?.clearPlayingItems()
         contentCachingManager.removeAllPartialFiles()
+        val cacheEviction =
+          runCatching {
+            val mediaCache = mediaCacheProvider?.get()
+            mediaCache?.keys?.toList()?.forEach { key ->
+              val _ = runCatching { mediaCache.removeResource(key) }
+            }
+          }
+        cacheEviction.exceptionOrNull()?.let { ex ->
+          Timber.w(ex, "Unable to clear media playback cache during account reset")
+        }
 
         outboxGate.withDbLock {
           database.withTransaction {
             outboxGate.withHeldLockInCurrentJob {
               downloadQueue.clearAll()
               catalogRepository.clearAll()
+              if (cachedLibraries != null) {
+                cachedLibraries.cacheLibraries(emptyList())
+              } else {
+                localCache.updateLibraries(emptyList())
+              }
               pendingActions.dropAll()
               bookmarks.dropPending()
               bookmarks.dropNonDownloaded()

@@ -2,6 +2,7 @@ package org.grakovne.lissen.playback.service
 
 import android.content.Context
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -14,11 +15,16 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvider
 import org.grakovne.lissen.channel.common.createOkHttpClient
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.common.toFileKey
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import timber.log.Timber
 import java.io.IOException
+import java.net.URI
+import java.util.Locale
+
+private const val CACHE_KEY_HOST_HASH_LENGTH = 12
 
 @OptIn(UnstableApi::class)
 class LissenDataSourceFactory(
@@ -100,7 +106,58 @@ class LissenDataSourceFactory(
       upstream = currentFactories().default.createDataSource(),
       local = FileDataSource(),
       mediaProvider = mediaProvider,
+      cacheKeyProvider = { itemId, fileId -> stableCacheKey(session.getHost(), itemId, fileId) },
     )
+}
+
+fun stableCacheKey(
+  externalHost: String?,
+  itemId: String,
+  fileId: String,
+): String? {
+  val canonical = canonicalizeExternalHost(externalHost) ?: return null
+  return "lissen:${canonical.toFileKey().take(CACHE_KEY_HOST_HASH_LENGTH)}:$itemId:$fileId"
+}
+
+private fun canonicalizeExternalHost(externalHost: String?): String? {
+  val trimmed = externalHost?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+
+  if (trimmed.contains("://")) {
+    val parsed =
+      runCatching { URI(trimmed) }
+        .getOrNull()
+        ?.takeIf { !it.scheme.isNullOrBlank() && !it.rawAuthority.isNullOrBlank() }
+
+    if (parsed != null) {
+      val scheme = parsed.scheme.lowercase(Locale.ROOT)
+      val authority = parsed.rawAuthority.lowercase(Locale.ROOT)
+      val path = (parsed.rawPath ?: "").trimEnd('/')
+      return "$scheme://$authority$path"
+    }
+
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val scheme = trimmed.substring(0, schemeEnd).lowercase(Locale.ROOT)
+    val remainder = trimmed.substring(schemeEnd + 3)
+    val slashIndex = remainder.indexOf('/')
+    val authority =
+      (if (slashIndex == -1) remainder else remainder.substring(0, slashIndex))
+        .lowercase(Locale.ROOT)
+        .takeIf { it.isNotEmpty() }
+        ?: return null
+    val path = if (slashIndex == -1) "" else remainder.substring(slashIndex).trimEnd('/')
+    return "$scheme://$authority$path"
+  }
+
+  val withoutTrailingSlash = trimmed.trimEnd('/').takeIf { it.isNotEmpty() } ?: return null
+  val slashIndex = withoutTrailingSlash.indexOf('/')
+  return if (slashIndex == -1) {
+    withoutTrailingSlash.lowercase(Locale.ROOT)
+  } else {
+    val authority = withoutTrailingSlash.substring(0, slashIndex).lowercase(Locale.ROOT)
+    if (authority.isEmpty()) return null
+    authority + withoutTrailingSlash.substring(slashIndex)
+  }
 }
 
 @OptIn(UnstableApi::class)
@@ -108,13 +165,15 @@ internal class LocalFallbackDataSource(
   private val upstream: DataSource,
   private val local: DataSource,
   private val mediaProvider: LissenMediaProvider,
+  private val cacheKeyProvider: (String, String) -> String? = { _, _ -> null },
 ) : DataSource by upstream {
   private var activeDataSource: DataSource = upstream
 
   private var resolvedItemId: String? = null
   private var resolvedFileId: String? = null
   private var resolvedSpec: DataSpec? = null
-  private var bytesRead: Long = 0
+  private var bytesRead: Long = 0L
+  private var lastLocalCheckBytes: Long = 0L
   private var usingLocal: Boolean = false
 
   override fun open(dataSpec: DataSpec): Long {
@@ -130,19 +189,28 @@ internal class LocalFallbackDataSource(
 
     Timber.d("Resolved Uri: $resolvedUri for itemId = $itemId and fileId = $fileId")
 
+    usingLocal = resolvedUri.scheme == "file"
+    val cacheKey =
+      if (!usingLocal && (resolvedUri.scheme == "http" || resolvedUri.scheme == "https")) {
+        cacheKeyProvider(itemId, fileId)
+      } else {
+        null
+      }
+
     val spec =
       dataSpec
         .buildUpon()
         .setUri(resolvedUri)
+        .setKey(cacheKey)
         .build()
 
-    usingLocal = resolvedUri.scheme == "file"
     activeDataSource = if (usingLocal) local else upstream
 
     resolvedItemId = itemId
     resolvedFileId = fileId
     resolvedSpec = spec
-    bytesRead = 0
+    bytesRead = 0L
+    lastLocalCheckBytes = 0L
 
     return activeDataSource.open(spec)
   }
@@ -153,7 +221,15 @@ internal class LocalFallbackDataSource(
     length: Int,
   ): Int =
     try {
-      activeDataSource.read(buffer, offset, length).also { if (it > 0) bytesRead += it }
+      activeDataSource.read(buffer, offset, length).also { count ->
+        if (count > 0) {
+          bytesRead += count
+          if (!usingLocal && bytesRead - lastLocalCheckBytes >= LOCAL_UPGRADE_CHECK_BYTES) {
+            lastLocalCheckBytes = bytesRead
+            val _ = switchToLocalIfAvailable()
+          }
+        }
+      }
     } catch (networkError: IOException) {
       if (switchToLocalIfAvailable()) {
         activeDataSource.read(buffer, offset, length).also { if (it > 0) bytesRead += it }
@@ -169,7 +245,8 @@ internal class LocalFallbackDataSource(
     resolvedItemId = null
     resolvedFileId = null
     resolvedSpec = null
-    bytesRead = 0
+    bytesRead = 0L
+    lastLocalCheckBytes = 0L
 
     return upstream.open(dataSpec)
   }
@@ -180,6 +257,7 @@ internal class LocalFallbackDataSource(
     val itemId = resolvedItemId ?: return false
     val fileId = resolvedFileId ?: return false
     val spec = resolvedSpec ?: return false
+    if (spec.length != C.LENGTH_UNSET.toLong() && bytesRead >= spec.length) return false
 
     val localUri =
       mediaProvider
@@ -188,23 +266,24 @@ internal class LocalFallbackDataSource(
         ?.takeIf { it.scheme == "file" }
         ?: return false
 
+    val resumeSpec =
+      spec
+        .subrange(bytesRead)
+        .buildUpon()
+        .setUri(localUri)
+        .setKey(null)
+        .build()
+
     return try {
-      runCatching { activeDataSource.close() }
-
-      val resumeSpec =
-        spec
-          .subrange(bytesRead)
-          .buildUpon()
-          .setUri(localUri)
-          .build()
-
       local.open(resumeSpec)
+      val _ = runCatching { activeDataSource.close() }
       activeDataSource = local
       usingLocal = true
 
       Timber.d("Seamlessly switched to local file $localUri at offset ${spec.position + bytesRead}")
       true
     } catch (localError: IOException) {
+      val _ = runCatching { local.close() }
       Timber.w(localError, "Failed to fall back to local file for itemId = $itemId, fileId = $fileId")
       false
     }
@@ -213,4 +292,8 @@ internal class LocalFallbackDataSource(
   override fun getUri() = activeDataSource.uri
 
   override fun close() = activeDataSource.close()
+
+  internal companion object {
+    const val LOCAL_UPGRADE_CHECK_BYTES = 512L * 1024L
+  }
 }

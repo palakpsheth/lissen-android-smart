@@ -337,6 +337,38 @@ class AudiobookshelfHostProviderTest {
     assertEquals(Host.external(external), provider.provideHost())
   }
 
+  @Test
+  fun `fallbackToExternalHost pins external host without re-probing internal route until network changes`() {
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertTrue(provider.hasAlternateHost())
+    assertProbed(times = 1)
+
+    provider.fallbackToExternalHost()
+
+    assertFalse(provider.hasAlternateHost())
+    assertEquals(Host.external(external), provider.provideHost())
+    repeat(3) {
+      assertEquals(Host.external(external), resolveHost())
+    }
+    assertProbed(times = 1)
+
+    every { networkService.getNetworkGeneration() } returns 2L
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertProbed(times = 2)
+  }
+
+  @Test
+  fun `fallbackToExternalHost preserves cached internal host while offline`() {
+    assertEquals(Host.internal(route.route), resolveHost())
+
+    every { networkService.isNetworkAvailable() } returns false
+    provider.fallbackToExternalHost()
+
+    assertEquals(Host.internal(route.route), provider.provideHost())
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertProbed(times = 1)
+  }
+
   private fun resolveHost(): Host? = runBlocking { provider.resolveHost() }
 
   private fun reprobeHost(): Host? = runBlocking { provider.reprobeHost() }

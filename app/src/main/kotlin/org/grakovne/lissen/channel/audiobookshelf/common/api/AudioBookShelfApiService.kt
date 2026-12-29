@@ -7,6 +7,7 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
+import org.grakovne.lissen.channel.audiobookshelf.HostType
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
 import org.grakovne.lissen.channel.common.ApiClient
@@ -45,7 +46,14 @@ class AudioBookShelfApiService
     private val mutex = Mutex()
 
     suspend fun <T> makeRequest(apiCall: suspend (client: AudiobookshelfApiClient) -> Response<T>): OperationResult<T> =
+      makeRequest(idempotent = false, apiCall = apiCall)
+
+    suspend fun <T> makeRequest(
+      idempotent: Boolean,
+      apiCall: suspend (client: AudiobookshelfApiClient) -> Response<T>,
+    ): OperationResult<T> =
       executeWithRetry(
+        idempotent = idempotent,
         networkError = { OperationResult.Error(OperationError.NetworkError) },
         call = { clients ->
           safeApiCall(connection, inMemoryCacheFor(clients)) { apiCall.invoke(clients.api) }
@@ -57,18 +65,29 @@ class AudioBookShelfApiService
     private fun inMemoryCacheFor(clients: ChannelClients): ConditionalCache? = if (clients.http.cache == null) conditionalCache else null
 
     private suspend fun <R> executeWithRetry(
+      idempotent: Boolean = false,
       networkError: () -> R,
       call: suspend (clients: ChannelClients) -> R,
     ): R {
       val accessToken = session.getAccessToken()
 
-      val result =
-        getClients()
-          ?.let { call.invoke(it) }
-          ?: return networkError()
+      val (initialClients, initialHost) = getResolvedClients() ?: return networkError()
+      val hadAlternateHost = initialHost?.type == HostType.INTERNAL && hostProvider.hasAlternateHost()
+
+      var result = call.invoke(initialClients)
 
       if (failureCode(result) == OperationError.NetworkError) {
-        hostProvider.invalidateInternalHost()
+        if (hadAlternateHost) {
+          hostProvider.fallbackToExternalHost()
+          if (idempotent) {
+            result =
+              getClients()
+                ?.let { call.invoke(it) }
+                ?: return networkError()
+          }
+        } else {
+          hostProvider.invalidateInternalHost()
+        }
       }
 
       if (failureCode(result) == OperationError.Unauthorized) {
@@ -129,7 +148,9 @@ class AudioBookShelfApiService
 
     suspend fun provideHttpClient(): OkHttpClient? = getClients()?.downloadHttp
 
-    private suspend fun getClients(): ChannelClients? {
+    private suspend fun getClients(): ChannelClients? = getResolvedClients()?.first
+
+    private suspend fun getResolvedClients(): Pair<ChannelClients, Host?>? {
       val config =
         ClientConfig(
           host = hostProvider.resolveHost(),
@@ -141,13 +162,13 @@ class AudioBookShelfApiService
       synchronized(this) {
         clientCache
           ?.takeIf { config == cachedConfig }
-          ?.let { return it }
+          ?.let { return it to config.host }
 
         return clientFactory(config.host)
           ?.also {
             clientCache = it
             cachedConfig = config
-          }
+          }?.let { it to config.host }
       }
     }
 

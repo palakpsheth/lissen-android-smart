@@ -68,7 +68,7 @@ python3 "$ROOT_DIR/scripts/mock_abs_server.py" --selftest
 echo "[pr_check 5/7] Invariants PASS"
 
 echo "=== $(ts) [pr_check 6/7] Secret & forbidden artifact scan ==="
-FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/' || true)
+FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/|^\.swarm/|^\.worktrees/|^docs/superpowers/' || true)
 if [ -n "$FORBIDDEN" ]; then
   echo "FAIL: Forbidden secret or local build artifact tracked in git:" >&2
   echo "$FORBIDDEN" >&2
