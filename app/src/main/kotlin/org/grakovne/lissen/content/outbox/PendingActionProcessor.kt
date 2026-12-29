@@ -31,6 +31,7 @@ import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkPayload
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.CreateBookmarkRequest
+import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.PendingAction
 import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.PendingActionType
@@ -63,6 +64,7 @@ class PendingActionProcessor
   ) : RunningComponent {
     private val progressAdapter = moshi.adapter(ProgressUpdatePayload::class.java)
     private val bookmarkAdapter = moshi.adapter(BookmarkPayload::class.java)
+    private val offlineSessionAdapter = moshi.adapter(OfflineSession::class.java)
 
     private val scope =
       CoroutineScope(
@@ -216,17 +218,20 @@ class PendingActionProcessor
           outboxGate.generation() to pendingActions.fetchPending()
         }
 
+      val primaryActions = actions.filterNot { it.isPositionUpdate() }
+      val positionActions = actions.filter { it.isPositionUpdate() }
+
       var offlineSessionsAttempted = false
       var index = 0
 
-      while (index < actions.size) {
+      while (index < primaryActions.size) {
         if (outboxGate.generation() != generation) return null
-        val action = actions[index]
+        val action = primaryActions[index]
 
         when (action.type) {
           PendingActionType.PROGRESS_UPDATE -> {
-            val batchEnd = findConsecutiveProgressEnd(actions, index)
-            val slice = actions.subList(index, batchEnd)
+            val batchEnd = findConsecutiveProgressEnd(primaryActions, index)
+            val slice = primaryActions.subList(index, batchEnd)
             val retryDelay = processProgressSlice(slice, generation)
             if (retryDelay != null) return retryDelay
             index = batchEnd
@@ -247,13 +252,23 @@ class PendingActionProcessor
           PendingActionType.OFFLINE_SESSION -> {
             if (!offlineSessionsAttempted) {
               offlineSessionsAttempted = true
-              val offlineRows = actions.filter { it.type == PendingActionType.OFFLINE_SESSION }
+              val offlineRows = primaryActions.filter { it.type == PendingActionType.OFFLINE_SESSION }
               val retryDelay = processOfflineSessions(offlineRows, generation)
               if (retryDelay != null) return retryDelay
             }
             index++
           }
         }
+      }
+
+      var posIndex = 0
+      while (posIndex < positionActions.size) {
+        if (outboxGate.generation() != generation) return null
+        val batchEnd = minOf(posIndex + MAX_PROGRESS_BATCH_SIZE, positionActions.size)
+        val slice = positionActions.subList(posIndex, batchEnd)
+        val retryDelay = processProgressSlice(slice, generation)
+        if (retryDelay != null) return retryDelay
+        posIndex = batchEnd
       }
 
       if (outboxGate.generation() != generation) return null
@@ -364,8 +379,19 @@ class PendingActionProcessor
           withProgressAccess(patchRows.map { (_, payload) -> payload.libraryItemId }) {
             val activePatchRows =
               outboxGate.withDbLockIfGeneration(generation) {
-                val currentById = pendingActions.fetchPending().associateBy { it.id }
-                patchRows.filter { (row, _) -> currentById[row.id]?.updatedAt == row.updatedAt }
+                val currentPending = pendingActions.fetchPending()
+                val currentById = currentPending.associateBy { it.id }
+                patchRows.filter { (row, payload) ->
+                  val stillCurrent = currentById[row.id]?.updatedAt == row.updatedAt
+                  if (!stillCurrent) {
+                    false
+                  } else if (row.isPositionUpdate() && isPositionSuperseded(row, payload.libraryItemId, currentPending)) {
+                    pendingActions.deleteIfUnchanged(row.id, row.updatedAt)
+                    false
+                  } else {
+                    true
+                  }
+                }
               }
             if (activePatchRows == null) {
               aborted = true
@@ -373,6 +399,16 @@ class PendingActionProcessor
             }
             if (activePatchRows.isEmpty()) {
               return@withProgressAccess null
+            }
+
+            for ((row, payload) in activePatchRows) {
+              if (row.isPositionUpdate()) {
+                cachedFinishedMarkProvider.expectReset(payload.libraryItemId, generation)
+                if (outboxGate.generation() != generation) {
+                  aborted = true
+                  return@withProgressAccess null
+                }
+              }
             }
 
             val requests = activePatchRows.map { (_, payload) -> payload.toBatchUpdateRequest() }
@@ -631,21 +667,34 @@ class PendingActionProcessor
       val activeSessionId = syncState.value.localSession?.sessionId
       val activeActionId = activeSessionId?.let(PendingActionRepository::offlineSessionActionId)
       val eligibleRows = offlineRows.filterNot { it.id == activeActionId }
+      val eligibleBookIds =
+        eligibleRows
+          .mapNotNull { row ->
+            decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
+              ?.libraryItemId
+              ?.takeIf { it.isNotBlank() }
+          }.toSet()
 
-      val outcome = offlineSessionSyncService.uploadOnce(excluding = activeSessionId)
+      val (outcome, uploadedBookIds) =
+        withProgressAccess(eligibleBookIds) {
+          offlineSessionSyncService.uploadOnceWithIds(excluding = activeSessionId)
+        }
       if (outboxGate.generation() != generation) return null
 
       return when (outcome) {
         OfflineSessionUploadResult.Acknowledged -> {
+          flushProgressInvalidation(uploadedBookIds, generation)
           null
         }
 
         is OfflineSessionUploadResult.TransientError -> {
+          flushProgressInvalidation(uploadedBookIds, generation)
           val firstEligible = eligibleRows.firstOrNull() ?: return null
           handleFailure(firstEligible, outcome.error, generation)
         }
 
         is OfflineSessionUploadResult.PermanentError -> {
+          flushProgressInvalidation(uploadedBookIds, generation)
           val now = System.currentTimeMillis()
           outboxGate.withDbLockIfGeneration(generation) {
             eligibleRows.forEach { row ->
@@ -736,6 +785,40 @@ class PendingActionProcessor
         }
       }
 
+    private fun PendingAction.isPositionUpdate(): Boolean =
+      type == PendingActionType.PROGRESS_UPDATE &&
+        id.startsWith(PendingActionRepository.POSITION_PREFIX)
+
+    private fun isPositionSuperseded(
+      positionRow: PendingAction,
+      bookId: String,
+      currentPending: List<PendingAction>,
+    ): Boolean {
+      val manualId = PendingActionRepository.progressActionId(bookId)
+      return currentPending.any { candidate ->
+        when {
+          candidate.id == manualId -> {
+            candidate.updatedAt >= positionRow.updatedAt || candidate.createdAt >= positionRow.createdAt
+          }
+
+          candidate.type == PendingActionType.OFFLINE_SESSION -> {
+            val session = decodeOrNull { offlineSessionAdapter.fromJson(candidate.payload) }
+            session != null &&
+              session.libraryItemId == bookId &&
+              (
+                candidate.updatedAt > positionRow.updatedAt ||
+                  session.updatedAt > positionRow.createdAt ||
+                  candidate.createdAt > positionRow.createdAt
+              )
+          }
+
+          else -> {
+            false
+          }
+        }
+      }
+    }
+
     private fun ProgressUpdatePayload.toBatchUpdateRequest(): UpdateMediaProgressRequest =
       if (isFinished == true) {
         UpdateMediaProgressRequest(
@@ -748,6 +831,7 @@ class PendingActionProcessor
           isFinished = isFinished,
           currentTime = currentTime,
           progress = progress,
+          duration = duration,
         )
       }
 
@@ -759,6 +843,7 @@ class PendingActionProcessor
           isFinished = isFinished,
           currentTime = currentTime,
           progress = progress,
+          duration = duration,
         )
       }
 

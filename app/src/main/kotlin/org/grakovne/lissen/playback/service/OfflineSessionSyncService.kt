@@ -69,29 +69,36 @@ class OfflineSessionSyncService
      * Uploads all pending offline sessions except [excluding].
      * Stops at the first transient failure and records permanent failures without retrying them forever.
      */
-    suspend fun uploadOnce(excluding: String?): OfflineSessionUploadResult {
-      val generation = outboxGate.generation()
-      val pending = offlineSessions.fetch().filterNot { it.id == excluding }
+    suspend fun uploadOnce(excluding: String?): OfflineSessionUploadResult = uploadOnceWithIds(excluding = excluding).first
 
-      if (pending.isEmpty()) return OfflineSessionUploadResult.Acknowledged
+    /**
+     * Uploads all pending offline sessions except [excluding] and returns the set of [OfflineSession.libraryItemId]s
+     * acknowledged and dropped during this pass.
+     */
+    suspend fun uploadOnceWithIds(excluding: String?): Pair<OfflineSessionUploadResult, Set<String>> {
+      val generation = outboxGate.generation()
+      val pending = orderSessionsForUpload(offlineSessions.fetch().filterNot { it.id == excluding })
+
+      if (pending.isEmpty()) return OfflineSessionUploadResult.Acknowledged to emptySet()
 
       val deviceId = sessionPreferences.getDeviceId()
       val batches = pending.chunked(MAX_SESSIONS_PER_BATCH)
       Timber.d("Uploading ${pending.size} pending offline session(s) in ${batches.size} batch(es)")
 
       var permanentError: OperationError? = null
+      val uploadedBookIds = linkedSetOf<String>()
 
       for (batch in batches) {
         if (outboxGate.generation() != generation) {
-          return OfflineSessionUploadResult.Acknowledged
+          return OfflineSessionUploadResult.Acknowledged to emptySet()
         }
-        when (val outcome = uploadBatch(batch, deviceId, generation)) {
-          OfflineSessionUploadResult.Acknowledged -> {
-            Unit
-          }
+        val (outcome, batchBookIds) = uploadBatch(batch, deviceId, generation)
+        uploadedBookIds += batchBookIds
+        when (outcome) {
+          OfflineSessionUploadResult.Acknowledged -> {}
 
           is OfflineSessionUploadResult.TransientError -> {
-            return outcome
+            return outcome to uploadedBookIds
           }
 
           is OfflineSessionUploadResult.PermanentError -> {
@@ -102,24 +109,27 @@ class OfflineSessionSyncService
         }
       }
 
-      return permanentError?.let(OfflineSessionUploadResult::PermanentError)
-        ?: OfflineSessionUploadResult.Acknowledged
+      val finalResult =
+        permanentError?.let(OfflineSessionUploadResult::PermanentError)
+          ?: OfflineSessionUploadResult.Acknowledged
+      return finalResult to uploadedBookIds
     }
 
     private suspend fun uploadBatch(
       batch: List<OfflineSession>,
       deviceId: String,
       generation: Long,
-    ): OfflineSessionUploadResult =
-      mediaProvider
-        .syncOfflineSessions(batch, deviceId)
+    ): Pair<OfflineSessionUploadResult, Set<String>> {
+      val orderedBatch = orderSessionsForUpload(batch)
+      return mediaProvider
+        .syncOfflineSessions(orderedBatch, deviceId)
         .foldAsync(
           onSuccess = { results ->
             results
               .filterNot { it.success }
               .forEach { Timber.w("Server rejected offline session ${it.id}: ${it.error}") }
 
-            val expectedIds = batch.map { it.id }.toSet()
+            val expectedIds = orderedBatch.map { it.id }.toSet()
             val respondedIds = results.map { it.id }.toSet() intersect expectedIds
             val committed =
               outboxGate.withDbLockIfGeneration(generation) {
@@ -127,24 +137,55 @@ class OfflineSessionSyncService
                 true
               }
             if (committed == null) {
-              OfflineSessionUploadResult.Acknowledged
-            } else if (expectedIds != respondedIds) {
-              OfflineSessionUploadResult.TransientError(OperationError.InternalError)
+              OfflineSessionUploadResult.Acknowledged to emptySet()
             } else {
-              OfflineSessionUploadResult.Acknowledged
+              val acknowledgedBooks =
+                orderedBatch
+                  .asSequence()
+                  .filter { it.id in respondedIds }
+                  .map { it.libraryItemId }
+                  .filter { it.isNotBlank() }
+                  .toSet()
+              if (expectedIds != respondedIds) {
+                OfflineSessionUploadResult.TransientError(OperationError.InternalError) to acknowledgedBooks
+              } else {
+                OfflineSessionUploadResult.Acknowledged to acknowledgedBooks
+              }
             }
           },
           onFailure = { error ->
             val retry = error.code.isTransient()
             Timber.w("Unable to upload offline sessions: ${error.code}; retry=$retry")
-            if (retry) {
-              OfflineSessionUploadResult.TransientError(error.code)
-            } else {
-              OfflineSessionUploadResult.PermanentError(error.code)
-            }
+            val failure =
+              if (retry) {
+                OfflineSessionUploadResult.TransientError(error.code)
+              } else {
+                OfflineSessionUploadResult.PermanentError(error.code)
+              }
+            failure to emptySet()
           },
         )
+    }
   }
+
+/**
+ * Orders sessions for the same `(libraryItemId, episodeId)` descending by [OfflineSession.updatedAt]
+ * (newest first) so Audiobookshelf 2.37.1's initial-insert `Date.now()` progress stamp adopts the
+ * newest position while still recording older sessions' listening stats.
+ */
+internal fun orderSessionsForUpload(sessions: List<OfflineSession>): List<OfflineSession> {
+  if (sessions.size <= 1) return sessions
+  return sessions
+    .groupBy { it.libraryItemId to it.episodeId }
+    .values
+    .sortedBy { group -> group.minOf { it.startedAt } }
+    .flatMap { group ->
+      group.sortedWith(
+        compareByDescending<OfflineSession> { it.updatedAt }
+          .thenByDescending { it.startedAt },
+      )
+    }
+}
 
 /** Only these errors are worth retrying on their own. Anything else marks the outbox row blocked. */
 internal fun OperationError.isTransient(): Boolean = isTransientFailure()

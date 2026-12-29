@@ -28,7 +28,9 @@ class OfflineSessionRepository
       chapterIndex: Int,
       progress: PlaybackProgress,
       timeListened: Double,
-    ) {
+      allowZeroListening: Boolean = false,
+      notifyEnqueued: Boolean = true,
+    ): Boolean {
       val actionId = PendingActionRepository.offlineSessionActionId(sessionId)
       val existing =
         pendingActions
@@ -47,12 +49,14 @@ class OfflineSessionRepository
           progress = progress,
           timeListened = timeListened,
           now = now,
-        ) ?: return
+          allowZeroListening = allowZeroListening,
+        ) ?: return false
 
       Timber.d(
         "Recording offline session $sessionId for ${item.id}: position=${session.currentTime.toInt()}s, listened=${session.timeListening.toInt()}s",
       )
-      pendingActions.enqueueOfflineSession(session, now = now)
+      pendingActions.enqueueOfflineSession(session, now = now, notifyEnqueued = notifyEnqueued)
+      return true
     }
 
     suspend fun fetch(): List<OfflineSession> =

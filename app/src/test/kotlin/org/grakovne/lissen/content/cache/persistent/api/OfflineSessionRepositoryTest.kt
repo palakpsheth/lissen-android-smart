@@ -51,9 +51,34 @@ class OfflineSessionRepositoryTest {
     runTest {
       coEvery { pendingActions.fetchById("offline_session:session") } returns null
 
-      repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 0.0)
+      val written = repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 0.0)
 
-      coVerify(exactly = 0) { pendingActions.enqueueOfflineSession(any(), any()) }
+      assertFalse(written)
+      coVerify(exactly = 0) { pendingActions.enqueueOfflineSession(any(), any(), any()) }
+    }
+
+  @Test
+  fun `allowZeroListening records a new row and forwards notifyEnqueued`() =
+    runTest {
+      val stored = slot<OfflineSession>()
+      coEvery { pendingActions.fetchById("offline_session:ep-end") } returns null
+
+      val written =
+        repository.record(
+          sessionId = "ep-end",
+          item = item(),
+          libraryType = LibraryType.PODCAST,
+          chapterIndex = 0,
+          progress = PlaybackProgress(120.0, 120.0),
+          timeListened = 0.0,
+          allowZeroListening = true,
+          notifyEnqueued = false,
+        )
+
+      assertTrue(written)
+      coVerify(exactly = 1) { pendingActions.enqueueOfflineSession(capture(stored), any(), notifyEnqueued = false) }
+      assertEquals("ep-end", stored.captured.id)
+      assertEquals(0.0, stored.captured.timeListening)
     }
 
   @Test
@@ -62,9 +87,10 @@ class OfflineSessionRepositoryTest {
       val stored = slot<OfflineSession>()
       coEvery { pendingActions.fetchById("offline_session:session") } returns null
 
-      repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 4.0)
+      val written = repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 4.0)
 
-      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any()) }
+      assertTrue(written)
+      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any(), notifyEnqueued = true) }
       assertEquals("session", stored.captured.id)
       assertEquals(4.0, stored.captured.timeListening)
       assertEquals(5.0, stored.captured.startTime)

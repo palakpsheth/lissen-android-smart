@@ -37,6 +37,7 @@ data class ProgressUpdatePayload(
   val currentTime: Double? = null,
   val progress: Double? = null,
   val deleteProgressId: String? = null,
+  val duration: Double? = null,
 )
 
 @Keep

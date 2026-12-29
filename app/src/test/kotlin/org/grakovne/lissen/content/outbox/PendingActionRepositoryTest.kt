@@ -303,4 +303,82 @@ class PendingActionRepositoryTest {
       repository.notifyEnqueued()
       assertEquals(1, notifications)
     }
+
+  @Test
+  fun `enqueuePositionUpdate writes position prefix with fresh createdAt and duration payload`() =
+    runBlocking {
+      val rows = linkedMapOf<String, PendingActionEntity>()
+      coEvery { dao.fetchById(any()) } answers { rows[firstArg()] }
+      coEvery { dao.upsert(any()) } answers {
+        val entity = firstArg<PendingActionEntity>()
+        rows[entity.id] = entity
+      }
+
+      val first =
+        repository.enqueuePositionUpdate(
+          payload = ProgressUpdatePayload(libraryItemId = "b1", currentTime = 30.0, progress = 0.1, duration = 300.0),
+          now = 100L,
+        )
+      val second =
+        repository.enqueuePositionUpdate(
+          payload = ProgressUpdatePayload(libraryItemId = "b1", currentTime = 90.0, progress = 0.3, duration = 300.0),
+          now = 250L,
+        )
+
+      assertEquals("position:b1", PendingActionRepository.positionActionId("b1"))
+      assertEquals("position:b1", first.id)
+      assertEquals(100L, first.createdAt)
+      assertEquals(250L, second.createdAt)
+      assertTrue(second.updatedAt >= 250L)
+
+      val decoded = moshi.adapter(ProgressUpdatePayload::class.java).fromJson(second.payload)!!
+      assertEquals(90.0, decoded.currentTime)
+      assertEquals(0.3, decoded.progress)
+      assertEquals(300.0, decoded.duration)
+    }
+
+  @Test
+  fun `enqueueOfflineSession atomically deletes pending position action for that book and honors notifyEnqueued false`() =
+    runBlocking {
+      var notifications = 0
+      repository.setOnEnqueued { notifications++ }
+
+      val session =
+        OfflineSession(
+          id = "s-new",
+          libraryItemId = "b1",
+          episodeId = null,
+          libraryType = LibraryType.LIBRARY,
+          displayTitle = "Dune",
+          displayAuthor = "Frank Herbert",
+          duration = 300.0,
+          startTime = 90.0,
+          currentTime = 120.0,
+          timeListening = 30.0,
+          startedAt = 300L,
+          updatedAt = 330L,
+        )
+
+      repository.enqueueOfflineSession(session, now = 330L, notifyEnqueued = false)
+
+      coVerify { dao.delete("position:b1") }
+      assertEquals(0, notifications)
+    }
+
+  @Test
+  fun `pendingBookIds recognizes position-prefixed progress rows even when payload falls back to action id`() =
+    runBlocking {
+      val positionJson =
+        moshi
+          .adapter(ProgressUpdatePayload::class.java)
+          .toJson(ProgressUpdatePayload("book-pos-1", currentTime = 15.0, progress = 0.1, duration = 150.0))
+      coEvery { dao.fetchByType("PROGRESS_UPDATE") } returns
+        listOf(
+          PendingActionEntity("position:book-pos-1", "PROGRESS_UPDATE", positionJson, 1L, 1L, 0, null, "PENDING"),
+          PendingActionEntity("position:book-pos-fallback", "PROGRESS_UPDATE", "invalid-json", 2L, 2L, 0, null, "PENDING"),
+        )
+      coEvery { dao.fetchByType("OFFLINE_SESSION") } returns emptyList()
+
+      assertEquals(setOf("book-pos-1", "book-pos-fallback"), repository.pendingBookIds())
+    }
 }

@@ -11,4 +11,5 @@ data class UpdateMediaProgressRequest(
   val currentTime: Double? = null,
   val progress: Double? = null,
   val finishedAt: Long? = null,
+  val duration: Double? = null,
 )
