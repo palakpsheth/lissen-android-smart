@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -77,6 +78,7 @@ class LibraryGridComposableTest {
   private fun showGrid(
     entries: List<LibraryEntry>,
     books: List<Book> = listOf(book("1"), book("2")),
+    groupId: String = series.id,
     columns: Int = 3,
     animated: Boolean = false,
     size: DpSize = DpSize(360.dp, 540.dp),
@@ -84,7 +86,7 @@ class LibraryGridComposableTest {
     onBeforeToggle: (GroupRevealState) -> Unit = {},
   ): GroupRevealState {
     val pager = flowOf(PagingData.from(entries))
-    var groups by mutableStateOf(LibraryGroupsState(books = mapOf(series.id to books)))
+    var groups by mutableStateOf(LibraryGroupsState(books = mapOf(groupId to books)))
     val grid = LibraryViewSettings(LibraryViewType.GRID)
     var revealRef: GroupRevealState? = null
 
@@ -131,6 +133,20 @@ class LibraryGridComposableTest {
               is LibraryEntry.SeriesEntry -> {
                 SeriesComposable(
                   series = entry,
+                  expanded = entry.id in groups.expanded,
+                  loading = false,
+                  books = groups.books[entry.id].orEmpty(),
+                  imageLoader = imageLoader,
+                  navController = navController,
+                  onToggle = { toggle(entry.id, index, expansion) },
+                  onPrefetch = {},
+                  viewSettings = grid,
+                )
+              }
+
+              is LibraryEntry.AuthorEntry -> {
+                AuthorComposable(
+                  author = entry,
                   expanded = entry.id in groups.expanded,
                   loading = false,
                   books = groups.books[entry.id].orEmpty(),
@@ -434,5 +450,108 @@ class LibraryGridComposableTest {
     val tile = composeRule.onNodeWithTag("tile").fetchSemanticsNode().size
     val placeholder = composeRule.onNodeWithTag("placeholder").fetchSemanticsNode().size
     assertEquals(tile, placeholder)
+  }
+
+  @Test
+  fun authorGroupingListShowsYearAndSeriesMetadataAndPreservesOtherGroupings() {
+    val cotBook =
+      Book(
+        id = "cot1",
+        subtitle = null,
+        series = "Children of Time #01",
+        title = "Children of Time",
+        author = "Adrian Tchaikovsky",
+        publishedYear = "2017",
+      )
+    val duneBook =
+      Book(
+        id = "dune1",
+        subtitle = null,
+        series = "Dune #01",
+        title = "Dune",
+        author = "Frank Herbert",
+        publishedYear = "1965",
+      )
+    val standaloneWithYear =
+      Book(
+        id = "wta",
+        subtitle = null,
+        series = null,
+        title = "Walking to Aldebaran",
+        author = "Adrian Tchaikovsky",
+        publishedYear = "2019",
+      )
+    val seriesWithoutYear =
+      Book(
+        id = "duneNoYear",
+        subtitle = null,
+        series = "Dune #02",
+        title = "Dune Messiah",
+        author = "Frank Herbert",
+        publishedYear = null,
+      )
+    val noYearNoSeries =
+      Book(
+        id = "bare",
+        subtitle = null,
+        series = null,
+        title = "Cage of Souls",
+        author = "Adrian Tchaikovsky",
+        publishedYear = "   ",
+      )
+
+    var activeGrouping by mutableStateOf(LibraryGrouping.AUTHOR)
+    composeRule.setContent {
+      Column {
+        BookComposable(cotBook, imageLoader, navController, grouping = activeGrouping)
+        BookComposable(duneBook, imageLoader, navController, grouping = activeGrouping)
+        BookComposable(standaloneWithYear, imageLoader, navController, grouping = activeGrouping)
+        BookComposable(seriesWithoutYear, imageLoader, navController, grouping = activeGrouping)
+        BookComposable(noYearNoSeries, imageLoader, navController, grouping = activeGrouping)
+      }
+    }
+
+    composeRule.onNodeWithText("2017 · Children of Time #01").assertIsDisplayed()
+    composeRule.onNodeWithText("1965 · Dune #01").assertIsDisplayed()
+    composeRule.onNodeWithText("2019").assertIsDisplayed()
+    composeRule.onNodeWithText("Dune #02").assertIsDisplayed()
+    composeRule.onNodeWithText("Cage of Souls").assertIsDisplayed()
+    composeRule.onAllNodesWithText("Adrian Tchaikovsky").assertCountEquals(0)
+    composeRule.onAllNodesWithText("Frank Herbert").assertCountEquals(0)
+
+    activeGrouping = LibraryGrouping.NONE
+    composeRule.waitForIdle()
+    composeRule.onAllNodesWithText("2017 · Children of Time #01").assertCountEquals(0)
+    composeRule.onNodeWithText("Children of Time #01").assertIsDisplayed()
+    composeRule.onAllNodesWithText("Adrian Tchaikovsky").assertCountEquals(3)
+    composeRule.onAllNodesWithText("Frank Herbert").assertCountEquals(2)
+
+    activeGrouping = LibraryGrouping.SERIES
+    composeRule.waitForIdle()
+    composeRule.onAllNodesWithText("Children of Time #01").assertCountEquals(0)
+    composeRule.onAllNodesWithText("2017").assertCountEquals(0)
+    composeRule.onAllNodesWithText("Adrian Tchaikovsky").assertCountEquals(3)
+  }
+
+  @Test
+  fun authorGroupingGridShowsPublishedYearSubtitlesInExpandedStack() {
+    val author = LibraryEntry.AuthorEntry("aut-tchaikovsky", "Adrian Tchaikovsky", 3)
+    val authorBooks =
+      listOf(
+        Book("cot1", null, "Children of Time #01", "Children of Time", "Adrian Tchaikovsky", publishedYear = "2017"),
+        Book("wta", null, null, "Walking to Aldebaran", "Adrian Tchaikovsky", publishedYear = "2019"),
+        Book("bare", null, null, "Cage of Souls", "Adrian Tchaikovsky", publishedYear = null),
+      )
+
+    showGrid(entries = listOf(author), books = authorBooks, groupId = author.id)
+    composeRule.onNodeWithTag("authorItem_aut-tchaikovsky").performClick()
+
+    composeRule.onNodeWithText("Children of Time").assertIsDisplayed()
+    composeRule.onNodeWithText("2017").assertIsDisplayed()
+    composeRule.onNodeWithText("Walking to Aldebaran").assertIsDisplayed()
+    composeRule.onNodeWithText("2019").assertIsDisplayed()
+    composeRule.onNodeWithText("Cage of Souls").assertIsDisplayed()
+    // Only the author tile header itself renders "Adrian Tchaikovsky", never the expanded grid book subtitles
+    composeRule.onAllNodesWithText("Adrian Tchaikovsky").assertCountEquals(1)
   }
 }

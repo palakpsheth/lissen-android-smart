@@ -70,6 +70,51 @@ class LibraryFlowE2ETest {
   }
 
   @Test
+  fun library_groupingByAuthor_sortsByPublishedYearAndFlipsDirectionLive() = loggedInApp {
+    waitForElement(By.res("libraryGrid"))
+    waitForElement(anyBook, 60_000)
+
+    openQuickSettings(By.text("Grouping"))
+    clickElement(By.text("Grouping"))
+    clickElement(By.text("By Author"))
+    waitForElement(By.text("Published year"))
+    pressBack()
+    waitUntilAbsent(By.text("Sort by"))
+
+    scrollUntilVisible(By.res("authorItem_author-9"))
+    clickUntil(By.res("authorItem_author-9"), By.res("bookItem_book-10"))
+    scrollUntilVisible(By.res("bookItem_book-11"), maxScrolls = 3)
+    waitForElement(By.text("1999 · Star Wars: The New Jedi Order #01"))
+    waitForElement(By.text("2003 · Star Wars: The New Jedi Order #1-19"))
+
+    val top1999Asc = onFreshElement(By.res("bookItem_book-10")) { it.visibleBounds.top }
+    val top2003Asc = onFreshElement(By.res("bookItem_book-11")) { it.visibleBounds.top }
+    assertTrue(
+      "Expected Vector Prime (1999) above New Jedi Order Omnibus (2003) in Published year ASC ($top1999Asc vs $top2003Asc)",
+      top1999Asc < top2003Asc,
+    )
+
+    openQuickSettings(By.text("Sort by"))
+    clickUntil(By.text("Sort by"), By.desc("Ascending"))
+    clickUntil(By.desc("Ascending"), By.desc("Descending"))
+    pressBack()
+    waitUntilAbsent(By.text("Sort by"))
+
+    val top2003Desc = onFreshElement(By.res("bookItem_book-11")) { it.visibleBounds.top }
+    val top1999Desc = onFreshElement(By.res("bookItem_book-10")) { it.visibleBounds.top }
+    assertTrue(
+      "Expected New Jedi Order Omnibus (2003) above Vector Prime (1999) in Published year DESC ($top2003Desc vs $top1999Desc)",
+      top2003Desc < top1999Desc,
+    )
+
+    openQuickSettings(By.text("Grouping"))
+    clickElement(By.text("Grouping"))
+    clickElement(By.text("Disabled"))
+    pressBack()
+    waitForElement(anyBook, 90_000)
+  }
+
+  @Test
   fun library_openingBook_showsPlayer() = loggedInApp {
     waitForElement(By.res("libraryGrid"))
     clickUntil(anyBook, By.res("playerScreen"), 60_000)
