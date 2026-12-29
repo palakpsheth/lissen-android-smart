@@ -35,8 +35,7 @@ class SearchRequestBuilder {
         args.add(pattern)
       }
 
-    val field = resolveOrderField(orderField)
-    val direction = resolveOrderDirection(orderDirection)
+    val orderBy = buildOrderByClause(columnPrefix = "", field = orderField, direction = orderDirection)
 
     val limitClause =
       limit
@@ -50,7 +49,7 @@ class SearchRequestBuilder {
       """
       SELECT * FROM detailed_books
       WHERE $whereClause
-      ORDER BY $field $direction
+      ORDER BY $orderBy
       $limitClause
       """.trimIndent()
 

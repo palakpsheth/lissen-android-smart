@@ -6,10 +6,14 @@ import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.common.mergeAuthorNames
 import org.grakovne.lissen.common.seriesSequenceValue
+import org.grakovne.lissen.common.supportsOrdering
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityDetailedConverter
@@ -63,10 +67,11 @@ private fun firstOfJoined(column: String) =
 private enum class NameGrouping(
   val fromClause: String,
   val nameExpression: String,
+  val libraryGrouping: LibraryGrouping,
 ) {
-  AUTHOR("detailed_books", firstOfJoined("author")),
-  NARRATOR("detailed_books", firstOfJoined("narrator")),
-  GENRE("detailed_books JOIN book_genres ON book_genres.bookId = detailed_books.id", "book_genres.genre"),
+  AUTHOR("detailed_books", firstOfJoined("author"), LibraryGrouping.AUTHOR),
+  NARRATOR("detailed_books", firstOfJoined("narrator"), LibraryGrouping.NARRATOR),
+  GENRE("detailed_books JOIN book_genres ON book_genres.bookId = detailed_books.id", "book_genres.genre", LibraryGrouping.GENRE),
 }
 
 @Singleton
@@ -155,7 +160,7 @@ class CachedBookRepository
       libraryType: LibraryType?,
       extraFilter: Pair<String, String>? = null,
     ): List<Book> {
-      val (option, direction) = buildOrdering()
+      val (option, direction) = buildOrdering(LibraryGrouping.NONE, libraryType)
 
       val request =
         fetchRequest(libraryId, libraryType, extraFilter)
@@ -277,13 +282,28 @@ class CachedBookRepository
       pageNumber: Int,
       libraryType: LibraryType?,
     ): SupportSQLiteQuery {
-      val (option, direction) = buildOrdering()
+      val (option, direction) = buildOrdering(LibraryGrouping.SERIES, LibraryType.LIBRARY)
 
       val field = resolveOrderField(option)
       val descending = resolveOrderDirection(direction) == "DESC"
       val aggregate = if (descending) "MAX" else "MIN"
       val sortDirection = if (descending) "DESC" else "ASC"
       val (join, filter) = hideCompletedClauses(libraryType)
+      val orderBy =
+        when (field) {
+          "year" -> {
+            val validYear = validYearSqlExpr("year")
+            "CASE WHEN MIN($validYear) IS NULL THEN 1 ELSE 0 END ASC, MIN($validYear) $sortDirection, MIN(title COLLATE NOCASE) ASC"
+          }
+
+          "title", "author" -> {
+            "$aggregate($field COLLATE NOCASE) $sortDirection"
+          }
+
+          else -> {
+            "$aggregate($field) $sortDirection"
+          }
+        }
 
       val sql =
         """
@@ -292,7 +312,7 @@ class CachedBookRepository
         $join
         WHERE libraryId = ? $filter
         GROUP BY COALESCE(seriesId, id)
-        ORDER BY $aggregate($field) $sortDirection
+        ORDER BY $orderBy
         LIMIT ? OFFSET ?
         """.trimIndent()
 
@@ -486,10 +506,8 @@ class CachedBookRepository
       name: String,
       libraryType: LibraryType?,
     ): List<Book> {
-      val (option, direction) = buildOrdering()
-
-      val field = resolveOrderField(option)
-      val sortDirection = resolveOrderDirection(direction)
+      val (option, direction) = buildOrdering(grouping.libraryGrouping, libraryType)
+      val orderBy = buildOrderByClause(columnPrefix = "", field = option, direction = direction)
       val (join, filter) = hideCompletedClauses(libraryType)
 
       val sql =
@@ -497,7 +515,7 @@ class CachedBookRepository
         SELECT detailed_books.* FROM ${grouping.fromClause}
         $join
         WHERE libraryId = ? AND ${grouping.nameExpression} = ? $filter
-        ORDER BY $field $sortDirection
+        ORDER BY $orderBy
         """.trimIndent()
 
       return bookDao
@@ -571,7 +589,7 @@ class CachedBookRepository
       query: String,
       limit: Int,
     ): List<Book> {
-      val (option, direction) = buildOrdering()
+      val (option, direction) = buildOrdering(LibraryGrouping.NONE, resolveLibraryType(libraryId))
 
       val request =
         SearchRequestBuilder()
@@ -899,17 +917,34 @@ class CachedBookRepository
         }
       }
 
-    private fun buildOrdering(): Pair<String, String> {
+    private fun buildOrdering(
+      grouping: LibraryGrouping = LibraryGrouping.NONE,
+      libraryType: LibraryType? = null,
+    ): Pair<String, String> {
+      val effectiveType = if (libraryType == LibraryType.PODCAST) LibraryType.PODCAST else LibraryType.LIBRARY
+      val config =
+        if (grouping.supportsOrdering()) {
+          preferences.getLibraryOrdering(grouping).effectiveIn(grouping, effectiveType)
+        } else {
+          LibraryOrderingConfiguration.default
+        }
       val option =
-        when (preferences.getLibraryOrdering().option) {
-          LibraryOrderingOption.TITLE -> "title"
+        when (config.option) {
+          LibraryOrderingOption.TITLE,
+          LibraryOrderingOption.SERIES,
+          -> "title"
+
           LibraryOrderingOption.AUTHOR -> "author"
+
+          LibraryOrderingOption.PUBLISHED_YEAR -> "year"
+
           LibraryOrderingOption.CREATED_AT -> "createdAt"
+
           LibraryOrderingOption.UPDATED_AT -> "updatedAt"
         }
 
       val direction =
-        when (preferences.getLibraryOrdering().direction) {
+        when (config.direction) {
           LibraryOrderingDirection.ASCENDING -> "asc"
           LibraryOrderingDirection.DESCENDING -> "desc"
         }

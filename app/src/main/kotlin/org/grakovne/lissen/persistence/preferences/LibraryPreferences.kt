@@ -2,9 +2,11 @@ package org.grakovne.lissen.persistence.preferences
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.grakovne.lissen.common.EpisodeOrderingConfiguration
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
@@ -30,6 +32,12 @@ class LibraryPreferences
         store.asFlow(KEY_PREFERRED_LIBRARY_ID, ::activeLibraryId),
       ) { groupings, libraryId -> groupings.groupingOf(libraryId) }
 
+    val libraryOrderingsFlow: Flow<Map<LibraryGrouping, LibraryOrderingConfiguration>> =
+      combine(
+        store.asFlow(KEY_LIBRARY_ORDERINGS) { store.getString(KEY_LIBRARY_ORDERINGS) },
+        store.asFlow(KEY_PREFERRED_LIBRARY_ORDERING) { store.getString(KEY_PREFERRED_LIBRARY_ORDERING) },
+      ) { _, _ -> getLibraryOrderings() }.distinctUntilChanged()
+
     val forceCacheFlow: Flow<Boolean> = store.asFlow(CACHE_FORCE_ENABLED, ::isForceCache)
     val episodeOrderingFlow: Flow<Map<String, EpisodeOrderingConfiguration>> =
       store.asFlow(KEY_EPISODE_ORDERING, ::getEpisodeOrderings)
@@ -53,15 +61,49 @@ class LibraryPreferences
 
     fun activeLibraryId(): String? = store.getString(KEY_PREFERRED_LIBRARY_ID)
 
-    fun saveLibraryOrdering(configuration: LibraryOrderingConfiguration) {
-      val adapter = moshi.adapter(LibraryOrderingConfiguration::class.java)
-      store.putString(KEY_PREFERRED_LIBRARY_ORDERING, adapter.toJson(configuration))
+    fun saveLibraryOrdering(configuration: LibraryOrderingConfiguration) = saveLibraryOrdering(LibraryGrouping.NONE, configuration)
+
+    fun saveLibraryOrdering(
+      grouping: LibraryGrouping,
+      configuration: LibraryOrderingConfiguration,
+    ) = saveLibraryOrderings(getLibraryOrderings() + (grouping to configuration))
+
+    fun saveLibraryOrderings(orderings: Map<LibraryGrouping, LibraryOrderingConfiguration>) {
+      store.putPerItem(
+        KEY_LIBRARY_ORDERINGS,
+        orderings.mapKeys { (grouping, _) -> grouping.name },
+        libraryOrderingAdapter,
+      )
+      val noneOrdering = orderings[LibraryGrouping.NONE]
+      if (noneOrdering != null) {
+        store.putString(KEY_PREFERRED_LIBRARY_ORDERING, libraryOrderingAdapter.toJson(noneOrdering))
+      } else {
+        store.remove(KEY_PREFERRED_LIBRARY_ORDERING)
+      }
     }
 
-    fun getLibraryOrdering(): LibraryOrderingConfiguration {
-      val json = store.getString(KEY_PREFERRED_LIBRARY_ORDERING) ?: return LibraryOrderingConfiguration.default
-      val adapter = moshi.adapter(LibraryOrderingConfiguration::class.java)
-      return adapter.fromJson(json) ?: LibraryOrderingConfiguration.default
+    fun getLibraryOrdering(grouping: LibraryGrouping = LibraryGrouping.NONE): LibraryOrderingConfiguration =
+      getLibraryOrderings()[grouping] ?: grouping.defaultOrdering()
+
+    fun getLibraryOrderings(): Map<LibraryGrouping, LibraryOrderingConfiguration> {
+      val stored =
+        store
+          .getPerItem(KEY_LIBRARY_ORDERINGS, libraryOrderingAdapter)
+          .mapNotNull { (name, config) ->
+            runCatching { LibraryGrouping.valueOf(name) }
+              .getOrNull()
+              ?.let { it to config }
+          }.toMap()
+      val legacyNone =
+        store
+          .getString(KEY_PREFERRED_LIBRARY_ORDERING)
+          ?.let { json -> runCatching { libraryOrderingAdapter.fromJson(json) }.getOrNull() }
+
+      return if (LibraryGrouping.NONE !in stored && legacyNone != null) {
+        stored + (LibraryGrouping.NONE to legacyNone)
+      } else {
+        stored
+      }
     }
 
     fun getEpisodeOrdering(itemId: String): EpisodeOrderingConfiguration? = getEpisodeOrderings()[itemId]
@@ -144,6 +186,7 @@ class LibraryPreferences
       private const val KEY_PREFERRED_LIBRARY_NAME = "preferred_library_name"
       private const val KEY_PREFERRED_LIBRARY_TYPE = "preferred_library_type"
       private const val KEY_PREFERRED_LIBRARY_ORDERING = "preferred_library_ordering"
+      private const val KEY_LIBRARY_ORDERINGS = "library_orderings"
       private const val KEY_HIDE_COMPLETED = "hide_completed"
       private const val KEY_LIBRARY_VIEW_SETTINGS = "library_view_settings"
       private const val KEY_LEGACY_LIBRARY_GROUPING = "library_grouping"
@@ -152,6 +195,7 @@ class LibraryPreferences
 
       private val episodeOrderingEntryAdapter = moshi.adapter(EpisodeOrderingConfiguration::class.java)
       private val libraryGroupingAdapter = moshi.adapter(LibraryGrouping::class.java)
+      private val libraryOrderingAdapter = moshi.adapter(LibraryOrderingConfiguration::class.java)
       private val libraryViewSettingsAdapter = moshi.adapter(LibraryViewSettings::class.java)
     }
   }

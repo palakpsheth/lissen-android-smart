@@ -34,6 +34,7 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.channel.common.OperationResult.Success
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.common.parseSeriesLabels
 import org.grakovne.lissen.common.seriesSequenceValue
 import org.grakovne.lissen.common.supportsHideCompleted
@@ -104,7 +105,10 @@ class LibraryAudiobookshelfChannel
         if (extraFilter?.first == LibraryFilters.SERIES) {
           "sequence" to "0"
         } else {
-          libraryOrderingRequestConverter.apply(ordering ?: preferences.getLibraryOrdering())
+          val resolved =
+            (ordering ?: preferences.getLibraryOrdering(LibraryGrouping.NONE))
+              .effectiveIn(LibraryGrouping.NONE, LibraryType.LIBRARY)
+          libraryOrderingRequestConverter.apply(resolved)
         }
       val filter =
         if (extraFilter != null) {
@@ -157,7 +161,8 @@ class LibraryAudiobookshelfChannel
         }
 
         else -> {
-          val (option, direction) = libraryOrderingRequestConverter.apply(preferences.getLibraryOrdering())
+          val resolved = preferences.getLibraryOrdering(libraryGrouping).effectiveIn(libraryGrouping, LibraryType.LIBRARY)
+          val (option, direction) = libraryOrderingRequestConverter.apply(resolved)
           val filter = libraryFilteringRequestConverter.apply(preferences).takeIf { libraryGrouping.supportsHideCompleted() }
 
           dataRepository
@@ -247,7 +252,7 @@ class LibraryAudiobookshelfChannel
       page: Int = 0,
       acc: List<Book> = emptyList(),
     ): OperationResult<List<Book>> {
-      val (option, direction) = libraryOrderingRequestConverter.apply(preferences.getLibraryOrdering())
+      val (option, direction) = libraryOrderingRequestConverter.apply(LibraryOrderingConfiguration.default)
 
       return dataRepository
         .fetchLibraryItems(

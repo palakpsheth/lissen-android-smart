@@ -24,6 +24,18 @@ class LibraryOrderingRequestConverterTest {
   }
 
   @Test
+  fun `published year option maps to publishedYear metadata field`() {
+    val (field, _) = converter.apply(config(LibraryOrderingOption.PUBLISHED_YEAR))
+    assertEquals("media.metadata.publishedYear", field)
+  }
+
+  @Test
+  fun `series option maps to title metadata field for collapsed series ordering`() {
+    val (field, _) = converter.apply(config(LibraryOrderingOption.SERIES))
+    assertEquals("media.metadata.title", field)
+  }
+
+  @Test
   fun `created at option maps to correct field`() {
     val (field, _) = converter.apply(config(LibraryOrderingOption.CREATED_AT))
     assertEquals("addedAt", field)

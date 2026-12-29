@@ -100,6 +100,12 @@ COVERS = {
     "book-11": build_cover_png((41, 128, 185)),
     "book-12": build_cover_png((39, 174, 96)),
 }
+AUTHOR_COVERS = {
+    "author-1": build_cover_png((92, 132, 196)),
+    "author-5": build_cover_png((176, 108, 72)),
+    "author-6": build_cover_png((72, 148, 116)),
+    "author-9": build_cover_png((148, 88, 164)),
+}
 
 # Deliberately inconsistent server chapter metadata: unsorted, one inverted span, one
 # overlap, one zero-length mark, a duplicate id, and a list ending before the audio.
@@ -256,7 +262,7 @@ BOOKS = [
         "ctimeMs": 1700000200000,
         "title": "Zzz Pathological Chapters",
         "subtitle": "Inconsistent Chapter Metadata",
-        "authorId": "author-3",
+        "authorId": "author-11",
         "authorName": "Fixture Author",
         "authorNameLF": "Author, Fixture",
         "narrator": "Local Narrator",
@@ -451,6 +457,41 @@ BOOKS = [
         "chapters": [],
     },
     {
+        # Real-data provenance: paired omnibus range '1-19' colliding at float 1.0 with '01'.
+        # Listed BEFORE book-10 (1999) so GET /api/authors/author-9 returns [2003, 1999] in wire
+        # order, genuinely exercising client-side Published year ASC (1999 -> 2003) sorting.
+        "id": "book-11",
+        "ino": "1011",
+        "libraryId": LIBRARY_ID,
+        "addedAt": 1700000900000,
+        "updatedAt": 1700000900000,
+        "ctimeMs": 1700000900000,
+        "title": "New Jedi Order Omnibus",
+        "subtitle": "Float-Collision Range Sequence Fixture",
+        "authorId": "author-9",
+        "authorName": "R. A. Salvatore",
+        "authorNameLF": "Salvatore, R. A.",
+        "narrator": "Marc Thompson",
+        "genre": "Science Fiction",
+        "genres": ["Science Fiction"],
+        "seriesId": "series-sw-njo",
+        "seriesName": "Star Wars: The New Jedi Order",
+        "seriesSeq": "1-19",
+        "series": [
+            {
+                "id": "series-sw-njo",
+                "name": "Star Wars: The New Jedi Order",
+                "sequence": "1-19",
+            }
+        ],
+        "description": "Real-provenance ABS 2.37.1 range sequence fixture colliding with '01' at float 1.0.",
+        "publisher": "Random House Audio",
+        "publishedYear": "2003",
+        "duration": float(AUDIO_DURATION_SEC),
+        "fileIno": "file-book-11-main",
+        "filename": "njo_omnibus.wav",
+    },
+    {
         # Real-data provenance: ABS 2.37.1 live collection series "Star Wars: The New Jedi Order"
         # has a CAST(sequence AS FLOAT) collision between '01' and range '1-19' (plus ':' in name).
         "id": "book-10",
@@ -483,39 +524,6 @@ BOOKS = [
         "duration": float(AUDIO_DURATION_SEC),
         "fileIno": "file-book-10-main",
         "filename": "vector_prime.wav",
-    },
-    {
-        # Real-data provenance: paired omnibus range '1-19' colliding at float 1.0 with '01'.
-        "id": "book-11",
-        "ino": "1011",
-        "libraryId": LIBRARY_ID,
-        "addedAt": 1700000900000,
-        "updatedAt": 1700000900000,
-        "ctimeMs": 1700000900000,
-        "title": "New Jedi Order Omnibus",
-        "subtitle": "Float-Collision Range Sequence Fixture",
-        "authorId": "author-9",
-        "authorName": "R. A. Salvatore",
-        "authorNameLF": "Salvatore, R. A.",
-        "narrator": "Marc Thompson",
-        "genre": "Science Fiction",
-        "genres": ["Science Fiction"],
-        "seriesId": "series-sw-njo",
-        "seriesName": "Star Wars: The New Jedi Order",
-        "seriesSeq": "1-19",
-        "series": [
-            {
-                "id": "series-sw-njo",
-                "name": "Star Wars: The New Jedi Order",
-                "sequence": "1-19",
-            }
-        ],
-        "description": "Real-provenance ABS 2.37.1 range sequence fixture colliding with '01' at float 1.0.",
-        "publisher": "Random House Audio",
-        "publishedYear": "2003",
-        "duration": float(AUDIO_DURATION_SEC),
-        "fileIno": "file-book-11-main",
-        "filename": "njo_omnibus.wav",
     },
     {
         # Real-data provenance: ABS 2.37.1 live collection non-ASCII series name ("Portal to Xibalbá").
@@ -622,6 +630,24 @@ def ignore_prefix(name: str) -> str:
         if lower.startswith(prefix):
             return name[len(prefix) :]
     return name
+
+
+def parse_published_year(raw: object) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    m = re.match(r"^(\d{1,4})(?:[^0-9A-Za-z].*)?$", s, re.DOTALL)
+    if not m:
+        return None
+    year = int(m.group(1))
+    return year if 1 <= year <= 9999 else None
+
+
+def published_year_sort_key(raw_year: object, tie_breaker: str, desc: bool) -> tuple:
+    year = parse_published_year(raw_year)
+    if year is None:
+        return (1, 0, tie_breaker)
+    return (0, -year if desc else year, tie_breaker)
 
 
 def weak_etag(raw: bytes) -> str:
@@ -1009,12 +1035,15 @@ class MockAbsState:
 def book_to_library_item(b: dict) -> dict:
     size = media_size_for(b)
     genres = list(b.get("genres", [b["genre"]] if b.get("genre") else []))
+    updated_at = b.get("updatedAt", b["addedAt"])
     return {
         "id": b["id"],
         "ino": b["ino"],
         "libraryId": b["libraryId"],
         "addedAt": b["addedAt"],
-        "updatedAt": b.get("updatedAt", b["addedAt"]),
+        "updatedAt": updated_at,
+        "ctimeMs": b["ctimeMs"],
+        "mtimeMs": b.get("mtimeMs", updated_at),
         "size": size,
         "mediaSize": size,
         "media": {
@@ -1054,13 +1083,15 @@ def book_to_detail(b: dict) -> dict:
         }
         for entry in series_entries_for(b)
     ]
+    updated_at = b.get("updatedAt", b["addedAt"])
     return {
         "id": b["id"],
         "ino": b["ino"],
         "libraryId": b["libraryId"],
         "addedAt": b["addedAt"],
-        "updatedAt": b.get("updatedAt", b["addedAt"]),
+        "updatedAt": updated_at,
         "ctimeMs": b["ctimeMs"],
+        "mtimeMs": b.get("mtimeMs", updated_at),
         "media": {
             "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
             "metadata": {
@@ -1304,6 +1335,14 @@ def make_handler(state: MockAbsState):
                     cover, "image/png", HTTPStatus.OK, head_only=True, etag=True
                 )
                 return
+            m = re.match(r"^/api/authors/([^/]+)/image$", path)
+            if m:
+                cover = AUTHOR_COVERS.get(urllib.parse.unquote(m.group(1)))
+                if cover is not None:
+                    self._send_bytes(
+                        cover, "image/png", HTTPStatus.OK, head_only=True, etag=True
+                    )
+                    return
             self.send_response(HTTPStatus.NOT_FOUND)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1409,7 +1448,9 @@ def make_handler(state: MockAbsState):
                         "filterdata": {
                             "authors": [
                                 {"id": aid, "name": name}
-                                for aid, name in authors_map.items()
+                                for aid, name in sorted(
+                                    authors_map.items(), key=lambda kv: kv[1].lower()
+                                )
                             ],
                             "genres": sorted(genres_set),
                             "tags": [],
@@ -1556,6 +1597,11 @@ def make_handler(state: MockAbsState):
                 else:
                     eligible_books = list(BOOKS)
 
+                is_published_year_sort = sort_field in (
+                    "media.metadata.publishedYear",
+                    "publishedYear",
+                )
+
                 def _book_sort_key(b: dict, target_series_id: str | None = None):
                     if sort_field in ("sequence", "book.series.sequence"):
                         seq = None
@@ -1564,8 +1610,17 @@ def make_handler(state: MockAbsState):
                                 seq = s.get("sequence")
                                 break
                         return sequence_sort_key(seq, b["title"])
-                    if sort_field in ("addedAt", "added_at"):
-                        return (b["addedAt"], b["title"].lower())
+                    if is_published_year_sort:
+                        return published_year_sort_key(
+                            b.get("publishedYear"), b["title"].lower(), desc
+                        )
+                    if sort_field in ("addedAt", "added_at", "ctimeMs", "birthtimeMs"):
+                        return (b.get("ctimeMs", b["addedAt"]), b["title"].lower())
+                    if sort_field in ("mtimeMs", "updatedAt"):
+                        return (
+                            b.get("mtimeMs", b.get("updatedAt", b["addedAt"])),
+                            b["title"].lower(),
+                        )
                     if sort_field in (
                         "media.metadata.authorName",
                         "author",
@@ -1579,6 +1634,8 @@ def make_handler(state: MockAbsState):
                         )
                     return b["title"].lower()
 
+                sort_reverse = False if is_published_year_sort else desc
+
                 if series_filter_id is not None:
                     filtered = [
                         b
@@ -1588,7 +1645,8 @@ def make_handler(state: MockAbsState):
                         )
                     ]
                     filtered.sort(
-                        key=lambda b: _book_sort_key(b, series_filter_id), reverse=desc
+                        key=lambda b: _book_sort_key(b, series_filter_id),
+                        reverse=sort_reverse,
                     )
                     results = [book_to_library_item(b) for b in filtered]
                 elif collapse_series:
@@ -1624,9 +1682,36 @@ def make_handler(state: MockAbsState):
                             "numBooks": len(members),
                             "libraryItemIds": [m[1]["id"] for m in members],
                         }
-                        if sort_field in ("addedAt", "added_at"):
-                            skey: object = (
-                                max(m[1]["addedAt"] for m in members),
+                        if is_published_year_sort:
+                            # Real-data provenance: ABS 2.37.1 libraryItemsBookFilters.js:275-276
+                            # sorts collapsed series using first_book's publishedYear.
+                            skey: object = published_year_sort_key(
+                                first_book.get("publishedYear"),
+                                ignore_prefix(sname).lower(),
+                                desc,
+                            )
+                        elif sort_field in (
+                            "addedAt",
+                            "added_at",
+                            "ctimeMs",
+                            "birthtimeMs",
+                        ):
+                            skey = (
+                                max(
+                                    m[1].get("ctimeMs", m[1]["addedAt"])
+                                    for m in members
+                                ),
+                                ignore_prefix(sname).lower(),
+                            )
+                        elif sort_field in ("mtimeMs", "updatedAt"):
+                            skey = (
+                                max(
+                                    m[1].get(
+                                        "mtimeMs",
+                                        m[1].get("updatedAt", m[1]["addedAt"]),
+                                    )
+                                    for m in members
+                                ),
                                 ignore_prefix(sname).lower(),
                             )
                         else:
@@ -1635,17 +1720,31 @@ def make_handler(state: MockAbsState):
 
                     for b in standalones:
                         item = book_to_library_item(b)
-                        if sort_field in ("addedAt", "added_at"):
-                            skey = (b["addedAt"], b["title"].lower())
+                        if is_published_year_sort:
+                            skey = published_year_sort_key(
+                                b.get("publishedYear"), b["title"].lower(), desc
+                            )
+                        elif sort_field in (
+                            "addedAt",
+                            "added_at",
+                            "ctimeMs",
+                            "birthtimeMs",
+                        ):
+                            skey = (b.get("ctimeMs", b["addedAt"]), b["title"].lower())
+                        elif sort_field in ("mtimeMs", "updatedAt"):
+                            skey = (
+                                b.get("mtimeMs", b.get("updatedAt", b["addedAt"])),
+                                b["title"].lower(),
+                            )
                         else:
                             skey = b["title"].lower()
                         combined.append((skey, item))
 
-                    combined.sort(key=lambda pair: pair[0], reverse=desc)
+                    combined.sort(key=lambda pair: pair[0], reverse=sort_reverse)
                     results = [pair[1] for pair in combined]
                 else:
                     items = list(eligible_books)
-                    items.sort(key=lambda b: _book_sort_key(b), reverse=desc)
+                    items.sort(key=lambda b: _book_sort_key(b), reverse=sort_reverse)
                     results = [book_to_library_item(b) for b in items]
 
                 if limit <= 0:
@@ -1660,18 +1759,55 @@ def make_handler(state: MockAbsState):
                 return
 
             if path == f"/api/libraries/{LIBRARY_ID}/authors":
+                desc = qs.get("desc", ["0"])[0] == "1"
+                sort_field = (qs.get("sort", ["name"])[0] or "name").strip()
+                limit = int(qs.get("limit", ["0"])[0] or "0")
+                page = int(qs.get("page", ["0"])[0] or "0")
+
                 author_counts: dict[str, dict] = {}
                 for b in BOOKS:
+                    aid = b["authorId"]
+                    updated_at = b.get("updatedAt", b["addedAt"])
                     rec = author_counts.setdefault(
-                        b["authorId"],
-                        {"id": b["authorId"], "name": b["authorName"], "numBooks": 0},
+                        aid,
+                        {
+                            "id": aid,
+                            "name": b["authorName"],
+                            "numBooks": 0,
+                            "addedAt": b["addedAt"],
+                            "updatedAt": updated_at,
+                            "imagePath": (
+                                f"/metadata/authors/{aid}.png"
+                                if aid in AUTHOR_COVERS
+                                else None
+                            ),
+                        },
                     )
                     rec["numBooks"] += 1
+                    rec["updatedAt"] = max(rec["updatedAt"], updated_at)
+
                 author_list = list(author_counts.values())
+                if sort_field == "numBooks":
+                    author_list.sort(
+                        key=lambda a: (a["numBooks"], a["name"].lower()), reverse=desc
+                    )
+                elif sort_field in ("updatedAt", "addedAt"):
+                    author_list.sort(
+                        key=lambda a: (a[sort_field], a["name"].lower()), reverse=desc
+                    )
+                else:
+                    author_list.sort(key=lambda a: a["name"].lower(), reverse=desc)
+
+                if limit <= 0:
+                    page_items = author_list
+                else:
+                    start = page * limit
+                    page_items = author_list[start : start + limit]
+
                 self._send_json(
                     {
-                        "results": author_list,
-                        "page": 0,
+                        "results": page_items,
+                        "page": page,
                         "total": len(author_list),
                     },
                     etag=True,
@@ -1755,19 +1891,40 @@ def make_handler(state: MockAbsState):
 
             m = re.match(r"^/api/authors/([^/]+)$", path)
             if m:
-                aid = m.group(1)
-                author_books = [
-                    book_to_library_item(b) for b in BOOKS if b["authorId"] == aid
-                ]
+                aid = urllib.parse.unquote(m.group(1))
+                matching_books = [b for b in BOOKS if b["authorId"] == aid]
+                if not matching_books:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                author_name = matching_books[0]["authorName"]
+                updated_at = max(
+                    b.get("updatedAt", b["addedAt"]) for b in matching_books
+                )
+                author_books = [book_to_library_item(b) for b in matching_books]
                 self._send_json(
-                    {"id": aid, "name": "Author", "libraryItems": author_books},
+                    {
+                        "id": aid,
+                        "name": author_name,
+                        "updatedAt": updated_at,
+                        "imagePath": (
+                            f"/metadata/authors/{aid}.png"
+                            if aid in AUTHOR_COVERS
+                            else None
+                        ),
+                        "libraryItems": author_books,
+                    },
                     etag=True,
                 )
                 return
 
             m = re.match(r"^/api/authors/([^/]+)/image$", path)
             if m:
-                self._send_bytes(COVERS["book-1"], "image/png", HTTPStatus.OK, etag=True)
+                aid = urllib.parse.unquote(m.group(1))
+                cover = AUTHOR_COVERS.get(aid)
+                if cover is None:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_bytes(cover, "image/png", HTTPStatus.OK, etag=True)
                 return
 
             self._send_json({"error": f"unhandled GET {path}"}, HTTPStatus.NOT_FOUND)
@@ -2032,6 +2189,7 @@ def run_selftest() -> None:
         assert all_items[-1]["id"] == "book-3"
         assert all(item.get("libraryId") == LIBRARY_ID for item in all_items)
         assert all("addedAt" in item and "updatedAt" in item for item in all_items)
+        assert all("ctimeMs" in item and "mtimeMs" in item for item in all_items)
         assert all("mediaSize" in item for item in all_items)
         assert all("duration" in item["media"] for item in all_items)
         items_by_id = {item["id"]: item for item in all_items}
@@ -2146,6 +2304,126 @@ def run_selftest() -> None:
         ]
         assert collapsed_series["series-xibalba"]["name"] == "Portal to Xibalbá"
         assert {"book-5", "book-8", "book-9"}.issubset(standalone_ids)
+
+        # Published year sort (flat + collapseseries=1 using first_book["publishedYear"])
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=media.metadata.publishedYear&desc=0&minified=1&collapseseries=0",
+        )
+        year_asc_items = json.loads(raw)["results"]
+        assert st == 200 and [item["id"] for item in year_asc_items[:4]] == [
+            "book-10",
+            "book-11",
+            "book-6",
+            "book-7",
+        ]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=media.metadata.publishedYear&desc=1&minified=1&collapseseries=0",
+        )
+        year_desc_items = json.loads(raw)["results"]
+        assert st == 200 and [item["id"] for item in year_desc_items[-4:]] == [
+            "book-7",
+            "book-6",
+            "book-11",
+            "book-10",
+        ]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=media.metadata.publishedYear&desc=0&minified=1&collapseseries=1",
+        )
+        year_collapsed_asc = json.loads(raw)["results"]
+        assert st == 200 and [
+            item["collapsedSeries"]["id"] for item in year_collapsed_asc[:4]
+        ] == [
+            "series-sw-njo",
+            "series-fred",
+            "series-nightside",
+            "series-eddie-drood",
+        ]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&sort=media.metadata.publishedYear&desc=1&minified=1&collapseseries=1",
+        )
+        year_collapsed_desc = json.loads(raw)["results"]
+        assert st == 200 and [
+            item["collapsedSeries"]["id"] for item in year_collapsed_desc[-2:]
+        ] == [
+            "series-fred",
+            "series-sw-njo",
+        ]
+
+        # Authors endpoint: distinct author-3 vs author-11, A-Z sorting, pagination, real /api/authors/{id} name & wire order, 200 vs 404 images
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/authors?limit=4&page=0&sort=name&desc=0",
+        )
+        authors_p0 = json.loads(raw)
+        assert (
+            st == 200
+            and authors_p0["page"] == 0
+            and authors_p0["total"] == 11
+            and len(authors_p0["results"]) == 4
+        )
+        assert [a["name"] for a in authors_p0["results"]] == [
+            "Ada Marsh",
+            "Clara Vance",
+            "Drew Hayes",
+            "Elena Vance",
+        ]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/authors?limit=4&page=2&sort=name&desc=0",
+        )
+        authors_p2 = json.loads(raw)
+        assert (
+            st == 200
+            and authors_p2["page"] == 2
+            and [a["name"] for a in authors_p2["results"]]
+            == ["R. A. Salvatore", "Simon R. Green", "Washington Irving"]
+        )
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/authors?limit=4&page=3&sort=name&desc=0",
+        )
+        assert st == 200 and json.loads(raw)["results"] == []
+        st, raw, _ = req("GET", "/api/authors/author-3?include=items")
+        author3_payload = json.loads(raw)
+        assert (
+            st == 200
+            and author3_payload["name"] == "Ada Marsh"
+            and [i["id"] for i in author3_payload["libraryItems"]] == ["book-4"]
+        )
+        st, raw, _ = req("GET", "/api/authors/author-11?include=items")
+        author11_payload = json.loads(raw)
+        assert (
+            st == 200
+            and author11_payload["name"] == "Fixture Author"
+            and [i["id"] for i in author11_payload["libraryItems"]] == ["book-3"]
+        )
+        st, raw, _ = req("GET", "/api/authors/author-9?include=items")
+        author9_payload = json.loads(raw)
+        assert (
+            st == 200
+            and author9_payload["name"] == "R. A. Salvatore"
+            and author9_payload["updatedAt"] == 1700000900000
+            and [i["id"] for i in author9_payload["libraryItems"]]
+            == ["book-11", "book-10"]
+        )
+        st, _, _ = req("GET", "/api/authors/nonexistent-author")
+        assert st == 404
+        st, author9_img, author9_hdrs = req("GET", "/api/authors/author-9/image?width=400")
+        assert (
+            st == 200
+            and author9_img.startswith(b"\x89PNG")
+            and author9_hdrs.get("ETag", "").startswith('W/"')
+        )
+        st_head_9, _, _ = req("HEAD", "/api/authors/author-9/image")
+        assert st_head_9 == 200
+        st_no_img, _, _ = req("GET", "/api/authors/author-3/image")
+        assert st_no_img == 404
+        st_head_no_img, _, _ = req("HEAD", "/api/authors/author-3/image")
+        assert st_head_no_img == 404
 
         # Personalized shelves: continue-listening (series book-1 + standalone book-5), continue-series, media-less shelves
         st, raw, hdrs = req("GET", f"/api/libraries/{LIBRARY_ID}/personalized")

@@ -32,6 +32,7 @@ import coil3.ImageLoader
 import coil3.request.ImageRequest
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.parsePublishedYear
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
@@ -56,7 +57,12 @@ fun BookComposable(
     coverItemId = book.id,
     title = book.title,
     gridTitle = sequence?.let { "$it. ${book.title}" } ?: book.title,
-    gridSubtitle = book.author.takeIf { grouping != LibraryGrouping.AUTHOR },
+    gridSubtitle =
+      if (grouping == LibraryGrouping.AUTHOR) {
+        parsePublishedYear(book.publishedYear)?.toString()
+      } else {
+        book.author
+      },
     viewSettings = viewSettings,
     testTag = "bookItem_${book.id}",
     imageLoader = imageLoader,
@@ -168,8 +174,27 @@ fun BookMetadataComposable(
   book: Book,
   grouping: LibraryGrouping = LibraryGrouping.NONE,
 ) {
+  if (grouping == LibraryGrouping.AUTHOR) {
+    val year = parsePublishedYear(book.publishedYear)?.toString()
+    val series = book.series?.trim()?.takeIf { it.isNotEmpty() }
+    val line = listOfNotNull(year, series).joinToString(" · ").takeIf { it.isNotEmpty() }
+    if (line != null) {
+      Spacer(modifier = Modifier.height(2.dp))
+      Text(
+        text = line,
+        style =
+          MaterialTheme.typography.bodyMedium.copy(
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+          ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    return
+  }
+
   val series = book.series?.takeIf { it.isNotBlank() && grouping != LibraryGrouping.SERIES }
-  val author = book.author?.takeIf { it.isNotBlank() && grouping != LibraryGrouping.AUTHOR }
+  val author = book.author?.takeIf { it.isNotBlank() }
 
   if (series != null || author != null) {
     Spacer(modifier = Modifier.height(2.dp))

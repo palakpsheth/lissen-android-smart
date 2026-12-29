@@ -6,7 +6,11 @@ import android.view.KeyEvent
 import androidx.compose.material3.Text
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -35,6 +39,9 @@ import kotlinx.coroutines.flow.flowOf
 import org.grakovne.lissen.R
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
@@ -106,6 +113,11 @@ class LibraryGridScreenTest {
     grouping: LibraryGrouping,
     continueListening: ContinueListening = ContinueListening(),
     resolvedSeriesId: String? = null,
+    customEntries: List<LibraryEntry>? = null,
+    authorBooks: Map<String, List<Book>> = emptyMap(),
+    seriesBooks: Map<String, List<Book>>? = null,
+    searchResults: List<Book>? = null,
+    initialWaitTag: String = "bookItem_b1",
   ) {
     val library = Library("lib", "Books", LibraryType.LIBRARY)
     preferences.savePreferredLibrary(library)
@@ -113,9 +125,10 @@ class LibraryGridScreenTest {
     preferences.saveLibraryViewSettings(LibraryViewSettings(type))
     val series = LibraryEntry.SeriesEntry("s", "Series", "Author", 50, listOf("1"))
     val entries =
-      (1..80).map {
-        if (it == 20) series else LibraryEntry.BookEntry(Book("b$it", null, null, "Title $it", "Author"))
-      }
+      customEntries
+        ?: (1..80).map {
+          if (it == 20) series else LibraryEntry.BookEntry(Book("b$it", null, null, "Title $it", "Author"))
+        }
     val volumes = (1..50).map { Book("v$it", null, "Series #$it", "Volume $it", "Author") }
     val media = mockk<LissenMediaProvider>()
     coEvery { media.fetchLibraries() } returns OperationResult.Success(listOf(library))
@@ -128,9 +141,15 @@ class LibraryGridScreenTest {
       libraryLoads.incrementAndGet()
       OperationResult.Success(entries.page(secondArg(), thirdArg()))
     }
-    coEvery { media.fetchSeriesItems("lib", "s") } returns OperationResult.Success(volumes)
+    coEvery { media.fetchSeriesItems("lib", any()) } answers {
+      val requestedId = secondArg<String>()
+      OperationResult.Success(seriesBooks?.get(requestedId) ?: volumes)
+    }
+    coEvery { media.fetchAuthorBooks("lib", any(), any(), any()) } answers {
+      OperationResult.Success(authorBooks[secondArg<String>()].orEmpty())
+    }
     coEvery { media.searchBooks("lib", any(), any()) } returns
-      OperationResult.Success(listOf(Book("result", null, null, "Match", "Writer")))
+      OperationResult.Success(searchResults ?: listOf(Book("result", null, null, "Match", "Writer")))
     coEvery { media.searchBooksByAuthors("lib", any(), any(), any()) } returns
       OperationResult.Success(emptyList())
 
@@ -176,7 +195,7 @@ class LibraryGridScreenTest {
         composable(ROUTE_PLAYER_PATTERN) { Text("Playing " + it.arguments?.getString(ARG_BOOK_ID)) }
       }
     }
-    waitFor("bookItem_b1")
+    waitFor(initialWaitTag)
   }
 
   private fun mark(vararg ids: String) {
@@ -441,5 +460,107 @@ class LibraryGridScreenTest {
     composeRule.onNodeWithTag("seriesInProgress_known_saga").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("seriesActionSheet"), 5_000)
     composeRule.onNodeWithTag("seriesActionSheet").assertIsDisplayed()
+  }
+
+  @Test
+  fun authorGroupingUnlocksSortPickerDefaultsToPublishedYearReordersInPlaceAndIsolatesSearch() {
+    val anne = LibraryEntry.AuthorEntry("aut-anne", "Anne McCaffrey", 2)
+    val pernBooks =
+      listOf(
+        Book("p29", null, "Dragonriders of Pern #29", "Sky Dragons", "Anne McCaffrey", publishedYear = "2012"),
+        Book("p1", null, "Dragonriders of Pern #1", "Dragonflight", "Anne McCaffrey", publishedYear = "1968"),
+      )
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.AUTHOR,
+      customEntries = listOf(anne),
+      authorBooks = mapOf("aut-anne" to pernBooks),
+      searchResults = listOf(Book("result", null, null, "Match", "Writer", publishedYear = "2019")),
+      initialWaitTag = "authorItem_aut-anne",
+    )
+
+    composeRule.onNodeWithTag("authorItem_aut-anne").performClick()
+    waitFor("bookItem_p1")
+    waitFor("bookItem_p29")
+    val p1TopAsc = composeRule.onNodeWithTag("bookItem_p1").getUnclippedBoundsInRoot().top
+    val p29TopAsc = composeRule.onNodeWithTag("bookItem_p29").getUnclippedBoundsInRoot().top
+    assertTrue("Expected 1968 book above 2012 book in Published year ASC", p1TopAsc < p29TopAsc)
+
+    val loadsBeforeFlip = libraryLoads.get()
+    composeRule.onNodeWithContentDescription(context.getString(R.string.a11y_menu)).performClick()
+    waitFor("libraryQuickSettingsSortPicker")
+    composeRule.onNodeWithText(context.getString(R.string.settings_screen_library_ordering_published_year_option)).assertIsDisplayed()
+    composeRule.onNodeWithTag("libraryQuickSettingsSortPicker").performClick()
+    waitFor("sortOption_PUBLISHED_YEAR")
+    composeRule.onNodeWithTag("sortOption_AUTHOR").assertIsNotEnabled()
+    composeRule
+      .onNodeWithTag("sortOption_PUBLISHED_YEAR")
+      .assertIsEnabled()
+      .assertIsSelected()
+      .performClick()
+    back()
+    waitUntilGone("librarySettingsSheet")
+
+    val p29TopDesc = composeRule.onNodeWithTag("bookItem_p29").getUnclippedBoundsInRoot().top
+    val p1TopDesc = composeRule.onNodeWithTag("bookItem_p1").getUnclippedBoundsInRoot().top
+    assertTrue("Expected 2012 book above 1968 book after flipping to Published year DESC", p29TopDesc < p1TopDesc)
+    assertEquals("Flipping AUTHOR sort must not reload top-level authors pager", loadsBeforeFlip, libraryLoads.get())
+
+    // Search results pass LibraryGrouping.NONE so multi-author results show author name even when active grouping is AUTHOR
+    composeRule.onNodeWithContentDescription(context.getString(R.string.a11y_search)).performClick()
+    composeRule.onNodeWithTag("librarySearchField").performTextInput("mat")
+    waitFor("bookItem_result")
+    composeRule.onNodeWithText("Writer").assertIsDisplayed()
+  }
+
+  @Test
+  fun seriesGroupingReordersExpandedBooksOnPublishedYearAndPreservesIndependentGroupingSorts() {
+    val sota = LibraryEntry.SeriesEntry("sota", "Shadows of the Apt", "Adrian Tchaikovsky", 2, listOf("s1", "s2"))
+    val sotaBooks =
+      listOf(
+        Book("s1", null, "Shadows of the Apt #01", "Empire in Black and Gold", "Adrian Tchaikovsky", publishedYear = "2020"),
+        Book("s2", null, "Shadows of the Apt #02", "Dragonfly Falling", "Adrian Tchaikovsky", publishedYear = "2009"),
+      )
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.SERIES,
+      customEntries = listOf(sota),
+      seriesBooks = mapOf("sota" to sotaBooks),
+      initialWaitTag = "seriesItem_sota",
+    )
+
+    composeRule.onNodeWithTag("seriesItem_sota").performClick()
+    waitFor("bookItem_s1")
+    waitFor("bookItem_s2")
+    assertTrue(
+      composeRule.onNodeWithTag("bookItem_s1").getUnclippedBoundsInRoot().top <
+        composeRule.onNodeWithTag("bookItem_s2").getUnclippedBoundsInRoot().top,
+    )
+
+    composeRule.onNodeWithContentDescription(context.getString(R.string.a11y_menu)).performClick()
+    waitFor("libraryQuickSettingsSortPicker")
+    composeRule.onNodeWithTag("libraryQuickSettingsSortPicker").performClick()
+    waitFor("sortOption_PUBLISHED_YEAR")
+    composeRule.onNodeWithTag("sortOption_PUBLISHED_YEAR").performClick()
+    back()
+    waitUntilGone("librarySettingsSheet")
+
+    assertTrue(
+      "Expected 2009 volume above 2020 volume after sorting SERIES by Published year ASC",
+      composeRule.onNodeWithTag("bookItem_s2").getUnclippedBoundsInRoot().top <
+        composeRule.onNodeWithTag("bookItem_s1").getUnclippedBoundsInRoot().top,
+    )
+    assertEquals(
+      LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+      preferences.getLibraryOrdering(LibraryGrouping.SERIES),
+    )
+    assertEquals(
+      LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+      preferences.getLibraryOrdering(LibraryGrouping.AUTHOR),
+    )
+    assertEquals(
+      LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
+      preferences.getLibraryOrdering(LibraryGrouping.NONE),
+    )
   }
 }

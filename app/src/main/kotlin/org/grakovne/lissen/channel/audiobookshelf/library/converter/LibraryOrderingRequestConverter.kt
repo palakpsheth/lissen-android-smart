@@ -15,6 +15,8 @@ class LibraryOrderingRequestConverter
         when (configuration.option) {
           LibraryOrderingOption.TITLE -> "media.metadata.title"
           LibraryOrderingOption.AUTHOR -> "media.metadata.authorName"
+          LibraryOrderingOption.PUBLISHED_YEAR -> "media.metadata.publishedYear"
+          LibraryOrderingOption.SERIES -> "media.metadata.title"
           LibraryOrderingOption.CREATED_AT -> "addedAt"
           LibraryOrderingOption.UPDATED_AT -> "mtimeMs"
         }

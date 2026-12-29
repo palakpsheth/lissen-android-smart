@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.MicNone
 import androidx.compose.material.icons.outlined.Person
@@ -50,6 +51,7 @@ import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.common.isAvailableIn
 import org.grakovne.lissen.common.supportsHideCompleted
+import org.grakovne.lissen.common.supportsOrdering
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
@@ -174,7 +176,7 @@ fun QuickSettingsComposable(
         }
       }
 
-      val sortSupported = grouping !in NAME_SORTED_GROUPINGS
+      val sortSupported = grouping.supportsOrdering()
 
       LaunchedEffect(sortSupported) {
         if (!sortSupported) sortExpanded = false
@@ -185,6 +187,7 @@ fun QuickSettingsComposable(
         icon = Icons.AutoMirrored.Outlined.Sort,
         value = ordering.option.toLocalizedName(context),
         expanded = sortExpanded && sortSupported,
+        modifier = Modifier.testTag("libraryQuickSettingsSortPicker"),
         enabled = sortSupported,
         onClick = { sortExpanded = !sortExpanded },
       )
@@ -197,6 +200,8 @@ fun QuickSettingsComposable(
               icon = option.icon(),
               selected = ordering.option == option,
               direction = ordering.direction,
+              modifier = Modifier.testTag("sortOption_${option.name}"),
+              enabled = option.isAvailableIn(grouping, libraryType),
               onSelected = { direction ->
                 librarySettingsViewModel.preferLibraryOrdering(LibraryOrderingConfiguration(option = option, direction = direction))
                 onSortingChanged()
@@ -223,9 +228,6 @@ fun QuickSettingsComposable(
   }
 }
 
-private val NAME_SORTED_GROUPINGS =
-  setOf(LibraryGrouping.AUTHOR, LibraryGrouping.GENRE, LibraryGrouping.NARRATOR, LibraryGrouping.PLAYLIST)
-
 private fun LibraryViewType.icon(): ImageVector =
   when (this) {
     LibraryViewType.LIST -> Icons.AutoMirrored.Outlined.ViewList
@@ -242,6 +244,8 @@ private fun LibraryOrderingOption.icon(): ImageVector =
   when (this) {
     LibraryOrderingOption.TITLE -> Icons.Outlined.SortByAlpha
     LibraryOrderingOption.AUTHOR -> Icons.Outlined.Person
+    LibraryOrderingOption.PUBLISHED_YEAR -> Icons.Outlined.DateRange
+    LibraryOrderingOption.SERIES -> Icons.Outlined.CollectionsBookmark
     LibraryOrderingOption.CREATED_AT -> Icons.Outlined.CalendarToday
     LibraryOrderingOption.UPDATED_AT -> Icons.Outlined.Update
   }
@@ -250,6 +254,8 @@ private fun LibraryOrderingOption.toLocalizedName(context: Context): String =
   when (this) {
     LibraryOrderingOption.TITLE -> context.getString(R.string.settings_screen_library_ordering_title_option)
     LibraryOrderingOption.AUTHOR -> context.getString(R.string.settings_screen_library_ordering_author_option)
+    LibraryOrderingOption.PUBLISHED_YEAR -> context.getString(R.string.settings_screen_library_ordering_published_year_option)
+    LibraryOrderingOption.SERIES -> context.getString(R.string.settings_screen_library_ordering_series_option)
     LibraryOrderingOption.CREATED_AT -> context.getString(R.string.settings_screen_library_ordering_creation_date_option)
     LibraryOrderingOption.UPDATED_AT -> context.getString(R.string.settings_screen_library_ordering_modification_date_option)
   }

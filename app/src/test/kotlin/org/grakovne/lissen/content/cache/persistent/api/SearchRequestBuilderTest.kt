@@ -35,8 +35,24 @@ class SearchRequestBuilderTest {
 
   @Test
   fun `valid order field is used directly`() {
-    val sql = builder().orderField("author").build().sql
-    assertTrue(sql.contains("author"), "Expected author in ORDER BY, got: $sql")
+    val sql =
+      builder()
+        .orderField("author")
+        .orderDirection("DESC")
+        .build()
+        .sql
+    assertTrue(
+      sql.contains("author COLLATE NOCASE DESC, title COLLATE NOCASE DESC"),
+      "Expected author with title tie-breaker in ORDER BY, got: $sql",
+    )
+
+    val yearSql =
+      builder()
+        .orderField("year")
+        .orderDirection("DESC")
+        .build()
+        .sql
+    assertTrue(yearSql.contains("IS NOT NULL THEN 0 ELSE 1 END ASC"), "Expected nulls-last guard in search ORDER BY, got: $yearSql")
   }
 
   @Test

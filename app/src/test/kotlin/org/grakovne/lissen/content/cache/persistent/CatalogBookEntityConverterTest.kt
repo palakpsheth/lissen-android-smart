@@ -113,6 +113,9 @@ class CatalogBookEntityConverterTest {
     assertEquals("Dune", book.title)
     assertEquals("Frank Herbert", book.author)
     assertEquals("Dune #01", book.series)
+    assertEquals("1965", book.publishedYear)
+    assertEquals(100L, book.createdAt)
+    assertEquals(200L, book.updatedAt)
   }
 
   @Test

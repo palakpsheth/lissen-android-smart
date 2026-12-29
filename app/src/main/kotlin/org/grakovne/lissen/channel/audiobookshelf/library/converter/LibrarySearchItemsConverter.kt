@@ -20,6 +20,9 @@ class LibrarySearchItemsConverter
             series = it.media.metadata.seriesName,
             subtitle = it.media.metadata.subtitle,
             author = it.media.metadata.authorName,
+            publishedYear = it.media.metadata.publishedYear,
+            createdAt = it.addedAt,
+            updatedAt = it.updatedAt ?: it.mtimeMs ?: it.ctimeMs,
           )
         }
   }

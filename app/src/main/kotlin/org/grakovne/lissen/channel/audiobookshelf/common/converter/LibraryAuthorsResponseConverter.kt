@@ -18,6 +18,7 @@ class LibraryAuthorsResponseConverter
             id = it.id,
             name = it.name,
             bookCount = it.numBooks ?: 0,
+            updatedAt = it.updatedAt,
           )
         }.let {
           PagedItems(

@@ -524,6 +524,102 @@ class SettingsBackupManagerTest {
     }
 
     @Test
+    fun `round-trips per-grouping libraryOrderings and resets stale AUTHOR or SERIES overrides on legacy backup import`() {
+      val fakePrefs = FakeSharedPreferences()
+      val fakeContext = mockk<Context> { every { getSharedPreferences(any(), any()) } returns fakePrefs }
+      val fakeStore = SecurePreferenceStore(fakeContext)
+      val realLibrary = LibraryPreferences(fakeStore)
+      val realManager =
+        SettingsBackupManager(
+          appearance = AppearancePreferences(fakeStore),
+          playback = PlaybackPreferences(fakeStore, realLibrary),
+          library = realLibrary,
+          download = DownloadPreferences(fakeStore),
+          connection = ConnectionPreferences(fakeStore),
+          diagnostics = DiagnosticsPreferences(fakeStore),
+        )
+
+      val noneOrder = LibraryOrderingConfiguration(LibraryOrderingOption.CREATED_AT, LibraryOrderingDirection.DESCENDING)
+      val authorOrder = LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.DESCENDING)
+      val seriesOrder = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+
+      realLibrary.saveLibraryOrdering(LibraryGrouping.NONE, noneOrder)
+      realLibrary.saveLibraryOrdering(LibraryGrouping.AUTHOR, authorOrder)
+      realLibrary.saveLibraryOrdering(LibraryGrouping.SERIES, seriesOrder)
+
+      val adapter = moshi.adapter(SettingsBackup::class.java)
+      val exportedJson = adapter.toJson(realManager.exportSettings())
+
+      // Mutate local state, then restore from exported JSON
+      realLibrary.saveLibraryOrderings(emptyMap())
+      realManager.importSettings(adapter.fromJson(exportedJson)!!)
+
+      assertEquals(noneOrder, realLibrary.getLibraryOrdering(LibraryGrouping.NONE))
+      assertEquals(authorOrder, realLibrary.getLibraryOrdering(LibraryGrouping.AUTHOR))
+      assertEquals(seriesOrder, realLibrary.getLibraryOrdering(LibraryGrouping.SERIES))
+
+      // Importing a legacy backup (libraryOrderings == null, libraryOrdering != null) resets AUTHOR & SERIES overrides to defaults
+      val legacyNone = LibraryOrderingConfiguration(LibraryOrderingOption.AUTHOR, LibraryOrderingDirection.ASCENDING)
+      realManager.importSettings(SettingsBackup(libraryOrdering = legacyNone, libraryOrderings = null))
+
+      assertEquals(legacyNone, realLibrary.getLibraryOrdering(LibraryGrouping.NONE))
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+        realLibrary.getLibraryOrdering(LibraryGrouping.AUTHOR),
+      )
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.ASCENDING),
+        realLibrary.getLibraryOrdering(LibraryGrouping.SERIES),
+      )
+    }
+
+    @Test
+    fun `ignores null values and unknown grouping keys in libraryOrderings json without failing import`() {
+      val fakePrefs = FakeSharedPreferences()
+      val fakeContext = mockk<Context> { every { getSharedPreferences(any(), any()) } returns fakePrefs }
+      val fakeStore = SecurePreferenceStore(fakeContext)
+      val realLibrary = LibraryPreferences(fakeStore)
+      val realManager =
+        SettingsBackupManager(
+          appearance = AppearancePreferences(fakeStore),
+          playback = PlaybackPreferences(fakeStore, realLibrary),
+          library = realLibrary,
+          download = DownloadPreferences(fakeStore),
+          connection = ConnectionPreferences(fakeStore),
+          diagnostics = ConnectionPreferences(fakeStore).let { DiagnosticsPreferences(fakeStore) },
+        )
+
+      realLibrary.saveLibraryOrdering(
+        LibraryGrouping.NONE,
+        LibraryOrderingConfiguration(LibraryOrderingOption.UPDATED_AT, LibraryOrderingDirection.DESCENDING),
+      )
+
+      val rawJson =
+        """
+        {
+          "schemaVersion": 1,
+          "libraryOrderings": {
+            "AUTHOR": {"option": "SERIES", "direction": "DESCENDING"},
+            "SERIES": null,
+            "FUTURE_GROUPING": {"option": "TITLE", "direction": "ASCENDING"}
+          }
+        }
+        """.trimIndent()
+      val parsed = moshi.adapter(SettingsBackup::class.java).fromJson(rawJson)!!
+      realManager.importSettings(parsed)
+
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.DESCENDING),
+        realLibrary.getLibraryOrdering(LibraryGrouping.AUTHOR),
+      )
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
+        realLibrary.getLibraryOrdering(LibraryGrouping.NONE),
+      )
+      assertNull(fakeStore.getString("preferred_library_ordering"))
+    }
+
+    @Test
     fun `maps auto download option id all_items to AllItemsDownloadOption`() {
       preferences.importSettings(SettingsBackup(autoDownloadOptionId = "all_items"))
       verify { editor.putString("preferred_auto_download", AllItemsDownloadOption.makeId()) }

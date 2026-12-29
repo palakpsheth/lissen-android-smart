@@ -23,6 +23,7 @@ sealed interface LibraryEntry {
     val id: String,
     val name: String,
     val bookCount: Int,
+    val updatedAt: Long? = null,
   ) : LibraryEntry
 
   @Keep

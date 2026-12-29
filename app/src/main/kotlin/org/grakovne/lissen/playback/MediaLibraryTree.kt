@@ -23,6 +23,9 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.effectiveIn
+import org.grakovne.lissen.common.sortedForAuthorGroup
+import org.grakovne.lissen.common.sortedForSeriesGroup
 import org.grakovne.lissen.content.ExternalCoverProvider
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
@@ -169,6 +172,16 @@ class MediaLibraryTree
       filterKey: String,
       label: String,
       items: List<T>?,
+      loadChildren: suspend (id: String, name: String, page: Int, pageSize: Int) -> List<MediaItem> =
+        { id, _, page, pageSize ->
+          booksFromLibrary(
+            libraryId = libraryId,
+            libraryType = libraryType,
+            page = page,
+            pageSize = pageSize,
+            extraFilter = filterKey to id,
+          )
+        },
       toIdAndName: (T) -> Pair<String, String>,
     ): MediaTreeNode? =
       items?.let {
@@ -176,15 +189,7 @@ class MediaLibraryTree
           for (item in items) {
             val (id, name) = toIdAndName(item)
             +mediaTreeNode(folderItem("$ROOT/$LIBRARY/$libraryId/$filterKey/${Uri.encode(id)}", name)) {
-              pagedChildren { page, pageSize, _ ->
-                booksFromLibrary(
-                  libraryId = libraryId,
-                  libraryType = libraryType,
-                  page = page,
-                  pageSize = pageSize,
-                  extraFilter = filterKey to id,
-                )
-              }
+              pagedChildren { page, pageSize, _ -> loadChildren(id, name, page, pageSize) }
             }
           }
         }
@@ -229,11 +234,21 @@ class MediaLibraryTree
                   it.id to it.name
                 }
                 +libraryFilterNode(
-                  libraryId,
-                  library.type,
-                  LibraryFilters.AUTHORS,
-                  context.getString(R.string.tree_node_authors),
-                  library.filters?.authors,
+                  libraryId = libraryId,
+                  libraryType = library.type,
+                  filterKey = LibraryFilters.AUTHORS,
+                  label = context.getString(R.string.tree_node_authors),
+                  items = library.filters?.authors,
+                  loadChildren = { id, name, page, pageSize ->
+                    authorBooksFromLibrary(
+                      libraryId = libraryId,
+                      libraryType = library.type,
+                      authorId = id,
+                      authorName = name,
+                      page = page,
+                      pageSize = pageSize,
+                    )
+                  },
                 ) {
                   it.id to it.name
                 }
@@ -383,25 +398,36 @@ class MediaLibraryTree
       libraryType: LibraryType,
       seriesId: String,
     ): MediaTreeNode? {
-      val books = fetchSeriesBooks(libraryId, libraryType, seriesId)
-      if (books.isEmpty()) return null
+      val rawBooks = fetchSeriesBooks(libraryId, libraryType, seriesId)
+      if (rawBooks.isEmpty()) return null
+
+      val seriesTitle =
+        rawBooks
+          .first()
+          .series
+          ?.replace(SERIES_SUFFIX, "")
+          ?.trim() ?: seriesId
+      val ordering =
+        libraryPreferences
+          .getLibraryOrdering(LibraryGrouping.SERIES)
+          .effectiveIn(LibraryGrouping.SERIES, libraryType)
+      val books = rawBooks.sortedForSeriesGroup(seriesTitle, ordering)
 
       val item =
         seriesFolderItem(
           libraryId = libraryId,
           seriesId = seriesId,
-          title =
-            books
-              .first()
-              .series
-              ?.replace(SERIES_SUFFIX, "")
-              ?.trim() ?: seriesId,
+          title = seriesTitle,
           author = books.first().author,
           coverItemIds = books.map { it.id },
         )
 
       return mediaTreeNode(item) {
-        pagedChildren { _, _, _ -> books.map { bookItem(it, libraryType) } }
+        pagedChildren { page, pageSize, _ ->
+          books
+            .slicePage(page, pageSize)
+            .map { bookItem(it, libraryType) }
+        }
       }
     }
 
@@ -504,6 +530,47 @@ class MediaLibraryTree
           onSuccess = { paged -> paged.items.map { bookItem(it, libraryType) } },
           onFailure = { emptyList() },
         )
+
+    private suspend fun authorBooksFromLibrary(
+      libraryId: String,
+      libraryType: LibraryType,
+      authorId: String,
+      authorName: String,
+      page: Int,
+      pageSize: Int,
+    ): List<MediaItem> {
+      val ordering =
+        libraryPreferences
+          .getLibraryOrdering(LibraryGrouping.AUTHOR)
+          .effectiveIn(LibraryGrouping.AUTHOR, libraryType)
+      return lissenMediaProvider
+        .fetchAuthorBooks(
+          libraryId = libraryId,
+          authorId = authorId,
+          authorName = authorName,
+          libraryType = libraryType,
+        ).fold(
+          onSuccess = { books ->
+            books
+              .sortedForAuthorGroup(ordering)
+              .slicePage(page, pageSize)
+              .map { bookItem(it, libraryType) }
+          },
+          onFailure = { emptyList() },
+        )
+    }
+
+    private fun <T> List<T>.slicePage(
+      page: Int,
+      pageSize: Int,
+    ): List<T> {
+      if (isEmpty() || page < 0 || pageSize <= 0) return emptyList()
+      val offset = page.toLong() * pageSize.toLong()
+      if (offset >= size.toLong()) return emptyList()
+      val fromIndex = offset.toInt()
+      val endExclusive = minOf(size.toLong(), offset + pageSize.toLong()).toInt()
+      return subList(fromIndex, endExclusive)
+    }
 
     private suspend fun newBooksItems(
       page: Int,

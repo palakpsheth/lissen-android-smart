@@ -59,8 +59,18 @@ class FetchRequestBuilderTest {
 
     @Test
     fun `author order maps to b_author column`() {
-      val query = builder().orderField("author").build()
-      assertTrue(query.sql.contains("b.author"), "Expected b.author, got: ${query.sql}")
+      val query = builder().orderField("author").orderDirection("DESC").build()
+      assertTrue(
+        query.sql.contains("b.author COLLATE NOCASE DESC, b.title COLLATE NOCASE DESC"),
+        "Expected b.author with b.title tie-breaker, got: ${query.sql}",
+      )
+    }
+
+    @Test
+    fun `year order maps to nulls-last validYearSqlExpr`() {
+      val query = builder().orderField("year").orderDirection("DESC").build()
+      assertTrue(query.sql.contains("IS NOT NULL THEN 0 ELSE 1 END ASC"), "Expected nulls-last guard, got: ${query.sql}")
+      assertTrue(query.sql.contains("b.year"), "Expected b.year, got: ${query.sql}")
     }
 
     @Test

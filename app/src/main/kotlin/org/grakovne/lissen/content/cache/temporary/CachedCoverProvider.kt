@@ -35,7 +35,83 @@ class CachedCoverProvider
     suspend fun provideAuthorCover(
       channel: MediaChannel,
       authorId: String,
-    ): OperationResult<File> = provide(authorId) { channel.fetchAuthorCover(authorId) }
+      updatedAt: Long? = null,
+    ): OperationResult<File> {
+      val lock = locks.computeIfAbsent("author:$authorId") { Mutex() }
+      return lock.withLock {
+        val cached = fetchVersionedAuthorCover(authorId, updatedAt)
+        if (cached != null) {
+          Timber.d("Fetched cached author cover $authorId (updatedAt=$updatedAt)")
+          return@withLock OperationResult.Success(cached)
+        }
+
+        when (val result = cacheCover(authorId) { channel.fetchAuthorCover(authorId) }) {
+          is OperationResult.Success -> {
+            if (updatedAt != null && updatedAt > 0L) {
+              writeVersionStamp(authorId, updatedAt)
+            }
+            Timber.d("Caching author cover $authorId (updatedAt=$updatedAt)")
+            result
+          }
+
+          is OperationResult.Error -> {
+            if (result.code == OperationError.NotFoundError) {
+              evictAuthorCover(authorId)
+              result
+            } else {
+              fetchCachedCover(authorId)?.let { existing ->
+                Timber.d("Preserved cached author cover $authorId on transient error ${result.code}")
+                OperationResult.Success(existing)
+              } ?: result
+            }
+          }
+        }
+      }
+    }
+
+    private suspend fun fetchVersionedAuthorCover(
+      authorId: String,
+      updatedAt: Long?,
+    ): File? =
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        if (!dest.exists()) return@withContext null
+        if (updatedAt == null || updatedAt <= 0L) return@withContext dest
+
+        val stampFile = versionStampFile(dest)
+        val cachedVersion =
+          if (stampFile.exists()) {
+            runCatching { stampFile.readText().trim().toLongOrNull() }.getOrNull()
+          } else {
+            null
+          }
+        if (cachedVersion == null || updatedAt > cachedVersion) {
+          return@withContext null
+        }
+        dest
+      }
+
+    private suspend fun evictAuthorCover(authorId: String) {
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        dest.delete()
+        versionStampFile(dest).delete()
+      }
+    }
+
+    private suspend fun writeVersionStamp(
+      authorId: String,
+      updatedAt: Long,
+    ) {
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        val stampFile = versionStampFile(dest)
+        stampFile.parentFile?.mkdirs()
+        runCatching { stampFile.writeText(updatedAt.toString()) }
+      }
+    }
+
+    private fun versionStampFile(dest: File): File = File(dest.parentFile, "${dest.name}.ver")
 
     private suspend fun provide(
       cacheKey: String,
@@ -82,7 +158,7 @@ class CachedCoverProvider
           }
 
           is OperationResult.Error -> {
-            OperationResult.Error(OperationError.InternalError, result.message)
+            OperationResult.Error(result.code, result.message)
           }
         }
       }

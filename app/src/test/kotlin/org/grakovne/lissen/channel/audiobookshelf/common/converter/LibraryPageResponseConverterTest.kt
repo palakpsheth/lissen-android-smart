@@ -73,9 +73,27 @@ class LibraryPageResponseConverterTest {
 
   @Test
   fun `book fields are mapped correctly`() {
+    val source =
+      LibraryItem(
+        id = "id-1",
+        media =
+          Media(
+            numChapters = null,
+            metadata =
+              LibraryMetadata(
+                title = "My Book",
+                authorName = "Author X",
+                subtitle = "Subtitle Y",
+                seriesName = "Series Z",
+                publishedYear = "2017",
+              ),
+          ),
+        addedAt = 100L,
+        updatedAt = 250L,
+      )
     val response =
       LibraryItemsResponse(
-        results = listOf(item("id-1", "My Book", author = "Author X", subtitle = "Subtitle Y", series = "Series Z")),
+        results = listOf(source),
         page = 0,
         total = 1,
       )
@@ -85,6 +103,18 @@ class LibraryPageResponseConverterTest {
     assertEquals("Author X", book.author)
     assertEquals("Subtitle Y", book.subtitle)
     assertEquals("Series Z", book.series)
+    assertEquals("2017", book.publishedYear)
+    assertEquals(100L, book.createdAt)
+    assertEquals(250L, book.updatedAt)
+
+    val searchConverted =
+      org.grakovne.lissen.channel.audiobookshelf.library.converter
+        .LibrarySearchItemsConverter()
+        .apply(listOf(source))
+        .single()
+    assertEquals("2017", searchConverted.publishedYear)
+    assertEquals(100L, searchConverted.createdAt)
+    assertEquals(250L, searchConverted.updatedAt)
   }
 
   @Test

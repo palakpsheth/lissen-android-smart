@@ -164,6 +164,21 @@ interface CatalogDao {
     limit: Int,
   ): List<CatalogBookEntity>
 
+  @Query(
+    """
+    SELECT *
+    FROM catalog_books
+    WHERE libraryId = :libraryId
+      AND author IS NOT NULL
+      AND author LIKE :pattern ESCAPE '\'
+    ORDER BY title COLLATE NOCASE ASC, id ASC
+    """,
+  )
+  suspend fun fetchBooksByAuthorLike(
+    libraryId: String,
+    pattern: String,
+  ): List<CatalogBookEntity>
+
   @RawQuery
   suspend fun fetchBooksRaw(query: SupportSQLiteQuery): List<CatalogBookEntity>
 

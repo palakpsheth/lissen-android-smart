@@ -67,6 +67,9 @@ class LibraryPageResponseConverter
         series = media.metadata.seriesName,
         subtitle = media.metadata.subtitle,
         author = media.metadata.authorName,
+        publishedYear = media.metadata.publishedYear,
+        createdAt = addedAt,
+        updatedAt = updatedAt ?: mtimeMs ?: ctimeMs,
       )
     }
   }

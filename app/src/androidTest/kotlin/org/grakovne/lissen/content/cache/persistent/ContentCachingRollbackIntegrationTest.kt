@@ -124,7 +124,7 @@ class ContentCachingRollbackIntegrationTest {
 
     val libraryPreferences =
       mockk<LibraryPreferences>(relaxed = true).also {
-        every { it.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+        every { it.getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
         every { it.getHideCompleted() } returns false
       }
 

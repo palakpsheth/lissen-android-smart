@@ -33,18 +33,20 @@ jobs:
           # the exact observed count.
           - shard: compose-ui
             ui_shard: compose
-            # 377 static tests (floor 375 allowing 2 equalizer assumeTrue
-            # checks) and 74 Compose visual audit PNGs ([0-9][0-9]_*.png:
+            # 399 static tests (floor 397 allowing 2 equalizer assumeTrue
+            # checks) and 86 Compose visual audit PNGs ([0-9][0-9]_*.png:
             # 40 baseline + 25 series experience + 4 26_sheet_reset_chime_*
-            # + 5 27_player_settings_* audit PNGs): Compose UI/visual, reset
-            # chime AudioTrack, SAF sink, document contract, combinatorial,
-            # live learning, old settings, playback, Room v28 migrations,
-            # FinishedMarkTransactionTest, CachedFinishedMarkDaoTest,
-            # PlayerSettingsComposableTest, PlayerSettingsUxVisualAndroidTest,
-            # CatalogRepository, Series/ContinueListening/DownloadControl E2E,
-            # and HostChangeAcceptanceTest (last).
-            min_tests: "375"
-            min_compose_pngs: "74"
+            # + 5 27_player_settings_* + 12 28..30_author_ordering_* audit PNGs):
+            # Compose UI/visual, reset chime AudioTrack, SAF sink, document
+            # contract, combinatorial, live learning, old settings, playback,
+            # Room v28 migrations, FinishedMarkTransactionTest,
+            # CachedFinishedMarkDaoTest, PlayerSettingsComposableTest,
+            # PlayerSettingsUxVisualAndroidTest, CachedBookGroupingTest,
+            # AuthorOrderingUxVisualAndroidTest, CatalogRepository,
+            # Series/ContinueListening/DownloadControl E2E, and
+            # HostChangeAcceptanceTest (last).
+            min_tests: "397"
+            min_compose_pngs: "86"
           - shard: r8-settings
             ui_shard: e2e-settings
             # 21 tests: R8 settings & smart-sleep E2E (incl. chapter default
@@ -54,11 +56,12 @@ jobs:
             min_pngs: "9"
           - shard: r8-core
             ui_shard: e2e-core
-            # 37 tests: R8 login, library, playback, series-experience &
+            # 38 tests: R8 login, library (incl. author published-year sorting
+            # & live direction flip), playback, series-experience &
             # mark-finished E2E (incl. chapter timer preset/header,
             # SeriesExperienceE2ETest, and MarkFinishedE2ETest last).
             # Produces no screenshots; the test-count assertion is the gate.
-            min_tests: "37"
+            min_tests: "38"
             min_pngs: "0"
     runs-on: ubuntu-latest
     timeout-minutes: 120
