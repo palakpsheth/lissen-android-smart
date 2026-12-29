@@ -247,16 +247,33 @@ class CatalogRepositoryUnitTest {
         )
       coEvery { catalogDao.fetchBooksRaw(any()) } returns rows
 
-      val authors = repository.fetchLibraryPage("lib-1", LibraryGrouping.AUTHOR, LibraryOrderingConfiguration.default, false, 0, 20)
+      val authors =
+        repository.fetchLibraryPage(
+          "lib-1",
+          LibraryGrouping.AUTHOR,
+          LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+          false,
+          0,
+          20,
+        )
       assertEquals(
         listOf(
           LibraryEntry.AuthorEntry("Andy Weir", "Andy Weir", 1),
+          LibraryEntry.AuthorEntry("Brian Herbert", "Brian Herbert", 1),
           LibraryEntry.AuthorEntry("Frank Herbert", "Frank Herbert", 2),
         ),
         authors.items,
       )
 
-      val genres = repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 20)
+      val genres =
+        repository.fetchLibraryPage(
+          "lib-1",
+          LibraryGrouping.GENRE,
+          LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.DESCENDING),
+          false,
+          0,
+          20,
+        )
       assertEquals(
         listOf(
           LibraryEntry.GenreEntry("Classic", "Classic", 1),
@@ -266,7 +283,15 @@ class CatalogRepositoryUnitTest {
         genres.items,
       )
 
-      val narrators = repository.fetchLibraryPage("lib-1", LibraryGrouping.NARRATOR, LibraryOrderingConfiguration.default, false, 0, 20)
+      val narrators =
+        repository.fetchLibraryPage(
+          "lib-1",
+          LibraryGrouping.NARRATOR,
+          LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.DESCENDING),
+          false,
+          0,
+          20,
+        )
       assertEquals(
         listOf(
           LibraryEntry.NarratorEntry("Ray Porter", "Ray Porter", 1),
@@ -633,5 +658,93 @@ class CatalogRepositoryUnitTest {
           }
         },
       )
+    }
+
+  @Test
+  fun `fetchAuthorsPage dedupes duplicate segments per book and fetchAuthorBooks matches exact segments with hideCompleted`() =
+    runBlocking {
+      val rows =
+        listOf(
+          CatalogBookEntity(
+            id = "pern-collab",
+            title = "Dragon's Kin",
+            author = "Todd McCaffrey, Anne McCaffrey, anne mccaffrey",
+            year = "2003",
+            duration = 100.0,
+            libraryId = "lib-1",
+          ),
+          CatalogBookEntity(
+            id = "pern-1",
+            title = "Dragonflight",
+            author = "Anne McCaffrey",
+            year = "1968",
+            duration = 100.0,
+            libraryId = "lib-1",
+          ),
+        )
+      coEvery { catalogDao.fetchBooksRaw(any()) } returns rows
+
+      val page =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.AUTHOR,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf(
+          LibraryEntry.AuthorEntry("Anne McCaffrey", "Anne McCaffrey", 2),
+          LibraryEntry.AuthorEntry("Todd McCaffrey", "Todd McCaffrey", 1),
+        ),
+        page.items,
+      )
+
+      coEvery { catalogDao.fetchBooksByAuthorLike("lib-1", "%Anne McCaffrey%") } returns rows
+      coEvery { catalogDao.fetchBooksByAuthorLike("lib-1", "%Ann%") } returns rows
+      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns
+        listOf(MediaProgressEntity("pern-1", 100.0, isFinished = true, lastUpdate = 10L))
+
+      assertEquals(
+        listOf("pern-collab", "pern-1"),
+        repository.fetchAuthorBooks("lib-1", "Anne McCaffrey", hideCompleted = false).map { it.id },
+      )
+      assertEquals(
+        listOf("pern-collab"),
+        repository.fetchAuthorBooks("lib-1", "Anne McCaffrey", hideCompleted = true).map { it.id },
+      )
+      assertTrue(repository.fetchAuthorBooks("lib-1", "Ann", hideCompleted = false).isEmpty())
+    }
+
+  @Test
+  fun `upsertBooks updates incoming publishedYear createdAt and updatedAt when present`() =
+    runBlocking {
+      val savedSlot = slot<List<CatalogBookEntity>>()
+      coEvery { catalogDao.fetchBooksByIds(listOf("b1")) } returns emptyList()
+      coEvery { catalogDao.upsertBooks(capture(savedSlot)) } returns Unit
+
+      repository.upsertBooks(
+        books =
+          listOf(
+            Book(
+              id = "b1",
+              subtitle = "Sub",
+              series = "Children of Time #01",
+              title = "Children of Time",
+              author = "Adrian Tchaikovsky",
+              publishedYear = "2017",
+              createdAt = 500L,
+              updatedAt = 800L,
+            ),
+          ),
+        libraryId = "lib-1",
+        now = 1_000L,
+      )
+
+      val saved = savedSlot.captured.single()
+      assertEquals("2017", saved.year)
+      assertEquals(500L, saved.addedAt)
+      assertEquals(800L, saved.updatedAt)
     }
 }

@@ -23,6 +23,7 @@ import org.grakovne.lissen.channel.audiobookshelf.podcast.converter.PodcastSearc
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryEntry
@@ -91,7 +92,10 @@ class PodcastAudiobookshelfChannel
       extraFilter: Pair<String, String>?,
       ordering: LibraryOrderingConfiguration?,
     ): OperationResult<PagedItems<Book>> {
-      val (option, direction) = podcastOrderingRequestConverter.apply(ordering ?: preferences.getLibraryOrdering())
+      val resolved =
+        (ordering ?: preferences.getLibraryOrdering(LibraryGrouping.NONE))
+          .effectiveIn(LibraryGrouping.NONE, LibraryType.PODCAST)
+      val (option, direction) = podcastOrderingRequestConverter.apply(resolved)
 
       return dataRepository
         .fetchPodcastItems(

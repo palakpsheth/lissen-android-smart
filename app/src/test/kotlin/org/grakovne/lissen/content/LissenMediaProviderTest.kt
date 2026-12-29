@@ -951,6 +951,52 @@ class LissenMediaProviderTest {
 
         coVerify { mediaChannel.fetchAuthorBooks("l1", "a1") }
       }
+
+    @Test
+    fun `routes via requested libraryType upserts catalog on success and falls back by authorName offline`() =
+      runBlocking {
+        val audiobookChannel = mockk<MediaChannel>(relaxed = true)
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.PODCAST
+        every { preferences.getHideCompleted() } returns true
+        every { channelProvider.provideMediaChannel(LibraryType.LIBRARY) } returns audiobookChannel
+
+        val pernBooks =
+          listOf(
+            Book(
+              id = "pern-1",
+              subtitle = null,
+              series = "Dragonriders of Pern #1",
+              title = "Dragonflight",
+              author = "Anne McCaffrey",
+              publishedYear = "1968",
+            ),
+          )
+        coEvery { audiobookChannel.fetchAuthorBooks("l1", "abs-uuid-anne") } returns OperationResult.Success(pernBooks)
+
+        val online =
+          provider.fetchAuthorBooks(
+            libraryId = "l1",
+            authorId = "abs-uuid-anne",
+            authorName = "Anne McCaffrey",
+            libraryType = LibraryType.LIBRARY,
+          )
+        assertEquals(OperationResult.Success(pernBooks), online)
+        coVerify(exactly = 1) { catalogRepository.upsertBooks(pernBooks, "l1", any()) }
+
+        coEvery { audiobookChannel.fetchAuthorBooks("l1", "abs-uuid-anne") } returns
+          OperationResult.Error(OperationError.NetworkError)
+        coEvery { catalogRepository.fetchAuthorBooks("l1", "Anne McCaffrey", hideCompleted = true) } returns pernBooks
+
+        val offline =
+          provider.fetchAuthorBooks(
+            libraryId = "l1",
+            authorId = "abs-uuid-anne",
+            authorName = "Anne McCaffrey",
+            libraryType = LibraryType.LIBRARY,
+          )
+        assertEquals(OperationResult.Success(pernBooks), offline)
+      }
   }
 
   @Nested
@@ -1804,7 +1850,7 @@ class LissenMediaProviderTest {
         every { preferences.isForceCache() } returns false
         every { preferences.getPreferredLibrary() } returns Library("l1", "Books", LibraryType.LIBRARY)
         every { preferences.getLibraryGrouping("l1") } returns LibraryGrouping.NONE
-        every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+        every { preferences.getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
         every { preferences.getHideCompleted() } returns false
         coEvery { mediaChannel.fetchLibrary("l1", any(), any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
         val entry = LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))
@@ -1828,7 +1874,7 @@ class LissenMediaProviderTest {
     fun `fetchLibrary keeps the error when the catalogue is empty`() =
       runBlocking {
         every { preferences.isForceCache() } returns false
-        every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+        every { preferences.getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
         every { preferences.getHideCompleted() } returns false
         coEvery { mediaChannel.fetchLibrary("l1", any(), any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
         coEvery { catalogRepository.fetchLibraryPage("l1", any(), any(), any(), any(), any()) } returns PagedItems(emptyList(), 0, 0)

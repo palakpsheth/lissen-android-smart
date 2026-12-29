@@ -39,7 +39,7 @@ class LibraryAudiobookshelfChannelTest {
   private val repository = mockk<AudioBookshelfRepository>()
   private val preferences =
     mockk<LibraryPreferences>(relaxed = true) {
-      every { getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+      every { getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
     }
 
   private val channel =
@@ -197,6 +197,20 @@ class LibraryAudiobookshelfChannelTest {
       channel.fetchLibrary(LIBRARY, 20, 0, LibraryGrouping.SERIES)
 
       coVerify(exactly = 1) { repository.fetchLibraryItems(LIBRARY, 20, 0, any(), any(), null, true) }
+    }
+
+  @Test
+  fun `fetchLibrary grouped by series passes SERIES ordering to server`() =
+    runBlocking {
+      every { preferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      coEvery { repository.fetchLibraryItems(LIBRARY, 20, 0, any(), any(), any(), any()) } returns page(listOf("b1"), total = 1)
+
+      channel.fetchLibrary(LIBRARY, 20, 0, LibraryGrouping.SERIES)
+
+      coVerify(exactly = 1) {
+        repository.fetchLibraryItems(LIBRARY, 20, 0, "media.metadata.publishedYear", "1", null, true)
+      }
     }
 
   @Test

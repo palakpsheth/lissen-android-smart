@@ -18,6 +18,7 @@ import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.withFileAvailability
@@ -358,7 +359,7 @@ class LissenMediaProvider
                     catalogRepository.fetchLibraryPage(
                       libraryId = libraryId,
                       grouping = grouping,
-                      ordering = preferences.getLibraryOrdering(),
+                      ordering = preferences.getLibraryOrdering(grouping).effectiveIn(grouping, LibraryType.LIBRARY),
                       hideCompleted = preferences.getHideCompleted(),
                       page = pageNumber,
                       pageSize = pageSize,
@@ -425,12 +426,50 @@ class LissenMediaProvider
     suspend fun fetchAuthorBooks(
       libraryId: String,
       authorId: String,
+      authorName: String? = null,
+      libraryType: LibraryType? = null,
     ): OperationResult<List<Book>> {
-      Timber.d("Fetching author books: libraryId=$libraryId, authorId=$authorId")
+      Timber.d("Fetching author books: libraryId=$libraryId, authorId=$authorId, authorName=$authorName")
 
       return cacheOrChannel(
-        local = { localCacheRepository.fetchAuthorItems(libraryId = libraryId, authorId = authorId) },
-        remote = { providePreferredChannel().fetchAuthorBooks(libraryId = libraryId, authorId = authorId) },
+        local = {
+          val localKey = authorName?.trim()?.takeIf { it.isNotEmpty() } ?: authorId
+          localCacheRepository.fetchAuthorItems(libraryId = libraryId, authorId = localKey)
+        },
+        remote = {
+          val gen = outboxGate.generation()
+          when (val result = provideChannelFor(libraryType).fetchAuthorBooks(libraryId = libraryId, authorId = authorId)) {
+            is OperationResult.Success -> {
+              if (isAudiobookLibrary(libraryId, libraryType) && result.data.isNotEmpty()) {
+                runCatalogWrite("fetchAuthorBooks", gen) {
+                  catalogRepository.upsertBooks(result.data, libraryId, System.currentTimeMillis())
+                }
+              }
+              result
+            }
+
+            is OperationResult.Error -> {
+              if (isAudiobookLibrary(libraryId, libraryType)) {
+                val lookupName = authorName?.trim()?.takeIf { it.isNotEmpty() } ?: authorId
+                val fallback =
+                  runCatalogFallback("fetchAuthorBooks") {
+                    catalogRepository.fetchAuthorBooks(
+                      libraryId = libraryId,
+                      authorName = lookupName,
+                      hideCompleted = preferences.getHideCompleted(),
+                    )
+                  }
+                if (!fallback.isNullOrEmpty()) {
+                  OperationResult.Success(fallback)
+                } else {
+                  result
+                }
+              } else {
+                result
+              }
+            }
+          }
+        },
       )
     }
 

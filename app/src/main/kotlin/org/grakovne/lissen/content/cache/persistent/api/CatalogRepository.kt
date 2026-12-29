@@ -246,7 +246,7 @@ class CatalogRepository
             author = book.author ?: existing?.author,
             narrator = existing?.narrator,
             publisher = existing?.publisher,
-            year = existing?.year,
+            year = book.publishedYear?.takeIf { it.isNotBlank() } ?: existing?.year,
             description = existing?.description,
             duration = existing?.duration ?: 0.0,
             libraryId = existing?.libraryId ?: libraryId,
@@ -254,8 +254,8 @@ class CatalogRepository
             seriesNames = resolvedSeriesNames,
             seriesId = seriesId ?: existing?.seriesId,
             genresJson = existing?.genresJson ?: "[]",
-            addedAt = existing?.addedAt ?: 0L,
-            updatedAt = existing?.updatedAt ?: 0L,
+            addedAt = book.createdAt?.takeIf { it > 0L } ?: existing?.addedAt ?: 0L,
+            updatedAt = book.updatedAt?.takeIf { it > 0L } ?: existing?.updatedAt ?: 0L,
             syncedAt = now,
           )
         }
@@ -474,9 +474,9 @@ class CatalogRepository
       when (grouping) {
         LibraryGrouping.NONE -> fetchBooksPage(libraryId, ordering, hideCompleted, page, pageSize)
         LibraryGrouping.SERIES -> fetchSeriesPage(libraryId, ordering, page, pageSize)
-        LibraryGrouping.AUTHOR -> fetchAuthorsPage(libraryId, ordering, page, pageSize)
-        LibraryGrouping.GENRE -> fetchGenresPage(libraryId, ordering, page, pageSize)
-        LibraryGrouping.NARRATOR -> fetchNarratorsPage(libraryId, ordering, page, pageSize)
+        LibraryGrouping.AUTHOR -> fetchAuthorsPage(libraryId, page, pageSize)
+        LibraryGrouping.GENRE -> fetchGenresPage(libraryId, page, pageSize)
+        LibraryGrouping.NARRATOR -> fetchNarratorsPage(libraryId, page, pageSize)
         LibraryGrouping.PLAYLIST -> PagedItems(items = emptyList(), currentPage = page, totalItems = 0)
       }
 
@@ -751,26 +751,69 @@ class CatalogRepository
 
     private suspend fun fetchAuthorsPage(
       libraryId: String,
-      ordering: LibraryOrderingConfiguration,
       page: Int,
       pageSize: Int,
     ): PagedItems<LibraryEntry> {
+      val canonicalByLower = linkedMapOf<String, String>()
       val counts = linkedMapOf<String, Int>()
       for (row in fetchProjectedGroupingRows(libraryId)) {
-        val primary = firstSegment(row.author) ?: continue
-        counts[primary] = (counts[primary] ?: 0) + 1
+        val seenInBook = hashSetOf<String>()
+        row.author
+          ?.split(",")
+          ?.forEach { raw ->
+            val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
+            val lower = segment.lowercase(Locale.ROOT)
+            if (seenInBook.add(lower)) {
+              val canonical = canonicalByLower.getOrPut(lower) { segment }
+              counts[canonical] = (counts[canonical] ?: 0) + 1
+            }
+          }
       }
 
       val entries =
-        sortByName(counts.entries.toList(), ordering.direction)
+        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
           .map { (name, count) -> LibraryEntry.AuthorEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)
     }
 
+    suspend fun fetchAuthorBooks(
+      libraryId: String,
+      authorName: String,
+      hideCompleted: Boolean = false,
+    ): List<Book> {
+      val target = authorName.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
+      val escaped = escapeLikeQuery(target)
+      val matched =
+        dao
+          .fetchBooksByAuthorLike(libraryId = libraryId, pattern = "%$escaped%")
+          .filter { entity ->
+            entity.author
+              ?.split(",")
+              ?.any { segment -> segment.trim().equals(target, ignoreCase = true) } == true
+          }
+
+      if (matched.isEmpty()) return emptyList()
+
+      val visible =
+        if (hideCompleted) {
+          val finishedIds =
+            matched
+              .map { it.id }
+              .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
+              .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
+              .filter { it.isFinished }
+              .mapTo(hashSetOf()) { it.bookId }
+          matched.filter { it.id !in finishedIds }
+        } else {
+          matched
+        }
+
+      return visible.map(converter::toBook)
+    }
+
     private suspend fun fetchGenresPage(
       libraryId: String,
-      ordering: LibraryOrderingConfiguration,
       page: Int,
       pageSize: Int,
     ): PagedItems<LibraryEntry> {
@@ -788,7 +831,7 @@ class CatalogRepository
       }
 
       val entries =
-        sortByName(counts.entries.toList(), ordering.direction)
+        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
           .map { (name, count) -> LibraryEntry.GenreEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)
@@ -796,7 +839,6 @@ class CatalogRepository
 
     private suspend fun fetchNarratorsPage(
       libraryId: String,
-      ordering: LibraryOrderingConfiguration,
       page: Int,
       pageSize: Int,
     ): PagedItems<LibraryEntry> {
@@ -807,7 +849,7 @@ class CatalogRepository
       }
 
       val entries =
-        sortByName(counts.entries.toList(), ordering.direction)
+        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
           .map { (name, count) -> LibraryEntry.NarratorEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)

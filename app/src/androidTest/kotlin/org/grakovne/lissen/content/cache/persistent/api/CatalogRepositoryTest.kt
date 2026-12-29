@@ -882,4 +882,40 @@ class CatalogRepositoryTest {
         )
       assertEquals(listOf("c-2017", "c-1965"), desc.items.take(2).map { (it as LibraryEntry.BookEntry).book.id })
     }
+
+  @Test
+  fun fetchAuthorsPageIndexesCoAuthorsAndFetchAuthorBooksRejectsSubstringsInSqlite() =
+    runBlocking {
+      repository.replaceCatalog(
+        libraryId = "lib-1",
+        items =
+          listOf(
+            item("p1", "Dragonflight", "Dragonriders of Pern #1", authorName = "Anne McCaffrey"),
+            item("p2", "Dragon's Kin", "Dragonriders of Pern #20", authorName = "Todd McCaffrey, Anne McCaffrey"),
+          ),
+        collapsedSeriesItems = emptyList(),
+        now = 1L,
+      )
+
+      val authors =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.AUTHOR,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf(
+          LibraryEntry.AuthorEntry("Anne McCaffrey", "Anne McCaffrey", 2),
+          LibraryEntry.AuthorEntry("Todd McCaffrey", "Todd McCaffrey", 1),
+        ),
+        authors.items,
+      )
+
+      assertEquals(listOf("p2", "p1"), repository.fetchAuthorBooks("lib-1", "Anne McCaffrey").map { it.id })
+      assertEquals(listOf("p2"), repository.fetchAuthorBooks("lib-1", "Todd McCaffrey").map { it.id })
+      assertTrue(repository.fetchAuthorBooks("lib-1", "Ann").isEmpty())
+    }
 }
