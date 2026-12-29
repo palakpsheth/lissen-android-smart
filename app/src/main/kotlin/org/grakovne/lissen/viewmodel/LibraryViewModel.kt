@@ -7,6 +7,7 @@ import androidx.paging.PagingConfig
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
@@ -22,19 +23,24 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import org.grakovne.lissen.common.sortedBySeriesPosition
+import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.effectiveIn
+import org.grakovne.lissen.common.sortedForAuthorGroup
+import org.grakovne.lissen.common.sortedForSeriesGroup
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.LibraryEntry
+import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.groupId
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.grakovne.lissen.ui.screens.library.paging.LibraryDefaultPagingSource
 import org.grakovne.lissen.ui.screens.library.paging.LibrarySearchPagingSource
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 @HiltViewModel
@@ -89,6 +95,7 @@ class LibraryViewModel
 
     private val _groups = MutableStateFlow(LibraryGroupsState())
     val groups: StateFlow<LibraryGroupsState> = _groups.asStateFlow()
+    private val groupEpoch = AtomicLong(0L)
 
     private val prefetchSemaphore = Semaphore(MAX_CONCURRENT_PREFETCH)
 
@@ -192,8 +199,50 @@ class LibraryViewModel
     }
 
     fun resetGroupExpansion() {
+      groupEpoch.incrementAndGet()
       _groups.value = LibraryGroupsState()
     }
+
+    fun reorderLoadedGroups() {
+      _groups.update { state ->
+        if (state.books.isEmpty()) {
+          state
+        } else {
+          val reordered =
+            state.books.mapValues { (groupId, books) ->
+              val meta = state.groupMeta[groupId] ?: LibraryGroupMeta.Other
+              sortGroupBooks(books, meta)
+            }
+          state.copy(books = reordered)
+        }
+      }
+    }
+
+    private fun sortGroupBooks(
+      books: List<Book>,
+      meta: LibraryGroupMeta,
+    ): List<Book> =
+      when (meta) {
+        is LibraryGroupMeta.Series -> {
+          val ordering =
+            preferences
+              .getLibraryOrdering(LibraryGrouping.SERIES)
+              .effectiveIn(LibraryGrouping.SERIES, LibraryType.LIBRARY)
+          books.sortedForSeriesGroup(meta.title, ordering)
+        }
+
+        LibraryGroupMeta.Author -> {
+          val ordering =
+            preferences
+              .getLibraryOrdering(LibraryGrouping.AUTHOR)
+              .effectiveIn(LibraryGrouping.AUTHOR, LibraryType.LIBRARY)
+          books.sortedForAuthorGroup(ordering)
+        }
+
+        LibraryGroupMeta.Other -> {
+          books
+        }
+      }
 
     private fun alreadyResolved(groupId: String): Boolean = groupId in _groups.value.books || groupId in _groups.value.loading
 
@@ -203,31 +252,81 @@ class LibraryViewModel
         return
       }
 
-      val libraryId = preferences.getPreferredLibrary()?.id ?: return
-
-      _groups.update { it.copy(loading = it.loading + groupId) }
-      val result =
+      val preferredLibrary = preferences.getPreferredLibrary() ?: return
+      val libraryId = preferredLibrary.id
+      val libraryType = preferredLibrary.type
+      val meta =
         when (entry) {
-          is LibraryEntry.SeriesEntry -> mediaChannel.fetchSeriesItems(libraryId = libraryId, seriesId = entry.id)
-          is LibraryEntry.AuthorEntry -> mediaChannel.fetchAuthorBooks(libraryId = libraryId, authorId = entry.id)
-          is LibraryEntry.GenreEntry -> mediaChannel.fetchGenreBooks(libraryId = libraryId, genre = entry.name)
-          is LibraryEntry.NarratorEntry -> mediaChannel.fetchNarratorBooks(libraryId = libraryId, narrator = entry.name)
-          is LibraryEntry.PlaylistEntry -> null
-          is LibraryEntry.BookEntry -> null
+          is LibraryEntry.SeriesEntry -> LibraryGroupMeta.Series(entry.title)
+          is LibraryEntry.AuthorEntry -> LibraryGroupMeta.Author
+          else -> LibraryGroupMeta.Other
         }
 
-      result?.fold(
-        onSuccess = { books ->
-          val ordered =
-            when (entry) {
-              is LibraryEntry.SeriesEntry -> books.sortedBySeriesPosition(entry.title)
-              else -> books
+      val startEpoch = groupEpoch.get()
+      _groups.update { state ->
+        if (groupEpoch.get() != startEpoch) state else state.copy(loading = state.loading + groupId)
+      }
+
+      try {
+        val result =
+          when (entry) {
+            is LibraryEntry.SeriesEntry -> {
+              mediaChannel.fetchSeriesItems(libraryId = libraryId, seriesId = entry.id)
             }
-          _groups.update { state -> state.copy(books = state.books + (groupId to ordered)) }
-        },
-        onFailure = { },
-      )
-      _groups.update { it.copy(loading = it.loading - groupId) }
+
+            is LibraryEntry.AuthorEntry -> {
+              mediaChannel.fetchAuthorBooks(
+                libraryId = libraryId,
+                authorId = entry.id,
+                authorName = entry.name,
+                libraryType = libraryType,
+              )
+            }
+
+            is LibraryEntry.GenreEntry -> {
+              mediaChannel.fetchGenreBooks(libraryId = libraryId, genre = entry.name)
+            }
+
+            is LibraryEntry.NarratorEntry -> {
+              mediaChannel.fetchNarratorBooks(libraryId = libraryId, narrator = entry.name)
+            }
+
+            is LibraryEntry.PlaylistEntry -> {
+              null
+            }
+
+            is LibraryEntry.BookEntry -> {
+              null
+            }
+          }
+
+        result?.fold(
+          onSuccess = { books ->
+            _groups.update { state ->
+              if (groupEpoch.get() != startEpoch) {
+                state
+              } else {
+                val ordered = sortGroupBooks(books, meta)
+                state.copy(
+                  books = state.books + (groupId to ordered),
+                  loading = state.loading - groupId,
+                  groupMeta = state.groupMeta + (groupId to meta),
+                )
+              }
+            }
+          },
+          onFailure = {
+            _groups.update { state ->
+              if (groupEpoch.get() != startEpoch) state else state.copy(loading = state.loading - groupId)
+            }
+          },
+        )
+      } catch (cancelled: CancellationException) {
+        _groups.update { state ->
+          if (groupEpoch.get() != startEpoch) state else state.copy(loading = state.loading - groupId)
+        }
+        throw cancelled
+      }
     }
 
     fun applyLinkedSearch(token: String) {
@@ -300,8 +399,19 @@ class LibraryViewModel
     }
   }
 
+sealed interface LibraryGroupMeta {
+  data class Series(
+    val title: String,
+  ) : LibraryGroupMeta
+
+  data object Author : LibraryGroupMeta
+
+  data object Other : LibraryGroupMeta
+}
+
 data class LibraryGroupsState(
   val expanded: Set<String> = emptySet(),
   val books: Map<String, List<Book>> = emptyMap(),
   val loading: Set<String> = emptySet(),
+  val groupMeta: Map<String, LibraryGroupMeta> = emptyMap(),
 )

@@ -21,6 +21,11 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.CatalogSyncService
 import org.grakovne.lissen.content.outbox.ProgressChangeNotifier
@@ -57,6 +62,7 @@ class LibraryViewModelTest {
   fun setup() {
     Dispatchers.setMain(testDispatcher)
     every { mediaChannel.finishedChanges } returns finishedChanges
+    every { preferences.getLibraryOrdering(any()) } answers { firstArg<LibraryGrouping>().defaultOrdering() }
     viewModel =
       LibraryViewModel(
         mediaChannel = mediaChannel,
@@ -443,18 +449,20 @@ class LibraryViewModelTest {
     @Test
     fun `toggleGroup expands an author and loads via fetchAuthorBooks`() {
       every { preferences.getPreferredLibrary() } returns library
-      coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1") } returns
-        OperationResult.Success(listOf(book("b1")))
+      val b1968 = book("b1968").copy(publishedYear = "1968")
+      val b2012 = book("b2012").copy(publishedYear = "2012")
+      coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) } returns
+        OperationResult.Success(listOf(b2012, b1968))
 
       viewModel.toggleGroup(author())
 
       assertTrue("aut-1" in viewModel.groups.value.expanded)
       assertEquals(
-        listOf("b1"),
+        listOf("b1968", "b2012"),
         viewModel.groups.value.books["aut-1"]
           ?.map { it.id },
       )
-      coVerify(exactly = 1) { mediaChannel.fetchAuthorBooks("lib-1", "aut-1") }
+      coVerify(exactly = 1) { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) }
     }
 
     @Test
@@ -632,8 +640,107 @@ class LibraryViewModelTest {
         runCurrent()
 
         assertEquals(
-          LibraryGroupsState(expanded = setOf("ser-1"), books = mapOf("ser-1" to listOf(book("b1")))),
+          LibraryGroupsState(
+            expanded = setOf("ser-1"),
+            books = mapOf("ser-1" to listOf(book("b1"))),
+            groupMeta = mapOf("ser-1" to LibraryGroupMeta.Series("Dune")),
+          ),
           viewModel.groups.value,
+        )
+      }
+
+    @Test
+    fun `reorderLoadedGroups re-sorts loaded author and series groups in place without refetching`() {
+      every { preferences.getPreferredLibrary() } returns library
+      val b1968 = Book("b1968", null, "Pern #1", "Dragonflight", "Anne McCaffrey", publishedYear = "1968")
+      val b2012 = Book("b2012", null, "Pern #29", "Sky Dragons", "Anne McCaffrey", publishedYear = "2012")
+      coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) } returns
+        OperationResult.Success(listOf(b2012, b1968))
+      coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } returns
+        OperationResult.Success(listOf(seqBook("2"), seqBook("1")))
+
+      viewModel.toggleGroup(author())
+      viewModel.toggleGroup(series())
+      assertEquals(
+        listOf("b1968", "b2012"),
+        viewModel.groups.value.books["aut-1"]
+          ?.map { it.id },
+      )
+      assertEquals(
+        listOf("1", "2"),
+        viewModel.groups.value.books["ser-1"]
+          ?.map { it.id },
+      )
+
+      every { preferences.getLibraryOrdering(LibraryGrouping.AUTHOR) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      every { preferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.DESCENDING)
+
+      viewModel.reorderLoadedGroups()
+
+      assertEquals(
+        listOf("b2012", "b1968"),
+        viewModel.groups.value.books["aut-1"]
+          ?.map { it.id },
+      )
+      assertEquals(
+        listOf("2", "1"),
+        viewModel.groups.value.books["ser-1"]
+          ?.map { it.id },
+      )
+      coVerify(exactly = 1) { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) }
+      coVerify(exactly = 1) { mediaChannel.fetchSeriesItems("lib-1", "ser-1") }
+    }
+
+    @Test
+    fun `resetGroupExpansion drops stale in-flight fetchGroupBooks completion via groupEpoch`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val deferred = CompletableDeferred<OperationResult<List<Book>>>()
+        coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) } coAnswers {
+          deferred.await()
+        }
+
+        viewModel.toggleGroup(author())
+        runCurrent()
+        assertTrue("aut-1" in viewModel.groups.value.loading)
+
+        viewModel.resetGroupExpansion()
+        assertEquals(LibraryGroupsState(), viewModel.groups.value)
+
+        deferred.complete(OperationResult.Success(listOf(book("stale"))))
+        runCurrent()
+
+        assertEquals(LibraryGroupsState(), viewModel.groups.value)
+      }
+
+    @Test
+    fun `concurrent reorderLoadedGroups while fetchGroupBooks is in flight sorts completion with latest preference`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val b1968 = Book("b1968", null, "Pern #1", "Dragonflight", "Anne McCaffrey", publishedYear = "1968")
+        val b2012 = Book("b2012", null, "Pern #29", "Sky Dragons", "Anne McCaffrey", publishedYear = "2012")
+        val deferred = CompletableDeferred<OperationResult<List<Book>>>()
+        coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) } coAnswers {
+          deferred.await()
+        }
+
+        viewModel.toggleGroup(author())
+        runCurrent()
+
+        // User flips AUTHOR sort to DESCENDING while fetch is still in flight
+        every { preferences.getLibraryOrdering(LibraryGrouping.AUTHOR) } returns
+          LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+        viewModel.reorderLoadedGroups()
+
+        deferred.complete(OperationResult.Success(listOf(b1968, b2012)))
+        runCurrent()
+
+        assertEquals(
+          listOf("b2012", "b1968"),
+          viewModel.groups.value.books["aut-1"]
+            ?.map { it.id },
         )
       }
 

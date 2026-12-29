@@ -15,9 +15,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.domain.Book
@@ -60,6 +62,7 @@ class MediaLibraryTreeTest {
     every { playbackPreferences.getPlayingItem() } returns null
     every { libraryPreferences.getPreferredLibrary() } returns null
     every { libraryPreferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+    every { libraryPreferences.getLibraryOrdering(any()) } answers { firstArg<LibraryGrouping>().defaultOrdering() }
 
     coEvery { lissenMediaProvider.fetchLibraries() } returns
       OperationResult.Error(OperationError.InternalError)

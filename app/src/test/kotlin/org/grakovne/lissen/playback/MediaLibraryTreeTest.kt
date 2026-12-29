@@ -18,6 +18,11 @@ import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
+import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.domain.Book
@@ -58,6 +63,7 @@ class MediaLibraryTreeTest {
     every { TextUtils.isEmpty(any()) } returns false
     every { SystemClock.elapsedRealtime() } returns 0L
     every { libraryPreferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+    every { libraryPreferences.getLibraryOrdering(any()) } answers { firstArg<LibraryGrouping>().defaultOrdering() }
 
     tree =
       MediaLibraryTree(
@@ -280,6 +286,37 @@ class MediaLibraryTreeTest {
     }
 
     @Test
+    fun `authors filter node fetches via fetchAuthorBooks with libraryType sorts by AUTHOR ordering and guards Int_MAX_VALUE paging`() {
+      every { libraryPreferences.getPreferredLibraryType() } returns LibraryType.PODCAST
+      val filters =
+        FilterData(
+          authors = listOf(NamedId("a1", "Anne McCaffrey")),
+          series = emptyList(),
+          genres = emptyList(),
+          tags = emptyList(),
+        )
+      coEvery { mediaProvider.fetchLibrary("lib1") } returns OperationResult.Success(library("lib1", filters, type = LibraryType.LIBRARY))
+      coEvery { mediaProvider.fetchAuthorBooks("lib1", "a1", "Anne McCaffrey", LibraryType.LIBRARY) } returns
+        OperationResult.Success(
+          listOf(
+            book("b2012").copy(publishedYear = "2012"),
+            book("b1968").copy(publishedYear = "1968"),
+            book("b1978").copy(publishedYear = "1978"),
+          ),
+        )
+
+      val page0 = tree.getChildren("root/library/lib1/authors/a1", 0, 2, session).get()
+      assertEquals(listOf("book/LIBRARY/b1968", "book/LIBRARY/b1978"), page0.value!!.map { it.mediaId })
+
+      val page1 = tree.getChildren("root/library/lib1/authors/a1", 1, 2, session).get()
+      assertEquals(listOf("book/LIBRARY/b2012"), page1.value!!.map { it.mediaId })
+
+      // Overflow guard: page = 2, pageSize = Int.MAX_VALUE must NOT overflow 32-bit Int to -2
+      val overflowPage = tree.getChildren("root/library/lib1/authors/a1", 2, Int.MAX_VALUE, session).get()
+      assertEquals(emptyList<String>(), overflowPage.value!!.map { it.mediaId })
+    }
+
+    @Test
     fun `library node is not resolvable when the fetch fails`() {
       coEvery { mediaProvider.fetchLibrary("lib1") } returns OperationResult.Error(OperationError.InternalError)
 
@@ -449,6 +486,27 @@ class MediaLibraryTreeTest {
       val result = tree.getItem("root/library/lib1/series_collapsed/s1").get()
 
       assertEquals(SessionError.INFO_CANCELLED, result.resultCode)
+    }
+
+    @Test
+    fun `collapsedSeriesNode sorts children by configured SERIES ordering`() {
+      every { libraryPreferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.DESCENDING)
+      coEvery { mediaProvider.fetchLibrary("lib1") } returns OperationResult.Success(library("lib1"))
+      coEvery { mediaProvider.fetchSeriesItems("lib1", "s1", LibraryType.LIBRARY) } returns
+        OperationResult.Success(
+          listOf(
+            book("b1").copy(series = "Dune #1"),
+            book("b3").copy(series = "Dune #3"),
+            book("b2").copy(series = "Dune #2"),
+          ),
+        )
+
+      val children = tree.getChildren("root/library/lib1/series_collapsed/s1", 0, Int.MAX_VALUE, session).get()
+      assertEquals(
+        listOf("book/LIBRARY/b3", "book/LIBRARY/b2", "book/LIBRARY/b1"),
+        children.value!!.map { it.mediaId },
+      )
     }
   }
 

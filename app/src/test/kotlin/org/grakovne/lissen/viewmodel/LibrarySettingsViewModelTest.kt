@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -20,6 +21,7 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryType
@@ -42,19 +44,39 @@ class LibrarySettingsViewModelTest {
   private val books = Library(id = "l1", title = "Books", type = LibraryType.LIBRARY)
   private val podcasts = Library(id = "l2", title = "Podcasts", type = LibraryType.PODCAST)
 
+  private lateinit var orderingsFlow: MutableStateFlow<Map<LibraryGrouping, LibraryOrderingConfiguration>>
+  private lateinit var groupingFlow: MutableStateFlow<LibraryGrouping>
+  private lateinit var typeFlow: MutableStateFlow<LibraryType>
+
   private fun buildViewModel() = LibrarySettingsViewModel(mediaChannel, libraryPreferences)
 
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(UnconfinedTestDispatcher())
 
+    orderingsFlow = MutableStateFlow(emptyMap())
+    groupingFlow = MutableStateFlow(LibraryGrouping.NONE)
+    typeFlow = MutableStateFlow(LibraryType.LIBRARY)
+
     every { libraryPreferences.getPreferredLibrary() } returns null
-    every { libraryPreferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+    every { libraryPreferences.activeLibraryId() } returns "l1"
+    every { libraryPreferences.getLibraryGrouping(any()) } answers { groupingFlow.value }
+    every { libraryPreferences.libraryGroupingFlow } returns groupingFlow
+    every { libraryPreferences.libraryOrderingsFlow } returns orderingsFlow
+    every { libraryPreferences.getLibraryOrdering(any()) } answers {
+      val grouping = firstArg<LibraryGrouping>()
+      orderingsFlow.value[grouping] ?: grouping.defaultOrdering()
+    }
+    every { libraryPreferences.saveLibraryOrdering(any(), any()) } answers {
+      val grouping = firstArg<LibraryGrouping>()
+      val config = secondArg<LibraryOrderingConfiguration>()
+      orderingsFlow.value = orderingsFlow.value + (grouping to config)
+    }
     every { libraryPreferences.getLibraryViewSettings() } returns LibraryViewSettings()
     every { libraryPreferences.libraryViewSettingsFlow } returns flowOf(LibraryViewSettings())
     every { libraryPreferences.hideCompletedFlow } returns flowOf(false)
-    every { libraryPreferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
-    every { libraryPreferences.preferredLibraryTypeFlow } returns flowOf(LibraryType.LIBRARY)
+    every { libraryPreferences.getPreferredLibraryType() } answers { typeFlow.value }
+    every { libraryPreferences.preferredLibraryTypeFlow } returns typeFlow
 
     viewModel = buildViewModel()
   }
@@ -179,14 +201,56 @@ class LibrarySettingsViewModelTest {
     @Test
     fun `preferLibraryOrdering saves to preferences`() {
       viewModel.preferLibraryOrdering(LibraryOrderingConfiguration.default)
-      verify { libraryPreferences.saveLibraryOrdering(LibraryOrderingConfiguration.default) }
+      verify { libraryPreferences.saveLibraryOrdering(LibraryGrouping.NONE, LibraryOrderingConfiguration.default) }
     }
 
     @Test
     fun `fetchLibraryOrdering delegates to preferences`() {
-      every { libraryPreferences.getLibraryOrdering() } returns byAuthor
+      orderingsFlow.value = mapOf(LibraryGrouping.NONE to byAuthor)
 
       assertEquals(byAuthor, viewModel.fetchLibraryOrdering())
+    }
+
+    @Test
+    fun `preferredLibraryOrdering reacts to grouping and libraryType changes without clobbering other groupings`() {
+      // Save PUBLISHED_YEAR DESC in NONE and SERIES DESC in AUTHOR
+      val noneYearDesc = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      val authorSeriesDesc = LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.DESCENDING)
+
+      viewModel.preferLibraryOrdering(noneYearDesc)
+      assertEquals(noneYearDesc, viewModel.preferredLibraryOrdering.value)
+
+      groupingFlow.value = LibraryGrouping.AUTHOR
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+        viewModel.preferredLibraryOrdering.value,
+      )
+
+      viewModel.preferLibraryOrdering(authorSeriesDesc)
+      assertEquals(authorSeriesDesc, viewModel.preferredLibraryOrdering.value)
+
+      // Switching to SERIES shows SERIES default (SERIES ASC) without clobbering AUTHOR or NONE
+      groupingFlow.value = LibraryGrouping.SERIES
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.SERIES, LibraryOrderingDirection.ASCENDING),
+        viewModel.preferredLibraryOrdering.value,
+      )
+
+      // Switching to PODCAST clamps effective grouping to NONE and clamps PUBLISHED_YEAR -> TITLE ASC without overwriting stored NONE
+      typeFlow.value = LibraryType.PODCAST
+      assertEquals(
+        LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
+        viewModel.preferredLibraryOrdering.value,
+      )
+      assertEquals(noneYearDesc, orderingsFlow.value[LibraryGrouping.NONE])
+      assertEquals(authorSeriesDesc, orderingsFlow.value[LibraryGrouping.AUTHOR])
+
+      // Returning to LIBRARY restores stored AUTHOR & NONE choices
+      typeFlow.value = LibraryType.LIBRARY
+      groupingFlow.value = LibraryGrouping.NONE
+      assertEquals(noneYearDesc, viewModel.preferredLibraryOrdering.value)
+      groupingFlow.value = LibraryGrouping.AUTHOR
+      assertEquals(authorSeriesDesc, viewModel.preferredLibraryOrdering.value)
     }
   }
 

@@ -10,10 +10,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.defaultOrdering
 import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.domain.Library
@@ -36,8 +36,20 @@ class LibrarySettingsViewModel
     private val _preferredLibrary = MutableStateFlow<Library?>(library.getPreferredLibrary())
     val preferredLibrary: StateFlow<Library?> = _preferredLibrary.asStateFlow()
 
-    private val _preferredLibraryOrdering = MutableStateFlow(library.getLibraryOrdering())
-    val preferredLibraryOrdering: StateFlow<LibraryOrderingConfiguration> = _preferredLibraryOrdering.asStateFlow()
+    val preferredLibraryOrdering: StateFlow<LibraryOrderingConfiguration> =
+      combine(
+        library.libraryOrderingsFlow,
+        library.libraryGroupingFlow,
+        library.preferredLibraryTypeFlow,
+      ) { orderings, rawGrouping, type ->
+        val effectiveGrouping = rawGrouping.effectiveIn(type)
+        val stored = orderings[effectiveGrouping] ?: effectiveGrouping.defaultOrdering()
+        stored.effectiveIn(effectiveGrouping, type)
+      }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = fetchLibraryOrdering(),
+      )
 
     val preferredLibraryType: StateFlow<LibraryType> =
       library.preferredLibraryTypeFlow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), library.getPreferredLibraryType())
@@ -73,7 +85,16 @@ class LibrarySettingsViewModel
 
     fun fetchPreferredLibraryId(): String = library.getPreferredLibrary()?.id ?: ""
 
-    fun fetchLibraryOrdering(): LibraryOrderingConfiguration = library.getLibraryOrdering()
+    fun fetchLibraryGrouping(): LibraryGrouping {
+      val type = library.getPreferredLibraryType()
+      return library.getLibraryGrouping(library.activeLibraryId()).effectiveIn(type)
+    }
+
+    fun fetchLibraryOrdering(): LibraryOrderingConfiguration {
+      val type = library.getPreferredLibraryType()
+      val effectiveGrouping = library.getLibraryGrouping(library.activeLibraryId()).effectiveIn(type)
+      return library.getLibraryOrdering(effectiveGrouping).effectiveIn(effectiveGrouping, type)
+    }
 
     fun preferLibrary(library: Library) {
       Timber.d("User action: preferLibrary ${library.id} '${library.title}'")
@@ -82,9 +103,11 @@ class LibrarySettingsViewModel
     }
 
     fun preferLibraryOrdering(configuration: LibraryOrderingConfiguration) {
-      Timber.d("User action: preferLibraryOrdering $configuration")
-      _preferredLibraryOrdering.value = configuration
-      library.saveLibraryOrdering(configuration)
+      val type = library.getPreferredLibraryType()
+      val effectiveGrouping = library.getLibraryGrouping(library.activeLibraryId()).effectiveIn(type)
+      val sanitized = configuration.effectiveIn(effectiveGrouping, type)
+      Timber.d("User action: preferLibraryOrdering $sanitized for grouping=$effectiveGrouping")
+      library.saveLibraryOrdering(effectiveGrouping, sanitized)
     }
 
     fun toggleHideCompleted() {
