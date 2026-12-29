@@ -616,14 +616,85 @@ class LocalCacheRepositoryTest {
     fun `forceCache uses only downloaded books and downloaded series progress`() =
       runBlocking {
         val recent = RecentBook("b1", "Book 1", null, null, 40, 100L)
+        val catalogOnly = RecentBook("b2", "Book 2", null, null, 70, 500L)
         val downloadedSeries = SeriesInProgress("s1", "Saga", "1", recent, SeriesInProgressKind.CURRENT)
         coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns listOf(recent)
+        coEvery { catalogRepository.fetchRecentBooks("lib") } returns listOf(catalogOnly)
         coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns listOf(downloadedSeries)
 
         val result = repository.fetchContinueListening("lib", forceCache = true) as OperationResult.Success
 
         assertEquals(ContinueListening(books = listOf(recent), series = listOf(downloadedSeries)), result.data)
+        coVerify(exactly = 0) { catalogRepository.fetchRecentBooks(any(), any()) }
         coVerify(exactly = 0) { catalogRepository.fetchSeriesInProgress(any(), any()) }
+      }
+
+    @Test
+    fun `offline mode merges downloaded and catalog recent books deduped by newest timestamp and capped at 10`() =
+      runBlocking {
+        val downloadedBooks =
+          listOf(
+            RecentBook("shared-cat-newer", "Downloaded Old", null, null, 20, 100L),
+            RecentBook("shared-dl-newer", "Downloaded New", null, null, 80, 900L),
+            RecentBook("shared-null-vs-ts", "Downloaded Null", null, null, 10, null),
+            RecentBook("dl-1", "DL 1", null, null, 30, 850L),
+            RecentBook("dl-2", "DL 2", null, null, 30, 650L),
+            RecentBook("dl-3", "DL 3", null, null, 30, 450L),
+            RecentBook("dl-4", "DL 4", null, null, 30, 250L),
+            RecentBook("dl-oldest", "DL Oldest", null, null, 30, 50L),
+          )
+        val catalogBooks =
+          listOf(
+            RecentBook("shared-cat-newer", "Catalog New", null, null, 60, 1000L),
+            RecentBook("shared-dl-newer", "Catalog Old", null, null, 40, 300L),
+            RecentBook("shared-null-vs-ts", "Catalog Timestamped", null, null, 55, 750L),
+            RecentBook("cat-1", "Cat 1", null, null, 50, 950L),
+            RecentBook("cat-2", "Cat 2", null, null, 50, 800L),
+            RecentBook("cat-3", "Cat 3", null, null, 50, 600L),
+            RecentBook("cat-4", "Cat 4", null, null, 50, 400L),
+            RecentBook("cat-null", "Cat Null", null, null, 50, null),
+          )
+        coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns downloadedBooks
+        coEvery { catalogRepository.fetchRecentBooks("lib") } returns catalogBooks
+        coEvery { catalogRepository.fetchSeriesInProgress("lib") } returns emptyList()
+        coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns emptyList()
+
+        val result = repository.fetchContinueListening("lib", forceCache = false) as OperationResult.Success
+
+        assertEquals(10, result.data.books.size)
+        assertEquals(
+          listOf(
+            "shared-cat-newer",
+            "cat-1",
+            "shared-dl-newer",
+            "dl-1",
+            "cat-2",
+            "shared-null-vs-ts",
+            "dl-2",
+            "cat-3",
+            "dl-3",
+            "cat-4",
+          ),
+          result.data.books.map { it.id },
+        )
+        assertEquals(
+          "Catalog New",
+          result.data.books
+            .first { it.id == "shared-cat-newer" }
+            .title,
+        )
+        assertEquals(
+          "Downloaded New",
+          result.data.books
+            .first { it.id == "shared-dl-newer" }
+            .title,
+        )
+        assertEquals(
+          "Catalog Timestamped",
+          result.data.books
+            .first { it.id == "shared-null-vs-ts" }
+            .title,
+        )
       }
 
     @Test

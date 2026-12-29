@@ -47,6 +47,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 private const val LOCAL_CACHE_SQLITE_BIND_CHUNK_SIZE = 500
+private const val CONTINUE_LISTENING_RECENT_BOOKS_LIMIT = 10
 
 @Singleton
 class LocalCacheRepository
@@ -545,7 +546,24 @@ class LocalCacheRepository
       libraryId: String,
       forceCache: Boolean = false,
     ): OperationResult<ContinueListening> {
-      val books = cachedBookRepository.fetchRecentBooks(libraryId)
+      val downloadedBooks = cachedBookRepository.fetchRecentBooks(libraryId)
+      val books =
+        if (forceCache) {
+          downloadedBooks
+        } else {
+          val mergedById = LinkedHashMap<String, RecentBook>()
+          (downloadedBooks + catalogRepository.fetchRecentBooks(libraryId)).forEach { book ->
+            val existing = mergedById[book.id]
+            val incomingUpdate = book.listenedLastUpdate ?: Long.MIN_VALUE
+            val existingUpdate = existing?.listenedLastUpdate ?: Long.MIN_VALUE
+            if (existing == null || incomingUpdate > existingUpdate) {
+              mergedById[book.id] = book
+            }
+          }
+          mergedById.values
+            .sortedByDescending { it.listenedLastUpdate ?: Long.MIN_VALUE }
+            .take(CONTINUE_LISTENING_RECENT_BOOKS_LIMIT)
+        }
       val series =
         if (forceCache) {
           cachedBookRepository.fetchDownloadedSeriesProgress(libraryId)
