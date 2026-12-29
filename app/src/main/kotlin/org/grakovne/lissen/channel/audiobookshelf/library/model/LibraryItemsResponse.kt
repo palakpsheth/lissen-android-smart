@@ -21,6 +21,7 @@ data class LibraryItem(
   val addedAt: Long? = null,
   val updatedAt: Long? = null,
   val ctimeMs: Long? = null,
+  val mtimeMs: Long? = null,
 )
 
 @Keep

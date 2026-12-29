@@ -11,6 +11,8 @@ import org.grakovne.lissen.channel.audiobookshelf.library.model.LibraryMetadata
 import org.grakovne.lissen.channel.audiobookshelf.library.model.Media
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.content.cache.persistent.CatalogBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.dao.CachedBookDao
 import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
@@ -525,5 +527,111 @@ class CatalogRepositoryUnitTest {
       val clearedSet = clearedChunks.flatten().toSet()
       assertEquals(setOf("newer-unfinished-remote", "stale-synced"), clearedSet)
       assertTrue("older-unfinished-remote" !in clearedSet)
+    }
+
+  @Test
+  fun `fetchLibraryPage SERIES sorts by PUBLISHED_YEAR in ASC and DESC keeping yearless series and books last`() =
+    runBlocking {
+      coEvery { catalogDao.fetchSeriesOfLibrary("lib-1") } returns
+        listOf(
+          CatalogSeriesEntity("ser-null", "lib-1", "Null Saga", "Author", 1, "[]", null, 0L, 0L),
+          CatalogSeriesEntity("ser-2015", "lib-1", "Children of Time", "Adrian Tchaikovsky", 1, "[]", null, 0L, 0L),
+          CatalogSeriesEntity("ser-1965", "lib-1", "Dune", "Frank Herbert", 2, "[]", null, 0L, 0L),
+        )
+      val dune1 =
+        CatalogBookEntity(
+          id = "d1",
+          title = "Dune",
+          year = "1965",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "ser-1965",
+          seriesNames = "Dune #1",
+        )
+      val dune2 =
+        CatalogBookEntity(
+          id = "d2",
+          title = "Dune Messiah",
+          year = "1969",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "ser-1965",
+          seriesNames = "Dune #2",
+        )
+      val cot1 =
+        CatalogBookEntity(
+          id = "c1",
+          title = "Children of Time",
+          year = "2015",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "ser-2015",
+          seriesNames = "Children of Time #1",
+        )
+      val nullBook =
+        CatalogBookEntity(
+          id = "n1",
+          title = "Mystery",
+          year = "20201231",
+          duration = 100.0,
+          libraryId = "lib-1",
+          seriesId = "ser-null",
+          seriesNames = "Null Saga #1",
+        )
+      coEvery { catalogDao.fetchSeriesBooksOfLibrary("lib-1") } returns listOf(dune2, dune1, cot1, nullBook)
+      coEvery { catalogDao.fetchBookSeriesLinksOfLibrary("lib-1") } returns
+        listOf(
+          CatalogBookSeriesEntity("d2", "ser-1965", "2"),
+          CatalogBookSeriesEntity("d1", "ser-1965", "1"),
+          CatalogBookSeriesEntity("c1", "ser-2015", "1"),
+          CatalogBookSeriesEntity("n1", "ser-null", "1"),
+        )
+      coEvery { catalogDao.fetchBooksByIds(any()) } returns listOf(dune2, dune1, cot1, nullBook)
+      coEvery { catalogDao.fetchStandaloneBooksOfLibrary("lib-1") } returns
+        listOf(
+          CatalogBookEntity(id = "solo-bad", title = "Sci", year = "1e4", duration = 100.0, libraryId = "lib-1"),
+          CatalogBookEntity(id = "solo-2019", title = "Walking to Aldebaran", year = "2019", duration = 100.0, libraryId = "lib-1"),
+          CatalogBookEntity(id = "solo-1984", title = "Neuromancer", year = "1984", duration = 100.0, libraryId = "lib-1"),
+        )
+
+      val asc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.SERIES,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf("ser-1965", "ser-2015", "ser-null", "solo-1984", "solo-2019", "solo-bad"),
+        asc.items.map {
+          when (it) {
+            is LibraryEntry.SeriesEntry -> it.id
+            is LibraryEntry.BookEntry -> it.book.id
+            else -> error("unexpected")
+          }
+        },
+      )
+
+      val desc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.SERIES,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf("ser-2015", "ser-1965", "ser-null", "solo-2019", "solo-1984", "solo-bad"),
+        desc.items.map {
+          when (it) {
+            is LibraryEntry.SeriesEntry -> it.id
+            is LibraryEntry.BookEntry -> it.book.id
+            else -> error("unexpected")
+          }
+        },
+      )
     }
 }

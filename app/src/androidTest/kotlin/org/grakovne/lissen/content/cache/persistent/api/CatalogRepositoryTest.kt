@@ -844,4 +844,42 @@ class CatalogRepositoryTest {
       assertEquals(true, cachedDao.fetchMediaProgress("b-other-lib")?.isFinished)
       assertEquals(FinishedMarkSyncState.SYNCED, markDao.fetchByLibraryItemId("b-other-lib")?.syncState)
     }
+
+  @Test
+  fun fetchLibraryPagePublishedYearOrderingSortsValidYearsAndKeepsInvalidYearsLastInSqlite() =
+    runBlocking {
+      database.catalogDao().upsertBooks(
+        listOf(
+          catalogBook("c-8digit", "lib-1", null, null).copy(title = "Eight Digit", year = "20201231"),
+          catalogBook("c-sci", "lib-1", null, null).copy(title = "Scientific", year = "1e4"),
+          catalogBook("c-zero", "lib-1", null, null).copy(title = "Zero", year = "0"),
+          catalogBook("c-empty", "lib-1", null, null).copy(title = "Empty", year = ""),
+          catalogBook("c-null", "lib-1", null, null).copy(title = "Null", year = null),
+          catalogBook("c-1965", "lib-1", null, null).copy(title = "Dune", year = "1965"),
+          catalogBook("c-2017", "lib-1", null, null).copy(title = "Children of Time", year = "2017"),
+        ),
+      )
+
+      val asc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.NONE,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(listOf("c-1965", "c-2017"), asc.items.take(2).map { (it as LibraryEntry.BookEntry).book.id })
+
+      val desc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.NONE,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(listOf("c-2017", "c-1965"), desc.items.take(2).map { (it as LibraryEntry.BookEntry).book.id })
+    }
 }

@@ -18,6 +18,9 @@ class CachedBookEntityConverter
         title = entity.title,
         subtitle = entity.subtitle,
         author = entity.author,
+        publishedYear = entity.year,
+        createdAt = entity.createdAt.takeIf { it > 0L },
+        updatedAt = entity.updatedAt.takeIf { it > 0L },
         series =
           entity
             .seriesJson

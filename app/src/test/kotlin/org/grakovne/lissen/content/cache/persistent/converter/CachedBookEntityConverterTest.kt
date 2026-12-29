@@ -34,9 +34,12 @@ class CachedBookEntityConverterTest {
 
   @Test
   fun `basic fields are mapped`() {
-    val book = converter.apply(entity(id = "id-1", title = "Title"))
+    val book = converter.apply(entity(id = "id-1", title = "Title").copy(year = "1999", createdAt = 11L, updatedAt = 22L))
     assertEquals("id-1", book.id)
     assertEquals("Title", book.title)
+    assertEquals("1999", book.publishedYear)
+    assertEquals(11L, book.createdAt)
+    assertEquals(22L, book.updatedAt)
   }
 
   @Test

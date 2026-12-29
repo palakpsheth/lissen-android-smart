@@ -15,8 +15,8 @@ class LibraryAuthorsResponseConverterTest {
       LibraryAuthorsResponse(
         results =
           listOf(
-            LibraryAuthorItem(id = "aut-1", name = "Frank Herbert", numBooks = 6),
-            LibraryAuthorItem(id = "aut-2", name = "Andy Weir", numBooks = null),
+            LibraryAuthorItem(id = "aut-1", name = "Frank Herbert", numBooks = 6, updatedAt = 1_700_000_999L),
+            LibraryAuthorItem(id = "aut-2", name = "Andy Weir", numBooks = null, updatedAt = null),
           ),
         page = 2,
         total = 50,
@@ -31,8 +31,10 @@ class LibraryAuthorsResponseConverterTest {
     assertEquals("aut-1", first.id)
     assertEquals("Frank Herbert", first.name)
     assertEquals(6, first.bookCount)
+    assertEquals(1_700_000_999L, first.updatedAt)
 
     val second = page.items[1] as LibraryEntry.AuthorEntry
     assertEquals(0, second.bookCount)
+    assertEquals(null, second.updatedAt)
   }
 }

@@ -40,6 +40,8 @@ class PodcastOrderingRequestConverterTest {
       Stream.of(
         Arguments.of(LibraryOrderingOption.TITLE, "media.metadata.title"),
         Arguments.of(LibraryOrderingOption.AUTHOR, "media.metadata.author"),
+        Arguments.of(LibraryOrderingOption.PUBLISHED_YEAR, "media.metadata.title"),
+        Arguments.of(LibraryOrderingOption.SERIES, "media.metadata.title"),
         Arguments.of(LibraryOrderingOption.CREATED_AT, "addedAt"),
         Arguments.of(LibraryOrderingOption.UPDATED_AT, "mtimeMs"),
       )

@@ -7,6 +7,7 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
+import org.grakovne.lissen.common.parsePublishedYear
 import org.grakovne.lissen.common.parseSeriesLabels
 import org.grakovne.lissen.common.seriesSequence
 import org.grakovne.lissen.common.seriesSequenceValue
@@ -499,17 +500,17 @@ class CatalogRepository
         return PagedItems(items = emptyList(), currentPage = page, totalItems = 0)
       }
 
-      val orderExpr =
+      val field =
         when (ordering.option) {
           LibraryOrderingOption.TITLE,
           LibraryOrderingOption.SERIES,
-          -> "title COLLATE NOCASE"
+          -> "title"
 
-          LibraryOrderingOption.AUTHOR -> "author COLLATE NOCASE"
+          LibraryOrderingOption.AUTHOR -> "author"
 
           LibraryOrderingOption.PUBLISHED_YEAR -> "year"
 
-          LibraryOrderingOption.CREATED_AT -> "addedAt"
+          LibraryOrderingOption.CREATED_AT -> "createdAt"
 
           LibraryOrderingOption.UPDATED_AT -> "updatedAt"
         }
@@ -518,12 +519,13 @@ class CatalogRepository
           LibraryOrderingDirection.ASCENDING -> "ASC"
           LibraryOrderingDirection.DESCENDING -> "DESC"
         }
+      val orderBy = buildOrderByClause(columnPrefix = "", field = field, direction = dir, createdAtColumn = "addedAt")
 
       val pageSql =
         """
         SELECT * FROM catalog_books
         WHERE libraryId = ?$hideFilter
-        ORDER BY $orderExpr $dir, id ASC
+        ORDER BY $orderBy, id ASC
         LIMIT ? OFFSET ?
         """.trimIndent()
 
@@ -543,43 +545,100 @@ class CatalogRepository
     ): PagedItems<LibraryEntry> {
       val seriesEntities = dao.fetchSeriesOfLibrary(libraryId)
       val standaloneBooks = dao.fetchStandaloneBooksOfLibrary(libraryId)
+      val seriesYearById =
+        if (ordering.option == LibraryOrderingOption.PUBLISHED_YEAR && seriesEntities.isNotEmpty()) {
+          computeSeriesPublishedYears(libraryId, seriesEntities)
+        } else {
+          emptyMap()
+        }
 
-      val seriesComparator =
+      val asc = ordering.direction == LibraryOrderingDirection.ASCENDING
+      val yearNullsLast: Comparator<Int?> = if (asc) nullsLast() else nullsLast(reverseOrder())
+      val longNullsLast: Comparator<Long?> = if (asc) nullsLast() else nullsLast(reverseOrder())
+
+      val seriesComparator: Comparator<CatalogSeriesEntity> =
         when (ordering.option) {
           LibraryOrderingOption.TITLE,
           LibraryOrderingOption.SERIES,
-          LibraryOrderingOption.PUBLISHED_YEAR,
-          -> compareBy<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }
+          -> {
+            if (asc) {
+              compareBy<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }.thenBy { it.id }
+            } else {
+              compareByDescending<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }.thenBy { it.id }
+            }
+          }
 
-          LibraryOrderingOption.AUTHOR -> compareBy<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+          LibraryOrderingOption.AUTHOR -> {
+            if (asc) {
+              compareBy<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+                .thenBy { it.name.lowercase(Locale.ROOT) }
+                .thenBy { it.id }
+            } else {
+              compareByDescending<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+                .thenByDescending { it.name.lowercase(Locale.ROOT) }
+                .thenBy { it.id }
+            }
+          }
 
-          LibraryOrderingOption.CREATED_AT -> compareBy<CatalogSeriesEntity> { it.addedAt }
+          LibraryOrderingOption.PUBLISHED_YEAR -> {
+            compareBy<CatalogSeriesEntity, Int?>(yearNullsLast) { seriesYearById[it.id] }
+              .thenBy { it.name.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
+          }
 
-          LibraryOrderingOption.UPDATED_AT -> compareBy<CatalogSeriesEntity> { it.updatedAt }
-        }.let { comparator ->
-          when (ordering.direction) {
-            LibraryOrderingDirection.ASCENDING -> comparator.thenBy { it.id }
-            LibraryOrderingDirection.DESCENDING -> comparator.reversed().thenBy { it.id }
+          LibraryOrderingOption.CREATED_AT -> {
+            compareBy<CatalogSeriesEntity, Long?>(longNullsLast) { it.addedAt.takeIf { ts -> ts > 0L } }
+              .thenBy { it.name.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
+          }
+
+          LibraryOrderingOption.UPDATED_AT -> {
+            compareBy<CatalogSeriesEntity, Long?>(longNullsLast) { it.updatedAt.takeIf { ts -> ts > 0L } }
+              .thenBy { it.name.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
           }
         }
 
-      val bookComparator =
+      val bookComparator: Comparator<CatalogBookEntity> =
         when (ordering.option) {
           LibraryOrderingOption.TITLE,
           LibraryOrderingOption.SERIES,
-          -> compareBy<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }
+          -> {
+            if (asc) {
+              compareBy<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+            } else {
+              compareByDescending<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
+            }
+          }
 
-          LibraryOrderingOption.AUTHOR -> compareBy<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+          LibraryOrderingOption.AUTHOR -> {
+            if (asc) {
+              compareBy<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+                .thenBy { it.title.lowercase(Locale.ROOT) }
+                .thenBy { it.id }
+            } else {
+              compareByDescending<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+                .thenByDescending { it.title.lowercase(Locale.ROOT) }
+                .thenBy { it.id }
+            }
+          }
 
-          LibraryOrderingOption.PUBLISHED_YEAR -> compareBy<CatalogBookEntity> { it.year.orEmpty() }
+          LibraryOrderingOption.PUBLISHED_YEAR -> {
+            compareBy<CatalogBookEntity, Int?>(yearNullsLast) { parsePublishedYear(it.year) }
+              .thenBy { it.title.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
+          }
 
-          LibraryOrderingOption.CREATED_AT -> compareBy<CatalogBookEntity> { it.addedAt }
+          LibraryOrderingOption.CREATED_AT -> {
+            compareBy<CatalogBookEntity, Long?>(longNullsLast) { it.addedAt.takeIf { ts -> ts > 0L } }
+              .thenBy { it.title.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
+          }
 
-          LibraryOrderingOption.UPDATED_AT -> compareBy<CatalogBookEntity> { it.updatedAt }
-        }.let { comparator ->
-          when (ordering.direction) {
-            LibraryOrderingDirection.ASCENDING -> comparator.thenBy { it.id }
-            LibraryOrderingDirection.DESCENDING -> comparator.reversed().thenBy { it.id }
+          LibraryOrderingOption.UPDATED_AT -> {
+            compareBy<CatalogBookEntity, Long?>(longNullsLast) { it.updatedAt.takeIf { ts -> ts > 0L } }
+              .thenBy { it.title.lowercase(Locale.ROOT) }
+              .thenBy { it.id }
           }
         }
 
@@ -602,6 +661,65 @@ class CatalogRepository
           .map { entity -> LibraryEntry.BookEntry(converter.toBook(entity)) }
 
       return (sortedSeries + sortedStandalone).page(pageSize = pageSize, pageNumber = page)
+    }
+
+    private suspend fun computeSeriesPublishedYears(
+      libraryId: String,
+      seriesEntities: List<CatalogSeriesEntity>,
+    ): Map<String, Int?> {
+      val knownSeriesNames = seriesEntities.mapTo(linkedSetOf()) { it.name }
+      val linksBySeriesId = dao.fetchBookSeriesLinksOfLibrary(libraryId).groupBy { it.seriesId }
+      val directBooks = dao.fetchSeriesBooksOfLibrary(libraryId)
+      val booksById = directBooks.associateByTo(linkedMapOf()) { it.id }
+
+      val missingLinkedIds =
+        linksBySeriesId.values
+          .asSequence()
+          .flatten()
+          .map { it.bookId }
+          .filter { it !in booksById }
+          .distinct()
+          .toList()
+      missingLinkedIds.chunked(CATALOG_SQLITE_VARIABLES_LIMIT).forEach { chunk ->
+        dao.fetchBooksByIds(chunk).forEach { book -> booksById[book.id] = book }
+      }
+
+      val fallbackBySeriesId = directBooks.groupBy { it.seriesId }
+      val result = HashMap<String, Int?>(seriesEntities.size)
+
+      for (series in seriesEntities) {
+        val members = linkedMapOf<String, Triple<CatalogBookEntity, Double?, Boolean>>()
+        linksBySeriesId[series.id].orEmpty().forEach { link ->
+          val book = booksById[link.bookId] ?: return@forEach
+          val rawSeq =
+            link.sequence?.trim()?.takeIf { it.isNotEmpty() }
+              ?: resolveSequenceForSeries(book.seriesNames, series.name, knownSeriesNames)
+          val seqVal = seriesSequenceValue(rawSeq)
+          members[book.id] = Triple(book, seqVal, seqVal != null && rawSeq?.contains('-') == true)
+        }
+        fallbackBySeriesId[series.id].orEmpty().forEach { book ->
+          if (book.id in members) return@forEach
+          val rawSeq = resolveSequenceForSeries(book.seriesNames, series.name, knownSeriesNames)
+          val seqVal = seriesSequenceValue(rawSeq)
+          members[book.id] = Triple(book, seqVal, seqVal != null && rawSeq?.contains('-') == true)
+        }
+
+        val firstSequencedYear =
+          members.values
+            .filter { it.second != null }
+            .minWithOrNull(
+              compareBy<Triple<CatalogBookEntity, Double?, Boolean>, Double?>(nullsLast()) { it.second }
+                .thenBy { it.third }
+                .thenBy { it.first.title.lowercase(Locale.ROOT) }
+                .thenBy { it.first.id },
+            )?.let { parsePublishedYear(it.first.year) }
+
+        result[series.id] =
+          firstSequencedYear
+            ?: members.values.mapNotNull { parsePublishedYear(it.first.year) }.minOrNull()
+      }
+
+      return result
     }
 
     private suspend fun fetchProjectedGroupingRows(libraryId: String): List<CatalogBookEntity> {

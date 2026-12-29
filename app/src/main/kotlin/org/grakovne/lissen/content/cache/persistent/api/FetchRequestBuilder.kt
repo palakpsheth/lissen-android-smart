@@ -35,8 +35,7 @@ class FetchRequestBuilder {
     val args = mutableListOf<Any>()
     val (join, whereClause) = clauses(args)
 
-    val field = "b.${resolveOrderField(orderField)}"
-    val direction = resolveOrderDirection(orderDirection)
+    val orderBy = buildOrderByClause(columnPrefix = "b.", field = orderField, direction = orderDirection)
 
     args.add(pageSize)
     args.add(pageNumber * pageSize)
@@ -47,7 +46,7 @@ class FetchRequestBuilder {
       FROM detailed_books b
       $join
       WHERE $whereClause
-      ORDER BY $field $direction
+      ORDER BY $orderBy
       LIMIT ? OFFSET ?
       """.trimIndent()
 

@@ -7,7 +7,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
+import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityConverter
@@ -50,7 +53,7 @@ class CachedBookGroupingTest {
     dao = db.cachedBookDao()
 
     preferences = mockk(relaxed = true)
-    every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+    every { preferences.getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
     every { preferences.getHideCompleted() } returns false
 
     repository =
@@ -76,6 +79,7 @@ class CachedBookGroupingTest {
     seriesJson: String? = null,
     narrator: String? = null,
     authorsJson: String? = null,
+    year: String? = null,
   ) = dao.upsertBook(
     BookEntity(
       id = id,
@@ -83,7 +87,7 @@ class CachedBookGroupingTest {
       subtitle = null,
       author = "Author $id",
       narrator = narrator,
-      year = null,
+      year = year,
       abstract = null,
       publisher = null,
       duration = 0,
@@ -328,6 +332,33 @@ class CachedBookGroupingTest {
       val page1 = repository.fetchBooks(LIBRARY, pageNumber = 1, pageSize = 2, libraryType = null, extraFilter = "authors" to "auth-1")
 
       assertEquals(setOf("a1", "a2", "a3"), (page0 + page1).map { it.id }.toSet())
+    }
+
+  @Test
+  fun publishedYearOrdering_sortsValidYearsAndKeepsMalformedOrNullYearsLastInAscAndDesc() =
+    runBlocking {
+      insert("b-8digit", "Eight Digit", year = "20201231")
+      insert("b-sci", "Scientific", year = "1e4")
+      insert("b-zero", "Zero", year = "0")
+      insert("b-empty", "Empty", year = "")
+      insert("b-null", "Null", year = null)
+      insert("b-1965", "Dune", seriesId = "ser-dune", seriesJson = """[{"title":"Dune","sequence":"1","id":"ser-dune"}]""", year = "1965")
+      insert("b-2017", "Children of Time", year = "2017")
+
+      every { preferences.getLibraryOrdering(LibraryGrouping.NONE) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.ASCENDING)
+      val flatAsc = repository.fetchBooks(LIBRARY, pageNumber = 0, pageSize = 20, libraryType = LibraryType.LIBRARY)
+      assertEquals(listOf("b-1965", "b-2017"), flatAsc.take(2).map { it.id })
+
+      every { preferences.getLibraryOrdering(LibraryGrouping.NONE) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      val flatDesc = repository.fetchBooks(LIBRARY, pageNumber = 0, pageSize = 20, libraryType = LibraryType.LIBRARY)
+      assertEquals(listOf("b-2017", "b-1965"), flatDesc.take(2).map { it.id })
+
+      every { preferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      val groupedDesc = repository.fetchLibraryGrouped(LIBRARY, pageSize = 20, pageNumber = 0, libraryType = LibraryType.LIBRARY)
+      assertEquals(listOf("b-2017", "ser-dune"), groupedDesc.items.take(2).map { it.keyOf() })
     }
 
   private fun detailedItem(genres: List<String>) =

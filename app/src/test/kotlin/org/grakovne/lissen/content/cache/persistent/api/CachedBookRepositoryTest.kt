@@ -9,7 +9,10 @@ import io.mockk.slot
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
+import org.grakovne.lissen.common.LibraryOrderingDirection
+import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityDetailedConverter
@@ -56,7 +59,7 @@ class CachedBookRepositoryTest {
 
   @BeforeEach
   fun setup() {
-    every { preferences.getLibraryOrdering() } returns LibraryOrderingConfiguration.default
+    every { preferences.getLibraryOrdering(any()) } returns LibraryOrderingConfiguration.default
     every { preferences.getHideCompleted() } returns false
 
     repository =
@@ -1151,6 +1154,23 @@ class CachedBookRepositoryTest {
         ),
       )
       assertTrue(entities.last().isFinished)
+    }
+
+  @Test
+  fun `fetchLibraryGrouped uses SERIES ordering and guards year aggregate with NULLS LAST`() =
+    runBlocking {
+      every { preferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
+      coEvery { bookDao.countRaw(any()) } returns 1
+      val querySlot = slot<SupportSQLiteQuery>()
+      coEvery { bookDao.fetchGroupedEntries(capture(querySlot)) } returns emptyList()
+
+      repository.fetchLibraryGrouped(LIBRARY_ID, pageSize = 20, pageNumber = 0, libraryType = LibraryType.LIBRARY)
+
+      val sql = querySlot.captured.sql
+      assertTrue(sql.contains("CASE WHEN MIN("), "Expected MIN(validYearSqlExpr) nulls-last guard, got: $sql")
+      assertTrue(sql.contains("IS NULL THEN 1 ELSE 0 END ASC"), "Expected NULLS LAST in DESC, got: $sql")
+      assertTrue(sql.contains("DESC"), "Expected DESC on year aggregate, got: $sql")
     }
 
   companion object {

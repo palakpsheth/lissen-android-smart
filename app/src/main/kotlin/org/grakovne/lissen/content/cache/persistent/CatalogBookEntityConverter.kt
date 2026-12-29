@@ -67,7 +67,7 @@ class CatalogBookEntityConverter
         seriesId = resolvedSeriesId,
         genresJson = encodeStringList(metadata.genres.orEmpty()),
         addedAt = item.addedAt ?: 0L,
-        updatedAt = item.updatedAt ?: item.ctimeMs ?: 0L,
+        updatedAt = item.updatedAt ?: item.mtimeMs ?: item.ctimeMs ?: 0L,
         syncedAt = now,
       )
     }
@@ -164,6 +164,9 @@ class CatalogBookEntityConverter
         series = entity.seriesNames,
         title = entity.title,
         author = entity.author,
+        publishedYear = entity.year,
+        createdAt = entity.addedAt.takeIf { it > 0L },
+        updatedAt = entity.updatedAt.takeIf { it > 0L },
       )
 
     fun toSeries(entity: CatalogSeriesEntity): CatalogSeries =
