@@ -1,5 +1,6 @@
 package org.grakovne.lissen.content.cache.persistent.api
 
+import androidx.sqlite.db.SupportSQLiteQuery
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -27,6 +28,7 @@ import org.grakovne.lissen.domain.BookProgress
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -294,6 +296,7 @@ class CatalogRepositoryUnitTest {
         )
       assertEquals(
         listOf(
+          LibraryEntry.NarratorEntry("Cast", "Cast", 1),
           LibraryEntry.NarratorEntry("Ray Porter", "Ray Porter", 1),
           LibraryEntry.NarratorEntry("Scott Brick", "Scott Brick", 2),
         ),
@@ -629,7 +632,7 @@ class CatalogRepositoryUnitTest {
           pageSize = 20,
         )
       assertEquals(
-        listOf("ser-1965", "ser-2015", "ser-null", "solo-1984", "solo-2019", "solo-bad"),
+        listOf("ser-1965", "solo-1984", "ser-2015", "solo-2019", "ser-null", "solo-bad"),
         asc.items.map {
           when (it) {
             is LibraryEntry.SeriesEntry -> it.id
@@ -649,7 +652,7 @@ class CatalogRepositoryUnitTest {
           pageSize = 20,
         )
       assertEquals(
-        listOf("ser-2015", "ser-1965", "ser-null", "solo-2019", "solo-1984", "solo-bad"),
+        listOf("solo-2019", "ser-2015", "solo-1984", "ser-1965", "ser-null", "solo-bad"),
         desc.items.map {
           when (it) {
             is LibraryEntry.SeriesEntry -> it.id
@@ -740,5 +743,338 @@ class CatalogRepositoryUnitTest {
       assertEquals("2017", saved.year)
       assertEquals(500L, saved.addedAt)
       assertEquals(800L, saved.updatedAt)
+    }
+
+  @Test
+  fun `hasCatalog checks fetchLastSyncedAt instead of row count`() =
+    runBlocking {
+      coEvery { catalogDao.fetchLastSyncedAt("lib-empty-synced") } returns 12_345L
+      coEvery { catalogDao.fetchLastSyncedAt("lib-unsynced") } returns null
+
+      assertTrue(repository.hasCatalog("lib-empty-synced"))
+      assertFalse(repository.hasCatalog("lib-unsynced"))
+      coVerify(exactly = 0) { catalogDao.countRaw(any()) }
+    }
+
+  @Test
+  fun `fetchRecentBooks maps rows and guards invalid or zero durations`() =
+    runBlocking {
+      coEvery { catalogDao.fetchRecentProgressForLibrary("lib-1", 10) } returns
+        listOf(
+          CatalogProgressRow("b1", "Normal", "Sub", "Author", 200.0, "Saga #1", 50.0, false, 5_000L),
+          CatalogProgressRow("b2", "Zero", null, "Author", 0.0, null, 15.0, false, 4_000L),
+          CatalogProgressRow("b3", "NaN", null, "Author", Double.NaN, null, 15.0, false, 3_000L),
+          CatalogProgressRow("b4", "Inf", null, "Author", Double.POSITIVE_INFINITY, null, 15.0, false, 2_000L),
+          CatalogProgressRow("b5", "Over", null, "Author", 100.0, null, 150.0, false, 1_000L),
+        )
+
+      val recent = repository.fetchRecentBooks("lib-1", limit = 10)
+      assertEquals(listOf("b1", "b2", "b3", "b4", "b5"), recent.map { it.id })
+      assertEquals(listOf(25, 0, 0, 0, 100), recent.map { it.listenedPercentage })
+      assertEquals("Saga #1", recent[0].seriesName)
+      assertEquals(5_000L, recent[0].listenedLastUpdate)
+
+      assertTrue(repository.fetchRecentBooks("lib-1", limit = 0).isEmpty())
+    }
+
+  @Test
+  fun `fetchLibraryPage SERIES interleaves series and standalone books by TITLE`() =
+    runBlocking {
+      coEvery { catalogDao.fetchSeriesOfLibrary("lib-1") } returns
+        listOf(
+          CatalogSeriesEntity("ser-b", "lib-1", "Beta Saga", "Author", 2, "[]", null, 0L, 0L),
+          CatalogSeriesEntity("ser-d", "lib-1", "Delta Saga", "Author", 2, "[]", null, 0L, 0L),
+        )
+      coEvery { catalogDao.fetchStandaloneBooksOfLibrary("lib-1") } returns
+        listOf(
+          CatalogBookEntity(id = "solo-a", title = "Alpha", duration = 100.0, libraryId = "lib-1"),
+          CatalogBookEntity(id = "solo-c", title = "Charlie", duration = 100.0, libraryId = "lib-1"),
+        )
+
+      val asc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.SERIES,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf("solo-a", "ser-b", "solo-c", "ser-d"),
+        asc.items.map {
+          when (it) {
+            is LibraryEntry.SeriesEntry -> it.id
+            is LibraryEntry.BookEntry -> it.book.id
+            else -> error("unexpected")
+          }
+        },
+      )
+
+      val desc =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.SERIES,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.DESCENDING),
+          hideCompleted = false,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf("ser-d", "solo-c", "ser-b", "solo-a"),
+        desc.items.map {
+          when (it) {
+            is LibraryEntry.SeriesEntry -> it.id
+            is LibraryEntry.BookEntry -> it.book.id
+            else -> error("unexpected")
+          }
+        },
+      )
+    }
+
+  @Test
+  fun `fetchLibraryPage SERIES hides finished standalone books and only hides series when all members are finished`() =
+    runBlocking {
+      coEvery { catalogDao.fetchSeriesOfLibrary("lib-1") } returns
+        listOf(
+          CatalogSeriesEntity("ser-done", "lib-1", "All Done", "Author", 2, "[]", null, 0L, 0L),
+          CatalogSeriesEntity("ser-partial", "lib-1", "Partial", "Author", 2, "[]", null, 0L, 0L),
+          CatalogSeriesEntity("ser-unread", "lib-1", "Unread", "Author", 1, "[]", null, 0L, 0L),
+        )
+      coEvery { catalogDao.fetchBookSeriesLinksOfLibrary("lib-1") } returns
+        listOf(
+          CatalogBookSeriesEntity("d1", "ser-done", "1"),
+          CatalogBookSeriesEntity("d2", "ser-done", "2"),
+          CatalogBookSeriesEntity("p1", "ser-partial", "1"),
+          CatalogBookSeriesEntity("p2", "ser-partial", "2"),
+          CatalogBookSeriesEntity("u1", "ser-unread", "1"),
+        )
+      coEvery { catalogDao.fetchSeriesBooksOfLibrary("lib-1") } returns emptyList()
+      coEvery { catalogDao.fetchStandaloneBooksOfLibrary("lib-1") } returns
+        listOf(
+          CatalogBookEntity(id = "solo-done", title = "Solo Done", duration = 100.0, libraryId = "lib-1"),
+          CatalogBookEntity(id = "solo-open", title = "Solo Open", duration = 100.0, libraryId = "lib-1"),
+        )
+      coEvery { catalogDao.fetchFinishedBookIdsForLibrary("lib-1") } returns listOf("d1", "d2", "p1", "solo-done")
+
+      val hidden =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.SERIES,
+          ordering = LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
+          hideCompleted = true,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf("ser-partial", "solo-open", "ser-unread"),
+        hidden.items.map {
+          when (it) {
+            is LibraryEntry.SeriesEntry -> it.id
+            is LibraryEntry.BookEntry -> it.book.id
+            else -> error("unexpected")
+          }
+        },
+      )
+    }
+
+  @Test
+  fun `fetchLibraryPage GENRE and NARRATOR apply hideCompleted SQL filter and split all narrators case-insensitively`() =
+    runBlocking {
+      val rows =
+        listOf(
+          CatalogBookEntity(
+            id = "b-finished",
+            title = "",
+            narrator = "Only Finished",
+            genresJson = """["Done Genre","Shared"]""",
+            duration = 0.0,
+            libraryId = "lib-1",
+          ),
+          CatalogBookEntity(
+            id = "b-open-1",
+            title = "",
+            narrator = "  Scott Brick , scott brick , Ray Porter , , Full Cast ",
+            genresJson = """["Shared","Sci-Fi"]""",
+            duration = 0.0,
+            libraryId = "lib-1",
+          ),
+          CatalogBookEntity(
+            id = "b-open-2",
+            title = "",
+            narrator = "ray porter",
+            genresJson = """["Sci-Fi"]""",
+            duration = 0.0,
+            libraryId = "lib-1",
+          ),
+        )
+      val finishedIds = setOf("b-finished")
+      val capturedQueries = mutableListOf<SupportSQLiteQuery>()
+      coEvery { catalogDao.fetchBooksRaw(capture(capturedQueries)) } answers {
+        val sql = firstArg<SupportSQLiteQuery>().sql
+        if (sql.contains("media_progress") && sql.contains("isFinished = 1")) {
+          rows.filterNot { it.id in finishedIds }
+        } else {
+          rows
+        }
+      }
+
+      val genresHidden =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.GENRE,
+          ordering = LibraryOrderingConfiguration.default,
+          hideCompleted = true,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf(
+          LibraryEntry.GenreEntry("Sci-Fi", "Sci-Fi", 2),
+          LibraryEntry.GenreEntry("Shared", "Shared", 1),
+        ),
+        genresHidden.items,
+      )
+
+      val narratorsHidden =
+        repository.fetchLibraryPage(
+          libraryId = "lib-1",
+          grouping = LibraryGrouping.NARRATOR,
+          ordering = LibraryOrderingConfiguration.default,
+          hideCompleted = true,
+          page = 0,
+          pageSize = 20,
+        )
+      assertEquals(
+        listOf(
+          LibraryEntry.NarratorEntry("Full Cast", "Full Cast", 1),
+          LibraryEntry.NarratorEntry("Ray Porter", "Ray Porter", 2),
+          LibraryEntry.NarratorEntry("Scott Brick", "Scott Brick", 1),
+        ),
+        narratorsHidden.items,
+      )
+
+      assertTrue(capturedQueries.all { it.sql.contains("media_progress") && it.sql.contains("isFinished = 1") })
+    }
+
+  @Test
+  fun `fetchGenreBooks and fetchNarratorBooks escape LIKE patterns and exact-match trimmed case-insensitively`() =
+    runBlocking {
+      val artBook =
+        CatalogBookEntity(
+          id = "b-art",
+          title = "Art History",
+          genresJson = """[" Art ","History"]""",
+          duration = 100.0,
+          libraryId = "lib-1",
+        )
+      val martialBook =
+        CatalogBookEntity(id = "b-martial", title = "Karate", genresJson = """["Martial Arts"]""", duration = 100.0, libraryId = "lib-1")
+      val specialGenreBook =
+        CatalogBookEntity(
+          id = "b-special",
+          title = "Special",
+          genresJson = """["100%_Sci\\Fi"]""",
+          duration = 100.0,
+          libraryId = "lib-1",
+        )
+      coEvery { catalogDao.fetchBooksByGenreLike("lib-1", "%art%") } returns listOf(artBook, martialBook)
+      coEvery { catalogDao.fetchBooksByGenreLike("lib-1", """%100\%\_Sci\\\\Fi%""") } returns listOf(specialGenreBook)
+
+      assertEquals(listOf("b-art"), repository.fetchGenreBooks("lib-1", "art").map { it.id })
+      assertEquals(listOf("b-special"), repository.fetchGenreBooks("lib-1", """100%_Sci\Fi""").map { it.id })
+      assertTrue(repository.fetchGenreBooks("lib-1", "   ").isEmpty())
+
+      val raySolo =
+        CatalogBookEntity(id = "n-ray", title = "Short", narrator = "Scott Brick,  Ray ", duration = 100.0, libraryId = "lib-1")
+      val rayPorter =
+        CatalogBookEntity(id = "n-porter", title = "Martian", narrator = "Ray Porter", duration = 100.0, libraryId = "lib-1")
+      val specialNarrator =
+        CatalogBookEntity(id = "n-special", title = "Spec", narrator = """100%_Nar\A""", duration = 100.0, libraryId = "lib-1")
+      coEvery { catalogDao.fetchBooksByNarratorLike("lib-1", "%ray%") } returns listOf(raySolo, rayPorter)
+      coEvery { catalogDao.fetchBooksByNarratorLike("lib-1", """%100\%\_Nar\\A%""") } returns listOf(specialNarrator)
+
+      assertEquals(listOf("n-ray"), repository.fetchNarratorBooks("lib-1", "ray").map { it.id })
+      assertEquals(listOf("n-special"), repository.fetchNarratorBooks("lib-1", """100%_Nar\A""").map { it.id })
+      assertTrue(repository.fetchNarratorBooks("lib-1", "   ").isEmpty())
+    }
+
+  @Test
+  fun `fetchLibraryPage caches grouping projections across pages and invalidates on writes and progress updates`() =
+    runBlocking {
+      coEvery { catalogDao.fetchLastSyncedAt("lib-1") } returns 1_000L
+      val rows =
+        listOf(
+          CatalogBookEntity(id = "b1", title = "", genresJson = """["A","B","C"]""", duration = 0.0, libraryId = "lib-1"),
+        )
+      coEvery { catalogDao.fetchBooksRaw(any()) } returns rows
+
+      val page0 = repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      val page1 = repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 1, 2)
+      assertEquals(listOf("A", "B"), page0.items.map { (it as LibraryEntry.GenreEntry).name })
+      assertEquals(listOf("C"), page1.items.map { (it as LibraryEntry.GenreEntry).name })
+      assertEquals(3, page0.totalItems)
+      coVerify(exactly = 1) { catalogDao.fetchBooksRaw(any()) }
+
+      // applyRemoteProgress invalidates hideCompleted = true entries without invalidating hideCompleted = false
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, true, 0, 2)
+      coVerify(exactly = 2) { catalogDao.fetchBooksRaw(any()) }
+
+      repository.applyRemoteProgress("lib-1", emptyList(), emptySet())
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 2) { catalogDao.fetchBooksRaw(any()) }
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, true, 0, 2)
+      coVerify(exactly = 3) { catalogDao.fetchBooksRaw(any()) }
+
+      // upsertBooks invalidates all entries for the library
+      repository.upsertBooks(listOf(Book("b2", null, null, "Two", "Author")), "lib-1", 2_000L)
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 4) { catalogDao.fetchBooksRaw(any()) }
+
+      // clearAll invalidates everything
+      repository.clearAll()
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 5) { catalogDao.fetchBooksRaw(any()) }
+
+      // Switching libraries evicts prior library cache entries
+      coEvery { catalogDao.fetchLastSyncedAt("lib-2") } returns 2_000L
+      repository.fetchLibraryPage("lib-2", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 6) { catalogDao.fetchBooksRaw(any()) }
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 7) { catalogDao.fetchBooksRaw(any()) }
+    }
+
+  @Test
+  fun `applyRemoteProgress excludes media_progress rows updated at or after fetchStartedAt from staleIds`() =
+    runBlocking {
+      val finishedMarkDao = mockk<CachedFinishedMarkDao>(relaxed = true)
+      val repoWithMarks = CatalogRepository(catalogDao, converter, cachedBookDao, finishedMarkDao)
+
+      coEvery { catalogDao.fetchBookIdsForLibrary("lib-1") } returns
+        listOf("b-remote", "b-old-stale", "b-boundary", "b-newer", "b-no-local")
+      coEvery { cachedBookDao.fetchBookIdsForLibrary("lib-1") } returns emptyList()
+      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } answers {
+        val requested = firstArg<List<String>>().toSet()
+        listOf(
+          MediaProgressEntity("b-old-stale", 20.0, false, lastUpdate = 999L),
+          MediaProgressEntity("b-boundary", 30.0, false, lastUpdate = 1_000L),
+          MediaProgressEntity("b-newer", 40.0, true, lastUpdate = 1_050L),
+        ).filter { it.bookId in requested }
+      }
+
+      val deletedProgressSlot = slot<List<String>>()
+      coEvery { cachedBookDao.deleteMediaProgress(capture(deletedProgressSlot)) } returns 2
+      val clearedMarksSlot = slot<List<String>>()
+      coEvery { finishedMarkDao.deleteSyncedByIds(capture(clearedMarksSlot)) } returns 2
+
+      repoWithMarks.applyRemoteProgress(
+        libraryId = "lib-1",
+        progress = listOf(BookProgress("b-remote", 50.0, 0.5, isFinished = true, lastUpdate = 900L)),
+        pendingBookIds = emptySet(),
+        fetchStartedAt = 1_000L,
+      )
+
+      assertEquals(setOf("b-old-stale", "b-no-local"), deletedProgressSlot.captured.toSet())
+      assertEquals(setOf("b-old-stale", "b-no-local"), clearedMarksSlot.captured.toSet())
     }
 }

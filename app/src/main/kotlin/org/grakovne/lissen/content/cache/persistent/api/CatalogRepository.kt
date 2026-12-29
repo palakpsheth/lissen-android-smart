@@ -37,12 +37,14 @@ import org.grakovne.lissen.domain.SeriesInProgressKind
 import org.grakovne.lissen.domain.page
 import timber.log.Timber
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
 
 private const val CATALOG_SQLITE_VARIABLES_LIMIT = 999
 private const val CATALOG_BULK_UPSERT_CHUNK_SIZE = 500
+private const val GROUPING_CACHE_MAX_ENTRIES = 8
 
 @Singleton
 class CatalogRepository
@@ -99,6 +101,34 @@ class CatalogRepository
       cachedFinishedMarkDao,
       outboxGate,
     )
+
+    private val groupingCacheLock = Any()
+    private val groupingCache =
+      LinkedHashMap<GroupingCacheKey, List<LibraryEntry>>(GROUPING_CACHE_MAX_ENTRIES + 1, 0.75f, true)
+    private val catalogCacheEpoch = AtomicLong(0L)
+    private val progressCacheEpoch = AtomicLong(0L)
+
+    fun invalidateGroupingCache(libraryId: String? = null) {
+      catalogCacheEpoch.incrementAndGet()
+      synchronized(groupingCacheLock) {
+        if (libraryId.isNullOrBlank()) {
+          groupingCache.clear()
+        } else {
+          groupingCache.keys.removeAll { it.libraryId == libraryId }
+        }
+      }
+    }
+
+    private fun invalidateHideCompletedGroupingCache(libraryId: String?) {
+      progressCacheEpoch.incrementAndGet()
+      synchronized(groupingCacheLock) {
+        if (libraryId.isNullOrBlank()) {
+          groupingCache.keys.removeAll { it.hideCompleted }
+        } else {
+          groupingCache.keys.removeAll { it.libraryId == libraryId && it.hideCompleted }
+        }
+      }
+    }
 
     suspend fun replaceCatalog(
       libraryId: String,
@@ -183,6 +213,7 @@ class CatalogRepository
         series = seriesEntities,
         now = now,
       )
+      invalidateGroupingCache(libraryId)
     }
 
     suspend fun upsertBooks(
@@ -280,6 +311,7 @@ class CatalogRepository
           dao.upsertBookSeries(chunk)
         }
       }
+      invalidateGroupingCache(libraryId)
     }
 
     suspend fun upsertLibraryEntries(
@@ -322,6 +354,7 @@ class CatalogRepository
           dao.upsertSeries(chunk)
         }
       }
+      invalidateGroupingCache(libraryId)
     }
 
     suspend fun upsertDetailedItem(
@@ -360,6 +393,7 @@ class CatalogRepository
       if (links.isNotEmpty()) {
         dao.upsertBookSeries(links)
       }
+      invalidateGroupingCache(merged.libraryId)
     }
 
     suspend fun upsertContinueListening(
@@ -395,6 +429,7 @@ class CatalogRepository
         }
       if (links.isNotEmpty()) {
         dao.upsertBookSeries(links)
+        invalidateGroupingCache(libraryId)
       }
     }
 
@@ -473,12 +508,54 @@ class CatalogRepository
     ): PagedItems<LibraryEntry> =
       when (grouping) {
         LibraryGrouping.NONE -> fetchBooksPage(libraryId, ordering, hideCompleted, page, pageSize)
-        LibraryGrouping.SERIES -> fetchSeriesPage(libraryId, ordering, page, pageSize)
-        LibraryGrouping.AUTHOR -> fetchAuthorsPage(libraryId, page, pageSize)
-        LibraryGrouping.GENRE -> fetchGenresPage(libraryId, page, pageSize)
-        LibraryGrouping.NARRATOR -> fetchNarratorsPage(libraryId, page, pageSize)
+        LibraryGrouping.SERIES -> fetchSeriesPage(libraryId, ordering, hideCompleted, page, pageSize)
+        LibraryGrouping.AUTHOR -> fetchAuthorsPage(libraryId, ordering, hideCompleted, page, pageSize)
+        LibraryGrouping.GENRE -> fetchGenresPage(libraryId, ordering, hideCompleted, page, pageSize)
+        LibraryGrouping.NARRATOR -> fetchNarratorsPage(libraryId, ordering, hideCompleted, page, pageSize)
         LibraryGrouping.PLAYLIST -> PagedItems(items = emptyList(), currentPage = page, totalItems = 0)
       }
+
+    private suspend fun cachedGroupingPage(
+      libraryId: String,
+      grouping: LibraryGrouping,
+      ordering: LibraryOrderingConfiguration,
+      hideCompleted: Boolean,
+      page: Int,
+      pageSize: Int,
+      compute: suspend () -> List<LibraryEntry>,
+    ): PagedItems<LibraryEntry> {
+      val lastSyncedAt = dao.fetchLastSyncedAt(libraryId)
+      val key =
+        GroupingCacheKey(
+          libraryId = libraryId,
+          lastSyncedAt = lastSyncedAt,
+          grouping = grouping,
+          ordering = ordering,
+          hideCompleted = hideCompleted,
+        )
+      val cached = synchronized(groupingCacheLock) { groupingCache[key] }
+      if (cached != null) {
+        return cached.page(pageSize = pageSize, pageNumber = page)
+      }
+
+      val catEpoch = catalogCacheEpoch.get()
+      val progEpoch = progressCacheEpoch.get()
+      val computed = compute()
+      synchronized(groupingCacheLock) {
+        if (catalogCacheEpoch.get() == catEpoch && (!hideCompleted || progressCacheEpoch.get() == progEpoch)) {
+          if (groupingCache.keys.any { it.libraryId != libraryId }) {
+            groupingCache.clear()
+          } else if (groupingCache.size >= GROUPING_CACHE_MAX_ENTRIES && key !in groupingCache) {
+            val oldestKey = groupingCache.keys.firstOrNull()
+            if (oldestKey != null) {
+              groupingCache.remove(oldestKey)
+            }
+          }
+          groupingCache[key] = computed
+        }
+      }
+      return computed.page(pageSize = pageSize, pageNumber = page)
+    }
 
     private suspend fun fetchBooksPage(
       libraryId: String,
@@ -540,68 +617,141 @@ class CatalogRepository
     private suspend fun fetchSeriesPage(
       libraryId: String,
       ordering: LibraryOrderingConfiguration,
+      hideCompleted: Boolean,
       page: Int,
       pageSize: Int,
-    ): PagedItems<LibraryEntry> {
-      val seriesEntities = dao.fetchSeriesOfLibrary(libraryId)
-      val standaloneBooks = dao.fetchStandaloneBooksOfLibrary(libraryId)
-      val seriesYearById =
-        if (ordering.option == LibraryOrderingOption.PUBLISHED_YEAR && seriesEntities.isNotEmpty()) {
-          computeSeriesPublishedYears(libraryId, seriesEntities)
-        } else {
-          emptyMap()
-        }
-
-      val seriesComparator =
-        catalogItemComparator<CatalogSeriesEntity>(
-          ordering = ordering,
-          idOf = { it.id },
-          titleOf = { it.name },
-          authorOf = { it.author },
-          yearOf = { seriesYearById[it.id] },
-          addedAtOf = { it.addedAt },
-          updatedAtOf = { it.updatedAt },
-        )
-
-      val bookComparator =
-        catalogItemComparator<CatalogBookEntity>(
-          ordering = ordering,
-          idOf = { it.id },
-          titleOf = { it.title },
-          authorOf = { it.author },
-          yearOf = { parsePublishedYear(it.year) },
-          addedAtOf = { it.addedAt },
-          updatedAtOf = { it.updatedAt },
-        )
-
-      val sortedSeries =
-        seriesEntities
-          .sortedWith(seriesComparator)
-          .map { entity ->
-            LibraryEntry.SeriesEntry(
-              id = entity.id,
-              title = entity.name,
-              author = entity.author,
-              bookCount = entity.bookCount,
-              coverItemIds = converter.decodeStringList(entity.coverItemIds),
-            )
+    ): PagedItems<LibraryEntry> =
+      cachedGroupingPage(
+        libraryId = libraryId,
+        grouping = LibraryGrouping.SERIES,
+        ordering = ordering,
+        hideCompleted = hideCompleted,
+        page = page,
+        pageSize = pageSize,
+      ) {
+        val allSeries = dao.fetchSeriesOfLibrary(libraryId)
+        val allStandalone = dao.fetchStandaloneBooksOfLibrary(libraryId)
+        val finishedIds =
+          if (hideCompleted) {
+            dao.fetchFinishedBookIdsForLibrary(libraryId).toSet()
+          } else {
+            emptySet()
           }
 
-      val sortedStandalone =
-        standaloneBooks
-          .sortedWith(bookComparator)
-          .map { entity -> LibraryEntry.BookEntry(converter.toBook(entity)) }
+        val needsLinksAndDirectBooks =
+          allSeries.isNotEmpty() &&
+            (finishedIds.isNotEmpty() || ordering.option == LibraryOrderingOption.PUBLISHED_YEAR)
+        val linksBySeriesId =
+          if (needsLinksAndDirectBooks) {
+            dao.fetchBookSeriesLinksOfLibrary(libraryId).groupBy { it.seriesId }
+          } else {
+            emptyMap()
+          }
+        val directBooks =
+          if (needsLinksAndDirectBooks) {
+            dao.fetchSeriesBooksOfLibrary(libraryId)
+          } else {
+            emptyList()
+          }
+        val directBooksBySeriesId = directBooks.groupBy { it.seriesId }
 
-      return (sortedSeries + sortedStandalone).page(pageSize = pageSize, pageNumber = page)
-    }
+        val visibleSeries =
+          if (finishedIds.isEmpty()) {
+            allSeries
+          } else {
+            allSeries.filterNot { series ->
+              val knownMemberIds =
+                buildSet {
+                  linksBySeriesId[series.id].orEmpty().forEach { add(it.bookId) }
+                  directBooksBySeriesId[series.id].orEmpty().forEach { add(it.id) }
+                }
+              val effectiveMemberIds =
+                knownMemberIds.ifEmpty {
+                  val coverIds = converter.decodeStringList(series.coverItemIds)
+                  if (series.bookCount > 0 && coverIds.size >= series.bookCount) coverIds.toSet() else emptySet()
+                }
+              effectiveMemberIds.isNotEmpty() && effectiveMemberIds.all { it in finishedIds }
+            }
+          }
+
+        val visibleStandalone =
+          if (finishedIds.isEmpty()) {
+            allStandalone
+          } else {
+            allStandalone.filterNot { it.id in finishedIds }
+          }
+
+        val seriesYearById =
+          if (ordering.option == LibraryOrderingOption.PUBLISHED_YEAR && visibleSeries.isNotEmpty()) {
+            computeSeriesPublishedYears(
+              seriesEntities = visibleSeries,
+              knownSeriesNames = allSeries.mapTo(linkedSetOf()) { it.name },
+              linksBySeriesId = linksBySeriesId,
+              directBooks = directBooks,
+              fallbackBySeriesId = directBooksBySeriesId,
+            )
+          } else {
+            emptyMap()
+          }
+
+        val unifiedEntries =
+          ArrayList<UnifiedSeriesEntry>(visibleSeries.size + visibleStandalone.size).apply {
+            visibleSeries.forEach { entity ->
+              add(
+                UnifiedSeriesEntry(
+                  id = entity.id,
+                  title = entity.name,
+                  author = entity.author,
+                  year = seriesYearById[entity.id],
+                  addedAt = entity.addedAt,
+                  updatedAt = entity.updatedAt,
+                  entry =
+                    LibraryEntry.SeriesEntry(
+                      id = entity.id,
+                      title = entity.name,
+                      author = entity.author,
+                      bookCount = entity.bookCount,
+                      coverItemIds = converter.decodeStringList(entity.coverItemIds),
+                    ),
+                ),
+              )
+            }
+            visibleStandalone.forEach { entity ->
+              add(
+                UnifiedSeriesEntry(
+                  id = entity.id,
+                  title = entity.title,
+                  author = entity.author,
+                  year = parsePublishedYear(entity.year),
+                  addedAt = entity.addedAt,
+                  updatedAt = entity.updatedAt,
+                  entry = LibraryEntry.BookEntry(converter.toBook(entity)),
+                ),
+              )
+            }
+          }
+
+        val comparator =
+          catalogItemComparator<UnifiedSeriesEntry>(
+            ordering = ordering,
+            idOf = { it.id },
+            titleOf = { it.title },
+            authorOf = { it.author },
+            yearOf = { it.year },
+            addedAtOf = { it.addedAt },
+            updatedAtOf = { it.updatedAt },
+          )
+
+        unifiedEntries.sortedWith(comparator).map { it.entry }
+      }
 
     private suspend fun computeSeriesPublishedYears(
-      libraryId: String,
       seriesEntities: List<CatalogSeriesEntity>,
+      knownSeriesNames: Set<String>,
+      linksBySeriesId: Map<String, List<CatalogBookSeriesEntity>>,
+      directBooks: List<CatalogBookEntity>,
+      fallbackBySeriesId: Map<String?, List<CatalogBookEntity>>,
     ): Map<String, Int?> {
-      val knownSeriesNames = seriesEntities.mapTo(linkedSetOf()) { it.name }
-      val linksBySeriesId = dao.fetchBookSeriesLinksOfLibrary(libraryId).groupBy { it.seriesId }
-      val directBooks = dao.fetchSeriesBooksOfLibrary(libraryId)
       val booksById = directBooks.associateByTo(linkedMapOf()) { it.id }
 
       val missingLinkedIds =
@@ -616,7 +766,6 @@ class CatalogRepository
         dao.fetchBooksByIds(chunk).forEach { book -> booksById[book.id] = book }
       }
 
-      val fallbackBySeriesId = directBooks.groupBy { it.seriesId }
       val result = HashMap<String, Int?>(seriesEntities.size)
 
       for (series in seriesEntities) {
@@ -654,7 +803,16 @@ class CatalogRepository
       return result
     }
 
-    private suspend fun fetchProjectedGroupingRows(libraryId: String): List<CatalogBookEntity> {
+    private suspend fun fetchProjectedGroupingRows(
+      libraryId: String,
+      hideCompleted: Boolean = false,
+    ): List<CatalogBookEntity> {
+      val hideFilter =
+        if (hideCompleted) {
+          " AND NOT EXISTS (SELECT 1 FROM media_progress mp WHERE mp.bookId = catalog_books.id AND mp.isFinished = 1)"
+        } else {
+          ""
+        }
       val sql =
         """
         SELECT id,
@@ -675,7 +833,7 @@ class CatalogRepository
                0 AS updatedAt,
                0 AS syncedAt
         FROM catalog_books
-        WHERE libraryId = ?
+        WHERE libraryId = ?$hideFilter
         """.trimIndent()
 
       return dao.fetchBooksRaw(SimpleSQLiteQuery(sql, arrayOf<Any>(libraryId)))
@@ -683,31 +841,38 @@ class CatalogRepository
 
     private suspend fun fetchAuthorsPage(
       libraryId: String,
+      ordering: LibraryOrderingConfiguration,
+      hideCompleted: Boolean,
       page: Int,
       pageSize: Int,
-    ): PagedItems<LibraryEntry> {
-      val canonicalByLower = linkedMapOf<String, String>()
-      val counts = linkedMapOf<String, Int>()
-      for (row in fetchProjectedGroupingRows(libraryId)) {
-        val seenInBook = hashSetOf<String>()
-        row.author
-          ?.split(",")
-          ?.forEach { raw ->
-            val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
-            val lower = segment.lowercase(Locale.ROOT)
-            if (seenInBook.add(lower)) {
-              val canonical = canonicalByLower.getOrPut(lower) { segment }
-              counts[canonical] = (counts[canonical] ?: 0) + 1
+    ): PagedItems<LibraryEntry> =
+      cachedGroupingPage(
+        libraryId = libraryId,
+        grouping = LibraryGrouping.AUTHOR,
+        ordering = ordering,
+        hideCompleted = hideCompleted,
+        page = page,
+        pageSize = pageSize,
+      ) {
+        val canonicalByLower = linkedMapOf<String, String>()
+        val counts = linkedMapOf<String, Int>()
+        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
+          val seenInBook = hashSetOf<String>()
+          row.author
+            ?.split(",")
+            ?.forEach { raw ->
+              val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
+              val lower = segment.lowercase(Locale.ROOT)
+              if (seenInBook.add(lower)) {
+                val canonical = canonicalByLower.getOrPut(lower) { segment }
+                counts[canonical] = (counts[canonical] ?: 0) + 1
+              }
             }
-          }
-      }
+        }
 
-      val entries =
         sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.AuthorEntry(id = name, name = name, bookCount = count) }
-
-      return entries.page(pageSize = pageSize, pageNumber = page)
-    }
+      }
 
     suspend fun fetchAuthorBooks(
       libraryId: String,
@@ -724,48 +889,106 @@ class CatalogRepository
         }.map(converter::toBook)
     }
 
+    suspend fun fetchGenreBooks(
+      libraryId: String,
+      genre: String,
+    ): List<Book> {
+      val target = genre.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
+      val jsonToken = converter.encodeStringList(listOf(target)).removePrefix("[\"").removeSuffix("\"]")
+      val escaped = escapeLikeQuery(jsonToken)
+      return dao
+        .fetchBooksByGenreLike(libraryId = libraryId, pattern = "%$escaped%")
+        .filter { entity ->
+          converter
+            .decodeStringList(entity.genresJson)
+            .any { candidate -> candidate.trim().equals(target, ignoreCase = true) }
+        }.map(converter::toBook)
+    }
+
+    suspend fun fetchNarratorBooks(
+      libraryId: String,
+      narrator: String,
+    ): List<Book> {
+      val target = narrator.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
+      val escaped = escapeLikeQuery(target)
+      return dao
+        .fetchBooksByNarratorLike(libraryId = libraryId, pattern = "%$escaped%")
+        .filter { entity ->
+          entity.narrator
+            ?.split(",")
+            ?.any { segment -> segment.trim().equals(target, ignoreCase = true) } == true
+        }.map(converter::toBook)
+    }
+
     private suspend fun fetchGenresPage(
       libraryId: String,
+      ordering: LibraryOrderingConfiguration,
+      hideCompleted: Boolean,
       page: Int,
       pageSize: Int,
-    ): PagedItems<LibraryEntry> {
-      val counts = linkedMapOf<String, Int>()
-      for (row in fetchProjectedGroupingRows(libraryId)) {
-        converter
-          .decodeStringList(row.genresJson)
-          .asSequence()
-          .map { it.trim() }
-          .filter { it.isNotEmpty() }
-          .distinct()
-          .forEach { genre ->
-            counts[genre] = (counts[genre] ?: 0) + 1
-          }
-      }
+    ): PagedItems<LibraryEntry> =
+      cachedGroupingPage(
+        libraryId = libraryId,
+        grouping = LibraryGrouping.GENRE,
+        ordering = ordering,
+        hideCompleted = hideCompleted,
+        page = page,
+        pageSize = pageSize,
+      ) {
+        val canonicalByLower = linkedMapOf<String, String>()
+        val counts = linkedMapOf<String, Int>()
+        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
+          val seenInBook = hashSetOf<String>()
+          converter
+            .decodeStringList(row.genresJson)
+            .forEach { raw ->
+              val genre = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
+              val lower = genre.lowercase(Locale.ROOT)
+              if (seenInBook.add(lower)) {
+                val canonical = canonicalByLower.getOrPut(lower) { genre }
+                counts[canonical] = (counts[canonical] ?: 0) + 1
+              }
+            }
+        }
 
-      val entries =
         sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.GenreEntry(id = name, name = name, bookCount = count) }
-
-      return entries.page(pageSize = pageSize, pageNumber = page)
-    }
+      }
 
     private suspend fun fetchNarratorsPage(
       libraryId: String,
+      ordering: LibraryOrderingConfiguration,
+      hideCompleted: Boolean,
       page: Int,
       pageSize: Int,
-    ): PagedItems<LibraryEntry> {
-      val counts = linkedMapOf<String, Int>()
-      for (row in fetchProjectedGroupingRows(libraryId)) {
-        val primary = firstSegment(row.narrator) ?: continue
-        counts[primary] = (counts[primary] ?: 0) + 1
-      }
+    ): PagedItems<LibraryEntry> =
+      cachedGroupingPage(
+        libraryId = libraryId,
+        grouping = LibraryGrouping.NARRATOR,
+        ordering = ordering,
+        hideCompleted = hideCompleted,
+        page = page,
+        pageSize = pageSize,
+      ) {
+        val canonicalByLower = linkedMapOf<String, String>()
+        val counts = linkedMapOf<String, Int>()
+        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
+          val seenInBook = hashSetOf<String>()
+          row.narrator
+            ?.split(",")
+            ?.forEach { raw ->
+              val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
+              val lower = segment.lowercase(Locale.ROOT)
+              if (seenInBook.add(lower)) {
+                val canonical = canonicalByLower.getOrPut(lower) { segment }
+                counts[canonical] = (counts[canonical] ?: 0) + 1
+              }
+            }
+        }
 
-      val entries =
         sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.NarratorEntry(id = name, name = name, bookCount = count) }
-
-      return entries.page(pageSize = pageSize, pageNumber = page)
-    }
+      }
 
     private fun <T> catalogItemComparator(
       ordering: LibraryOrderingConfiguration,
@@ -825,13 +1048,6 @@ class CatalogRepository
     private fun sortByName(entries: List<Map.Entry<String, Int>>): List<Map.Entry<String, Int>> =
       entries.sortedWith(compareBy<Map.Entry<String, Int>> { it.key.lowercase(Locale.ROOT) }.thenBy { it.key })
 
-    private fun firstSegment(raw: String?): String? =
-      raw
-        ?.split(",")
-        ?.firstOrNull()
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() }
-
     suspend fun searchBooks(
       libraryId: String,
       query: String,
@@ -844,6 +1060,35 @@ class CatalogRepository
         .searchBooks(libraryId = libraryId, pattern = "%$escaped%", limit = limit)
         .map(converter::toBook)
     }
+
+    suspend fun fetchRecentBooks(
+      libraryId: String,
+      limit: Int = 10,
+    ): List<RecentBook> {
+      if (limit <= 0) return emptyList()
+
+      return dao
+        .fetchRecentProgressForLibrary(libraryId = libraryId, limit = limit)
+        .map { row ->
+          val percentage =
+            if (row.duration.isFinite() && row.duration > 0.0 && row.currentTime.isFinite()) {
+              ((row.currentTime / row.duration) * 100.0).coerceIn(0.0, 100.0).roundToInt()
+            } else {
+              0
+            }
+          RecentBook(
+            id = row.bookId,
+            title = row.title,
+            subtitle = row.subtitle,
+            author = row.author,
+            listenedPercentage = percentage,
+            listenedLastUpdate = row.lastUpdate,
+            seriesName = row.seriesNames?.trim()?.takeIf { it.isNotEmpty() },
+          )
+        }
+    }
+
+    suspend fun fetchFinishedBookIds(libraryId: String): Set<String> = dao.fetchFinishedBookIdsForLibrary(libraryId).toSet()
 
     suspend fun fetchSeriesInProgress(
       libraryId: String,
@@ -964,6 +1209,7 @@ class CatalogRepository
       libraryId: String,
       progress: List<BookProgress>,
       pendingBookIds: Set<String>,
+      fetchStartedAt: Long = Long.MAX_VALUE,
     ) {
       val remoteBookIds =
         progress
@@ -1023,8 +1269,20 @@ class CatalogRepository
                   addAll(dao.fetchBookIdsForLibrary(libraryId))
                   addAll(cachedBookDao.fetchBookIdsForLibrary(libraryId))
                 }
-              knownLibraryBookIds.filter { bookId ->
-                bookId !in remoteBookIds && bookId !in pendingBookIds
+              val candidateStaleIds =
+                knownLibraryBookIds.filter { bookId ->
+                  bookId !in remoteBookIds && bookId !in pendingBookIds
+                }
+              if (candidateStaleIds.isEmpty() || fetchStartedAt == Long.MAX_VALUE) {
+                candidateStaleIds
+              } else {
+                val protectedByTimestamp =
+                  candidateStaleIds
+                    .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
+                    .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
+                    .filter { it.lastUpdate >= fetchStartedAt }
+                    .mapTo(hashSetOf()) { it.bookId }
+                candidateStaleIds.filterNot { it in protectedByTimestamp }
               }
             }
 
@@ -1052,12 +1310,15 @@ class CatalogRepository
           applyBlock()
         }
       }
+      invalidateHideCompletedGroupingCache(libraryId)
     }
 
     suspend fun findSeriesIdByName(
       libraryId: String,
       name: String,
     ): String? = dao.findSeriesIdByName(libraryId, name)
+
+    suspend fun hasCatalog(libraryId: String): Boolean = dao.fetchLastSyncedAt(libraryId) != null
 
     suspend fun lastSyncedAt(libraryId: String): Long? = dao.fetchLastSyncedAt(libraryId)
 
@@ -1066,10 +1327,12 @@ class CatalogRepository
       now: Long,
     ) {
       dao.upsertState(CatalogStateEntity(libraryId = libraryId, lastSyncedAt = now))
+      invalidateGroupingCache(libraryId)
     }
 
     suspend fun clearAll() {
       dao.clearAll()
+      invalidateGroupingCache()
     }
 
     private fun resolveSequenceForSeries(
@@ -1117,4 +1380,22 @@ class CatalogRepository
           append(ch)
         }
       }
+
+    private data class GroupingCacheKey(
+      val libraryId: String,
+      val lastSyncedAt: Long?,
+      val grouping: LibraryGrouping,
+      val ordering: LibraryOrderingConfiguration,
+      val hideCompleted: Boolean,
+    )
+
+    private data class UnifiedSeriesEntry(
+      val id: String,
+      val title: String,
+      val author: String?,
+      val year: Int?,
+      val addedAt: Long,
+      val updatedAt: Long,
+      val entry: LibraryEntry,
+    )
   }
