@@ -461,7 +461,7 @@ class LibraryGridComposableTest {
         series = "Children of Time #01",
         title = "Children of Time",
         author = "Adrian Tchaikovsky",
-        publishedYear = "2017",
+        publishedYear = "2017-05-14",
       )
     val duneBook =
       Book(
@@ -488,7 +488,7 @@ class LibraryGridComposableTest {
         series = "Dune #02",
         title = "Dune Messiah",
         author = "Frank Herbert",
-        publishedYear = null,
+        publishedYear = "Unknown",
       )
     val noYearNoSeries =
       Book(
@@ -497,7 +497,7 @@ class LibraryGridComposableTest {
         series = null,
         title = "Cage of Souls",
         author = "Adrian Tchaikovsky",
-        publishedYear = "   ",
+        publishedYear = "0",
       )
 
     var activeGrouping by mutableStateOf(LibraryGrouping.AUTHOR)

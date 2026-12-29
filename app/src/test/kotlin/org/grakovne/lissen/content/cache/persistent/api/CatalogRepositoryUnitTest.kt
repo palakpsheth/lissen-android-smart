@@ -703,18 +703,12 @@ class CatalogRepositoryUnitTest {
 
       coEvery { catalogDao.fetchBooksByAuthorLike("lib-1", "%Anne McCaffrey%") } returns rows
       coEvery { catalogDao.fetchBooksByAuthorLike("lib-1", "%Ann%") } returns rows
-      coEvery { cachedBookDao.fetchMediaProgress(any<List<String>>()) } returns
-        listOf(MediaProgressEntity("pern-1", 100.0, isFinished = true, lastUpdate = 10L))
 
       assertEquals(
         listOf("pern-collab", "pern-1"),
-        repository.fetchAuthorBooks("lib-1", "Anne McCaffrey", hideCompleted = false).map { it.id },
+        repository.fetchAuthorBooks("lib-1", "Anne McCaffrey").map { it.id },
       )
-      assertEquals(
-        listOf("pern-collab"),
-        repository.fetchAuthorBooks("lib-1", "Anne McCaffrey", hideCompleted = true).map { it.id },
-      )
-      assertTrue(repository.fetchAuthorBooks("lib-1", "Ann", hideCompleted = false).isEmpty())
+      assertTrue(repository.fetchAuthorBooks("lib-1", "Ann").isEmpty())
     }
 
   @Test

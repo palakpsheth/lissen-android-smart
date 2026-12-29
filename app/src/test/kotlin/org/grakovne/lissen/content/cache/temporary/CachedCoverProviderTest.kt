@@ -102,10 +102,25 @@ class CachedCoverProviderTest {
     assertEquals("PORTRAIT_V2", v2.data.readText())
     coVerify(exactly = 2) { channel.fetchAuthorCover("aut-1") }
 
-    // Portrait deleted on server (updatedAt advances to 3_000L and /image returns 404) -> evicts stale disk file
+    // Transient NetworkError after updatedAt bump -> preserves PORTRAIT_V2 + old .ver stamp on disk
+    coEvery { channel.fetchAuthorCover("aut-1") } returns OperationResult.Error(OperationError.NetworkError)
+    val preserved = provider.provideAuthorCover(channel, "aut-1", updatedAt = 2_500L) as OperationResult.Success
+    assertEquals("PORTRAIT_V2", preserved.data.readText())
+    assertEquals("PORTRAIT_V2", properties.provideCoverPath("aut-1").readText())
+
+    // Subsequent retry at the same bumped updatedAt (2_500L) still refreshes because .ver stayed at 2_000L
+    coEvery { channel.fetchAuthorCover("aut-1") } answers {
+      OperationResult.Success(File(dir, "net-2b.jpg").apply { writeText("PORTRAIT_V2_5") })
+    }
+    val v2Refreshed = provider.provideAuthorCover(channel, "aut-1", updatedAt = 2_500L) as OperationResult.Success
+    assertEquals("PORTRAIT_V2_5", v2Refreshed.data.readText())
+
+    // Portrait deleted on server (updatedAt advances to 3_000L and /image returns 404) -> evicts stale disk file & stamp
     coEvery { channel.fetchAuthorCover("aut-1") } returns OperationResult.Error(OperationError.NotFoundError)
     val deleted = provider.provideAuthorCover(channel, "aut-1", updatedAt = 3_000L)
     assertInstanceOf(OperationResult.Error::class.java, deleted)
+    assertEquals(OperationError.NotFoundError, (deleted as OperationResult.Error).code)
     assertFalse(properties.provideCoverPath("aut-1").exists())
+    assertFalse(File(properties.provideCoverPath("aut-1").parentFile, "${properties.provideCoverPath("aut-1").name}.ver").exists())
   }
 }

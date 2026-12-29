@@ -552,95 +552,27 @@ class CatalogRepository
           emptyMap()
         }
 
-      val asc = ordering.direction == LibraryOrderingDirection.ASCENDING
-      val yearNullsLast: Comparator<Int?> = if (asc) nullsLast() else nullsLast(reverseOrder())
-      val longNullsLast: Comparator<Long?> = if (asc) nullsLast() else nullsLast(reverseOrder())
+      val seriesComparator =
+        catalogItemComparator<CatalogSeriesEntity>(
+          ordering = ordering,
+          idOf = { it.id },
+          titleOf = { it.name },
+          authorOf = { it.author },
+          yearOf = { seriesYearById[it.id] },
+          addedAtOf = { it.addedAt },
+          updatedAtOf = { it.updatedAt },
+        )
 
-      val seriesComparator: Comparator<CatalogSeriesEntity> =
-        when (ordering.option) {
-          LibraryOrderingOption.TITLE,
-          LibraryOrderingOption.SERIES,
-          -> {
-            if (asc) {
-              compareBy<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }.thenBy { it.id }
-            } else {
-              compareByDescending<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }.thenBy { it.id }
-            }
-          }
-
-          LibraryOrderingOption.AUTHOR -> {
-            if (asc) {
-              compareBy<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
-                .thenBy { it.name.lowercase(Locale.ROOT) }
-                .thenBy { it.id }
-            } else {
-              compareByDescending<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
-                .thenByDescending { it.name.lowercase(Locale.ROOT) }
-                .thenBy { it.id }
-            }
-          }
-
-          LibraryOrderingOption.PUBLISHED_YEAR -> {
-            compareBy<CatalogSeriesEntity, Int?>(yearNullsLast) { seriesYearById[it.id] }
-              .thenBy { it.name.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-
-          LibraryOrderingOption.CREATED_AT -> {
-            compareBy<CatalogSeriesEntity, Long?>(longNullsLast) { it.addedAt.takeIf { ts -> ts > 0L } }
-              .thenBy { it.name.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-
-          LibraryOrderingOption.UPDATED_AT -> {
-            compareBy<CatalogSeriesEntity, Long?>(longNullsLast) { it.updatedAt.takeIf { ts -> ts > 0L } }
-              .thenBy { it.name.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-        }
-
-      val bookComparator: Comparator<CatalogBookEntity> =
-        when (ordering.option) {
-          LibraryOrderingOption.TITLE,
-          LibraryOrderingOption.SERIES,
-          -> {
-            if (asc) {
-              compareBy<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
-            } else {
-              compareByDescending<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }.thenBy { it.id }
-            }
-          }
-
-          LibraryOrderingOption.AUTHOR -> {
-            if (asc) {
-              compareBy<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
-                .thenBy { it.title.lowercase(Locale.ROOT) }
-                .thenBy { it.id }
-            } else {
-              compareByDescending<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
-                .thenByDescending { it.title.lowercase(Locale.ROOT) }
-                .thenBy { it.id }
-            }
-          }
-
-          LibraryOrderingOption.PUBLISHED_YEAR -> {
-            compareBy<CatalogBookEntity, Int?>(yearNullsLast) { parsePublishedYear(it.year) }
-              .thenBy { it.title.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-
-          LibraryOrderingOption.CREATED_AT -> {
-            compareBy<CatalogBookEntity, Long?>(longNullsLast) { it.addedAt.takeIf { ts -> ts > 0L } }
-              .thenBy { it.title.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-
-          LibraryOrderingOption.UPDATED_AT -> {
-            compareBy<CatalogBookEntity, Long?>(longNullsLast) { it.updatedAt.takeIf { ts -> ts > 0L } }
-              .thenBy { it.title.lowercase(Locale.ROOT) }
-              .thenBy { it.id }
-          }
-        }
+      val bookComparator =
+        catalogItemComparator<CatalogBookEntity>(
+          ordering = ordering,
+          idOf = { it.id },
+          titleOf = { it.title },
+          authorOf = { it.author },
+          yearOf = { parsePublishedYear(it.year) },
+          addedAtOf = { it.addedAt },
+          updatedAtOf = { it.updatedAt },
+        )
 
       val sortedSeries =
         seriesEntities
@@ -771,7 +703,7 @@ class CatalogRepository
       }
 
       val entries =
-        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
+        sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.AuthorEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)
@@ -780,36 +712,16 @@ class CatalogRepository
     suspend fun fetchAuthorBooks(
       libraryId: String,
       authorName: String,
-      hideCompleted: Boolean = false,
     ): List<Book> {
       val target = authorName.trim().takeIf { it.isNotEmpty() } ?: return emptyList()
       val escaped = escapeLikeQuery(target)
-      val matched =
-        dao
-          .fetchBooksByAuthorLike(libraryId = libraryId, pattern = "%$escaped%")
-          .filter { entity ->
-            entity.author
-              ?.split(",")
-              ?.any { segment -> segment.trim().equals(target, ignoreCase = true) } == true
-          }
-
-      if (matched.isEmpty()) return emptyList()
-
-      val visible =
-        if (hideCompleted) {
-          val finishedIds =
-            matched
-              .map { it.id }
-              .chunked(CATALOG_SQLITE_VARIABLES_LIMIT)
-              .flatMap { chunk -> cachedBookDao.fetchMediaProgress(chunk) }
-              .filter { it.isFinished }
-              .mapTo(hashSetOf()) { it.bookId }
-          matched.filter { it.id !in finishedIds }
-        } else {
-          matched
-        }
-
-      return visible.map(converter::toBook)
+      return dao
+        .fetchBooksByAuthorLike(libraryId = libraryId, pattern = "%$escaped%")
+        .filter { entity ->
+          entity.author
+            ?.split(",")
+            ?.any { segment -> segment.trim().equals(target, ignoreCase = true) } == true
+        }.map(converter::toBook)
     }
 
     private suspend fun fetchGenresPage(
@@ -831,7 +743,7 @@ class CatalogRepository
       }
 
       val entries =
-        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
+        sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.GenreEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)
@@ -849,22 +761,69 @@ class CatalogRepository
       }
 
       val entries =
-        sortByName(counts.entries.toList(), LibraryOrderingDirection.ASCENDING)
+        sortByName(counts.entries.toList())
           .map { (name, count) -> LibraryEntry.NarratorEntry(id = name, name = name, bookCount = count) }
 
       return entries.page(pageSize = pageSize, pageNumber = page)
     }
 
-    private fun sortByName(
-      entries: List<Map.Entry<String, Int>>,
-      direction: LibraryOrderingDirection,
-    ): List<Map.Entry<String, Int>> {
-      val comparator = compareBy<Map.Entry<String, Int>> { it.key.lowercase(Locale.ROOT) }.thenBy { it.key }
-      return when (direction) {
-        LibraryOrderingDirection.ASCENDING -> entries.sortedWith(comparator)
-        LibraryOrderingDirection.DESCENDING -> entries.sortedWith(comparator.reversed())
+    private fun <T> catalogItemComparator(
+      ordering: LibraryOrderingConfiguration,
+      idOf: (T) -> String,
+      titleOf: (T) -> String,
+      authorOf: (T) -> String?,
+      yearOf: (T) -> Int?,
+      addedAtOf: (T) -> Long,
+      updatedAtOf: (T) -> Long,
+    ): Comparator<T> {
+      val asc = ordering.direction == LibraryOrderingDirection.ASCENDING
+      val yearNullsLast: Comparator<Int?> = if (asc) nullsLast() else nullsLast(reverseOrder())
+      val longNullsLast: Comparator<Long?> = if (asc) nullsLast() else nullsLast(reverseOrder())
+      return when (ordering.option) {
+        LibraryOrderingOption.TITLE,
+        LibraryOrderingOption.SERIES,
+        -> {
+          if (asc) {
+            compareBy<T> { titleOf(it).lowercase(Locale.ROOT) }.thenBy(idOf)
+          } else {
+            compareByDescending<T> { titleOf(it).lowercase(Locale.ROOT) }.thenBy(idOf)
+          }
+        }
+
+        LibraryOrderingOption.AUTHOR -> {
+          if (asc) {
+            compareBy<T> { authorOf(it).orEmpty().lowercase(Locale.ROOT) }
+              .thenBy { titleOf(it).lowercase(Locale.ROOT) }
+              .thenBy(idOf)
+          } else {
+            compareByDescending<T> { authorOf(it).orEmpty().lowercase(Locale.ROOT) }
+              .thenByDescending { titleOf(it).lowercase(Locale.ROOT) }
+              .thenBy(idOf)
+          }
+        }
+
+        LibraryOrderingOption.PUBLISHED_YEAR -> {
+          compareBy<T, Int?>(yearNullsLast, yearOf)
+            .thenBy { titleOf(it).lowercase(Locale.ROOT) }
+            .thenBy(idOf)
+        }
+
+        LibraryOrderingOption.CREATED_AT -> {
+          compareBy<T, Long?>(longNullsLast) { addedAtOf(it).takeIf { ts -> ts > 0L } }
+            .thenBy { titleOf(it).lowercase(Locale.ROOT) }
+            .thenBy(idOf)
+        }
+
+        LibraryOrderingOption.UPDATED_AT -> {
+          compareBy<T, Long?>(longNullsLast) { updatedAtOf(it).takeIf { ts -> ts > 0L } }
+            .thenBy { titleOf(it).lowercase(Locale.ROOT) }
+            .thenBy(idOf)
+        }
       }
     }
+
+    private fun sortByName(entries: List<Map.Entry<String, Int>>): List<Map.Entry<String, Int>> =
+      entries.sortedWith(compareBy<Map.Entry<String, Int>> { it.key.lowercase(Locale.ROOT) }.thenBy { it.key })
 
     private fun firstSegment(raw: String?): String? =
       raw

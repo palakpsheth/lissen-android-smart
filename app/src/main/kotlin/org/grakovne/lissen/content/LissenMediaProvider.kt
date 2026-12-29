@@ -465,7 +465,6 @@ class LissenMediaProvider
                     catalogRepository.fetchAuthorBooks(
                       libraryId = libraryId,
                       authorName = lookupName,
-                      hideCompleted = preferences.getHideCompleted(),
                     )
                   }
                 if (!fallback.isNullOrEmpty()) {

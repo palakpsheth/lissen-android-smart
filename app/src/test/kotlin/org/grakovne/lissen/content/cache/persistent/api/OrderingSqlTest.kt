@@ -28,12 +28,13 @@ class OrderingSqlTest {
   }
 
   @Test
-  fun `validYearSqlExpr rejects 5-digit scientific non-positive and non-numeric years`() {
+  fun `validYearSqlExpr trims ASCII whitespace including tabs and newlines and rejects invalid years`() {
     val expr = validYearSqlExpr("b.year")
-    assertTrue(expr.contains("GLOB '[0-9]*'"))
-    assertTrue(expr.contains("NOT (LTRIM(b.year) GLOB '[0-9][0-9][0-9][0-9][0-9]*')"))
-    assertTrue(expr.contains("NOT (LTRIM(b.year) GLOB '[0-9][A-Za-z]*')"))
-    assertTrue(expr.contains("BETWEEN 1 AND 9999"))
+    val trimmed = "LTRIM(b.year, ' ' || char(9) || char(10) || char(13))"
+    assertTrue(expr.contains("$trimmed GLOB '[0-9]*'"))
+    assertTrue(expr.contains("NOT ($trimmed GLOB '[0-9][0-9][0-9][0-9][0-9]*')"))
+    assertTrue(expr.contains("NOT ($trimmed GLOB '[0-9][A-Za-z]*')"))
+    assertTrue(expr.contains("CAST($trimmed AS INTEGER) BETWEEN 1 AND 9999"))
   }
 
   @Test

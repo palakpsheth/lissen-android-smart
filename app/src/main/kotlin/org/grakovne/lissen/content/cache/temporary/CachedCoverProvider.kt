@@ -45,12 +45,27 @@ class CachedCoverProvider
           return@withLock OperationResult.Success(cached)
         }
 
-        val result = cacheCover(authorId) { channel.fetchAuthorCover(authorId) }
-        if (result is OperationResult.Success && updatedAt != null && updatedAt > 0L) {
-          writeVersionStamp(authorId, updatedAt)
+        when (val result = cacheCover(authorId) { channel.fetchAuthorCover(authorId) }) {
+          is OperationResult.Success -> {
+            if (updatedAt != null && updatedAt > 0L) {
+              writeVersionStamp(authorId, updatedAt)
+            }
+            Timber.d("Caching author cover $authorId (updatedAt=$updatedAt)")
+            result
+          }
+
+          is OperationResult.Error -> {
+            if (result.code == OperationError.NotFoundError) {
+              evictAuthorCover(authorId)
+              result
+            } else {
+              fetchCachedCover(authorId)?.let { existing ->
+                Timber.d("Preserved cached author cover $authorId on transient error ${result.code}")
+                OperationResult.Success(existing)
+              } ?: result
+            }
+          }
         }
-        Timber.d("Caching author cover $authorId (updatedAt=$updatedAt)")
-        result
       }
     }
 
@@ -71,12 +86,18 @@ class CachedCoverProvider
             null
           }
         if (cachedVersion == null || updatedAt > cachedVersion) {
-          dest.delete()
-          stampFile.delete()
           return@withContext null
         }
         dest
       }
+
+    private suspend fun evictAuthorCover(authorId: String) {
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        dest.delete()
+        versionStampFile(dest).delete()
+      }
+    }
 
     private suspend fun writeVersionStamp(
       authorId: String,
@@ -137,7 +158,7 @@ class CachedCoverProvider
           }
 
           is OperationResult.Error -> {
-            OperationResult.Error(OperationError.InternalError, result.message)
+            OperationResult.Error(result.code, result.message)
           }
         }
       }

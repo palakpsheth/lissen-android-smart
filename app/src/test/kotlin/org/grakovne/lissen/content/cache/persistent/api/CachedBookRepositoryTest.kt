@@ -6,6 +6,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.verify
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
@@ -1171,6 +1172,19 @@ class CachedBookRepositoryTest {
       assertTrue(sql.contains("CASE WHEN MIN("), "Expected MIN(validYearSqlExpr) nulls-last guard, got: $sql")
       assertTrue(sql.contains("IS NULL THEN 1 ELSE 0 END ASC"), "Expected NULLS LAST in DESC, got: $sql")
       assertTrue(sql.contains("DESC"), "Expected DESC on year aggregate, got: $sql")
+    }
+
+  @Test
+  fun `fetchGenreItems and fetchNarratorItems use default TITLE ASC ordering without reading preferences`() =
+    runBlocking {
+      val queries = mutableListOf<SupportSQLiteQuery>()
+      coEvery { bookDao.fetchCachedBooks(capture(queries)) } returns emptyList()
+
+      repository.fetchGenreItems(LIBRARY_ID, "Fantasy", LibraryType.LIBRARY)
+      repository.fetchNarratorItems(LIBRARY_ID, "Stephen Fry", LibraryType.LIBRARY)
+
+      verify(exactly = 0) { preferences.getLibraryOrdering(any()) }
+      assertTrue(queries.all { it.sql.contains("ORDER BY title COLLATE NOCASE ASC") })
     }
 
   companion object {

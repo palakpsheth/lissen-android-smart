@@ -5,6 +5,7 @@ import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.channel.audiobookshelf.common.api.AudioBookshelfRepository
 import org.grakovne.lissen.channel.audiobookshelf.common.api.encodeLibraryFilter
@@ -165,6 +166,7 @@ class LibraryAudiobookshelfChannelTest {
       val result = channel.fetchNarratorBooks(LIBRARY, "Stephen Fry") as OperationResult.Success
 
       assertEquals(listOf("b1"), result.data.map { it.id })
+      verify(exactly = 0) { preferences.getLibraryOrdering(any()) }
     }
 
   @Test

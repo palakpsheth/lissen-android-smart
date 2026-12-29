@@ -13,7 +13,7 @@ fun resolveOrderDirection(direction: String): String =
   }
 
 fun validYearSqlExpr(columnRef: String): String {
-  val trimmed = "LTRIM($columnRef)"
+  val trimmed = "LTRIM($columnRef, ' ' || char(9) || char(10) || char(13))"
   return buildString {
     append("CASE WHEN $columnRef IS NOT NULL ")
     append("AND $trimmed GLOB '[0-9]*' ")

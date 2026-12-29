@@ -308,4 +308,26 @@ class LibraryBookOrderingTest {
       books.sortedForSeriesGroup("Dune", order(LibraryOrderingOption.UPDATED_AT, LibraryOrderingDirection.DESCENDING)).map { it.id },
     )
   }
+
+  @Test
+  fun `author SERIES and series group preserve sequence order across mixed-case series names`() {
+    val mixedCasePern =
+      listOf(
+        book("pern-2", "Dragonquest", series = "Dragonriders Of Pern #2", year = "1971"),
+        book("pern-1", "Dragonflight", series = "Dragonriders of Pern #1", year = "1968"),
+      )
+
+    assertEquals(
+      listOf("pern-1", "pern-2"),
+      mixedCasePern
+        .sortedForAuthorGroup(order(LibraryOrderingOption.SERIES, LibraryOrderingDirection.ASCENDING))
+        .map { it.id },
+    )
+    assertEquals(
+      listOf("pern-1", "pern-2"),
+      mixedCasePern
+        .sortedForSeriesGroup("dragonriders of pern", order(LibraryOrderingOption.SERIES, LibraryOrderingDirection.ASCENDING))
+        .map { it.id },
+    )
+  }
 }

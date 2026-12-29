@@ -32,6 +32,7 @@ import coil3.ImageLoader
 import coil3.request.ImageRequest
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.parsePublishedYear
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.LibraryViewSettings
 import org.grakovne.lissen.domain.LibraryViewType
@@ -58,7 +59,7 @@ fun BookComposable(
     gridTitle = sequence?.let { "$it. ${book.title}" } ?: book.title,
     gridSubtitle =
       if (grouping == LibraryGrouping.AUTHOR) {
-        book.publishedYear?.trim()?.takeIf { it.isNotEmpty() }
+        parsePublishedYear(book.publishedYear)?.toString()
       } else {
         book.author
       },
@@ -174,7 +175,7 @@ fun BookMetadataComposable(
   grouping: LibraryGrouping = LibraryGrouping.NONE,
 ) {
   if (grouping == LibraryGrouping.AUTHOR) {
-    val year = book.publishedYear?.trim()?.takeIf { it.isNotEmpty() }
+    val year = parsePublishedYear(book.publishedYear)?.toString()
     val series = book.series?.trim()?.takeIf { it.isNotEmpty() }
     val line = listOfNotNull(year, series).joinToString(" · ").takeIf { it.isNotEmpty() }
     if (line != null) {

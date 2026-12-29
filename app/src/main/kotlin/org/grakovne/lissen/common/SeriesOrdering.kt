@@ -15,7 +15,7 @@ private fun seriesSequenceMatcher(seriesName: String?): Regex? =
   seriesName
     ?.trim()
     ?.takeIf { it.isNotEmpty() }
-    ?.let { Regex("(?:^|, )${Regex.escape(it)} #([^,]+)") }
+    ?.let { Regex("(?:^|, )${Regex.escape(it)} #([^,]+)", RegexOption.IGNORE_CASE) }
 
 private fun sequenceOf(
   book: Book,

@@ -856,6 +856,7 @@ class CatalogRepositoryTest {
           catalogBook("c-empty", "lib-1", null, null).copy(title = "Empty", year = ""),
           catalogBook("c-null", "lib-1", null, null).copy(title = "Null", year = null),
           catalogBook("c-1965", "lib-1", null, null).copy(title = "Dune", year = "1965"),
+          catalogBook("c-1999-tab", "lib-1", null, null).copy(title = "Vector Prime", year = "\t1999\n"),
           catalogBook("c-2017", "lib-1", null, null).copy(title = "Children of Time", year = "2017"),
         ),
       )
@@ -869,7 +870,7 @@ class CatalogRepositoryTest {
           page = 0,
           pageSize = 20,
         )
-      assertEquals(listOf("c-1965", "c-2017"), asc.items.take(2).map { (it as LibraryEntry.BookEntry).book.id })
+      assertEquals(listOf("c-1965", "c-1999-tab", "c-2017"), asc.items.take(3).map { (it as LibraryEntry.BookEntry).book.id })
 
       val desc =
         repository.fetchLibraryPage(
@@ -880,7 +881,7 @@ class CatalogRepositoryTest {
           page = 0,
           pageSize = 20,
         )
-      assertEquals(listOf("c-2017", "c-1965"), desc.items.take(2).map { (it as LibraryEntry.BookEntry).book.id })
+      assertEquals(listOf("c-2017", "c-1999-tab", "c-1965"), desc.items.take(3).map { (it as LibraryEntry.BookEntry).book.id })
     }
 
   @Test

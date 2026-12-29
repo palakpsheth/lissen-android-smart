@@ -986,7 +986,7 @@ class LissenMediaProviderTest {
 
         coEvery { audiobookChannel.fetchAuthorBooks("l1", "abs-uuid-anne") } returns
           OperationResult.Error(OperationError.NetworkError)
-        coEvery { catalogRepository.fetchAuthorBooks("l1", "Anne McCaffrey", hideCompleted = true) } returns pernBooks
+        coEvery { catalogRepository.fetchAuthorBooks("l1", "Anne McCaffrey") } returns pernBooks
 
         val offline =
           provider.fetchAuthorBooks(
@@ -996,6 +996,7 @@ class LissenMediaProviderTest {
             libraryType = LibraryType.LIBRARY,
           )
         assertEquals(OperationResult.Success(pernBooks), offline)
+        coVerify(exactly = 1) { catalogRepository.fetchAuthorBooks("l1", "Anne McCaffrey") }
       }
   }
 

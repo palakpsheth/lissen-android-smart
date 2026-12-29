@@ -252,8 +252,7 @@ class LibraryAudiobookshelfChannel
       page: Int = 0,
       acc: List<Book> = emptyList(),
     ): OperationResult<List<Book>> {
-      val resolved = preferences.getLibraryOrdering(LibraryGrouping.GENRE).effectiveIn(LibraryGrouping.GENRE, LibraryType.LIBRARY)
-      val (option, direction) = libraryOrderingRequestConverter.apply(resolved)
+      val (option, direction) = libraryOrderingRequestConverter.apply(LibraryOrderingConfiguration.default)
 
       return dataRepository
         .fetchLibraryItems(

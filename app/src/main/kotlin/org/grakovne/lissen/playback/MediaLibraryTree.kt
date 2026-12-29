@@ -34,7 +34,6 @@ import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.Library
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
-import org.grakovne.lissen.domain.NamedId
 import org.grakovne.lissen.domain.RecentBook
 import org.grakovne.lissen.persistence.preferences.LibraryPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -167,39 +166,22 @@ class MediaLibraryTree
         }
       }
 
-    private fun authorFilterNode(
-      libraryId: String,
-      libraryType: LibraryType,
-      label: String,
-      authors: List<NamedId>?,
-    ): MediaTreeNode? =
-      authors?.let {
-        mediaTreeNode(folderItem("$ROOT/$LIBRARY/$libraryId/${LibraryFilters.AUTHORS}", label)) {
-          for (author in authors) {
-            +mediaTreeNode(
-              folderItem("$ROOT/$LIBRARY/$libraryId/${LibraryFilters.AUTHORS}/${Uri.encode(author.id)}", author.name),
-            ) {
-              pagedChildren { page, pageSize, _ ->
-                authorBooksFromLibrary(
-                  libraryId = libraryId,
-                  libraryType = libraryType,
-                  authorId = author.id,
-                  authorName = author.name,
-                  page = page,
-                  pageSize = pageSize,
-                )
-              }
-            }
-          }
-        }
-      }
-
     private fun <T> libraryFilterNode(
       libraryId: String,
       libraryType: LibraryType,
       filterKey: String,
       label: String,
       items: List<T>?,
+      loadChildren: suspend (id: String, name: String, page: Int, pageSize: Int) -> List<MediaItem> =
+        { id, _, page, pageSize ->
+          booksFromLibrary(
+            libraryId = libraryId,
+            libraryType = libraryType,
+            page = page,
+            pageSize = pageSize,
+            extraFilter = filterKey to id,
+          )
+        },
       toIdAndName: (T) -> Pair<String, String>,
     ): MediaTreeNode? =
       items?.let {
@@ -207,15 +189,7 @@ class MediaLibraryTree
           for (item in items) {
             val (id, name) = toIdAndName(item)
             +mediaTreeNode(folderItem("$ROOT/$LIBRARY/$libraryId/$filterKey/${Uri.encode(id)}", name)) {
-              pagedChildren { page, pageSize, _ ->
-                booksFromLibrary(
-                  libraryId = libraryId,
-                  libraryType = libraryType,
-                  page = page,
-                  pageSize = pageSize,
-                  extraFilter = filterKey to id,
-                )
-              }
+              pagedChildren { page, pageSize, _ -> loadChildren(id, name, page, pageSize) }
             }
           }
         }
@@ -259,12 +233,25 @@ class MediaLibraryTree
                 ) {
                   it.id to it.name
                 }
-                +authorFilterNode(
-                  libraryId,
-                  library.type,
-                  context.getString(R.string.tree_node_authors),
-                  library.filters?.authors,
-                )
+                +libraryFilterNode(
+                  libraryId = libraryId,
+                  libraryType = library.type,
+                  filterKey = LibraryFilters.AUTHORS,
+                  label = context.getString(R.string.tree_node_authors),
+                  items = library.filters?.authors,
+                  loadChildren = { id, name, page, pageSize ->
+                    authorBooksFromLibrary(
+                      libraryId = libraryId,
+                      libraryType = library.type,
+                      authorId = id,
+                      authorName = name,
+                      page = page,
+                      pageSize = pageSize,
+                    )
+                  },
+                ) {
+                  it.id to it.name
+                }
                 +libraryFilterNode(
                   libraryId,
                   library.type,

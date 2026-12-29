@@ -7,11 +7,13 @@ import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.grakovne.lissen.common.LibraryGrouping
+import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.LibraryOrderingDirection
 import org.grakovne.lissen.common.LibraryOrderingOption
 import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.common.mergeAuthorNames
 import org.grakovne.lissen.common.seriesSequenceValue
+import org.grakovne.lissen.common.supportsOrdering
 import org.grakovne.lissen.content.cache.persistent.OfflineBookStorageProperties
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityConverter
 import org.grakovne.lissen.content.cache.persistent.converter.CachedBookEntityDetailedConverter
@@ -920,7 +922,12 @@ class CachedBookRepository
       libraryType: LibraryType? = null,
     ): Pair<String, String> {
       val effectiveType = if (libraryType == LibraryType.PODCAST) LibraryType.PODCAST else LibraryType.LIBRARY
-      val config = preferences.getLibraryOrdering(grouping).effectiveIn(grouping, effectiveType)
+      val config =
+        if (grouping.supportsOrdering()) {
+          preferences.getLibraryOrdering(grouping).effectiveIn(grouping, effectiveType)
+        } else {
+          LibraryOrderingConfiguration.default
+        }
       val option =
         when (config.option) {
           LibraryOrderingOption.TITLE,
