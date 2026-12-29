@@ -51,8 +51,9 @@ class ChapterEndReportTest {
     // the player has already moved on to the next chapter when the report runs
     every { player.currentMediaItemIndex } returns 2
     every { sessionPreferences.getDeviceId() } returns "device"
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
+    every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
 
     service =
       PlaybackSynchronizationService(player, mediaProvider, sessionPreferences, syncState).apply {
@@ -74,7 +75,7 @@ class ChapterEndReportTest {
     scheduler.advanceUntilIdle()
 
     // calculateChapterIndex(70.0) would say chapter 2; the explicit index keeps it on chapter 1
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 1, endOfChapterOne, 0.0) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 1, endOfChapterOne, 0.0, allowZeroListening = true) }
   }
 
   @Test
@@ -83,8 +84,8 @@ class ChapterEndReportTest {
     scheduler.advanceUntilIdle()
 
     coVerifyOrder {
-      mediaProvider.startPlayback(item.id, "c1", any(), "device", item.libraryType)
-      mediaProvider.syncProgress(session, item, 1, endOfChapterOne, 0.0)
+      mediaProvider.startPlayback(item.id, "c1", any(), "device", item.libraryType, preferLocal = false)
+      mediaProvider.syncProgress(session, item, 1, endOfChapterOne, 0.0, allowZeroListening = true)
     }
   }
 
@@ -95,14 +96,14 @@ class ChapterEndReportTest {
     service.reportChapterEnd(1)
     scheduler.advanceUntilIdle()
 
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
   }
 
   @Test
   fun `a report for an item that is no longer playing is dropped, not written into the new one`() {
     val other = podcast(id = "other")
     val otherSession = PlaybackSession(sessionId = "s2", itemId = other.id, sessionSource = PlaybackSessionSource.REMOTE)
-    coEvery { mediaProvider.startPlayback(other.id, any(), any(), any(), any()) } returns OperationResult.Success(otherSession)
+    coEvery { mediaProvider.startPlayback(other.id, any(), any(), any(), any(), any()) } returns OperationResult.Success(otherSession)
 
     // the report is queued, the drain has not run yet, and another item starts
     service.reportChapterEnd(1)
@@ -110,9 +111,9 @@ class ChapterEndReportTest {
     service.reportChapterEnd(0)
     scheduler.advanceUntilIdle()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(item.id, any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), item, any(), any(), any()) }
-    coVerify(exactly = 1) { mediaProvider.syncProgress(otherSession, other, 0, any(), 0.0) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(item.id, any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), item, any(), any(), any(), any()) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(otherSession, other, 0, any(), 0.0, allowZeroListening = true) }
   }
 
   @Test
@@ -120,6 +121,6 @@ class ChapterEndReportTest {
     service.reportChapterEnd(7)
     scheduler.advanceUntilIdle()
 
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
   }
 }

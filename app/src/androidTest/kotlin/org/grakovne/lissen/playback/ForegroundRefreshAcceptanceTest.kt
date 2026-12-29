@@ -52,13 +52,17 @@ class ForegroundRefreshAcceptanceTest : RealPlayerTest() {
 
   override fun attachServices() {
     val mediaProvider = mockk<LissenMediaProvider>()
-    coEvery { mediaProvider.fetchBookFromServer(item.id, any()) } coAnswers {
+    every { mediaProvider.isForceCacheEnabled() } returns false
+    every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+    coEvery { mediaProvider.fetchBookFromServer(item.id, any(), preserveLocalFileIds = true) } coAnswers {
       fetched.set(true)
       OperationResult.Success(item.copy(progress = MediaProgress(currentTime = 35.0, isFinished = false, lastUpdate = 1L)))
     }
+    coEvery { mediaProvider.persistReconciledCachedBook(any()) } returns Unit
+    coEvery { mediaProvider.hasPendingLocalSync(any()) } returns false
     coEvery { mediaProvider.updateFinished(any()) } returns Unit
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns
       OperationResult.Success(PlaybackSession.remote("s1", item.id))
 
     val sessionPreferences = mockk<SessionPreferences>()

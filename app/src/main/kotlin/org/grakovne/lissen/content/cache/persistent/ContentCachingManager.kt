@@ -21,6 +21,7 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.ensureSrgb
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
+import org.grakovne.lissen.content.cache.common.reconcilingLocalFiles
 import org.grakovne.lissen.content.cache.common.withBlur
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
@@ -782,12 +783,21 @@ class ContentCachingManager
             .fold(
               onSuccess = { image ->
                 try {
-                  val dest = properties.provideAuthorImagePath(author.name)
-                  dest.parentFile?.mkdirs()
+                  val destByName = properties.provideAuthorImagePath(author.name)
+                  val _ = destByName.parentFile?.mkdirs()
                   val blurred = image.withBlur(context)
-                  blurred.copyTo(dest, overwrite = true).ensureSrgb()
-                  if (blurred != image) blurred.delete()
-                  image.delete()
+                  val savedByName = blurred.copyTo(destByName, overwrite = true).also { it.ensureSrgb() }
+                  if (author.id.isNotBlank()) {
+                    val destById = properties.provideAuthorImagePath(author.id)
+                    if (destById != destByName) {
+                      val _ = destById.parentFile?.mkdirs()
+                      val _ = savedByName.copyTo(destById, overwrite = true)
+                    }
+                  }
+                  if (blurred != image) {
+                    val _ = blurred.delete()
+                  }
+                  val _ = image.delete()
                 } catch (ex: Exception) {
                   Timber.e("Unable to cache author image for ${author.name} due to: ${ex.message}")
                 }
@@ -814,8 +824,34 @@ class ContentCachingManager
           ?.let { book.copy(playlists = it) }
           ?: book
 
+      val reconciled =
+        bookRepository
+          .fetchBook(withPlaylists.id)
+          ?.takeIf { it.id == withPlaylists.id }
+          ?.let { cached ->
+            withPlaylists.reconcilingLocalFiles(cached) { fileId ->
+              properties.provideMediaCachePatch(withPlaylists.id, fileId).exists()
+            }
+          }
+          ?: withPlaylists
+
+      val reconciledFetchedChapters =
+        if (reconciled === withPlaylists) {
+          fetchedChapters
+        } else {
+          val reconciledById = reconciled.chapters.associateBy { it.id }
+          val remappedChapterIds =
+            withPlaylists.chapters
+              .zip(reconciled.chapters)
+              .filter { (before, after) -> before.id != after.id }
+              .associate { (before, after) -> before.id to after.id }
+          fetchedChapters.map { chapter ->
+            remappedChapterIds[chapter.id]?.let { reconciledById[it] } ?: chapter
+          }
+        }
+
       return bookRepository
-        .cacheBook(withPlaylists, fetchedChapters, emptyList())
+        .cacheBook(reconciled, reconciledFetchedChapters, emptyList())
         .let { CacheState(CacheStatus.Completed) }
     }
 

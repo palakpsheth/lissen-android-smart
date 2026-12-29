@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.EpisodeOrderingConfiguration
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.ordering.ReorderPlanner
@@ -618,19 +619,78 @@ class MediaRepository
       adjustTimer(totalPosition.value)
     }
 
+    private data class PreparedBookCandidate(
+      val book: DetailedItem,
+      val reconcileInBackground: Boolean,
+    )
+
     suspend fun preparePlayback(
       bookId: String,
       libraryType: LibraryType? = null,
       chapterId: String? = null,
     ): Boolean {
-      val result = withContext(ioDispatcher) { mediaChannel.fetchBook(bookId, libraryType) }
+      val candidateResult: OperationResult<PreparedBookCandidate> =
+        withContext(ioDispatcher) {
+          val forceCache = mediaChannel.isForceCacheEnabled()
+          val cached = mediaChannel.fetchCachedBookPrepared(bookId)?.takeIf { it.id == bookId }
+          if (cached != null) {
+            OperationResult.Success(
+              PreparedBookCandidate(
+                book = cached,
+                reconcileInBackground = !forceCache,
+              ),
+            )
+          } else {
+            val stored =
+              if (!forceCache) {
+                preferences
+                  .getLastPlayingItem()
+                  ?.takeIf { it.id == bookId && it.canProducePlaybackQueue() }
+                  ?.takeIf { isStoredAudiobookCandidate(it, libraryType) }
+              } else {
+                null
+              }
+
+            if (stored != null) {
+              val normalized =
+                stored.copy(
+                  localProvided = false,
+                  chapters = stored.chapters.map { chapter -> chapter.copy(available = true) },
+                )
+              val withProgress = mediaChannel.withLatestProgress(normalized)
+              OperationResult.Success(
+                PreparedBookCandidate(
+                  book = withProgress,
+                  reconcileInBackground = true,
+                ),
+              )
+            } else {
+              mediaChannel
+                .fetchBook(bookId, libraryType)
+                .map { fetched ->
+                  PreparedBookCandidate(
+                    book = fetched,
+                    reconcileInBackground = !forceCache && fetched.localProvided,
+                  )
+                }
+            }
+          }
+        }
 
       return withContext(Dispatchers.Main.immediate) {
-        result.fold(
-          onSuccess = {
-            startPreparingPlayback(chapterId?.let { id -> it.openedAt(id) } ?: it)
+        candidateResult.fold(
+          onSuccess = { candidate ->
+            val targetBook = chapterId?.let { id -> candidate.book.openedAt(id) } ?: candidate.book
+            startPreparingPlayback(
+              book = targetBook,
+              reconcileInBackground = candidate.reconcileInBackground,
+              suppressBackgroundSeek = chapterId != null,
+              refreshSameBookInBackground = !mediaChannel.isForceCacheEnabled(),
+            )
             playingBookmarks.refreshFromServerAsync()
-            scope.launch { updateFinished() }
+            if (!mediaChannel.isForceCacheEnabled()) {
+              scope.launch { updateFinished() }
+            }
             true
           },
           onFailure = {
@@ -639,6 +699,16 @@ class MediaRepository
           },
         )
       }
+    }
+
+    private fun isStoredAudiobookCandidate(
+      stored: DetailedItem,
+      requestedType: LibraryType?,
+    ): Boolean {
+      val effectiveType = requestedType ?: stored.libraryType
+      if (effectiveType == LibraryType.PODCAST) return false
+      if (effectiveType == LibraryType.LIBRARY) return true
+      return !mediaChannel.isPodcastLibrary(stored.libraryId, null)
     }
 
     private fun DetailedItem.openedAt(chapterId: String): DetailedItem {
@@ -794,7 +864,9 @@ class MediaRepository
         queueBuildingItemId = null
         _isPlaybackReady.value = true
         playingBookmarks.refreshFromServerAsync()
-        scope.launch { updateFinished() }
+        if (!mediaChannel.isForceCacheEnabled()) {
+          scope.launch { updateFinished() }
+        }
 
         // a re-registration of the same book in a new order invalidates the timer's target
         if (current?.id == book.id &&
@@ -859,6 +931,9 @@ class MediaRepository
     private fun startPreparingPlayback(
       book: DetailedItem,
       keepActiveTimer: Boolean = false,
+      reconcileInBackground: Boolean = false,
+      suppressBackgroundSeek: Boolean = false,
+      refreshSameBookInBackground: Boolean = false,
     ) {
       _finishedBook.value = null
 
@@ -868,6 +943,16 @@ class MediaRepository
       when (sameBook) {
         true -> {
           if (queueBuildingItemId != book.id) completePlaybackPreparation()
+          if ((reconcileInBackground || refreshSameBookInBackground) && !mediaChannel.isForceCacheEnabled()) {
+            eventBus.send(
+              PlaybackCommand.PreparePlayback(
+                book = book,
+                reconcileInBackground = true,
+                suppressBackgroundSeek = suppressBackgroundSeek,
+                refreshOnly = true,
+              ),
+            )
+          }
         }
 
         false -> {
@@ -883,7 +968,13 @@ class MediaRepository
           preferences.savePlayingItem(book)
 
           queueBuildingItemId = book.id
-          eventBus.send(PlaybackCommand.PreparePlayback(book))
+          eventBus.send(
+            PlaybackCommand.PreparePlayback(
+              book = book,
+              reconcileInBackground = reconcileInBackground,
+              suppressBackgroundSeek = suppressBackgroundSeek,
+            ),
+          )
         }
       }
     }

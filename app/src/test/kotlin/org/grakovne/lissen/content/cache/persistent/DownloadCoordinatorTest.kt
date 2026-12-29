@@ -76,7 +76,7 @@ class DownloadCoordinatorTest {
     context = mockk(relaxed = true)
 
     every { mediaProvider.provideChannelFor(any()) } returns channel
-    coEvery { mediaProvider.fetchBook(any(), any()) } answers {
+    coEvery { mediaProvider.fetchBookFromServer(any(), any(), any()) } answers {
       val id = firstArg<String>()
       OperationResult.Success(detailedItem(id))
     }
@@ -480,7 +480,7 @@ class DownloadCoordinatorTest {
       val book2Finished = CompletableDeferred<Unit>()
       val fetchedBooks = CopyOnWriteArrayList<String>()
 
-      coEvery { mediaProvider.fetchBook(any(), any()) } answers {
+      coEvery { mediaProvider.fetchBookFromServer(any(), any(), any()) } answers {
         val id = firstArg<String>()
         fetchedBooks += id
         OperationResult.Success(detailedItem(id))
@@ -924,6 +924,8 @@ class DownloadCoordinatorTest {
       awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
       assertEquals(CacheStatus.Completed, coordinator.statusOf("book-1").status)
       assertEquals(CacheStatus.Completed, coordinator.statusOf("book-2").status)
+      coVerify { mediaProvider.fetchBookFromServer("book-1", LibraryType.LIBRARY, preserveLocalFileIds = true) }
+      coVerify { mediaProvider.fetchBookFromServer("book-2", LibraryType.LIBRARY, preserveLocalFileIds = true) }
     }
 
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {

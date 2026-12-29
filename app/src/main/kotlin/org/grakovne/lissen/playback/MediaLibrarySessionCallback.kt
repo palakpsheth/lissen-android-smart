@@ -558,6 +558,25 @@ class MediaLibrarySessionCallback
         preferences.getLastPlayingItem()
           ?: throw IllegalStateException("No last played book stored")
 
+      val forceCache = lissenMediaProvider.isForceCacheEnabled()
+      val offline = lissenMediaProvider.isOffline()
+      val cachedBook = fetchCachedBookForResumption(storedBook)
+
+      if (cachedBook != null || forceCache || offline || !isForPlayback) {
+        val localBook = cachedBook ?: storedBookWithLatestProgress(storedBook)
+        if (localBook.canProducePlaybackQueue().not()) {
+          throw IllegalStateException("Book can't produce a playback queue (bookId=${localBook.id})")
+        }
+        if (isForPlayback) {
+          cachedBook?.let { preferences.savePlayingItem(it) }
+          registerPlayback(
+            book = localBook,
+            reconcileInBackground = !forceCache && !offline,
+          )
+        }
+        return PlaybackService.bookToChapterMediaItems(localBook)
+      }
+
       val refreshedBook = refreshBookForResumption(storedBook)
       val book = refreshedBook ?: storedBookWithLatestProgress(storedBook)
 
@@ -565,20 +584,38 @@ class MediaLibrarySessionCallback
         throw IllegalStateException("Book can't produce a playback queue (bookId=${book.id})")
       }
 
-      if (isForPlayback) {
-        refreshedBook?.let { preferences.savePlayingItem(it) }
-        registerPlayback(book)
-      }
+      refreshedBook?.let { preferences.savePlayingItem(it) }
+      registerPlayback(
+        book = book,
+        reconcileInBackground = refreshedBook == null,
+      )
 
       return PlaybackService.bookToChapterMediaItems(book)
     }
 
-    private suspend fun registerPlayback(book: DetailedItem) =
-      withContext(Dispatchers.Main.immediate) {
-        smartSleepTimerService.cancelPendingExpiry()
-        ambientTailController.cancelWithoutRestore()
-        playbackSynchronizationService.startPlaybackSynchronization(book)
-        mediaRepository.registerPlayingBook(book)
+    private suspend fun registerPlayback(
+      book: DetailedItem,
+      reconcileInBackground: Boolean = false,
+    ) = withContext(Dispatchers.Main.immediate) {
+      smartSleepTimerService.cancelPendingExpiry()
+      ambientTailController.cancelWithoutRestore()
+      playbackSynchronizationService.startPlaybackSynchronization(book)
+      mediaRepository.registerPlayingBook(book)
+      if (reconcileInBackground) {
+        playbackSynchronizationService.requestBackgroundRefresh(refreshFinishedMark = true)
+      }
+    }
+
+    private suspend fun fetchCachedBookForResumption(storedBook: DetailedItem): DetailedItem? =
+      try {
+        lissenMediaProvider
+          .fetchCachedBookPrepared(storedBook.id)
+          ?.takeIf { it.id == storedBook.id && it.canProducePlaybackQueue() }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Timber.w("Unable to read cached book for resumption (bookId=${storedBook.id}) due to: ${e.message}")
+        null
       }
 
     /** The stored item is always playable as it was. A cache failure must not take that away. */

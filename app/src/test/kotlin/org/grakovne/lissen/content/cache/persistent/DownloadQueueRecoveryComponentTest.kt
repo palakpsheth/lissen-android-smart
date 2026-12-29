@@ -59,7 +59,7 @@ class DownloadQueueRecoveryComponentTest {
 
     val channel = mockk<MediaChannel>(relaxed = true)
     every { mediaProvider.provideChannelFor(any()) } returns channel
-    coEvery { mediaProvider.fetchBook(any(), any()) } answers {
+    coEvery { mediaProvider.fetchBookFromServer(any(), any(), any()) } answers {
       val id = firstArg<String>()
       OperationResult.Success(
         DetailedItem(

@@ -483,6 +483,30 @@ class PlayerViewModelTest {
     }
 
     @Test
+    fun `requiresBookPreparation reuses a fully downloaded cached book even when useLocalCache is false`() {
+      playingBook.value =
+        detailedItem(
+          id = "book-1",
+          localProvided = true,
+          chapters = listOf(chapter("c1", available = true), chapter("c2", available = true)),
+        )
+
+      assertFalse(viewModel.requiresBookPreparation("book-1", useLocalCache = false))
+    }
+
+    @Test
+    fun `requiresBookPreparation re-prepares a partially downloaded cached book when useLocalCache is false`() {
+      playingBook.value =
+        detailedItem(
+          id = "book-1",
+          localProvided = true,
+          chapters = listOf(chapter("c1", available = true), chapter("c2", available = false)),
+        )
+
+      assertTrue(viewModel.requiresBookPreparation("book-1", useLocalCache = false))
+    }
+
+    @Test
     fun `openBook prepares the requested book before starting it`() =
       runTest {
         val requested = detailedItem(id = "book-2")

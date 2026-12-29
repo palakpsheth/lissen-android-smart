@@ -36,12 +36,25 @@ class PlayingBookmarks(
    * session.
    */
   fun refreshFromServerAsync() {
-    scope.launch { refreshFromServer() }
+    scope.launch {
+      val book = playingBook.value ?: return@launch
+      refreshFromCache(book.id)
+      if (!mediaChannel.isForceCacheEnabled()) {
+        refreshFromServer()
+      }
+    }
   }
 
   suspend fun refreshFromServer() {
     val book = playingBook.value ?: return
-    val fetched = withContext(io) { mediaChannel.updateAndProvideBookmarks(book.id) }
+    val fetched =
+      withContext(io) {
+        if (mediaChannel.isForceCacheEnabled()) {
+          mediaChannel.provideBookmarks(book.id)
+        } else {
+          mediaChannel.updateAndProvideBookmarks(book.id)
+        }
+      }
 
     show(fetched, itemId = book.id)
   }

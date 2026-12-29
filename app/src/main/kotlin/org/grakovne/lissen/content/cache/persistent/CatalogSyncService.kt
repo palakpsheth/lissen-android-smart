@@ -141,18 +141,26 @@ class CatalogSyncService
 
     override fun onCreate() {
       scope.launch {
+        var activeLibraryId: String? = null
         combine(
           networkService.networkAvailable,
           sessionPreferences.authenticatedFlow,
           libraryPreferences.forceCacheFlow,
-        ) { online, authed, forceCache ->
-          online && authed && !forceCache
+          libraryPreferences.preferredLibraryIdFlow,
+        ) { online, authed, forceCache, libraryId ->
+          val trimmedId = libraryId?.takeIf { it.isNotBlank() }
+          if (online && authed && !forceCache) trimmedId else null
         }.distinctUntilChanged()
-          .collectLatest { ready ->
-            if (ready) {
+          .collectLatest { readyLibraryId ->
+            if (readyLibraryId != null) {
+              if (activeLibraryId != null && activeLibraryId != readyLibraryId) {
+                cancel()
+              }
+              activeLibraryId = readyLibraryId
               delay(CATALOG_SYNC_START_DELAY_MS)
               requestSync(force = false)
             } else {
+              activeLibraryId = null
               cancel()
             }
           }

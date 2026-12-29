@@ -73,8 +73,9 @@ class ListeningAtTheStartTest {
     every { events.contains(any()) } returns true
 
     every { sessionPreferences.getDeviceId() } returns "device"
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
+    every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
 
     service =
       PlaybackSynchronizationService(player, mediaProvider, sessionPreferences, syncState).apply {
@@ -96,8 +97,8 @@ class ListeningAtTheStartTest {
     playerChanges(atMs = 4_000L, positionMs = 0L, playing = false)
     playerChanges(atMs = 100_000L, positionMs = 500L, playing = true)
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), 3.0) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), more(3.0)) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), 3.0, false) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), more(3.0), any()) }
   }
 
   @Test
@@ -105,7 +106,7 @@ class ListeningAtTheStartTest {
     playerChanges(atMs = 1_000L, positionMs = 0L, playing = true)
     playerChanges(atMs = 6_000L, positionMs = 5_000L, playing = true)
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), 5.0) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), 5.0, false) }
   }
 
   private fun playerChanges(

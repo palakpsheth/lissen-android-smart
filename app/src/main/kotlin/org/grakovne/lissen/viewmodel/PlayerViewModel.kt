@@ -174,8 +174,15 @@ class PlayerViewModel
       bookId: String,
       useLocalCache: Boolean,
     ): Boolean {
-      val currentBook = book.value
-      return currentBook?.id != bookId || currentBook.localProvided != useLocalCache
+      val currentBook = book.value ?: return true
+      if (currentBook.id != bookId) return true
+      if (currentBook.localProvided == useLocalCache) return false
+      val fullyDownloaded =
+        !useLocalCache &&
+          currentBook.localProvided &&
+          currentBook.chapters.isNotEmpty() &&
+          currentBook.chapters.all { it.available }
+      return !fullyDownloaded
     }
 
     suspend fun openBook(

@@ -107,4 +107,40 @@ class PlayingBookmarksTest {
       assertEquals(listOf(118.0), bookmarks.bookmarks.value.map { it.totalPosition })
       coVerify { mediaChannel.provideBookmarks("podcast") }
     }
+
+  @Test
+  fun `refreshFromServerAsync seeds Room cache immediately before remote refresh completes`() =
+    runTest {
+      val cachedMark = bookmark(position = 10.0, title = "cached")
+      val serverMark = bookmark(position = 25.0, title = "server")
+      val remoteGate = kotlinx.coroutines.CompletableDeferred<List<org.grakovne.lissen.domain.Bookmark>>()
+      coEvery { mediaChannel.provideBookmarks("podcast") } returns listOf(cachedMark)
+      coEvery { mediaChannel.updateAndProvideBookmarks("podcast") } coAnswers { remoteGate.await() }
+      io.mockk.every { mediaChannel.isForceCacheEnabled() } returns false
+      playingBook.value = canonical
+      val bookmarks = PlayingBookmarks(mediaChannel, playingBook, this, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+
+      bookmarks.refreshFromServerAsync()
+      testScheduler.advanceUntilIdle()
+
+      assertEquals(listOf(10.0), bookmarks.bookmarks.value.map { it.totalPosition })
+
+      remoteGate.complete(listOf(serverMark))
+      testScheduler.advanceUntilIdle()
+
+      assertEquals(listOf(25.0), bookmarks.bookmarks.value.map { it.totalPosition })
+    }
+
+  @Test
+  fun `refreshFromServer reads local bookmarks without calling updateAndProvideBookmarks when force cache is enabled`() =
+    runTest(UnconfinedTestDispatcher()) {
+      io.mockk.every { mediaChannel.isForceCacheEnabled() } returns true
+      coEvery { mediaChannel.provideBookmarks("podcast") } returns listOf(bookmark(position = 15.0))
+      val bookmarks = subject(this)
+
+      bookmarks.refreshFromServer()
+
+      assertEquals(listOf(105.0), bookmarks.bookmarks.value.map { it.totalPosition })
+      coVerify(exactly = 0) { mediaChannel.updateAndProvideBookmarks(any()) }
+    }
 }

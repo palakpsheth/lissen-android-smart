@@ -35,6 +35,7 @@ import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -513,5 +514,63 @@ class CatalogSyncServiceTest {
 
       assertTrue(service.syncOnce(force = true))
       assertEquals(3_000L, fetchStartedAtSlot.captured)
+    }
+
+  @Test
+  fun `onCreate combines preferredLibraryIdFlow so switching libraries cancels stale sync and syncs the new library`() =
+    runTest {
+      val onlineFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+      val authFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+      val forceCacheFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+      val preferredLibIdFlow = kotlinx.coroutines.flow.MutableStateFlow<String?>("lib-1")
+
+      every { networkService.networkAvailable } returns onlineFlow
+      every { sessionPreferences.authenticatedFlow } returns authFlow
+      every { libraryPreferences.forceCacheFlow } returns forceCacheFlow
+      every { libraryPreferences.preferredLibraryIdFlow } returns preferredLibIdFlow
+      every { libraryPreferences.getPreferredLibrary() } answers {
+        preferredLibIdFlow.value?.let { id -> Library(id, "Library $id", LibraryType.LIBRARY) }
+      }
+      coEvery { catalogRepository.lastSyncedAt(any()) } returns null
+
+      val lib1Synced = CompletableDeferred<Unit>()
+      val lib2Synced = CompletableDeferred<Unit>()
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed(any()) } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems(any()) } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+      coEvery { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) } answers {
+        lib1Synced.complete(Unit)
+      }
+      coEvery { catalogRepository.replaceCatalog("lib-2", any(), any(), any()) } answers {
+        lib2Synced.complete(Unit)
+      }
+
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+
+      service.onCreate()
+      withContext(Dispatchers.Default) {
+        assertNotNull(withTimeoutOrNull(5_000L) { lib1Synced.await() })
+      }
+
+      preferredLibIdFlow.value = "lib-2"
+      withContext(Dispatchers.Default) {
+        assertNotNull(withTimeoutOrNull(5_000L) { lib2Synced.await() })
+      }
+
+      onlineFlow.value = false
+      service.cancelAndJoin()
+      coVerify(exactly = 1) { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) }
+      coVerify(exactly = 1) { catalogRepository.replaceCatalog("lib-2", any(), any(), any()) }
     }
 }

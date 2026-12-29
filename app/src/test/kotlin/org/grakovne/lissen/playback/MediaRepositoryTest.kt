@@ -2159,6 +2159,76 @@ class MediaRepositoryTest {
       }
 
     @Test
+    fun `preparePlayback uses downloaded book or stored lastPlayingItem audiobook immediately and reconciles in background`() =
+      runTest {
+        val commands = mutableListOf<PlaybackCommand>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) { eventBus.commands.collect { commands.add(it) } }
+        every { mediaChannel.isForceCacheEnabled() } returns false
+
+        // 1. Non-downloaded audiobook matching lastPlayingItem prepares immediately in 0 ms without calling fetchBook
+        val storedAudiobook =
+          podcast(id = "audiobook-1", progress = progress(42.0)).copy(
+            libraryType = org.grakovne.lissen.domain.LibraryType.LIBRARY,
+            localProvided = true,
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 30.0, publishedAt = 1L, available = true),
+                chapter(id = "c1", index = 1, duration = 40.0, publishedAt = 2L, available = false),
+              ),
+          )
+        every { preferences.getLastPlayingItem() } returns storedAudiobook
+        coEvery { mediaChannel.fetchCachedBookPrepared("audiobook-1") } returns null
+        coEvery { mediaChannel.withLatestProgress(any()) } answers { firstArg() }
+
+        assertTrue(repository.preparePlayback("audiobook-1", org.grakovne.lissen.domain.LibraryType.LIBRARY, chapterId = "c1"))
+        coVerify(exactly = 0) { mediaChannel.fetchBook("audiobook-1", any()) }
+        val preparedBook = repository.playingBook.value!!
+        assertFalse(preparedBook.localProvided)
+        assertTrue(preparedBook.chapters.all { it.available })
+        assertTrue(
+          commands.any {
+            it is PlaybackCommand.PreparePlayback &&
+              it.book.id == "audiobook-1" &&
+              it.reconcileInBackground &&
+              it.suppressBackgroundSeek
+          },
+        )
+
+        // 2. Same-book re-prepare triggers background refresh command when not in Force Cache
+        commands.clear()
+        eventBus.emit(PlaybackEvent.PlaybackReady("audiobook-1"))
+        assertTrue(repository.preparePlayback("audiobook-1", org.grakovne.lissen.domain.LibraryType.LIBRARY))
+        assertTrue(
+          commands.any {
+            it is PlaybackCommand.PreparePlayback &&
+              it.book.id == "audiobook-1" &&
+              it.reconcileInBackground &&
+              it.refreshOnly &&
+              !it.suppressBackgroundSeek
+          },
+        )
+
+        // 3. Non-downloaded podcast stays network-first online even if stored in lastPlayingItem
+        val storedPodcast = podcast(id = "pod-online", progress = progress(10.0))
+        val freshPodcast = podcast(id = "pod-online", progress = progress(50.0))
+        every { preferences.getLastPlayingItem() } returns storedPodcast
+        coEvery { mediaChannel.fetchCachedBookPrepared("pod-online") } returns null
+        coEvery { mediaChannel.fetchBook("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST) } returns
+          OperationResult.Success(freshPodcast)
+
+        assertTrue(repository.preparePlayback("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          50.0,
+          repository.playingBook.value
+            ?.progress
+            ?.currentTime,
+        )
+
+        collectJob.cancel()
+      }
+
+    @Test
     fun `the mark is set at the playing position and does not touch playback`() =
       runTest {
         val item = podcast(progress = progress(35.0))
