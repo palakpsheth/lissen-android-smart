@@ -30,6 +30,7 @@ data class SettingsBackup(
   val libraryGrouping: String? = null,
   val libraryGroupings: Map<String, String>? = null,
   val libraryOrdering: LibraryOrderingConfiguration? = null,
+  val libraryOrderings: Map<String, LibraryOrderingConfiguration?>? = null,
   val autoDownloadOptionId: String? = null,
   val autoDownloadNetworkType: String? = null,
   val autoDownloadLibraryTypes: List<String>? = null,

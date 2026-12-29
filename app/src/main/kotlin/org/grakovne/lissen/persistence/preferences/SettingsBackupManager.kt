@@ -44,7 +44,8 @@ class SettingsBackupManager
         libraryViewSettings = library.getLibraryViewSettings(),
         libraryGrouping = library.getLibraryGrouping(library.activeLibraryId()).name,
         libraryGroupings = library.getLibraryGroupings().mapValues { (_, grouping) -> grouping.name },
-        libraryOrdering = library.getLibraryOrdering(),
+        libraryOrdering = library.getLibraryOrdering(LibraryGrouping.NONE),
+        libraryOrderings = library.getLibraryOrderings().mapKeys { (grouping, _) -> grouping.name },
         autoDownloadOptionId = download.getAutoDownloadOption().makeId(),
         autoDownloadNetworkType = download.getAutoDownloadNetworkType().name,
         autoDownloadLibraryTypes = download.getAutoDownloadLibraryTypes().map { it.name },
@@ -119,7 +120,22 @@ class SettingsBackupManager
           ?.let { library.saveLibraryGrouping(activeLibraryId, it) }
       }
 
-      backup.libraryOrdering?.let { library.saveLibraryOrdering(it) }
+      if (backup.libraryOrderings != null || backup.libraryOrdering != null) {
+        val restoredOrderings =
+          backup.libraryOrderings
+            ?.mapNotNull { (groupingName, config) ->
+              val grouping = runCatching { LibraryGrouping.valueOf(groupingName) }.getOrNull()
+              if (grouping != null && config != null) grouping to config else null
+            }?.toMap()
+            .orEmpty()
+        val mergedOrderings =
+          if (LibraryGrouping.NONE !in restoredOrderings && backup.libraryOrdering != null) {
+            restoredOrderings + (LibraryGrouping.NONE to backup.libraryOrdering)
+          } else {
+            restoredOrderings
+          }
+        library.saveLibraryOrderings(mergedOrderings)
+      }
       backup.autoDownloadOptionId?.let { download.saveAutoDownloadOption(it.makeDownloadOption()) }
 
       backup.autoDownloadNetworkType
