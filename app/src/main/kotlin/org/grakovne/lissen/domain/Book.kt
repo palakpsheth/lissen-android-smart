@@ -9,4 +9,7 @@ data class Book(
   val series: String?,
   val title: String,
   val author: String?,
+  val publishedYear: String? = null,
+  val createdAt: Long? = null,
+  val updatedAt: Long? = null,
 )

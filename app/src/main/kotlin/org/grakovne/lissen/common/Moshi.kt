@@ -60,4 +60,6 @@ val moshi: Moshi =
     .add(SmartSleepOutcomeType::class.java, enumAdapterWithFallback(SmartSleepOutcomeType.UNLABELED))
     // a newer backup may name a view type this build does not know: keep the rest of the import
     .add(LibraryViewType::class.java, enumAdapterWithFallback(LibraryViewType.LIST))
+    .add(LibraryOrderingOption::class.java, enumAdapterWithFallback(LibraryOrderingOption.TITLE))
+    .add(LibraryOrderingDirection::class.java, enumAdapterWithFallback(LibraryOrderingDirection.ASCENDING))
     .build()

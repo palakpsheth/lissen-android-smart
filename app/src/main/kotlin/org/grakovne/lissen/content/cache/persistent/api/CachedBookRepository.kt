@@ -904,6 +904,8 @@ class CachedBookRepository
         when (preferences.getLibraryOrdering().option) {
           LibraryOrderingOption.TITLE -> "title"
           LibraryOrderingOption.AUTHOR -> "author"
+          LibraryOrderingOption.PUBLISHED_YEAR -> "year"
+          LibraryOrderingOption.SERIES -> "title"
           LibraryOrderingOption.CREATED_AT -> "createdAt"
           LibraryOrderingOption.UPDATED_AT -> "updatedAt"
         }

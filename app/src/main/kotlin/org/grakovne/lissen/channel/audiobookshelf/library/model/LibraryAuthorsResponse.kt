@@ -17,4 +17,5 @@ data class LibraryAuthorItem(
   val id: String,
   val name: String,
   val numBooks: Int?,
+  val updatedAt: Long? = null,
 )

@@ -501,9 +501,16 @@ class CatalogRepository
 
       val orderExpr =
         when (ordering.option) {
-          LibraryOrderingOption.TITLE -> "title COLLATE NOCASE"
+          LibraryOrderingOption.TITLE,
+          LibraryOrderingOption.SERIES,
+          -> "title COLLATE NOCASE"
+
           LibraryOrderingOption.AUTHOR -> "author COLLATE NOCASE"
+
+          LibraryOrderingOption.PUBLISHED_YEAR -> "year"
+
           LibraryOrderingOption.CREATED_AT -> "addedAt"
+
           LibraryOrderingOption.UPDATED_AT -> "updatedAt"
         }
       val dir =
@@ -539,9 +546,15 @@ class CatalogRepository
 
       val seriesComparator =
         when (ordering.option) {
-          LibraryOrderingOption.TITLE -> compareBy<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }
+          LibraryOrderingOption.TITLE,
+          LibraryOrderingOption.SERIES,
+          LibraryOrderingOption.PUBLISHED_YEAR,
+          -> compareBy<CatalogSeriesEntity> { it.name.lowercase(Locale.ROOT) }
+
           LibraryOrderingOption.AUTHOR -> compareBy<CatalogSeriesEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+
           LibraryOrderingOption.CREATED_AT -> compareBy<CatalogSeriesEntity> { it.addedAt }
+
           LibraryOrderingOption.UPDATED_AT -> compareBy<CatalogSeriesEntity> { it.updatedAt }
         }.let { comparator ->
           when (ordering.direction) {
@@ -552,9 +565,16 @@ class CatalogRepository
 
       val bookComparator =
         when (ordering.option) {
-          LibraryOrderingOption.TITLE -> compareBy<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }
+          LibraryOrderingOption.TITLE,
+          LibraryOrderingOption.SERIES,
+          -> compareBy<CatalogBookEntity> { it.title.lowercase(Locale.ROOT) }
+
           LibraryOrderingOption.AUTHOR -> compareBy<CatalogBookEntity> { it.author.orEmpty().lowercase(Locale.ROOT) }
+
+          LibraryOrderingOption.PUBLISHED_YEAR -> compareBy<CatalogBookEntity> { it.year.orEmpty() }
+
           LibraryOrderingOption.CREATED_AT -> compareBy<CatalogBookEntity> { it.addedAt }
+
           LibraryOrderingOption.UPDATED_AT -> compareBy<CatalogBookEntity> { it.updatedAt }
         }.let { comparator ->
           when (ordering.direction) {

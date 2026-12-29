@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.MicNone
 import androidx.compose.material.icons.outlined.Person
@@ -242,6 +243,8 @@ private fun LibraryOrderingOption.icon(): ImageVector =
   when (this) {
     LibraryOrderingOption.TITLE -> Icons.Outlined.SortByAlpha
     LibraryOrderingOption.AUTHOR -> Icons.Outlined.Person
+    LibraryOrderingOption.PUBLISHED_YEAR -> Icons.Outlined.DateRange
+    LibraryOrderingOption.SERIES -> Icons.Outlined.CollectionsBookmark
     LibraryOrderingOption.CREATED_AT -> Icons.Outlined.CalendarToday
     LibraryOrderingOption.UPDATED_AT -> Icons.Outlined.Update
   }
@@ -250,6 +253,8 @@ private fun LibraryOrderingOption.toLocalizedName(context: Context): String =
   when (this) {
     LibraryOrderingOption.TITLE -> context.getString(R.string.settings_screen_library_ordering_title_option)
     LibraryOrderingOption.AUTHOR -> context.getString(R.string.settings_screen_library_ordering_author_option)
+    LibraryOrderingOption.PUBLISHED_YEAR -> context.getString(R.string.settings_screen_library_ordering_creation_date_option)
+    LibraryOrderingOption.SERIES -> context.getString(R.string.library_grouping_series)
     LibraryOrderingOption.CREATED_AT -> context.getString(R.string.settings_screen_library_ordering_creation_date_option)
     LibraryOrderingOption.UPDATED_AT -> context.getString(R.string.settings_screen_library_ordering_modification_date_option)
   }

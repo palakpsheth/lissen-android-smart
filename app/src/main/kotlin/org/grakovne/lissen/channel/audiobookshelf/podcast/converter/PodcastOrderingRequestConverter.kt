@@ -13,9 +13,15 @@ class PodcastOrderingRequestConverter
     fun apply(configuration: LibraryOrderingConfiguration): Pair<String, String> {
       val option =
         when (configuration.option) {
-          LibraryOrderingOption.TITLE -> "media.metadata.title"
+          LibraryOrderingOption.TITLE,
+          LibraryOrderingOption.PUBLISHED_YEAR,
+          LibraryOrderingOption.SERIES,
+          -> "media.metadata.title"
+
           LibraryOrderingOption.AUTHOR -> "media.metadata.author"
+
           LibraryOrderingOption.CREATED_AT -> "addedAt"
+
           LibraryOrderingOption.UPDATED_AT -> "mtimeMs"
         }
 
