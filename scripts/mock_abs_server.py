@@ -28,9 +28,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+MAX_RECORDED_REQUESTS = 2000
 SAMPLE_RATE = 24_000
 AUDIO_DURATION_SEC = 300
 AUDIO_NUM_SAMPLES = SAMPLE_RATE * AUDIO_DURATION_SEC
@@ -120,20 +122,29 @@ PATHOLOGICAL_CHAPTERS = [
 ]
 
 
-def chapters_for(b: dict) -> list:
+def chapters_for(
+    b: dict, ino_overrides: dict[str, str] | None = None
+) -> list[dict]:
     if b["id"] == "book-3":
-        return list(PATHOLOGICAL_CHAPTERS)
-    if "chapters" in b:
-        return list(b["chapters"])
-    return [
-        {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
-        {
-            "id": "1",
-            "start": 150.0,
-            "end": float(AUDIO_DURATION_SEC),
-            "title": "2 - Deep Sleep",
-        },
-    ]
+        base = [dict(ch) for ch in PATHOLOGICAL_CHAPTERS]
+    elif "chapters" in b:
+        base = [dict(ch) for ch in b["chapters"]]
+    else:
+        base = [
+            {"id": "0", "start": 0.0, "end": 150.0, "title": "1 - Evening Calm"},
+            {
+                "id": "1",
+                "start": 150.0,
+                "end": float(AUDIO_DURATION_SEC),
+                "title": "2 - Deep Sleep",
+            },
+        ]
+    if ino_overrides:
+        for ch in base:
+            cid = ch.get("id")
+            if cid in ino_overrides:
+                ch["id"] = ino_overrides[cid]
+    return base
 
 
 LIBRARY_ID = "lib-audiobooks-1"
@@ -563,27 +574,53 @@ BOOKS_BY_ID = {b["id"]: b for b in BOOKS}
 ACTIVE_CONTINUE_LISTENING_BOOK_IDS = ("book-1", "book-5")
 
 
-def audio_files_for(b: dict) -> list[dict]:
+def audio_files_for(
+    b: dict, ino_overrides: dict[str, str] | None = None
+) -> list[dict]:
     if b.get("audioFiles"):
-        return list(b["audioFiles"])
-    return [
-        {
-            "index": 1,
-            "ino": b["fileIno"],
-            "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
-            "filename": b["filename"],
-            "bytes": WAV_BYTES,
-        }
-    ]
+        files = [dict(af) for af in b["audioFiles"]]
+    else:
+        files = [
+            {
+                "index": 1,
+                "ino": b["fileIno"],
+                "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
+                "filename": b["filename"],
+                "bytes": WAV_BYTES,
+            }
+        ]
+    if ino_overrides:
+        for af in files:
+            orig_ino = af["ino"]
+            if orig_ino in ino_overrides:
+                af["ino"] = ino_overrides[orig_ino]
+    return files
 
 
-def audio_bytes_for(item_id: str, file_ino: str) -> bytes:
+def audio_bytes_for(
+    item_id: str,
+    file_ino: str,
+    ino_overrides: dict[str, str] | None = None,
+) -> bytes | None:
     book = BOOKS_BY_ID.get(item_id)
-    if book is not None:
-        for af in audio_files_for(book):
-            if af["ino"] == file_ino:
-                return af["bytes"]
-    return WAV_BYTES
+    if book is None:
+        return None
+    for af in audio_files_for(book, ino_overrides):
+        if af["ino"] == file_ino:
+            return af["bytes"]
+    return None
+
+
+def book_genres(b: dict) -> list[str]:
+    if "genres" in b:
+        return list(b["genres"])
+    return [b["genre"]] if b.get("genre") else []
+
+
+def book_narrators(b: dict) -> list[str]:
+    if "narrators" in b:
+        return list(b["narrators"])
+    return [b["narrator"]] if b.get("narrator") else []
 
 
 def media_size_for(b: dict) -> int:
@@ -690,6 +727,14 @@ def decode_series_filter(filter_value: str) -> str | None:
     return _decode_prefixed_b64_filter(filter_value, "series.")
 
 
+def decode_genres_filter(filter_value: str) -> str | None:
+    return _decode_prefixed_b64_filter(filter_value, "genres.")
+
+
+def decode_narrators_filter(filter_value: str) -> str | None:
+    return _decode_prefixed_b64_filter(filter_value, "narrators.")
+
+
 def decode_progress_filter(filter_value: str) -> str | None:
     decoded = _decode_prefixed_b64_filter(filter_value, "progress.")
     if decoded is None:
@@ -725,8 +770,12 @@ class MockAbsState:
         self.progress: dict[str, dict] = {}
         self.bookmarks: list[dict] = []
         self.sessions: dict[str, str] = {}
+        self.synced_local_sessions: dict[str, dict] = {}
         self._session_counter = 0
         self.download_config: dict = {}
+        self.requests: deque[dict] = deque(maxlen=MAX_RECORDED_REQUESTS)
+        self.ino_overrides: dict[str, dict[str, str]] = {}
+        self._ino_mutation_counter = 0
         self.reset()
 
     def _default_download_config(self) -> dict:
@@ -765,8 +814,63 @@ class MockAbsState:
             }
             self.bookmarks = []
             self.sessions = {}
+            self.synced_local_sessions = {}
             self._session_counter = 0
             self.download_config = self._default_download_config()
+            self.requests.clear()
+            self.ino_overrides = {}
+            self._ino_mutation_counter = 0
+
+    def record_request(self, method: str, path: str, query: str) -> None:
+        if path in ("/__requests", "/__reset_requests"):
+            return
+        entry = {
+            "method": method,
+            "path": path,
+            "query": query,
+            "timestamp": int(time.time() * 1000),
+        }
+        with self.lock:
+            self.requests.append(entry)
+
+    def get_requests(self) -> list[dict]:
+        with self.lock:
+            return [dict(r) for r in self.requests]
+
+    def reset_requests(self) -> None:
+        with self.lock:
+            self.requests.clear()
+
+    def get_ino_overrides(self, item_id: str) -> dict[str, str]:
+        with self.lock:
+            return dict(self.ino_overrides.get(item_id, {}))
+
+    def mutate_ino(
+        self, item_id: str, suffix: str | None = None
+    ) -> dict[str, str] | None:
+        book = BOOKS_BY_ID.get(item_id)
+        if book is None:
+            return None
+        with self.lock:
+            raw_suffix = str(suffix).strip() if suffix is not None else ""
+            if raw_suffix:
+                eff_suffix = raw_suffix
+            else:
+                self._ino_mutation_counter += 1
+                eff_suffix = f"m{self._ino_mutation_counter}"
+            sep = "" if eff_suffix.startswith(("-", "_", ".")) else "-"
+            item_overrides = self.ino_overrides.setdefault(item_id, {})
+            mapping: dict[str, str] = {}
+            for af in audio_files_for(book):
+                orig_ino = af["ino"]
+                old_ino = item_overrides.get(orig_ino, orig_ino)
+                candidate = f"{orig_ino}{sep}{eff_suffix}"
+                new_ino = (
+                    candidate if candidate != old_ino else f"{old_ino}{sep}{eff_suffix}"
+                )
+                item_overrides[orig_ino] = new_ino
+                mapping[old_ino] = new_ino
+            return mapping
 
     def set_download_config(self, payload: dict) -> dict:
         with self.lock:
@@ -838,6 +942,10 @@ class MockAbsState:
             self.sessions[sid] = item_id
             return {"id": sid, "libraryItemId": item_id}
 
+    @staticmethod
+    def _progress_key(item_id: str, episode_id: str | None = None) -> str:
+        return f"{item_id}:{episode_id}" if episode_id else item_id
+
     def _update_progress_locked(
         self,
         item_id: str,
@@ -849,8 +957,69 @@ class MockAbsState:
         finished_at: int | None = None,
         recompute_progress: bool = False,
         last_update: int | None = None,
+        episode_id: str | None = None,
     ) -> dict:
         now_ms = int(time.time() * 1000)
+        ep_id = str(episode_id) if episode_id else None
+        key = self._progress_key(item_id, ep_id)
+        default_duration = float(
+            BOOKS_BY_ID.get(item_id, {}).get("duration", AUDIO_DURATION_SEC)
+        )
+        entry = self.progress.get(key)
+
+        if entry is None:
+            # ABS 2.37.1 User.js:798-825 (initial MediaProgress row insert):
+            # stamps lastUpdate = Date.now() (ignoring older session.updatedAt)
+            # and skips <10s auto-finish on initial row creation.
+            eff_duration = (
+                float(duration)
+                if duration is not None and float(duration) > 0
+                else default_duration
+            )
+            eff_time = float(current_time) if current_time is not None else 0.0
+            if progress is not None:
+                eff_progress = min(1.0, max(0.0, float(progress)))
+            elif recompute_progress and current_time is not None and eff_duration > 0:
+                eff_progress = min(1.0, max(0.0, eff_time / eff_duration))
+            else:
+                eff_progress = 0.0
+
+            if is_finished is not None:
+                eff_finished = bool(is_finished)
+            elif progress is not None and eff_progress >= 1.0:
+                eff_finished = True
+            else:
+                eff_finished = False
+
+            if eff_finished:
+                eff_progress = 1.0
+                eff_finished_at = (
+                    int(finished_at) if finished_at is not None else now_ms
+                )
+            else:
+                eff_finished_at = None
+
+            prog_id = f"prog-{item_id}-{ep_id}" if ep_id else f"prog-{item_id}"
+            entry = {
+                "id": prog_id,
+                "libraryItemId": item_id,
+                "episodeId": ep_id,
+                "duration": eff_duration,
+                "currentTime": eff_time,
+                "isFinished": eff_finished,
+                "hideFromContinueListening": (
+                    bool(hide_from_continue_listening)
+                    if hide_from_continue_listening is not None
+                    else False
+                ),
+                "lastUpdate": now_ms,
+                "startedAt": now_ms,
+                "finishedAt": eff_finished_at,
+                "progress": eff_progress,
+            }
+            self.progress[key] = entry
+            return dict(entry)
+
         explicit_last_update = (
             int(last_update)
             if last_update is not None and int(last_update) > 0
@@ -858,25 +1027,6 @@ class MockAbsState:
         )
         effective_ms = (
             explicit_last_update if explicit_last_update is not None else now_ms
-        )
-        default_duration = float(
-            BOOKS_BY_ID.get(item_id, {}).get("duration", AUDIO_DURATION_SEC)
-        )
-        entry = self.progress.setdefault(
-            item_id,
-            {
-                "id": f"prog-{item_id}",
-                "libraryItemId": item_id,
-                "episodeId": None,
-                "duration": default_duration,
-                "currentTime": 0.0,
-                "isFinished": False,
-                "hideFromContinueListening": False,
-                "lastUpdate": effective_ms,
-                "startedAt": effective_ms,
-                "finishedAt": None,
-                "progress": 0.0,
-            },
         )
         if duration is not None:
             entry["duration"] = float(duration)
@@ -962,6 +1112,7 @@ class MockAbsState:
         hide_from_continue_listening: bool | None = None,
         finished_at: int | None = None,
         recompute_progress: bool = False,
+        episode_id: str | None = None,
     ) -> dict:
         with self.lock:
             return self._update_progress_locked(
@@ -973,27 +1124,79 @@ class MockAbsState:
                 hide_from_continue_listening=hide_from_continue_listening,
                 finished_at=finished_at,
                 recompute_progress=recompute_progress,
+                episode_id=episode_id,
             )
 
-    def sync_local_session(self, session: dict) -> bool:
+    def sync_local_session(self, session: dict) -> dict:
+        # Mirror ABS 2.37.1 PlaybackSessionManager.js:122-214 & User.js:798-825.
+        raw_sid = session.get("id")
+        has_sid = raw_sid is not None and str(raw_sid) != ""
+        sid = str(raw_sid) if has_sid else "local"
         item_id = session.get("libraryItemId")
-        if not item_id or "currentTime" not in session:
-            return False
+        if not item_id or str(item_id) not in BOOKS_BY_ID:
+            return {
+                "id": sid,
+                "success": False,
+                "error": "Library item not found",
+            }
+
+        item_id_str = str(item_id)
+        raw_ep = session.get("episodeId")
+        ep_id = str(raw_ep) if raw_ep else None
         raw_updated_at = session.get("updatedAt", 0)
         session_updated_at = int(raw_updated_at) if raw_updated_at is not None else 0
+        raw_duration = session.get("duration")
+        session_duration = (
+            float(raw_duration)
+            if raw_duration is not None and float(raw_duration) > 0
+            else None
+        )
+        raw_time_listening = session.get("timeListening", 0.0)
+        time_listening = (
+            float(raw_time_listening) if raw_time_listening is not None else 0.0
+        )
+
         with self.lock:
-            entry = self.progress.get(item_id)
-            if entry is not None and session_updated_at < int(
-                entry.get("lastUpdate", 0)
+            if has_sid and sid in self.synced_local_sessions:
+                return {"id": sid, "success": True, "progressSynced": False}
+
+            if "currentTime" not in session or session.get("currentTime") is None:
+                if has_sid:
+                    self.synced_local_sessions[sid] = {
+                        "id": sid,
+                        "libraryItemId": item_id_str,
+                        "episodeId": ep_id,
+                        "timeListening": time_listening,
+                        "updatedAt": session_updated_at,
+                    }
+                return {"id": sid, "success": True, "progressSynced": False}
+
+            if has_sid:
+                self.synced_local_sessions[sid] = {
+                    "id": sid,
+                    "libraryItemId": item_id_str,
+                    "episodeId": ep_id,
+                    "currentTime": float(session["currentTime"]),
+                    "timeListening": time_listening,
+                    "updatedAt": session_updated_at,
+                }
+
+            key = self._progress_key(item_id_str, ep_id)
+            existing = self.progress.get(key)
+            if existing is not None and session_updated_at < int(
+                existing.get("lastUpdate", 0)
             ):
-                return False
+                return {"id": sid, "success": True, "progressSynced": False}
+
             self._update_progress_locked(
-                str(item_id),
+                item_id_str,
                 current_time=session.get("currentTime"),
+                duration=session_duration,
                 recompute_progress=True,
                 last_update=session_updated_at if session_updated_at > 0 else None,
+                episode_id=ep_id,
             )
-            return True
+            return {"id": sid, "success": True, "progressSynced": True}
 
     def delete_progress(self, progress_id: str) -> bool:
         with self.lock:
@@ -1073,8 +1276,10 @@ def book_to_library_item(b: dict) -> dict:
     }
 
 
-def book_to_detail(b: dict) -> dict:
-    genres = list(b.get("genres", [b["genre"]] if b.get("genre") else []))
+def book_to_detail(
+    b: dict, ino_overrides: dict[str, str] | None = None
+) -> dict:
+    genres = book_genres(b)
     series = [
         {
             "id": entry["id"],
@@ -1098,7 +1303,7 @@ def book_to_detail(b: dict) -> dict:
                 "title": b["title"],
                 "subtitle": b.get("subtitle"),
                 "authors": [{"id": b["authorId"], "name": b["authorName"]}],
-                "narrators": [b["narrator"]],
+                "narrators": book_narrators(b),
                 "genres": genres,
                 "series": series,
                 "description": b.get("description", ""),
@@ -1118,9 +1323,9 @@ def book_to_detail(b: dict) -> dict:
                     "metaTags": {"tagTitle": b["title"]},
                     "mimeType": "audio/wav",
                 }
-                for af in audio_files_for(b)
+                for af in audio_files_for(b, ino_overrides)
             ],
-            "chapters": chapters_for(b),
+            "chapters": chapters_for(b, ino_overrides),
         },
     }
 
@@ -1255,7 +1460,19 @@ def make_handler(state: MockAbsState):
                     )
                     return
 
-            audio_bytes = audio_bytes_for(item_id, file_ino)
+            audio_bytes = audio_bytes_for(
+                item_id, file_ino, state.get_ino_overrides(item_id)
+            )
+            if audio_bytes is None:
+                if head_only:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(
+                        {"error": "Audio file not found"}, HTTPStatus.NOT_FOUND
+                    )
+                return
             total = len(audio_bytes)
             chunk_delay_ms, chunk_size, fail_after_bytes = (
                 state.get_download_stream_params()
@@ -1320,6 +1537,7 @@ def make_handler(state: MockAbsState):
         def do_HEAD(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            state.record_request("HEAD", path, parsed.query)
             m = re.match(r"^/api/items/([^/]+)/file/([^/]+)$", path)
             if m:
                 self._serve_audio_with_range(
@@ -1351,6 +1569,11 @@ def make_handler(state: MockAbsState):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query)
+            state.record_request("GET", path, parsed.query)
+
+            if path == "/__requests":
+                self._send_json(state.get_requests())
+                return
 
             if path == "/healthz":
                 self._send_json({"ok": True})
@@ -1383,11 +1606,13 @@ def make_handler(state: MockAbsState):
                 self._send_json(me_payload, etag=True)
                 return
 
-            m = re.match(r"^/api/me/progress/([^/]+)$", path)
+            m = re.match(r"^/api/me/progress/([^/]+)(?:/([^/]+))?$", path)
             if m:
                 item_id = urllib.parse.unquote(m.group(1))
+                episode_id = urllib.parse.unquote(m.group(2)) if m.group(2) else None
+                key = state._progress_key(item_id, episode_id)
                 with state.lock:
-                    raw_entry = state.progress.get(item_id)
+                    raw_entry = state.progress.get(key)
                     entry = dict(raw_entry) if raw_entry is not None else None
                 if entry is None:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -1582,6 +1807,12 @@ def make_handler(state: MockAbsState):
                 progress_filter = (
                     decode_progress_filter(filter_val) if filter_val else None
                 )
+                genre_filter = (
+                    decode_genres_filter(filter_val) if filter_val else None
+                )
+                narrator_filter = (
+                    decode_narrators_filter(filter_val) if filter_val else None
+                )
                 if progress_filter is not None:
                     with state.lock:
                         progress_snapshot = {
@@ -1596,6 +1827,17 @@ def make_handler(state: MockAbsState):
                     ]
                 else:
                     eligible_books = list(BOOKS)
+
+                if genre_filter is not None:
+                    eligible_books = [
+                        b for b in eligible_books if genre_filter in book_genres(b)
+                    ]
+                if narrator_filter is not None:
+                    eligible_books = [
+                        b
+                        for b in eligible_books
+                        if narrator_filter in book_narrators(b)
+                    ]
 
                 is_published_year_sort = sort_field in (
                     "media.metadata.publishedYear",
@@ -1882,11 +2124,15 @@ def make_handler(state: MockAbsState):
 
             m = re.match(r"^/api/items/([^/]+)$", path)
             if m:
-                book = BOOKS_BY_ID.get(m.group(1))
+                book_id = urllib.parse.unquote(m.group(1))
+                book = BOOKS_BY_ID.get(book_id)
                 if book is None:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 else:
-                    self._send_json(book_to_detail(book), etag=True)
+                    self._send_json(
+                        book_to_detail(book, state.get_ino_overrides(book_id)),
+                        etag=True,
+                    )
                 return
 
             m = re.match(r"^/api/authors/([^/]+)$", path)
@@ -1932,12 +2178,34 @@ def make_handler(state: MockAbsState):
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            state.record_request("POST", path, parsed.query)
             raw_payload = self._read_json()
             payload = raw_payload if isinstance(raw_payload, dict) else {}
 
             if path == "/__reset":
                 state.reset()
                 self._send_json({"ok": True})
+                return
+
+            if path == "/__reset_requests":
+                state.reset_requests()
+                self._send_json({"ok": True})
+                return
+
+            if path == "/__mutate_ino":
+                item_id = payload.get("itemId", payload.get("item_id"))
+                if not item_id:
+                    self._send_json(
+                        {"error": "itemId is required"}, HTTPStatus.BAD_REQUEST
+                    )
+                    return
+                mapping = state.mutate_ino(str(item_id), payload.get("suffix"))
+                if mapping is None:
+                    self._send_json(
+                        {"error": "Library item not found"}, HTTPStatus.NOT_FOUND
+                    )
+                    return
+                self._send_json(mapping)
                 return
 
             if path == "/__download_config":
@@ -2025,15 +2293,13 @@ def make_handler(state: MockAbsState):
 
             if path == "/api/session/local-all":
                 sessions = payload.get("sessions", [])
+                if not isinstance(sessions, list):
+                    sessions = []
                 results = []
                 for sess in sessions:
                     if not isinstance(sess, dict):
                         continue
-                    sid = str(sess.get("id", "local"))
-                    synced = state.sync_local_session(sess)
-                    results.append(
-                        {"id": sid, "success": True, "progressSynced": synced}
-                    )
+                    results.append(state.sync_local_session(sess))
                 self._send_json({"results": results})
                 return
 
@@ -2052,6 +2318,7 @@ def make_handler(state: MockAbsState):
         def do_PATCH(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            state.record_request("PATCH", path, parsed.query)
             raw_payload = self._read_json()
 
             if path == "/api/me/progress/batch/update":
@@ -2074,15 +2341,18 @@ def make_handler(state: MockAbsState):
                             "hideFromContinueListening"
                         ),
                         finished_at=entry.get("finishedAt"),
+                        episode_id=entry.get("episodeId"),
                     )
                 self._send_text("OK", HTTPStatus.OK)
                 return
 
-            m = re.match(r"^/api/me/progress/([^/]+)$", path)
+            m = re.match(r"^/api/me/progress/([^/]+)(?:/([^/]+))?$", path)
             if m:
                 payload = raw_payload if isinstance(raw_payload, dict) else {}
+                item_id = urllib.parse.unquote(m.group(1))
+                episode_id = urllib.parse.unquote(m.group(2)) if m.group(2) else None
                 state.update_progress(
-                    urllib.parse.unquote(m.group(1)),
+                    item_id,
                     current_time=payload.get("currentTime"),
                     is_finished=payload.get("isFinished"),
                     progress=payload.get("progress"),
@@ -2091,6 +2361,7 @@ def make_handler(state: MockAbsState):
                         "hideFromContinueListening"
                     ),
                     finished_at=payload.get("finishedAt"),
+                    episode_id=episode_id,
                 )
                 self._send_text("OK", HTTPStatus.OK)
                 return
@@ -2100,6 +2371,7 @@ def make_handler(state: MockAbsState):
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            state.record_request("DELETE", path, parsed.query)
             m = re.match(r"^/api/me/progress/([^/]+)$", path)
             if m:
                 if state.delete_progress(urllib.parse.unquote(m.group(1))):
@@ -2753,22 +3025,109 @@ def run_selftest() -> None:
             and abs(fresh_check["progress"] - (90.0 / AUDIO_DURATION_SEC)) < 1e-6
             and fresh_check["lastUpdate"] == last_upd + 1000
         )
-        # Past-timestamped chronological multi-session batch applies in order without wall-clock rejection
-        past_base_ms = int(time.time() * 1000) - 600_000
+        # ABS 2.37.1 PlaybackSessionManager.js:122-214 & User.js:798-825 parity:
+        # 1) Unknown libraryItemId rejected with {"id", "success": false, "error": "Library item not found"}
         st, raw, _ = req(
             "POST",
             "/api/session/local-all",
             {
                 "sessions": [
                     {
-                        "id": "local-past-1",
+                        "id": "local-missing-item",
+                        "libraryItemId": "book-does-not-exist",
+                        "currentTime": 10.0,
+                        "updatedAt": int(time.time() * 1000),
+                    }
+                ]
+            },
+        )
+        missing_res = json.loads(raw)["results"][0]
+        assert st == 200 and missing_res == {
+            "id": "local-missing-item",
+            "success": False,
+            "error": "Library item not found",
+        }
+        st, _, _ = req("GET", "/api/me/progress/book-does-not-exist")
+        assert st == 404
+
+        # 2) session.id deduplication: replaying an already-synced session id returns success without re-applying
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-1",
+                        "libraryItemId": "book-4",
+                        "currentTime": 140.0,
+                        "updatedAt": last_upd + 5000,
+                        "timeListening": 99.0,
+                    }
+                ]
+            },
+        )
+        dup_res = json.loads(raw)["results"][0]
+        assert (
+            st == 200
+            and dup_res["id"] == "local-1"
+            and dup_res["success"] is True
+            and dup_res["progressSynced"] is False
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-4")
+        assert st == 200 and abs(json.loads(raw)["currentTime"] - 90.0) < 1e-6
+
+        # Intra-batch duplicate session.id also deduplicates cleanly
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-dup-batch",
+                        "libraryItemId": "book-4",
+                        "currentTime": 110.0,
+                        "updatedAt": last_upd + 6000,
+                    },
+                    {
+                        "id": "local-dup-batch",
+                        "libraryItemId": "book-4",
+                        "currentTime": 180.0,
+                        "updatedAt": last_upd + 7000,
+                    },
+                ]
+            },
+        )
+        dup_batch_res = json.loads(raw)["results"]
+        assert (
+            st == 200
+            and len(dup_batch_res) == 2
+            and dup_batch_res[0]["success"] is True
+            and dup_batch_res[0]["progressSynced"] is True
+            and dup_batch_res[1]["success"] is True
+            and dup_batch_res[1]["progressSynced"] is False
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-4")
+        assert st == 200 and abs(json.loads(raw)["currentTime"] - 110.0) < 1e-6
+
+        # 3) Initial row insert stamps lastUpdate = now (ignoring older session.updatedAt):
+        #    Ascending past-timestamped batch on untouched book-3 gets stuck on the older session (30s)
+        #    because the first insert stamps lastUpdate = now, causing the second past session to fail staleness.
+        past_base_ms = int(time.time() * 1000) - 600_000
+        before_asc_ms = int(time.time() * 1000)
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-asc-1",
                         "libraryItemId": "book-3",
                         "currentTime": 30.0,
                         "startedAt": past_base_ms,
                         "updatedAt": past_base_ms + 60_000,
                     },
                     {
-                        "id": "local-past-2",
+                        "id": "local-asc-2",
                         "libraryItemId": "book-3",
                         "currentTime": 75.0,
                         "startedAt": past_base_ms + 120_000,
@@ -2777,20 +3136,149 @@ def run_selftest() -> None:
                 ]
             },
         )
-        past_batch_results = json.loads(raw)["results"]
+        after_asc_ms = int(time.time() * 1000)
+        asc_batch_results = json.loads(raw)["results"]
         assert (
             st == 200
-            and len(past_batch_results) == 2
-            and past_batch_results[0]["progressSynced"] is True
-            and past_batch_results[1]["progressSynced"] is True
+            and len(asc_batch_results) == 2
+            and asc_batch_results[0]["success"] is True
+            and asc_batch_results[0]["progressSynced"] is True
+            and asc_batch_results[1]["success"] is True
+            and asc_batch_results[1]["progressSynced"] is False
         )
         st, raw, _ = req("GET", "/api/me/progress/book-3")
-        past_prog = json.loads(raw)
+        asc_prog = json.loads(raw)
         assert (
             st == 200
-            and abs(past_prog["currentTime"] - 75.0) < 1e-6
-            and past_prog["lastUpdate"] == past_base_ms + 540_000
+            and abs(asc_prog["currentTime"] - 30.0) < 1e-6
+            and before_asc_ms <= asc_prog["lastUpdate"] <= after_asc_ms
         )
+
+        # 4) Descending past-timestamped batch on untouched book-6 applies the newest session first (75s),
+        #    stamps lastUpdate = now, and rejects the older session (30s) with progressSynced=False (stats only).
+        before_desc_ms = int(time.time() * 1000)
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-desc-2",
+                        "libraryItemId": "book-6",
+                        "currentTime": 75.0,
+                        "startedAt": past_base_ms + 120_000,
+                        "updatedAt": past_base_ms + 540_000,
+                    },
+                    {
+                        "id": "local-desc-1",
+                        "libraryItemId": "book-6",
+                        "currentTime": 30.0,
+                        "startedAt": past_base_ms,
+                        "updatedAt": past_base_ms + 60_000,
+                    },
+                ]
+            },
+        )
+        after_desc_ms = int(time.time() * 1000)
+        desc_batch_results = json.loads(raw)["results"]
+        assert (
+            st == 200
+            and len(desc_batch_results) == 2
+            and desc_batch_results[0]["success"] is True
+            and desc_batch_results[0]["progressSynced"] is True
+            and desc_batch_results[1]["success"] is True
+            and desc_batch_results[1]["progressSynced"] is False
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-6")
+        desc_prog = json.loads(raw)
+        assert (
+            st == 200
+            and abs(desc_prog["currentTime"] - 75.0) < 1e-6
+            and before_desc_ms <= desc_prog["lastUpdate"] <= after_desc_ms
+        )
+
+        # 5) Brand-new row insert skips <10s auto-finish (User.js:798-825), while subsequent update triggers it
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-near-end-init",
+                        "libraryItemId": "book-7",
+                        "currentTime": 295.0,
+                        "updatedAt": past_base_ms + 60_000,
+                    }
+                ]
+            },
+        )
+        assert (
+            st == 200
+            and json.loads(raw)["results"][0]["success"] is True
+            and json.loads(raw)["results"][0]["progressSynced"] is True
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-7")
+        book7_init = json.loads(raw)
+        assert (
+            st == 200
+            and abs(book7_init["currentTime"] - 295.0) < 1e-6
+            and book7_init["isFinished"] is False
+            and book7_init["finishedAt"] is None
+        )
+        st, _, _ = req("PATCH", "/api/me/progress/book-10", {"currentTime": 295.0})
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-10")
+        book10_init = json.loads(raw)
+        assert (
+            st == 200
+            and abs(book10_init["currentTime"] - 295.0) < 1e-6
+            and book10_init["isFinished"] is False
+            and book10_init["finishedAt"] is None
+        )
+        st, _, _ = req("PATCH", "/api/me/progress/book-10", {"currentTime": 296.0})
+        assert st == 200
+        st, raw, _ = req("GET", "/api/me/progress/book-10")
+        book10_upd = json.loads(raw)
+        assert (
+            st == 200
+            and book10_upd["isFinished"] is True
+            and book10_upd["progress"] == 1.0
+            and book10_upd["finishedAt"] is not None
+        )
+
+        # 6) Episode-scoped progress rows do not collide across distinct episodeIds
+        st, raw, _ = req(
+            "POST",
+            "/api/session/local-all",
+            {
+                "sessions": [
+                    {
+                        "id": "local-ep-1",
+                        "libraryItemId": "book-12",
+                        "episodeId": "ep-1",
+                        "currentTime": 45.0,
+                        "updatedAt": past_base_ms + 60_000,
+                    },
+                    {
+                        "id": "local-ep-2",
+                        "libraryItemId": "book-12",
+                        "episodeId": "ep-2",
+                        "currentTime": 80.0,
+                        "updatedAt": past_base_ms + 60_000,
+                    },
+                ]
+            },
+        )
+        ep_res = json.loads(raw)["results"]
+        assert (
+            st == 200
+            and ep_res[0]["progressSynced"] is True
+            and ep_res[1]["progressSynced"] is True
+        )
+        st, raw, _ = req("GET", "/api/me/progress/book-12/ep-1")
+        assert st == 200 and abs(json.loads(raw)["currentTime"] - 45.0) < 1e-6
+        st, raw, _ = req("GET", "/api/me/progress/book-12/ep-2")
+        assert st == 200 and abs(json.loads(raw)["currentTime"] - 80.0) < 1e-6
 
         # Progress filter wire parity (all 4 values, collapseseries=1, progressVersion + ETag,
         # 1-PATCH True->False zeroing currentTime, <10s auto-finish, finishedAt overwrite)
@@ -3025,6 +3513,188 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw)["bookmarks"] == []
         st, raw, _ = req("GET", "/api/me/bookmarks/book-1")
         assert st == 200 and json.loads(raw)["bookmarks"] == []
+
+        # Genres & narrators base64 filter decoding
+        def _b64_filter(prefix: str, value: str) -> str:
+            return prefix + base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('genres.', 'Urban Fantasy')}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == {
+            "book-6",
+            "book-7",
+        }
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('genres.', 'Mystery')}",
+        )
+        assert st == 200 and [i["id"] for i in json.loads(raw)["results"]] == ["book-7"]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('genres.', 'Science Fiction')}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == {
+            "book-5",
+            "book-10",
+            "book-11",
+        }
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('genres.', 'Nonexistent Genre')}",
+        )
+        empty_genre = json.loads(raw)
+        assert st == 200 and empty_genre["results"] == [] and empty_genre["total"] == 0
+
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('narrators.', 'Marc Thompson')}",
+        )
+        assert st == 200 and {i["id"] for i in json.loads(raw)["results"]} == {
+            "book-10",
+            "book-11",
+        }
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&collapseseries=1&filter={_b64_filter('narrators.', 'Marc Thompson')}",
+        )
+        marc_collapsed = json.loads(raw)["results"]
+        assert (
+            st == 200
+            and len(marc_collapsed) == 1
+            and marc_collapsed[0]["collapsedSeries"]["id"] == "series-sw-njo"
+            and marc_collapsed[0]["collapsedSeries"]["libraryItemIds"]
+            == ["book-10", "book-11"]
+        )
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('narrators.', 'Kirby Heyborne')}",
+        )
+        assert st == 200 and [i["id"] for i in json.loads(raw)["results"]] == ["book-6"]
+        st, raw, _ = req(
+            "GET",
+            f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0&filter={_b64_filter('narrators.', 'Nonexistent Narrator')}",
+        )
+        assert st == 200 and json.loads(raw)["results"] == []
+
+        # Request recording (GET /__requests) and reset (POST /__reset_requests)
+        st, raw, _ = req("POST", "/__reset_requests")
+        assert st == 200 and json.loads(raw) == {"ok": True}
+        st, raw, _ = req("GET", "/__requests")
+        assert st == 200 and json.loads(raw) == []
+
+        st, _, _ = req(
+            "GET", f"/api/libraries/{LIBRARY_ID}/items?limit=5&page=0&sort=title"
+        )
+        assert st == 200
+        st, _, _ = req("HEAD", "/api/items/book-1/cover")
+        assert st == 200
+        st, _, _ = req("PATCH", "/api/me/progress/book-1", {"currentTime": 10.0})
+        assert st == 200
+
+        st, raw1, _ = req("GET", "/__requests")
+        req_log1 = json.loads(raw1)
+        st2, raw2, _ = req("GET", "/__requests")
+        req_log2 = json.loads(raw2)
+        # Polling /__requests itself must not pollute recorded entries
+        assert st == 200 and st2 == 200 and req_log1 == req_log2 and len(req_log1) == 3
+        assert [(r["method"], r["path"], r["query"]) for r in req_log1] == [
+            ("GET", f"/api/libraries/{LIBRARY_ID}/items", "limit=5&page=0&sort=title"),
+            ("HEAD", "/api/items/book-1/cover", ""),
+            ("PATCH", "/api/me/progress/book-1", ""),
+        ]
+        assert all(isinstance(r["timestamp"], int) and r["timestamp"] > 0 for r in req_log1)
+        st, raw, _ = req("POST", "/__reset_requests")
+        assert st == 200 and json.loads(raw) == {"ok": True}
+        st, raw, _ = req("GET", "/__requests")
+        assert st == 200 and json.loads(raw) == []
+
+        # POST /__mutate_ino: deterministic inode drift + 404 on stale ino + chapter id sync + reset
+        st, _, _ = req("POST", "/__mutate_ino", {})
+        assert st == 400
+        st, _, _ = req("POST", "/__mutate_ino", {"itemId": "nonexistent-book"})
+        assert st == 404
+
+        st, _, orig_b1_hdrs = req("GET", "/api/items/book-1")
+        assert st == 200
+        orig_b1_etag = orig_b1_hdrs["ETag"]
+
+        st, raw, _ = req("POST", "/__mutate_ino", {"itemId": "book-1"})
+        mut1 = json.loads(raw)
+        assert st == 200 and mut1 == {"file-book-1-main": "file-book-1-main-m1"}
+        st, raw, mut_b1_hdrs = req("GET", "/api/items/book-1")
+        b1_after_mut1 = json.loads(raw)
+        assert (
+            st == 200
+            and b1_after_mut1["media"]["audioFiles"][0]["ino"] == "file-book-1-main-m1"
+            and mut_b1_hdrs["ETag"] != orig_b1_etag
+        )
+        st_old_get, _, _ = req("GET", "/api/items/book-1/file/file-book-1-main")
+        assert st_old_get == 404
+        st_old_head, _, _ = req("HEAD", "/api/items/book-1/file/file-book-1-main")
+        assert st_old_head == 404
+        st_new_get, raw_new, _ = req(
+            "GET",
+            "/api/items/book-1/file/file-book-1-main-m1",
+            headers={"Range": "bytes=0-43"},
+        )
+        assert st_new_get == 206 and len(raw_new) == 44 and raw_new[:4] == b"RIFF"
+
+        # Explicit suffix mutation
+        st, raw, _ = req(
+            "POST", "/__mutate_ino", {"itemId": "book-1", "suffix": "remount2"}
+        )
+        assert st == 200 and json.loads(raw) == {
+            "file-book-1-main-m1": "file-book-1-main-remount2"
+        }
+        st, _, _ = req("HEAD", "/api/items/book-1/file/file-book-1-main-m1")
+        assert st == 404
+        st, _, new_hdrs = req("HEAD", "/api/items/book-1/file/file-book-1-main-remount2")
+        assert st == 200 and int(new_hdrs["Content-Length"]) == len(WAV_BYTES)
+
+        # Multi-file book-8 mutation updates all audioFiles deterministically
+        st, raw, _ = req("POST", "/__mutate_ino", {"itemId": "book-8"})
+        mut8 = json.loads(raw)
+        assert st == 200 and mut8 == {
+            "file-book-8-part1": "file-book-8-part1-m2",
+            "file-book-8-part2": "file-book-8-part2-m2",
+        }
+        st, raw, _ = req("GET", "/api/items/book-8")
+        assert st == 200 and [
+            af["ino"] for af in json.loads(raw)["media"]["audioFiles"]
+        ] == ["file-book-8-part1-m2", "file-book-8-part2-m2"]
+        st, _, _ = req("HEAD", "/api/items/book-8/file/file-book-8-part2")
+        assert st == 404
+        st, _, b8_hdrs = req("HEAD", "/api/items/book-8/file/file-book-8-part2-m2")
+        assert st == 200 and int(b8_hdrs["Content-Length"]) == len(HALF_WAV_BYTES)
+
+        # Chapter-less book-9 mutation + chapter-id-matching-ino helper check
+        st, raw, _ = req("POST", "/__mutate_ino", {"itemId": "book-9"})
+        assert st == 200 and json.loads(raw) == {"file-book-9-main": "file-book-9-main-m3"}
+        st, raw, _ = req("GET", "/api/items/book-9")
+        b9_mut = json.loads(raw)
+        assert (
+            st == 200
+            and b9_mut["media"]["chapters"] == []
+            and b9_mut["media"]["audioFiles"][0]["ino"] == "file-book-9-main-m3"
+        )
+        synthetic_book = {
+            "id": "synthetic-ino-ch",
+            "chapters": [{"id": "orig-ino", "start": 0.0, "end": 10.0, "title": "Ch"}],
+        }
+        assert chapters_for(synthetic_book, {"orig-ino": "orig-ino-m1"})[0]["id"] == "orig-ino-m1"
+
+        # /__reset restores original inos and clears recorded request log
+        st, _, _ = req("POST", "/__reset")
+        assert st == 200
+        st, raw, _ = req("GET", "/__requests")
+        assert st == 200 and json.loads(raw) == []
+        st, raw, _ = req("GET", "/api/items/book-1")
+        assert st == 200 and json.loads(raw)["media"]["audioFiles"][0]["ino"] == "file-book-1-main"
+        st, _, _ = req("HEAD", "/api/items/book-1/file/file-book-1-main")
+        assert st == 200
+
         print("mock_abs_server selftest PASS")
     finally:
         server.shutdown()
