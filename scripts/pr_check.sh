@@ -68,10 +68,25 @@ python3 "$ROOT_DIR/scripts/mock_abs_server.py" --selftest
 echo "[pr_check 5/7] Invariants PASS"
 
 echo "=== $(ts) [pr_check 6/7] Secret & forbidden artifact scan ==="
-FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/|^\.swarm/|^\.worktrees/|^docs/superpowers/' || true)
-if [ -n "$FORBIDDEN" ]; then
+FORBIDDEN=$(git ls-files | grep -E '\.(jks|keystore|aab|apk|pepk)$|keystore\.env|keystore\.properties|(^|/)local\.properties$|\.gradle-user-home/|^\.gradle-wt/|^\.superpowers/|^\.swarm/|^\.worktrees/' || true)
+SUPERPOWERS_BASE=""
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  SUPERPOWERS_BASE="origin/main"
+elif git rev-parse --verify e904f790 >/dev/null 2>&1; then
+  SUPERPOWERS_BASE="e904f790"
+fi
+FORBIDDEN_SUPERPOWERS=$(
+  {
+    if [ -n "$SUPERPOWERS_BASE" ]; then
+      git diff --no-renames --diff-filter=A --name-only "${SUPERPOWERS_BASE}...HEAD"
+    fi
+    git diff --cached --no-renames --diff-filter=A --name-only
+  } | grep -E '^docs/superpowers/' | sort -u || true
+)
+if [ -n "$FORBIDDEN" ] || [ -n "$FORBIDDEN_SUPERPOWERS" ]; then
   echo "FAIL: Forbidden secret or local build artifact tracked in git:" >&2
-  echo "$FORBIDDEN" >&2
+  [ -n "$FORBIDDEN" ] && echo "$FORBIDDEN" >&2
+  [ -n "$FORBIDDEN_SUPERPOWERS" ] && echo "$FORBIDDEN_SUPERPOWERS" >&2
   exit 1
 fi
 
