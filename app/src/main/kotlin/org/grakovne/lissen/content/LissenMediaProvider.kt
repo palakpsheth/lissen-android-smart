@@ -209,11 +209,20 @@ class LissenMediaProvider
       )
     }
 
-    suspend fun fetchAuthorCover(authorId: String): OperationResult<File> {
-      Timber.d("Fetching author cover: authorId=$authorId")
+    suspend fun fetchAuthorCover(
+      authorId: String,
+      updatedAt: Long? = null,
+    ): OperationResult<File> {
+      Timber.d("Fetching author cover: authorId=$authorId, updatedAt=$updatedAt")
       return cacheOrChannel(
         local = { localCacheRepository.fetchAuthorCover(authorId) },
-        remote = { cachedCoverProvider.provideAuthorCover(channel = providePreferredChannel(), authorId = authorId) },
+        remote = {
+          cachedCoverProvider.provideAuthorCover(
+            channel = providePreferredChannel(),
+            authorId = authorId,
+            updatedAt = updatedAt,
+          )
+        },
       )
     }
 

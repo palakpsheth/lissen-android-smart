@@ -11,18 +11,20 @@ import java.io.File
 
 data class AuthorCoverKey(
   val authorId: String,
+  val updatedAt: Long? = null,
 )
 
 class AuthorCoverFetcher(
   private val localCacheRepository: LocalCacheRepository,
   private val mediaChannel: LissenMediaProvider,
   private val authorId: String,
+  private val updatedAt: Long?,
   options: Options,
 ) : ImageFetcher(options) {
   override suspend fun resolve(): OperationResult<File> =
     when {
       localOnly -> localCacheRepository.fetchAuthorCover(authorId)
-      else -> mediaChannel.fetchAuthorCover(authorId)
+      else -> mediaChannel.fetchAuthorCover(authorId, updatedAt)
     }
 }
 
@@ -34,12 +36,12 @@ class AuthorCoverFetcherFactory(
     data: AuthorCoverKey,
     options: Options,
     imageLoader: ImageLoader,
-  ): AuthorCoverFetcher = AuthorCoverFetcher(localCacheRepository, mediaChannel, data.authorId, options)
+  ): AuthorCoverFetcher = AuthorCoverFetcher(localCacheRepository, mediaChannel, data.authorId, data.updatedAt, options)
 }
 
 class AuthorCoverKeyer : Keyer<AuthorCoverKey> {
   override fun key(
     data: AuthorCoverKey,
     options: Options,
-  ): String = "author:${data.authorId}"
+  ): String = "author:${data.authorId}:${data.updatedAt ?: 0L}"
 }

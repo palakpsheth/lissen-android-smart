@@ -35,7 +35,62 @@ class CachedCoverProvider
     suspend fun provideAuthorCover(
       channel: MediaChannel,
       authorId: String,
-    ): OperationResult<File> = provide(authorId) { channel.fetchAuthorCover(authorId) }
+      updatedAt: Long? = null,
+    ): OperationResult<File> {
+      val lock = locks.computeIfAbsent("author:$authorId") { Mutex() }
+      return lock.withLock {
+        val cached = fetchVersionedAuthorCover(authorId, updatedAt)
+        if (cached != null) {
+          Timber.d("Fetched cached author cover $authorId (updatedAt=$updatedAt)")
+          return@withLock OperationResult.Success(cached)
+        }
+
+        val result = cacheCover(authorId) { channel.fetchAuthorCover(authorId) }
+        if (result is OperationResult.Success && updatedAt != null && updatedAt > 0L) {
+          writeVersionStamp(authorId, updatedAt)
+        }
+        Timber.d("Caching author cover $authorId (updatedAt=$updatedAt)")
+        result
+      }
+    }
+
+    private suspend fun fetchVersionedAuthorCover(
+      authorId: String,
+      updatedAt: Long?,
+    ): File? =
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        if (!dest.exists()) return@withContext null
+        if (updatedAt == null || updatedAt <= 0L) return@withContext dest
+
+        val stampFile = versionStampFile(dest)
+        val cachedVersion =
+          if (stampFile.exists()) {
+            runCatching { stampFile.readText().trim().toLongOrNull() }.getOrNull()
+          } else {
+            null
+          }
+        if (cachedVersion == null || updatedAt > cachedVersion) {
+          dest.delete()
+          stampFile.delete()
+          return@withContext null
+        }
+        dest
+      }
+
+    private suspend fun writeVersionStamp(
+      authorId: String,
+      updatedAt: Long,
+    ) {
+      withContext(Dispatchers.IO) {
+        val dest = properties.provideCoverPath(authorId)
+        val stampFile = versionStampFile(dest)
+        stampFile.parentFile?.mkdirs()
+        runCatching { stampFile.writeText(updatedAt.toString()) }
+      }
+    }
+
+    private fun versionStampFile(dest: File): File = File(dest.parentFile, "${dest.name}.ver")
 
     private suspend fun provide(
       cacheKey: String,

@@ -144,6 +144,7 @@ fun LibraryScreen(
 
   var currentLibraryId by rememberSaveable { mutableStateOf("") }
   var localCacheUpdatedAt by rememberSaveable { mutableLongStateOf(0L) }
+  var currentGrouping by rememberSaveable { mutableStateOf(LibraryGrouping.NONE) }
   var currentOrdering by rememberSaveable(stateSaver = LibraryOrderingConfiguration.saver) {
     mutableStateOf(LibraryOrderingConfiguration.default)
   }
@@ -333,19 +334,34 @@ fun LibraryScreen(
     playerViewModel.updatePlayingItem()
 
     val emptyContent = library.itemCount == 0
-    val libraryChanged = currentLibraryId != settingsViewModel.fetchPreferredLibraryId()
-    val orderingChanged = currentOrdering != settingsViewModel.fetchLibraryOrdering()
+    val nextLibraryId = settingsViewModel.fetchPreferredLibraryId()
+    val nextGrouping = settingsViewModel.fetchLibraryGrouping()
+    val nextOrdering = settingsViewModel.fetchLibraryOrdering()
+    val libraryChanged = currentLibraryId != nextLibraryId
+    val groupingChanged = currentGrouping != nextGrouping
+    val orderingChanged = currentOrdering != nextOrdering
 
     val localCacheUsing = cachingModelView.localCacheUsing()
     val localCacheUpdated = cachingModelView.fetchLatestUpdate(currentLibraryId)?.let { it > localCacheUpdatedAt } ?: true
 
-    if (libraryChanged) {
+    if (libraryChanged || groupingChanged) {
       resetGroupExpansion()
+    } else if (orderingChanged) {
+      libraryViewModel.reorderLoadedGroups()
     }
 
-    if (emptyContent || libraryChanged || orderingChanged || (localCacheUsing && localCacheUpdated)) {
-      currentLibraryId = settingsViewModel.fetchPreferredLibraryId()
-      currentOrdering = settingsViewModel.fetchLibraryOrdering()
+    val needsPagerRefresh =
+      emptyContent ||
+        libraryChanged ||
+        groupingChanged ||
+        (orderingChanged && nextGrouping != LibraryGrouping.AUTHOR) ||
+        (localCacheUsing && localCacheUpdated)
+
+    currentLibraryId = nextLibraryId
+    currentGrouping = nextGrouping
+    currentOrdering = nextOrdering
+
+    if (needsPagerRefresh) {
       localCacheUpdatedAt = cachingModelView.fetchLatestUpdate(currentLibraryId) ?: 0L
       silentRefreshing = false
 
@@ -695,7 +711,7 @@ fun LibraryScreen(
                       book = entry.book,
                       imageLoader = imageLoader,
                       navController = navController,
-                      grouping = libraryGrouping,
+                      grouping = if (searchRequested) LibraryGrouping.NONE else libraryGrouping,
                       viewSettings = viewSettings,
                       onLongClick = { bookActionTarget = bookTarget(entry.book) },
                     )
@@ -830,6 +846,8 @@ fun LibraryScreen(
       onItemSelected = {
         settingsViewModel.preferLibrary(it)
         currentLibraryId = settingsViewModel.fetchPreferredLibraryId()
+        currentGrouping = settingsViewModel.fetchLibraryGrouping()
+        currentOrdering = settingsViewModel.fetchLibraryOrdering()
         resetGroupExpansion()
         refreshContent(false)
 
@@ -870,13 +888,21 @@ fun LibraryScreen(
       },
       onGroupingSelected = { grouping ->
         settingsViewModel.preferLibraryGrouping(grouping)
+        currentGrouping = settingsViewModel.fetchLibraryGrouping()
+        currentOrdering = settingsViewModel.fetchLibraryOrdering()
         resetGroupExpansion()
         refreshContent(showPullRefreshing = false)
         coroutineScope.launch { libraryListState.scrollToItem(0) }
       },
       onSortingChanged = {
-        refreshContent(showPullRefreshing = false)
-        coroutineScope.launch { libraryListState.scrollToItem(0) }
+        val activeGrouping = settingsViewModel.fetchLibraryGrouping()
+        currentGrouping = activeGrouping
+        currentOrdering = settingsViewModel.fetchLibraryOrdering()
+        libraryViewModel.reorderLoadedGroups()
+        if (activeGrouping != LibraryGrouping.AUTHOR) {
+          refreshContent(showPullRefreshing = false)
+          coroutineScope.launch { libraryListState.scrollToItem(0) }
+        }
       },
     )
   }
