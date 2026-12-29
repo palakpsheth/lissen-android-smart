@@ -98,9 +98,9 @@ android {
     minSdk = 28
     targetSdk = 37
     val upstreamVersionCode = 11404
-    val forkPatch = 1
+    val forkPatch = 2
     versionCode = upstreamVersionCode * 100 + forkPatch
-    versionName = "1.14.4-smart.1"
+    versionName = "1.14.4-smart.2"
 
     manifestPlaceholders["oauthScheme"] = "lissensmart"
     buildConfigField("String", "OAUTH_SCHEME", "\"lissensmart\"")
