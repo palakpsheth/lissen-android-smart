@@ -851,6 +851,10 @@ class MockAbsState:
         with self.lock:
             return self.item_updated_at_overrides.get(item_id, default_updated_at)
 
+    def get_item_updated_at_override(self, item_id: str) -> int | None:
+        with self.lock:
+            return self.item_updated_at_overrides.get(item_id)
+
     def mutate_ino(
         self, item_id: str, suffix: str | None = None
     ) -> dict[str, str] | None:
@@ -1246,18 +1250,29 @@ class MockAbsState:
             ]
 
 
-def book_to_library_item(b: dict) -> dict:
+def book_to_library_item(
+    b: dict,
+    updated_at_override: int | None = None,
+) -> dict:
     size = media_size_for(b)
     genres = list(b.get("genres", [b["genre"]] if b.get("genre") else []))
-    updated_at = b.get("updatedAt", b["addedAt"])
+    updated_at = (
+        updated_at_override
+        if updated_at_override is not None
+        else b.get("updatedAt", b["addedAt"])
+    )
+    ctime_ms = updated_at if updated_at_override is not None else b["ctimeMs"]
+    mtime_ms = (
+        updated_at if updated_at_override is not None else b.get("mtimeMs", updated_at)
+    )
     return {
         "id": b["id"],
         "ino": b["ino"],
         "libraryId": b["libraryId"],
         "addedAt": b["addedAt"],
         "updatedAt": updated_at,
-        "ctimeMs": b["ctimeMs"],
-        "mtimeMs": b.get("mtimeMs", updated_at),
+        "ctimeMs": ctime_ms,
+        "mtimeMs": mtime_ms,
         "size": size,
         "mediaSize": size,
         "media": {
@@ -1306,14 +1321,18 @@ def book_to_detail(
         if updated_at_override is not None
         else b.get("updatedAt", b["addedAt"])
     )
+    ctime_ms = updated_at if updated_at_override is not None else b["ctimeMs"]
+    mtime_ms = (
+        updated_at if updated_at_override is not None else b.get("mtimeMs", updated_at)
+    )
     return {
         "id": b["id"],
         "ino": b["ino"],
         "libraryId": b["libraryId"],
         "addedAt": b["addedAt"],
         "updatedAt": updated_at,
-        "ctimeMs": b["ctimeMs"],
-        "mtimeMs": b.get("mtimeMs", updated_at),
+        "ctimeMs": ctime_ms,
+        "mtimeMs": mtime_ms,
         "media": {
             "duration": float(b.get("duration", AUDIO_DURATION_SEC)),
             "metadata": {
@@ -1907,7 +1926,12 @@ def make_handler(state: MockAbsState):
                         key=lambda b: _book_sort_key(b, series_filter_id),
                         reverse=sort_reverse,
                     )
-                    results = [book_to_library_item(b) for b in filtered]
+                    results = [
+                        book_to_library_item(
+                            b, state.get_item_updated_at_override(b["id"])
+                        )
+                        for b in filtered
+                    ]
                 elif collapse_series:
                     series_groups: dict[str, tuple[str, list[tuple[str, dict]]]] = {}
                     standalones: list[dict] = []
@@ -1932,7 +1956,10 @@ def make_handler(state: MockAbsState):
                             )
                         )
                         first_seq, first_book = members[0]
-                        item = book_to_library_item(first_book)
+                        item = book_to_library_item(
+                            first_book,
+                            state.get_item_updated_at_override(first_book["id"]),
+                        )
                         item["collapsedSeries"] = {
                             "id": sid,
                             "name": sname,
@@ -1978,7 +2005,9 @@ def make_handler(state: MockAbsState):
                         combined.append((skey, item))
 
                     for b in standalones:
-                        item = book_to_library_item(b)
+                        item = book_to_library_item(
+                            b, state.get_item_updated_at_override(b["id"])
+                        )
                         if is_published_year_sort:
                             skey = published_year_sort_key(
                                 b.get("publishedYear"), b["title"].lower(), desc
@@ -2004,7 +2033,12 @@ def make_handler(state: MockAbsState):
                 else:
                     items = list(eligible_books)
                     items.sort(key=lambda b: _book_sort_key(b), reverse=sort_reverse)
-                    results = [book_to_library_item(b) for b in items]
+                    results = [
+                        book_to_library_item(
+                            b, state.get_item_updated_at_override(b["id"])
+                        )
+                        for b in items
+                    ]
 
                 if limit <= 0:
                     page_items = results
@@ -2150,9 +2184,7 @@ def make_handler(state: MockAbsState):
                         book_to_detail(
                             book,
                             state.get_ino_overrides(book_id),
-                            state.get_item_updated_at(
-                                book_id, book.get("updatedAt", book["addedAt"])
-                            ),
+                            state.get_item_updated_at_override(book_id),
                         ),
                         etag=True,
                     )
@@ -2288,7 +2320,9 @@ def make_handler(state: MockAbsState):
             if path == "/api/items/batch/get":
                 ids = payload.get("libraryItemIds", [])
                 items = [
-                    book_to_library_item(BOOKS_BY_ID[i])
+                    book_to_library_item(
+                        BOOKS_BY_ID[i], state.get_item_updated_at_override(i)
+                    )
                     for i in ids
                     if i in BOOKS_BY_ID
                 ]
@@ -3639,8 +3673,9 @@ def run_selftest() -> None:
         st, _, _ = req("POST", "/__mutate_ino", {"itemId": "nonexistent-book"})
         assert st == 404
 
-        st, _, orig_b1_hdrs = req("GET", "/api/items/book-1")
+        st, orig_b1_raw, orig_b1_hdrs = req("GET", "/api/items/book-1")
         assert st == 200
+        orig_b1 = json.loads(orig_b1_raw)
         orig_b1_etag = orig_b1_hdrs["ETag"]
 
         st, raw, _ = req("POST", "/__mutate_ino", {"itemId": "book-1"})
@@ -3652,6 +3687,20 @@ def run_selftest() -> None:
             st == 200
             and b1_after_mut1["media"]["audioFiles"][0]["ino"] == "file-book-1-main-m1"
             and mut_b1_hdrs["ETag"] != orig_b1_etag
+            and b1_after_mut1["updatedAt"] > orig_b1["updatedAt"]
+            and b1_after_mut1["ctimeMs"] == b1_after_mut1["updatedAt"]
+            and b1_after_mut1["ctimeMs"] > orig_b1["ctimeMs"]
+        )
+        st, raw_list_mut1, _ = req(
+            "GET", f"/api/libraries/{LIBRARY_ID}/items?limit=0&page=0"
+        )
+        b1_list_mut1 = next(
+            i for i in json.loads(raw_list_mut1)["results"] if i["id"] == "book-1"
+        )
+        assert (
+            st == 200
+            and b1_list_mut1["updatedAt"] == b1_after_mut1["updatedAt"]
+            and b1_list_mut1["ctimeMs"] == b1_after_mut1["ctimeMs"]
         )
         st_old_get, _, _ = req("GET", "/api/items/book-1/file/file-book-1-main")
         assert st_old_get == 404
@@ -3671,6 +3720,13 @@ def run_selftest() -> None:
         assert st == 200 and json.loads(raw) == {
             "file-book-1-main-m1": "file-book-1-main-remount2"
         }
+        st, raw_mut2, _ = req("GET", "/api/items/book-1")
+        b1_after_mut2 = json.loads(raw_mut2)
+        assert (
+            st == 200
+            and b1_after_mut2["updatedAt"] > b1_after_mut1["updatedAt"]
+            and b1_after_mut2["ctimeMs"] == b1_after_mut2["updatedAt"]
+        )
         st, _, _ = req("HEAD", "/api/items/book-1/file/file-book-1-main-m1")
         assert st == 404
         st, _, new_hdrs = req("HEAD", "/api/items/book-1/file/file-book-1-main-remount2")
@@ -3714,7 +3770,13 @@ def run_selftest() -> None:
         st, raw, _ = req("GET", "/__requests")
         assert st == 200 and json.loads(raw) == []
         st, raw, _ = req("GET", "/api/items/book-1")
-        assert st == 200 and json.loads(raw)["media"]["audioFiles"][0]["ino"] == "file-book-1-main"
+        b1_reset = json.loads(raw)
+        assert (
+            st == 200
+            and b1_reset["media"]["audioFiles"][0]["ino"] == "file-book-1-main"
+            and b1_reset["updatedAt"] == orig_b1["updatedAt"]
+            and b1_reset["ctimeMs"] == orig_b1["ctimeMs"]
+        )
         st, _, _ = req("HEAD", "/api/items/book-1/file/file-book-1-main")
         assert st == 200
 

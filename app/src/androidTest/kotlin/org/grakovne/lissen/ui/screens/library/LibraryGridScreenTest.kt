@@ -34,6 +34,7 @@ import coil3.ImageLoader
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -78,6 +79,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalTestApi::class)
 class LibraryGridScreenTest {
@@ -119,7 +121,8 @@ class LibraryGridScreenTest {
     authorBooks: Map<String, List<Book>> = emptyMap(),
     seriesBooks: Map<String, List<Book>>? = null,
     searchResults: List<Book>? = null,
-    initialWaitTag: String = "bookItem_b1",
+    initialWaitTag: String? = "bookItem_b1",
+    fetchContinueListeningBlock: (suspend () -> OperationResult<ContinueListening>)? = null,
   ) {
     val library = Library("lib", "Books", LibraryType.LIBRARY)
     preferences.savePreferredLibrary(library)
@@ -136,7 +139,9 @@ class LibraryGridScreenTest {
     coEvery { media.fetchCachedLibraries() } returns listOf(library)
     coEvery { media.fetchLibraries() } returns OperationResult.Success(listOf(library))
     coEvery { media.fetchLocalContinueListening("lib") } returns ContinueListening()
-    coEvery { media.fetchContinueListening("lib") } returns OperationResult.Success(continueListening)
+    coEvery { media.fetchContinueListening("lib") } coAnswers {
+      fetchContinueListeningBlock?.invoke() ?: OperationResult.Success(continueListening)
+    }
     coEvery { media.fetchLocalSeriesItems("lib", any(), any()) } returns emptyList()
     coEvery { media.fetchLocalAuthorBooks("lib", any(), any()) } returns emptyList()
     coEvery { media.fetchLocalGenreBooks("lib", any()) } returns emptyList()
@@ -206,7 +211,7 @@ class LibraryGridScreenTest {
         composable(ROUTE_PLAYER_PATTERN) { Text("Playing " + it.arguments?.getString(ARG_BOOK_ID)) }
       }
     }
-    waitFor(initialWaitTag)
+    initialWaitTag?.let(::waitFor)
   }
 
   private fun mark(vararg ids: String) {
@@ -586,5 +591,74 @@ class LibraryGridScreenTest {
     composeRule.waitUntil(5_000) { libraryLoads.get() > loadsBeforeSync }
     composeRule.waitForIdle()
     composeRule.onNodeWithTag("bookItem_b1").assertIsDisplayed()
+  }
+
+  @Test
+  fun catalogUpdateDuringInitialContinueListeningFetchKeepsContinueListeningDisplayedAtTop() {
+    val continueGate = CompletableDeferred<OperationResult<ContinueListening>>()
+    val recentBook = RecentBook("book-1", "Sleepy Hollow", null, "Irving", 25, 1_000L, "Midnight Tales #1")
+    val nextBook = RecentBook("book-3", "Pathological Chapters", null, "Fixture Author", null, 2_000L, "Midnight Tales II #1")
+    val feed =
+      ContinueListening(
+        books = listOf(recentBook),
+        series =
+          listOf(
+            SeriesInProgress("series-2", "Midnight Tales II", "1", nextBook, SeriesInProgressKind.NEXT),
+          ),
+      )
+
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.NONE,
+      initialWaitTag = null,
+      fetchContinueListeningBlock = { continueGate.await() },
+    )
+    composeRule.waitUntil(5_000) { libraryLoads.get() >= 1 }
+    composeRule.waitForIdle()
+
+    // Background catalog sync completing while initial fetchContinueListening is still in flight
+    // must not drop placeholders early or strand recent_books off-screen above library_title.
+    catalogUpdated.tryEmit("lib")
+    composeRule.waitForIdle()
+
+    continueGate.complete(OperationResult.Success(feed))
+    waitFor("booksInProgressHeader")
+    composeRule.onNodeWithTag("booksInProgressHeader").assertIsDisplayed()
+    composeRule.onNodeWithTag("seriesInProgress_series-2").assertIsDisplayed()
+    composeRule.onNodeWithTag("seriesInProgress_series-2").performClick()
+    composeRule.waitUntilAtLeastOneExists(hasText("Playing book-3"), 5_000)
+  }
+
+  @Test
+  fun continueListeningArrivingAfterEmptyInitialLoadRendersVisibleAtTopOfGrid() {
+    val recentBook = RecentBook("book-1", "Sleepy Hollow", null, "Irving", 25, 1_000L, "Midnight Tales #1")
+    val nextBook = RecentBook("book-3", "Pathological Chapters", null, "Fixture Author", null, 2_000L, "Midnight Tales II #1")
+    val populatedFeed =
+      ContinueListening(
+        books = listOf(recentBook),
+        series =
+          listOf(
+            SeriesInProgress("series-2", "Midnight Tales II", "1", nextBook, SeriesInProgressKind.NEXT),
+          ),
+      )
+
+    val currentFeed = AtomicReference(ContinueListening())
+
+    showLibrary(
+      type = LibraryViewType.LIST,
+      grouping = LibraryGrouping.NONE,
+      fetchContinueListeningBlock = { OperationResult.Success(currentFeed.get()) },
+    )
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("booksInProgressHeader").assertDoesNotExist()
+
+    currentFeed.set(populatedFeed)
+    catalogUpdated.tryEmit("lib")
+
+    waitFor("booksInProgressHeader")
+    composeRule.onNodeWithTag("booksInProgressHeader").assertIsDisplayed()
+    composeRule.onNodeWithTag("seriesInProgress_series-2").assertIsDisplayed()
+    composeRule.onNodeWithTag("seriesInProgress_series-2").performClick()
+    composeRule.waitUntilAtLeastOneExists(hasText("Playing book-3"), 5_000)
   }
 }

@@ -61,7 +61,7 @@ class CachedFinishedMarkDaoTest {
         cachedBookmarkRepository = mockk(),
         cachedFinishedMarkRepository = CachedFinishedMarkRepository(dao),
         offlineSessionRepository = offlineSessionRepository,
-        catalogRepository = mockk(),
+        catalogRepository = mockk(relaxed = true),
         database = db,
         pendingActionDao = db.pendingActionDao(),
         pendingActionRepository = pendingActionRepository,

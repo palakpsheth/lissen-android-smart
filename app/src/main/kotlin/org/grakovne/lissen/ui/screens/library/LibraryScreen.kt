@@ -274,7 +274,7 @@ fun LibraryScreen(
         return@derivedStateOf false
       }
 
-      pullRefreshing || (!silentRefreshing && (recentBookRefreshing || library.loadState.refresh is LoadState.Loading))
+      pullRefreshing || recentBookRefreshing || (!silentRefreshing && library.loadState.refresh is LoadState.Loading)
     }
   }
 
@@ -368,10 +368,6 @@ fun LibraryScreen(
     currentGrouping = nextGrouping
     currentOrdering = nextOrdering
 
-    if (!isForceCache && libraryViewModel.hasCredentials()) {
-      libraryViewModel.requestBackgroundCatalogSync()
-    }
-
     if (needsPagerRefresh) {
       localCacheUpdatedAt = cachingModelView.fetchLatestUpdate(currentLibraryId) ?: 0L
       silentRefreshing = false
@@ -385,6 +381,10 @@ fun LibraryScreen(
       settingsViewModel.fetchLibraries()
     }
 
+    if (!isForceCache && libraryViewModel.hasCredentials()) {
+      libraryViewModel.requestBackgroundCatalogSync()
+    }
+
     if (libraryViewModel.hasCredentials().not()) {
       navController.showLogin()
     }
@@ -395,7 +395,7 @@ fun LibraryScreen(
 
     libraryViewModel.finishedChanges.collect {
       libraryViewModel.refreshOnFinishedChange {
-        silentRefreshing = library.itemCount > 0
+        silentRefreshing = !isPlaceholderRequired && library.itemCount > 0
         library.refresh()
       }
     }
@@ -407,7 +407,7 @@ fun LibraryScreen(
     libraryViewModel.catalogChanges.collect {
       libraryViewModel.refreshOnCatalogChange {
         if (!pullRefreshing) {
-          silentRefreshing = library.itemCount > 0
+          silentRefreshing = !isPlaceholderRequired && library.itemCount > 0
           library.refresh()
         }
       }
@@ -639,6 +639,12 @@ fun LibraryScreen(
                   )
 
                   Spacer(modifier = Modifier.height(RECENT_SECTION_SPACING))
+                }
+
+                else -> {
+                  // Keep item 0 non-zero height so LazyVerticalGrid (offset + height <= 0) never
+                  // treats it as scrolled past the top and strands later content above item 1.
+                  Spacer(modifier = Modifier.height(with(LocalDensity.current) { 1.toDp() }))
                 }
               }
             }
