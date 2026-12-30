@@ -522,7 +522,10 @@ class MediaLibrarySessionCallback
                 .foldAsync(
                   onSuccess = {
                     preferences.savePlayingItem(it)
-                    registerPlayback(it)
+                    registerPlayback(
+                      book = it,
+                      reconcileInBackground = !lissenMediaProvider.isForceCacheEnabled() && !lissenMediaProvider.isOffline(),
+                    )
                     PlaybackService.bookToChapterMediaItems(it)
                   },
                   onFailure = { MediaItemsWithStartPosition(emptyList(), 0, 0) },

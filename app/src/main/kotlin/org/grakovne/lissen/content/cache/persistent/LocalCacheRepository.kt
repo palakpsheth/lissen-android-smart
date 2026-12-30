@@ -3,6 +3,8 @@ package org.grakovne.lissen.content.cache.persistent
 import android.net.Uri
 import androidx.core.net.toFile
 import androidx.room.withTransaction
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
@@ -103,36 +105,62 @@ class LocalCacheRepository
     suspend fun syncProgress(
       detailedItem: DetailedItem,
       progress: PlaybackProgress,
+    ): OperationResult<Unit> =
+      syncProgress(
+        detailedItem = detailedItem,
+        progress = progress,
+        expectedGeneration = outboxGate.generation(),
+      )
+
+    suspend fun syncProgress(
+      detailedItem: DetailedItem,
+      progress: PlaybackProgress,
+      expectedGeneration: Long,
     ): OperationResult<Unit> {
-      outboxGate.withDbLock {
-        database.withTransaction {
-          val mark = cachedFinishedMarkRepository.fetchMark(detailedItem.id)
-          val dropped = mark?.takeIf { it.syncState == FinishedMarkSyncState.PENDING_DELETE }
-          if (mark != null) {
-            unmarkedAtEndBooks.remove(detailedItem.id)
-          }
-
-          val finished =
-            cachedBookRepository.syncProgress(
-              playingItem = detailedItem,
-              progress = progress,
-              markedFinished = mark != null && dropped == null,
-            )
-
-          when {
-            dropped != null -> {
-              followDroppedMark(dropped, progress.currentTotalTime, finished)
-            }
-
-            mark == null && detailedItem.id in unmarkedAtEndBooks -> {
-              if (finished) {
-                cachedBookRepository.clearFinished(detailedItem.id)
-              } else {
+      var finishStateChanged = false
+      val _ =
+        outboxGate.withDbLockIfGeneration(expectedGeneration) {
+          database.withTransaction {
+            outboxGate.withHeldLockInCurrentJob {
+              currentCoroutineContext().ensureActive()
+              val previousFinished = cachedBookRepository.fetchMediaProgress(detailedItem.id)?.isFinished == true
+              val mark = cachedFinishedMarkRepository.fetchMark(detailedItem.id)
+              val dropped = mark?.takeIf { it.syncState == FinishedMarkSyncState.PENDING_DELETE }
+              if (mark != null) {
                 unmarkedAtEndBooks.remove(detailedItem.id)
               }
+
+              val finished =
+                cachedBookRepository.syncProgress(
+                  playingItem = detailedItem,
+                  progress = progress,
+                  markedFinished = mark != null && dropped == null,
+                )
+
+              var effectiveFinished = finished
+              when {
+                dropped != null -> {
+                  if (followDroppedMark(dropped, progress.currentTotalTime, finished)) {
+                    effectiveFinished = false
+                  }
+                }
+
+                mark == null && detailedItem.id in unmarkedAtEndBooks -> {
+                  if (finished) {
+                    cachedBookRepository.clearFinished(detailedItem.id)
+                    effectiveFinished = false
+                  } else {
+                    unmarkedAtEndBooks.remove(detailedItem.id)
+                  }
+                }
+              }
+              finishStateChanged = effectiveFinished != previousFinished
             }
           }
         }
+
+      if (finishStateChanged) {
+        catalogRepository.invalidateHideCompletedGroupingCache(detailedItem.libraryId)
       }
 
       return OperationResult.Success(Unit)
@@ -143,13 +171,28 @@ class LocalCacheRepository
       mark: FinishedMark,
       position: Double,
       finished: Boolean,
-    ) {
+    ): Boolean {
       val droppedAtTheEnd = mark.currentTime >= mark.duration - FINISHED_POSITION_EPSILON
 
-      when {
-        finished && droppedAtTheEnd -> cachedBookRepository.clearFinished(mark.libraryItemId)
-        finished -> cachedFinishedMarkRepository.deleteMark(mark.libraryItemId, mark.syncState)
-        position < mark.currentTime -> cachedFinishedMarkRepository.upsertMark(mark.copy(currentTime = position))
+      return when {
+        finished && droppedAtTheEnd -> {
+          cachedBookRepository.clearFinished(mark.libraryItemId)
+          true
+        }
+
+        finished -> {
+          cachedFinishedMarkRepository.deleteMark(mark.libraryItemId, mark.syncState)
+          false
+        }
+
+        position < mark.currentTime -> {
+          cachedFinishedMarkRepository.upsertMark(mark.copy(currentTime = position))
+          false
+        }
+
+        else -> {
+          false
+        }
       }
     }
 
@@ -163,6 +206,29 @@ class LocalCacheRepository
       allowZeroListening: Boolean = false,
       notifyEnqueued: Boolean = true,
     ): Boolean =
+      recordOfflineSession(
+        sessionId = sessionId,
+        detailedItem = detailedItem,
+        libraryType = libraryType,
+        chapterIndex = chapterIndex,
+        progress = progress,
+        timeListened = timeListened,
+        allowZeroListening = allowZeroListening,
+        notifyEnqueued = notifyEnqueued,
+        expectedGeneration = outboxGate.generation(),
+      )
+
+    suspend fun recordOfflineSession(
+      sessionId: String,
+      detailedItem: DetailedItem,
+      libraryType: LibraryType,
+      chapterIndex: Int,
+      progress: PlaybackProgress,
+      timeListened: Double,
+      allowZeroListening: Boolean,
+      notifyEnqueued: Boolean,
+      expectedGeneration: Long,
+    ): Boolean =
       offlineSessionRepository.record(
         sessionId = sessionId,
         item = detailedItem,
@@ -172,6 +238,7 @@ class LocalCacheRepository
         timeListened = timeListened,
         allowZeroListening = allowZeroListening,
         notifyEnqueued = notifyEnqueued,
+        expectedGeneration = expectedGeneration,
       )
 
     suspend fun enqueuePositionSync(
@@ -179,51 +246,56 @@ class LocalCacheRepository
       progress: PlaybackProgress,
       now: Long = System.currentTimeMillis(),
       notifyEnqueued: Boolean = true,
+    ) = enqueuePositionSync(
+      detailedItem = detailedItem,
+      progress = progress,
+      now = now,
+      notifyEnqueued = notifyEnqueued,
+      expectedGeneration = outboxGate.generation(),
+    )
+
+    suspend fun enqueuePositionSync(
+      detailedItem: DetailedItem,
+      progress: PlaybackProgress,
+      now: Long,
+      notifyEnqueued: Boolean,
+      expectedGeneration: Long,
     ) {
       var enqueued = false
-      outboxGate.withDbLock {
-        database.withTransaction {
-          if (pendingActionDao.fetchById(PendingActionRepository.progressActionId(detailedItem.id)) != null) {
-            return@withTransaction
-          }
-          if (cachedFinishedMarkRepository.fetchMark(detailedItem.id)?.let { it.syncState != FinishedMarkSyncState.SYNCED } == true) {
-            return@withTransaction
-          }
+      val _ =
+        outboxGate.withDbLockIfGeneration(expectedGeneration) {
+          database.withTransaction {
+            outboxGate.withHeldLockInCurrentJob {
+              currentCoroutineContext().ensureActive()
+              if (cachedFinishedMarkRepository.fetchMark(detailedItem.id)?.let { it.syncState != FinishedMarkSyncState.SYNCED } == true) {
+                return@withHeldLockInCurrentJob
+              }
 
-          val duration =
-            detailedItem.chapters
-              .sumOf { it.duration }
-              .takeIf { it.isFinite() && it > 0.0 }
-              ?: detailedItem.files
-                .sumOf { it.duration }
-                .takeIf { it.isFinite() && it > 0.0 }
-              ?: 0.0
-          val safeTime = progress.currentTotalTime.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-          val fraction = if (duration > 0.0) (safeTime / duration).coerceIn(0.0, 1.0) else 0.0
-          val id = PendingActionRepository.positionActionId(detailedItem.id)
-          val existing = pendingActionDao.fetchById(id)?.takeIf { it.id == id }
-          val payload =
-            ProgressUpdatePayload(
-              libraryItemId = detailedItem.id,
-              currentTime = safeTime,
-              progress = fraction,
-              duration = duration.takeIf { it > 0.0 },
-            )
-          pendingActionDao.upsert(
-            PendingActionEntity(
-              id = id,
-              type = PendingActionType.PROGRESS_UPDATE.name,
-              payload = progressPayloadAdapter.toJson(payload),
-              createdAt = now,
-              updatedAt = outboxGate.nextWriteToken(now, existing?.updatedAt),
-              attempts = 0,
-              lastError = null,
-              state = PendingActionState.PENDING.name,
-            ),
-          )
-          enqueued = true
+              val duration =
+                detailedItem.chapters
+                  .sumOf { it.duration }
+                  .takeIf { it.isFinite() && it > 0.0 }
+                  ?: detailedItem.files
+                    .sumOf { it.duration }
+                    .takeIf { it.isFinite() && it > 0.0 }
+                  ?: 0.0
+              val safeTime = progress.currentTotalTime.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+              val fraction = if (duration > 0.0) (safeTime / duration).coerceIn(0.0, 1.0) else 0.0
+              pendingActionRepository.enqueuePositionUpdate(
+                payload =
+                  ProgressUpdatePayload(
+                    libraryItemId = detailedItem.id,
+                    currentTime = safeTime,
+                    progress = fraction,
+                    duration = duration.takeIf { it > 0.0 },
+                  ),
+                now = now,
+                notifyEnqueued = false,
+              )
+              enqueued = true
+            }
+          }
         }
-      }
       if (enqueued && notifyEnqueued) {
         pendingActionRepository.notifyEnqueued()
       }
@@ -453,6 +525,7 @@ class LocalCacheRepository
         isFinished = isFinished,
         lastUpdate = lastUpdate,
       )
+      catalogRepository.invalidateHideCompletedGroupingCache()
     }
 
     suspend fun applyProgressMark(
@@ -481,7 +554,7 @@ class LocalCacheRepository
                 id = id,
                 type = PendingActionType.PROGRESS_UPDATE.name,
                 payload = progressPayloadAdapter.toJson(payload),
-                createdAt = existing?.createdAt ?: now,
+                createdAt = now,
                 updatedAt = outboxGate.nextWriteToken(now, existing?.updatedAt),
                 attempts = 0,
                 lastError = null,
@@ -521,6 +594,7 @@ class LocalCacheRepository
           }
         }
       }
+      catalogRepository.invalidateHideCompletedGroupingCache()
     }
 
     suspend fun applyProgressMark(
@@ -535,7 +609,10 @@ class LocalCacheRepository
       now = now,
     )
 
-    suspend fun dropAllMediaProgress() = cachedBookRepository.dropAllMediaProgress()
+    suspend fun dropAllMediaProgress() {
+      cachedBookRepository.dropAllMediaProgress()
+      catalogRepository.invalidateHideCompletedGroupingCache()
+    }
 
     suspend fun fetchRecentListenedBooks(libraryId: String): OperationResult<List<RecentBook>> =
       cachedBookRepository
@@ -688,6 +765,7 @@ class LocalCacheRepository
           if (!finished) cachedBookRepository.clearFinished(detailedItem.id)
         }
       }
+      catalogRepository.invalidateHideCompletedGroupingCache(detailedItem.libraryId)
     }
 
     suspend fun updateFinishedMark(
@@ -703,32 +781,37 @@ class LocalCacheRepository
       syncState: FinishedMarkSyncState,
       markedAt: Long? = null,
     ): Boolean =
-      outboxGate.withDbLock {
-        database.withTransaction {
-          val existing =
-            if (syncState == FinishedMarkSyncState.PENDING_DELETE) {
-              cachedFinishedMarkRepository.fetchMark(libraryItemId)
-            } else {
-              null
-            }
-          cachedFinishedMarkRepository
-            .deleteMark(libraryItemId = libraryItemId, syncState = syncState, markedAt = markedAt)
-            .also { dropped ->
-              if (dropped) {
-                if (
-                  existing != null &&
-                  existing.syncState == FinishedMarkSyncState.PENDING_DELETE &&
-                  (markedAt == null || existing.markedAt == markedAt) &&
-                  existing.duration > 0.0 &&
-                  existing.currentTime >= existing.duration - FINISHED_POSITION_EPSILON
-                ) {
-                  unmarkedAtEndBooks.add(libraryItemId)
-                }
-                cachedBookRepository.clearFinished(libraryItemId)
+      outboxGate
+        .withDbLock {
+          database.withTransaction {
+            val existing =
+              if (syncState == FinishedMarkSyncState.PENDING_DELETE) {
+                cachedFinishedMarkRepository.fetchMark(libraryItemId)
+              } else {
+                null
               }
-            }
+            cachedFinishedMarkRepository
+              .deleteMark(libraryItemId = libraryItemId, syncState = syncState, markedAt = markedAt)
+              .also { dropped ->
+                if (dropped) {
+                  if (
+                    existing != null &&
+                    existing.syncState == FinishedMarkSyncState.PENDING_DELETE &&
+                    (markedAt == null || existing.markedAt == markedAt) &&
+                    existing.duration > 0.0 &&
+                    existing.currentTime >= existing.duration - FINISHED_POSITION_EPSILON
+                  ) {
+                    unmarkedAtEndBooks.add(libraryItemId)
+                  }
+                  cachedBookRepository.clearFinished(libraryItemId)
+                }
+              }
+          }
+        }.also { dropped ->
+          if (dropped) {
+            catalogRepository.invalidateHideCompletedGroupingCache()
+          }
         }
-      }
 
     suspend fun isFinishedMarkDropPending(libraryItemId: String): Boolean =
       fetchFinishedMark(libraryItemId)?.syncState == FinishedMarkSyncState.PENDING_DELETE
@@ -746,6 +829,7 @@ class LocalCacheRepository
       libraryItemId: String,
       progress: MediaProgress?,
     ) {
+      var adopted = false
       outboxGate.withDbLock {
         database.withTransaction {
           if (
@@ -763,6 +847,7 @@ class LocalCacheRepository
 
             progress == null -> {
               cachedBookRepository.clearFinished(libraryItemId)
+              adopted = true
             }
 
             else -> {
@@ -770,9 +855,13 @@ class LocalCacheRepository
                 unmarkedAtEndBooks.remove(libraryItemId)
               }
               cachedBookRepository.adoptProgress(libraryItemId, progress)
+              adopted = true
             }
           }
         }
+      }
+      if (adopted) {
+        catalogRepository.invalidateHideCompletedGroupingCache()
       }
     }
   }

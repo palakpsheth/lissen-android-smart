@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.room.withTransaction
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -40,8 +41,10 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -67,6 +70,9 @@ class AccountDataResetterTest {
   private val cachedLibraries = mockk<CachedLibraryRepository>(relaxed = true)
   private val playbackPreferences = mockk<PlaybackPreferences>(relaxed = true)
   private val mediaCache = mockk<Cache>(relaxed = true)
+  private val mediaRepository = mockk<MediaRepository>(relaxed = true)
+  private val exoPlayer = mockk<ExoPlayer>(relaxed = true)
+  private val cachedCoverProvider = mockk<CachedCoverProvider>(relaxed = true)
   private val conditionalCache = mockk<ConditionalCache>(relaxed = true)
   private val apiHttpCache = mockk<ApiHttpCache>(relaxed = true)
   private val contentCachingManager = mockk<ContentCachingManager>(relaxed = true)
@@ -107,6 +113,9 @@ class AccountDataResetterTest {
         cachedLibraries = cachedLibraries,
         playbackPreferences = playbackPreferences,
         mediaCacheProvider = { mediaCache },
+        mediaRepositoryProvider = { mediaRepository },
+        exoPlayerProvider = { exoPlayer },
+        cachedCoverProvider = cachedCoverProvider,
         context = context,
       )
   }
@@ -272,6 +281,16 @@ class AccountDataResetterTest {
       assertTrue(librariesClearedInsideTx)
       coVerify(exactly = 1) { cachedLibraries.cacheLibraries(emptyList()) }
       verify(exactly = 1) { playbackPreferences.clearPlayingItems() }
+      verify(exactly = 1) { mediaRepository.clearPlayingBook() }
+      verify(exactly = 1) { exoPlayer.stop() }
+      verify(exactly = 1) { exoPlayer.clearMediaItems() }
+      verify(exactly = 1) { cachedCoverProvider.clearCache() }
+      coVerifyOrder {
+        mediaRepository.clearPlayingBook()
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        mediaCache.removeResource("lissen:hostA:b1:f1")
+      }
       verify(exactly = 1) { mediaCache.removeResource("lissen:hostA:b1:f1") }
       verify(exactly = 1) { mediaCache.removeResource("lissen:hostA:b2:f2") }
       coVerify(exactly = 1) { notifier.clear() }

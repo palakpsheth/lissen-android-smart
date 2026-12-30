@@ -119,7 +119,7 @@ class CatalogRepository
       }
     }
 
-    private fun invalidateHideCompletedGroupingCache(libraryId: String?) {
+    fun invalidateHideCompletedGroupingCache(libraryId: String? = null) {
       progressCacheEpoch.incrementAndGet()
       synchronized(groupingCacheLock) {
         if (libraryId.isNullOrBlank()) {
@@ -525,12 +525,21 @@ class CatalogRepository
       compute: suspend () -> List<LibraryEntry>,
     ): PagedItems<LibraryEntry> {
       val lastSyncedAt = dao.fetchLastSyncedAt(libraryId)
+      val normalizedOrdering =
+        when (grouping) {
+          LibraryGrouping.AUTHOR,
+          LibraryGrouping.GENRE,
+          LibraryGrouping.NARRATOR,
+          -> LibraryOrderingConfiguration.default
+
+          else -> ordering
+        }
       val key =
         GroupingCacheKey(
           libraryId = libraryId,
           lastSyncedAt = lastSyncedAt,
           grouping = grouping,
-          ordering = ordering,
+          ordering = normalizedOrdering,
           hideCompleted = hideCompleted,
         )
       val cached = synchronized(groupingCacheLock) { groupingCache[key] }
@@ -839,6 +848,28 @@ class CatalogRepository
       return dao.fetchBooksRaw(SimpleSQLiteQuery(sql, arrayOf<Any>(libraryId)))
     }
 
+    private suspend fun <T : LibraryEntry> countProjectedSegments(
+      libraryId: String,
+      hideCompleted: Boolean,
+      segmentsOf: (CatalogBookEntity) -> Iterable<String>,
+      toEntry: (name: String, count: Int) -> T,
+    ): List<T> {
+      val canonicalByLower = linkedMapOf<String, String>()
+      val counts = linkedMapOf<String, Int>()
+      for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
+        val seenInBook = hashSetOf<String>()
+        for (raw in segmentsOf(row)) {
+          val segment = raw.trim().takeIf { it.isNotEmpty() } ?: continue
+          val lower = segment.lowercase(Locale.ROOT)
+          if (seenInBook.add(lower)) {
+            val canonical = canonicalByLower.getOrPut(lower) { segment }
+            counts[canonical] = (counts[canonical] ?: 0) + 1
+          }
+        }
+      }
+      return sortByName(counts.entries.toList()).map { (name, count) -> toEntry(name, count) }
+    }
+
     private suspend fun fetchAuthorsPage(
       libraryId: String,
       ordering: LibraryOrderingConfiguration,
@@ -854,24 +885,12 @@ class CatalogRepository
         page = page,
         pageSize = pageSize,
       ) {
-        val canonicalByLower = linkedMapOf<String, String>()
-        val counts = linkedMapOf<String, Int>()
-        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
-          val seenInBook = hashSetOf<String>()
-          row.author
-            ?.split(",")
-            ?.forEach { raw ->
-              val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
-              val lower = segment.lowercase(Locale.ROOT)
-              if (seenInBook.add(lower)) {
-                val canonical = canonicalByLower.getOrPut(lower) { segment }
-                counts[canonical] = (counts[canonical] ?: 0) + 1
-              }
-            }
-        }
-
-        sortByName(counts.entries.toList())
-          .map { (name, count) -> LibraryEntry.AuthorEntry(id = name, name = name, bookCount = count) }
+        countProjectedSegments(
+          libraryId = libraryId,
+          hideCompleted = hideCompleted,
+          segmentsOf = { it.author?.split(",").orEmpty() },
+          toEntry = { name, count -> LibraryEntry.AuthorEntry(id = name, name = name, bookCount = count) },
+        )
       }
 
     suspend fun fetchAuthorBooks(
@@ -935,24 +954,12 @@ class CatalogRepository
         page = page,
         pageSize = pageSize,
       ) {
-        val canonicalByLower = linkedMapOf<String, String>()
-        val counts = linkedMapOf<String, Int>()
-        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
-          val seenInBook = hashSetOf<String>()
-          converter
-            .decodeStringList(row.genresJson)
-            .forEach { raw ->
-              val genre = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
-              val lower = genre.lowercase(Locale.ROOT)
-              if (seenInBook.add(lower)) {
-                val canonical = canonicalByLower.getOrPut(lower) { genre }
-                counts[canonical] = (counts[canonical] ?: 0) + 1
-              }
-            }
-        }
-
-        sortByName(counts.entries.toList())
-          .map { (name, count) -> LibraryEntry.GenreEntry(id = name, name = name, bookCount = count) }
+        countProjectedSegments(
+          libraryId = libraryId,
+          hideCompleted = hideCompleted,
+          segmentsOf = { converter.decodeStringList(it.genresJson) },
+          toEntry = { name, count -> LibraryEntry.GenreEntry(id = name, name = name, bookCount = count) },
+        )
       }
 
     private suspend fun fetchNarratorsPage(
@@ -970,24 +977,12 @@ class CatalogRepository
         page = page,
         pageSize = pageSize,
       ) {
-        val canonicalByLower = linkedMapOf<String, String>()
-        val counts = linkedMapOf<String, Int>()
-        for (row in fetchProjectedGroupingRows(libraryId, hideCompleted)) {
-          val seenInBook = hashSetOf<String>()
-          row.narrator
-            ?.split(",")
-            ?.forEach { raw ->
-              val segment = raw.trim().takeIf { it.isNotEmpty() } ?: return@forEach
-              val lower = segment.lowercase(Locale.ROOT)
-              if (seenInBook.add(lower)) {
-                val canonical = canonicalByLower.getOrPut(lower) { segment }
-                counts[canonical] = (counts[canonical] ?: 0) + 1
-              }
-            }
-        }
-
-        sortByName(counts.entries.toList())
-          .map { (name, count) -> LibraryEntry.NarratorEntry(id = name, name = name, bookCount = count) }
+        countProjectedSegments(
+          libraryId = libraryId,
+          hideCompleted = hideCompleted,
+          segmentsOf = { it.narrator?.split(",").orEmpty() },
+          toEntry = { name, count -> LibraryEntry.NarratorEntry(id = name, name = name, bookCount = count) },
+        )
       }
 
     private fun <T> catalogItemComparator(

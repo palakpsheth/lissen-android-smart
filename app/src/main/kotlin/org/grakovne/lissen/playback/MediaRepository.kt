@@ -632,7 +632,16 @@ class MediaRepository
       val candidateResult: OperationResult<PreparedBookCandidate> =
         withContext(ioDispatcher) {
           val forceCache = mediaChannel.isForceCacheEnabled()
-          val cached = mediaChannel.fetchCachedBookPrepared(bookId)?.takeIf { it.id == bookId }
+          val offline = mediaChannel.isOffline()
+          val cached =
+            if (!forceCache && !offline && libraryType == LibraryType.PODCAST) {
+              null
+            } else {
+              mediaChannel
+                .fetchCachedBookPrepared(bookId)
+                ?.takeIf { it.id == bookId }
+                ?.takeIf { forceCache || offline || isStoredAudiobookCandidate(it, libraryType) }
+            }
           if (cached != null) {
             OperationResult.Success(
               PreparedBookCandidate(
@@ -834,6 +843,24 @@ class MediaRepository
         eventBus.send(PlaybackCommand.StopSmartTimer)
       } else {
         cancelServiceTimer()
+      }
+    }
+
+    fun applyBackgroundReconciledBook(book: DetailedItem) {
+      mainThread.run {
+        val current = _playingBook.value ?: return@run
+        if (current.id != book.id || _isPlaying.value || playWhenReady || isAmbientTailActive()) return@run
+        _playingBook.value = book
+        preferences.savePlayingItem(book)
+        queueRebuildInFlight = true
+        queueBuildingItemId = book.id
+        eventBus.send(
+          PlaybackCommand.PreparePlayback(
+            book = book,
+            reconcileInBackground = false,
+            suppressBackgroundSeek = true,
+          ),
+        )
       }
     }
 

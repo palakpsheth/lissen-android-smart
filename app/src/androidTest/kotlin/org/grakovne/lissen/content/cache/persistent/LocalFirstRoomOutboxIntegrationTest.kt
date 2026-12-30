@@ -101,7 +101,7 @@ class LocalFirstRoomOutboxIntegrationTest {
         preferences = libraryPreferences,
       )
     pendingActionRepository = PendingActionRepository(database.pendingActionDao(), outboxGate)
-    offlineSessionRepository = OfflineSessionRepository(pendingActionRepository)
+    offlineSessionRepository = OfflineSessionRepository(pendingActionRepository, outboxGate)
     catalogRepository =
       CatalogRepository(
         dao = database.catalogDao(),
@@ -259,7 +259,7 @@ class LocalFirstRoomOutboxIntegrationTest {
     }
 
   @Test
-  fun outboxPositionSyncRespectsManualProgressMarkUsesFreshCreatedAtAndIsClearedAtomicallyByOfflineSession() =
+  fun outboxPositionSyncSupersedesNonDeleteManualMarkCoexistsWithDeleteMarkUsesFreshCreatedAtAndIsClearedByOfflineSession() =
     runBlocking {
       val markedBook =
         detailedBook(
@@ -276,7 +276,7 @@ class LocalFirstRoomOutboxIntegrationTest {
           chapters = listOf(chapter(id = "c-p", title = "Ch 1", start = 0.0, end = 300.0)),
         )
 
-      // 1. Manual progress:<id> mark action must not be clobbered by enqueuePositionSync.
+      // 1a. Non-delete manual progress:<id> PATCH action is superseded by newer enqueuePositionSync.
       pendingActionRepository.enqueueProgressUpdates(
         listOf(ProgressUpdatePayload(libraryItemId = markedBook.id, isFinished = true)),
         now = 1_000L,
@@ -287,9 +287,27 @@ class LocalFirstRoomOutboxIntegrationTest {
         now = 2_000L,
         notifyEnqueued = false,
       )
-      val manualRow = database.pendingActionDao().fetchById(PendingActionRepository.progressActionId(markedBook.id))
-      assertNotNull(manualRow)
-      assertNull(database.pendingActionDao().fetchById(PendingActionRepository.positionActionId(markedBook.id)))
+      assertNull(database.pendingActionDao().fetchById(PendingActionRepository.progressActionId(markedBook.id)))
+      assertNotNull(database.pendingActionDao().fetchById(PendingActionRepository.positionActionId(markedBook.id)))
+      assertTrue(localCacheRepository.hasPendingProgressAction(markedBook.id))
+
+      // 1b. Delete manual progress:<id> (deleteProgressId != null) coexists ahead of position:<id>.
+      pendingActionRepository.enqueueProgressUpdates(
+        listOf(ProgressUpdatePayload(libraryItemId = markedBook.id, deleteProgressId = "mp-1")),
+        now = 2_500L,
+      )
+      localCacheRepository.enqueuePositionSync(
+        detailedItem = markedBook,
+        progress = PlaybackProgress(currentChapterTime = 75.0, currentTotalTime = 75.0),
+        now = 3_000L,
+        notifyEnqueued = false,
+      )
+      val deleteRow = database.pendingActionDao().fetchById(PendingActionRepository.progressActionId(markedBook.id))
+      val coexistingPosRow = database.pendingActionDao().fetchById(PendingActionRepository.positionActionId(markedBook.id))
+      assertNotNull(deleteRow)
+      assertEquals(2_500L, deleteRow!!.createdAt)
+      assertNotNull(coexistingPosRow)
+      assertTrue(coexistingPosRow!!.createdAt > deleteRow.createdAt)
       assertTrue(localCacheRepository.hasPendingProgressAction(markedBook.id))
 
       // 2. enqueuePositionSync writes position:<id> with fresh createdAt on subsequent overwrites.

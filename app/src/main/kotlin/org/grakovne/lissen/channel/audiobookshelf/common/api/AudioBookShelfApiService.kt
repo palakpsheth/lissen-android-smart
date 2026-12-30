@@ -71,15 +71,18 @@ class AudioBookShelfApiService
     ): R {
       val accessToken = session.getAccessToken()
 
-      val (initialClients, initialHost) = getResolvedClients() ?: return networkError()
-      val hadAlternateHost = initialHost?.type == HostType.INTERNAL && hostProvider.hasAlternateHost()
+      val resolved = getResolvedClients() ?: return networkError()
+      val initialClients = resolved.clients
+      val initialHost = resolved.host
+      val initialGeneration = resolved.networkGeneration
+      val hadAlternateHost = initialHost?.type == HostType.INTERNAL && !session.getHost().isNullOrBlank()
 
       var result = call.invoke(initialClients)
 
       if (failureCode(result) == OperationError.NetworkError) {
         if (hadAlternateHost) {
-          hostProvider.fallbackToExternalHost()
-          if (idempotent) {
+          val switched = hostProvider.fallbackToExternalHost(initialHost, initialGeneration)
+          if (switched && idempotent) {
             result =
               getClients()
                 ?.let { call.invoke(it) }
@@ -148,12 +151,20 @@ class AudioBookShelfApiService
 
     suspend fun provideHttpClient(): OkHttpClient? = getClients()?.downloadHttp
 
-    private suspend fun getClients(): ChannelClients? = getResolvedClients()?.first
+    private data class ResolvedClients(
+      val clients: ChannelClients,
+      val host: Host?,
+      val networkGeneration: Long,
+    )
 
-    private suspend fun getResolvedClients(): Pair<ChannelClients, Host?>? {
+    private suspend fun getClients(): ChannelClients? = getResolvedClients()?.clients
+
+    private suspend fun getResolvedClients(): ResolvedClients? {
+      val resolvedHost = hostProvider.resolveHost()
+      val networkGeneration = networkService.getNetworkGeneration()
       val config =
         ClientConfig(
-          host = hostProvider.resolveHost(),
+          host = resolvedHost,
           headers = requestHeadersProvider.fetchRequestHeaders().map { it.name to it.value },
           bypassSsl = connection.getSslBypass(),
           clientCertAlias = connection.getClientCertAlias(),
@@ -162,13 +173,13 @@ class AudioBookShelfApiService
       synchronized(this) {
         clientCache
           ?.takeIf { config == cachedConfig }
-          ?.let { return it to config.host }
+          ?.let { return ResolvedClients(it, config.host, networkGeneration) }
 
         return clientFactory(config.host)
           ?.also {
             clientCache = it
             cachedConfig = config
-          }?.let { it to config.host }
+          }?.let { ResolvedClients(it, config.host, networkGeneration) }
       }
     }
 
@@ -190,7 +201,7 @@ class AudioBookShelfApiService
           cache = apiHttpCache.cache,
           refreshScope = refreshScope,
           networkAvailable = { networkService.isNetworkAvailable() },
-          hasAlternateHost = { hostProvider.hasAlternateHost() },
+          hasAlternateHost = { resolvedHost.type == HostType.INTERNAL && !session.getHost().isNullOrBlank() },
           cacheResponses = true,
         )
 

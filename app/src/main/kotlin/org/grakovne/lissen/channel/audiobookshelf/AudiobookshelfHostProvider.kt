@@ -8,6 +8,7 @@ import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,9 +22,7 @@ class AudiobookshelfHostProvider
     private val routeProbe: RouteProbe,
   ) {
     private val probing = Mutex()
-
-    @Volatile
-    private var decision: Decision? = null
+    private val decision = AtomicReference<Decision?>(null)
 
     fun provideHost(): Host? {
       val external = externalHost() ?: return null
@@ -50,7 +49,7 @@ class AudiobookshelfHostProvider
           ?: if (!networkService.isNetworkAvailable()) {
             offlineRetainedHost(external, key.routes) ?: external
           } else {
-            probe(external).also { decision = Decision(key, it) }
+            probe(external).also { decision.set(Decision(key, it)) }
           }
       }
     }
@@ -68,39 +67,55 @@ class AudiobookshelfHostProvider
         if (!networkService.isNetworkAvailable()) {
           offlineRetainedHost(external, key.routes) ?: external
         } else {
-          probe(external).also { decision = Decision(key, it) }
+          probe(external).also { decision.set(Decision(key, it)) }
         }
       }
     }
 
     fun invalidateInternalHost() {
-      if (decision?.host?.type != HostType.INTERNAL) return
-      if (!networkService.isNetworkAvailable()) return
-
-      Timber.d("Dropping the internal host: a request over it could not be delivered")
-      decision = null
-    }
-
-    fun fallbackToExternalHost() {
-      val current = decision ?: return
+      val current = decision.get() ?: return
       if (current.host.type != HostType.INTERNAL) return
       if (!networkService.isNetworkAvailable()) return
-      val external = externalHost() ?: return
 
-      Timber.d("Falling back from internal host ${current.host.url} to external host ${external.url}")
-      decision = Decision(probeKey(external), external)
+      if (decision.compareAndSet(current, null)) {
+        Timber.d("Dropping the internal host: a request over it could not be delivered")
+      }
     }
 
-    fun hasAlternateHost(): Boolean = externalHost() != null && decision?.host?.type == HostType.INTERNAL
+    fun fallbackToExternalHost(
+      failedHost: Host? = null,
+      failedGeneration: Long? = null,
+    ): Boolean {
+      if (!networkService.isNetworkAvailable()) return false
+      val external = externalHost() ?: return false
+      val expectedKey = probeKey(external)
+      if (failedGeneration != null && expectedKey.networkGeneration != failedGeneration) return false
 
-    private fun decidedHost(key: ProbeKey): Host? = decision?.takeIf { it.key == key }?.host
+      while (true) {
+        val current = decision.get() ?: return false
+        if (current.key != expectedKey) return false
+        if (current.host.type != HostType.INTERNAL) {
+          return failedHost != null && failedHost.type == HostType.INTERNAL && current.host == external
+        }
+        if (failedHost != null && current.host != failedHost) return false
+
+        if (decision.compareAndSet(current, Decision(expectedKey, external))) {
+          Timber.d("Falling back from internal host to external host")
+          return true
+        }
+      }
+    }
+
+    fun hasAlternateHost(): Boolean = externalHost() != null && decision.get()?.host?.type == HostType.INTERNAL
+
+    private fun decidedHost(key: ProbeKey): Host? = decision.get()?.takeIf { it.key == key }?.host
 
     private fun offlineRetainedHost(
       external: Host,
       routes: Set<String>,
     ): Host? {
       if (networkService.isNetworkAvailable()) return null
-      val current = decision ?: return null
+      val current = decision.get() ?: return null
       if (current.key.externalUrl != external.url) return null
       return when (current.host.type) {
         HostType.INTERNAL -> current.host.takeIf { it.url in routes }

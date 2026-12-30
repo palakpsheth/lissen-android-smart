@@ -51,6 +51,19 @@ class PendingActionRepository
       onEnqueued?.invoke()
     }
 
+    private suspend fun resolveRetainedDeleteProgressCreatedAt(libraryItemId: String): Long? {
+      if (libraryItemId.isBlank()) return null
+      val progressId = progressActionId(libraryItemId)
+      val existing = dao.fetchById(progressId)?.takeIf { it.id == progressId } ?: return null
+      val decoded = runCatching { progressAdapter.fromJson(existing.payload) }.getOrNull()
+      return if (decoded != null && !decoded.deleteProgressId.isNullOrBlank()) {
+        existing.createdAt
+      } else {
+        dao.delete(progressId)
+        null
+      }
+    }
+
     suspend fun enqueueProgressUpdates(
       payloads: List<ProgressUpdatePayload>,
       now: Long = System.currentTimeMillis(),
@@ -70,7 +83,7 @@ class PendingActionRepository
                 id = id,
                 type = PendingActionType.PROGRESS_UPDATE.name,
                 payload = progressAdapter.toJson(payload),
-                createdAt = existing?.createdAt ?: now,
+                createdAt = now,
                 updatedAt = nextWriteToken(now, existing?.updatedAt),
                 attempts = 0,
                 lastError = null,
@@ -95,13 +108,15 @@ class PendingActionRepository
 
       val action =
         outboxGate.withDbLock {
+          val retainedDeleteCreatedAt = resolveRetainedDeleteProgressCreatedAt(payload.libraryItemId)
+          val createdAt = if (retainedDeleteCreatedAt != null) maxOf(now, retainedDeleteCreatedAt + 1L) else now
           val existing = dao.fetchById(id)?.takeIf { it.id == id }
           val entity =
             PendingActionEntity(
               id = id,
               type = PendingActionType.PROGRESS_UPDATE.name,
               payload = payloadJson,
-              createdAt = now,
+              createdAt = createdAt,
               updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,
@@ -213,16 +228,22 @@ class PendingActionRepository
 
       val action =
         outboxGate.withDbLock {
-          if (session.libraryItemId.isNotBlank()) {
-            dao.delete(positionActionId(session.libraryItemId))
-          }
+          val retainedDeleteCreatedAt =
+            if (session.libraryItemId.isNotBlank()) {
+              dao.delete(positionActionId(session.libraryItemId))
+              resolveRetainedDeleteProgressCreatedAt(session.libraryItemId)
+            } else {
+              null
+            }
           val existing = dao.fetchById(id)?.takeIf { it.id == id }
+          val baseCreatedAt = existing?.createdAt ?: session.startedAt
+          val createdAt = if (retainedDeleteCreatedAt != null) maxOf(baseCreatedAt, retainedDeleteCreatedAt + 1L) else baseCreatedAt
           val entity =
             PendingActionEntity(
               id = id,
               type = PendingActionType.OFFLINE_SESSION.name,
               payload = payloadJson,
-              createdAt = existing?.createdAt ?: session.startedAt,
+              createdAt = createdAt,
               updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,

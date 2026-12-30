@@ -517,11 +517,13 @@ class AudioBookshelfRepositoryIntegrationTest {
       deadInternal.close()
 
       val externalUrl = server.url("").toString()
+      every { session.getHost() } returns externalUrl
       var activeHost = Host.internal(deadInternalUrl)
       coEvery { hostProvider.resolveHost() } answers { activeHost }
       every { hostProvider.hasAlternateHost() } returns true
-      every { hostProvider.fallbackToExternalHost() } answers {
+      every { hostProvider.fallbackToExternalHost(any(), any()) } answers {
         activeHost = Host.external(externalUrl)
+        true
       }
 
       val failoverService =

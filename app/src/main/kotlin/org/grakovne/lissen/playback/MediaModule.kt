@@ -21,6 +21,8 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import org.grakovne.lissen.R
+import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
+import org.grakovne.lissen.channel.audiobookshelf.HostType
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvider
 import org.grakovne.lissen.common.AudioFocusLossPolicy
 import org.grakovne.lissen.content.LissenMediaProvider
@@ -68,6 +70,7 @@ object MediaModule {
     mediaCache: Cache,
     requestHeadersProvider: RequestHeadersProvider,
     mediaProvider: LissenMediaProvider,
+    hostProvider: AudiobookshelfHostProvider,
   ): ExoPlayer {
     val renderersFactory =
       when (playbackPreferences.getSoftwareCodecsEnabled()) {
@@ -102,6 +105,18 @@ object MediaModule {
                   session = sessionPreferences,
                   connection = connectionPreferences,
                   mediaProvider = mediaProvider,
+                  onUpstreamNetworkError = { failedUri ->
+                    val currentHost = hostProvider.provideHost()
+                    val baseUrl = currentHost?.url?.trimEnd('/')
+                    val uriText = failedUri.toString()
+                    if (
+                      currentHost?.type == HostType.INTERNAL &&
+                      !baseUrl.isNullOrEmpty() &&
+                      (uriText == baseUrl || uriText.startsWith("$baseUrl/"))
+                    ) {
+                      val _ = hostProvider.fallbackToExternalHost(failedHost = currentHost)
+                    }
+                  },
                 ),
                 playbackExtractorsFactory(),
               ),

@@ -375,19 +375,28 @@ class LibraryViewModelTest {
       }
 
     @Test
-    fun `requestCatalogSync forces catalog sync`() {
-      viewModel.requestCatalogSync()
-
-      verify(exactly = 1) { catalogSyncService.requestSync(force = true) }
-    }
-
-    @Test
-    fun `syncCatalogNow delegates to syncOnce with force true`() =
+    fun `syncCatalogNow delegates to syncOnce with force true and revalidating suppresses duplicate continue-listening refresh`() =
       runTest {
-        coEvery { catalogSyncService.syncOnce(force = true) } returns true
+        every { preferences.getPreferredLibrary() } returns library
+        coEvery { mediaChannel.revalidating<Unit>(any()) } coAnswers {
+          firstArg<suspend () -> Unit>().invoke()
+        }
+        coEvery { catalogSyncService.syncOnce(force = true) } coAnswers {
+          catalogUpdated.emit("lib-1")
+          true
+        }
+        val feed = ContinueListening(books = listOf(RecentBook("b1", "Pulled", null, "Author", 50, 1_000L)))
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(feed)
 
-        assertTrue(viewModel.syncCatalogNow())
+        viewModel.revalidating {
+          assertTrue(viewModel.syncCatalogNow())
+          viewModel.fetchRecentListening()
+        }
+        runCurrent()
+
+        assertEquals(feed, viewModel.continueListening.value)
         coVerify(exactly = 1) { catalogSyncService.syncOnce(force = true) }
+        coVerify(exactly = 1) { mediaChannel.fetchContinueListening("lib-1") }
       }
 
     @Test

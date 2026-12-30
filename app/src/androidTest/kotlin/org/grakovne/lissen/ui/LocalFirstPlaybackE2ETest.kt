@@ -189,8 +189,9 @@ class LocalFirstPlaybackE2ETest {
       syncedServerTime >= 1.5,
     )
 
-    // 5. Return to library, clear active player, mutate server file ino, and reset request log.
+    // 5. Return to library, clear active player, mutate server file ino (which also bumps server updatedAt), and reset request log.
     returnToLibraryAndClearPlayer()
+    val preMutationUpdatedAt = runBlocking { localCacheRepository.fetchBook(bookId)?.updatedAt ?: 0L }
     val mutatedInoMap = mutateServerIno(bookId)
     assertTrue("Expected /__mutate_ino to remap $initialFileId, got $mutatedInoMap", mutatedInoMap.containsKey(initialFileId))
     resetMockRequests()
@@ -198,11 +199,13 @@ class LocalFirstPlaybackE2ETest {
     // 6. Reopen downloaded book so background server reconciliation fetches drifted ino & persists local bijection.
     openBookFromLibrary(bookId)
     composeRule.waitUntil(TIMEOUT_MS) {
-      hasRecordedRequest("GET", "/api/items/$bookId")
+      hasRecordedRequest("GET", "/api/items/$bookId") &&
+        runBlocking { (localCacheRepository.fetchBook(bookId)?.updatedAt ?: 0L) > preMutationUpdatedAt }
     }
-    composeRule.waitUntil(TIMEOUT_MS) {
-      runBlocking { localCacheRepository.fetchBook(bookId)?.files?.map { it.id } == listOf(initialFileId) }
-    }
+    assertEquals(
+      listOf(initialFileId),
+      runBlocking { localCacheRepository.fetchBook(bookId)?.files?.map { it.id } },
+    )
 
     // Play after ino mutation reconciliation, then reopen once more to verify the persisted Room row stays local!
     playAdvanceAndPause(minAdvanceSeconds = 2.0)

@@ -119,6 +119,7 @@ class CatalogSyncService
     private val commitMutex = Mutex()
     private val jobLock = Any()
     private var currentJob: Job? = null
+    private var currentJobForced: Boolean = false
     private val sessionGeneration = AtomicLong(0L)
 
     private val _catalogUpdated =
@@ -175,15 +176,17 @@ class CatalogSyncService
         val existingJob = currentJob?.takeIf { it.isActive }
         if (existingJob != null && !force) return
         existingJob?.cancel()
+        currentJobForced = force
         val launched =
           scope.launch {
             try {
               existingJob?.join()
-              syncOnce(force = force, maxAgeMs = maxAgeMs)
+              syncOnceInternal(force = force, maxAgeMs = maxAgeMs)
             } finally {
               synchronized(jobLock) {
                 if (currentJob === coroutineContext[Job]) {
                   currentJob = null
+                  currentJobForced = false
                 }
               }
             }
@@ -193,6 +196,26 @@ class CatalogSyncService
     }
 
     suspend fun syncOnce(
+      force: Boolean = false,
+      maxAgeMs: Long = CATALOG_STALE_MS,
+    ): Boolean {
+      if (force) {
+        val callerJob = currentCoroutineContext()[Job]
+        val nonForcedJob =
+          synchronized(jobLock) {
+            currentJob
+              ?.takeIf { it.isActive && !currentJobForced && it !== callerJob }
+              ?.also {
+                currentJob = null
+                currentJobForced = false
+              }
+          }
+        nonForcedJob?.cancelAndJoin()
+      }
+      return syncOnceInternal(force = force, maxAgeMs = maxAgeMs)
+    }
+
+    private suspend fun syncOnceInternal(
       force: Boolean = false,
       maxAgeMs: Long = CATALOG_STALE_MS,
     ): Boolean =
@@ -278,6 +301,7 @@ class CatalogSyncService
       sessionGeneration.incrementAndGet()
       val jobToCancel =
         synchronized(jobLock) {
+          currentJobForced = false
           currentJob.also { currentJob = null }
         }
       jobToCancel?.cancelAndJoin()

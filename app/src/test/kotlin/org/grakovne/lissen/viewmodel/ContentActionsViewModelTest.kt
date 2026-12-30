@@ -205,21 +205,21 @@ class ContentActionsViewModelTest {
     }
 
   @Test
-  fun `marking the playing book persists progress before resetting sync, restarting playback and draining outbox`() =
+  fun `marking the playing book resets sync and restarts playback before persisting progress and draining outbox`() =
     runTest {
       playingBook.value = detailedItem("b1")
 
       viewModel.applyProgressMark(listOf("b1"), isFinished = true)
 
       coVerifyOrder {
+        playbackSynchronizationService.resetForManualMark("b1")
+        mediaRepository.restartFromBeginning(isFinished = true)
         localCacheRepository.applyProgressMark(
           bookIds = listOf("b1"),
           isFinished = true,
           outboxPayloads = listOf(ProgressUpdatePayload(libraryItemId = "b1", isFinished = true)),
           now = any(),
         )
-        playbackSynchronizationService.resetForManualMark("b1")
-        mediaRepository.restartFromBeginning(isFinished = true)
         pendingActionProcessor.requestDrain()
       }
     }
@@ -228,11 +228,14 @@ class ContentActionsViewModelTest {
   fun `switching playing book during applyProgressMark skips sync reset and restart`() =
     runTest {
       playingBook.value = detailedItem("b1")
-      coEvery { localCacheRepository.applyProgressMark(any(), any(), any<List<ProgressUpdatePayload>>(), any()) } coAnswers {
+      coEvery { localCacheRepository.fetchBookProgressMap(listOf("b1")) } returns
+        mapOf("b1" to BookProgress("b1", currentTime = 50.0, progress = 0.5, isFinished = false, lastUpdate = 10L))
+      coEvery { mediaChannel.fetchMediaProgress() } coAnswers {
         playingBook.value = detailedItem("b2")
+        OperationResult.Success(emptyList())
       }
 
-      viewModel.applyProgressMark(listOf("b1"), isFinished = true)
+      viewModel.applyProgressMark(listOf("b1"), isFinished = false)
 
       verify(exactly = 0) { playbackSynchronizationService.resetForManualMark(any()) }
       verify(exactly = 0) { mediaRepository.restartFromBeginning(any()) }

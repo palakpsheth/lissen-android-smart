@@ -775,6 +775,7 @@ class MockAbsState:
         self.download_config: dict = {}
         self.requests: deque[dict] = deque(maxlen=MAX_RECORDED_REQUESTS)
         self.ino_overrides: dict[str, dict[str, str]] = {}
+        self.item_updated_at_overrides: dict[str, int] = {}
         self._ino_mutation_counter = 0
         self.reset()
 
@@ -819,6 +820,7 @@ class MockAbsState:
             self.download_config = self._default_download_config()
             self.requests.clear()
             self.ino_overrides = {}
+            self.item_updated_at_overrides = {}
             self._ino_mutation_counter = 0
 
     def record_request(self, method: str, path: str, query: str) -> None:
@@ -845,6 +847,10 @@ class MockAbsState:
         with self.lock:
             return dict(self.ino_overrides.get(item_id, {}))
 
+    def get_item_updated_at(self, item_id: str, default_updated_at: int) -> int:
+        with self.lock:
+            return self.item_updated_at_overrides.get(item_id, default_updated_at)
+
     def mutate_ino(
         self, item_id: str, suffix: str | None = None
     ) -> dict[str, str] | None:
@@ -870,6 +876,11 @@ class MockAbsState:
                 )
                 item_overrides[orig_ino] = new_ino
                 mapping[old_ino] = new_ino
+            base_updated_at = int(book.get("updatedAt", book["addedAt"]))
+            prev_updated_at = self.item_updated_at_overrides.get(
+                item_id, base_updated_at
+            )
+            self.item_updated_at_overrides[item_id] = prev_updated_at + 1000
             return mapping
 
     def set_download_config(self, payload: dict) -> dict:
@@ -1277,7 +1288,9 @@ def book_to_library_item(b: dict) -> dict:
 
 
 def book_to_detail(
-    b: dict, ino_overrides: dict[str, str] | None = None
+    b: dict,
+    ino_overrides: dict[str, str] | None = None,
+    updated_at_override: int | None = None,
 ) -> dict:
     genres = book_genres(b)
     series = [
@@ -1288,7 +1301,11 @@ def book_to_detail(
         }
         for entry in series_entries_for(b)
     ]
-    updated_at = b.get("updatedAt", b["addedAt"])
+    updated_at = (
+        updated_at_override
+        if updated_at_override is not None
+        else b.get("updatedAt", b["addedAt"])
+    )
     return {
         "id": b["id"],
         "ino": b["ino"],
@@ -2130,7 +2147,13 @@ def make_handler(state: MockAbsState):
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 else:
                     self._send_json(
-                        book_to_detail(book, state.get_ino_overrides(book_id)),
+                        book_to_detail(
+                            book,
+                            state.get_ino_overrides(book_id),
+                            state.get_item_updated_at(
+                                book_id, book.get("updatedAt", book["addedAt"])
+                            ),
+                        ),
                         etag=True,
                     )
                 return

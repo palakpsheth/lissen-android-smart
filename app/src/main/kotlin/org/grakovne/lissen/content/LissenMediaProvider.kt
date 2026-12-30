@@ -2,8 +2,10 @@ package org.grakovne.lissen.content
 
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfChannelProvider
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ApiHttpCache
 import org.grakovne.lissen.channel.audiobookshelf.common.api.ConditionalCache
@@ -18,6 +20,7 @@ import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.LibraryOrderingConfiguration
 import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.common.effectiveIn
+import org.grakovne.lissen.common.supportsHideCompleted
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
@@ -127,19 +130,24 @@ class LissenMediaProvider
     fun isPodcastLibrary(
       libraryId: String? = null,
       libraryType: LibraryType? = null,
-    ): Boolean = !isAudiobookLibrary(libraryId, libraryType)
+    ): Boolean {
+      if (libraryType != null) return libraryType == LibraryType.PODCAST
+      val preferred = preferences.getPreferredLibrary()?.takeIf { it.id.isNotBlank() }
+      if (preferred != null && (libraryId == null || preferred.id == libraryId)) {
+        return preferred.type == LibraryType.PODCAST
+      }
+      return preferences.getPreferredLibraryType() == LibraryType.PODCAST
+    }
 
     fun isChapterDownloadedLocally(
       item: DetailedItem,
       chapterIndex: Int,
     ): Boolean {
       if (item.files.isEmpty()) return false
-      val targetChapterId = item.chapters.getOrNull(chapterIndex)?.id ?: return false
-      val canonical = ChapterOrdering.canonical(item)
-      val canonicalChapter = canonical.chapters.find { it.id == targetChapterId } ?: return false
+      val chapter = item.chapters.getOrNull(chapterIndex) ?: return false
       val related =
-        findRelatedFiles(canonicalChapter, canonical.files, CHAPTER_FILE_OVERLAP_EPSILON)
-          .ifEmpty { findRelatedFiles(canonicalChapter, canonical.files) }
+        findRelatedFiles(chapter, item.files, CHAPTER_FILE_OVERLAP_EPSILON)
+          .ifEmpty { findRelatedFiles(chapter, item.files) }
       return related.isNotEmpty() &&
         related.all { file -> localCacheRepository.provideFileUri(item.id, file.id) != null }
     }
@@ -238,15 +246,61 @@ class LissenMediaProvider
       progress: PlaybackProgress,
       timeListened: Double,
       allowZeroListening: Boolean = false,
+    ): OperationResult<Unit> =
+      syncProgressInternal(
+        session = session,
+        detailedItem = detailedItem,
+        chapterIndex = chapterIndex,
+        progress = progress,
+        timeListened = timeListened,
+        allowZeroListening = allowZeroListening,
+        expectedGeneration = null,
+      )
+
+    suspend fun syncProgress(
+      session: PlaybackSession,
+      detailedItem: DetailedItem,
+      chapterIndex: Int,
+      progress: PlaybackProgress,
+      timeListened: Double,
+      allowZeroListening: Boolean,
+      expectedGeneration: Long,
+    ): OperationResult<Unit> =
+      syncProgressInternal(
+        session = session,
+        detailedItem = detailedItem,
+        chapterIndex = chapterIndex,
+        progress = progress,
+        timeListened = timeListened,
+        allowZeroListening = allowZeroListening,
+        expectedGeneration = expectedGeneration,
+      )
+
+    private suspend fun syncProgressInternal(
+      session: PlaybackSession,
+      detailedItem: DetailedItem,
+      chapterIndex: Int,
+      progress: PlaybackProgress,
+      timeListened: Double,
+      allowZeroListening: Boolean,
+      expectedGeneration: Long?,
     ): OperationResult<Unit> {
       Timber.d(
         "Syncing progress: bookId=${detailedItem.id}, session=${session.sessionSource}, totalTime=${progress.currentTotalTime.toInt()}s, listened=${timeListened.toInt()}s",
       )
+      val targetGeneration = expectedGeneration ?: outboxGate.generation()
+      if (outboxGate.generation() != targetGeneration) return OperationResult.Success(Unit)
 
-      val _ = localCacheRepository.syncProgress(detailedItem, progress)
+      val _ =
+        if (expectedGeneration != null) {
+          localCacheRepository.syncProgress(detailedItem, progress, expectedGeneration = expectedGeneration)
+        } else {
+          localCacheRepository.syncProgress(detailedItem, progress)
+        }
 
       return when (session.sessionSource) {
         PlaybackSessionSource.REMOTE -> {
+          if (outboxGate.generation() != targetGeneration) return OperationResult.Success(Unit)
           cachedFinishedMarkProvider.keepingMark(detailedItem.id) {
             provideChannelFor(detailedItem.libraryType).syncProgress(session.sessionId, progress, timeListened)
           }
@@ -255,18 +309,45 @@ class LissenMediaProvider
         PlaybackSessionSource.LOCAL -> {
           val resolvedLibraryType = channelProvider.resolveLibraryType(detailedItem.libraryType)
           val recorded =
-            localCacheRepository.recordOfflineSession(
-              sessionId = session.sessionId,
-              detailedItem = detailedItem,
-              libraryType = resolvedLibraryType,
-              chapterIndex = chapterIndex,
-              progress = progress,
-              timeListened = timeListened,
-              allowZeroListening = allowZeroListening,
-              notifyEnqueued = false,
-            )
+            if (expectedGeneration != null) {
+              localCacheRepository.recordOfflineSession(
+                sessionId = session.sessionId,
+                detailedItem = detailedItem,
+                libraryType = resolvedLibraryType,
+                chapterIndex = chapterIndex,
+                progress = progress,
+                timeListened = timeListened,
+                allowZeroListening = allowZeroListening,
+                notifyEnqueued = false,
+                expectedGeneration = expectedGeneration,
+              )
+            } else {
+              localCacheRepository.recordOfflineSession(
+                sessionId = session.sessionId,
+                detailedItem = detailedItem,
+                libraryType = resolvedLibraryType,
+                chapterIndex = chapterIndex,
+                progress = progress,
+                timeListened = timeListened,
+                allowZeroListening = allowZeroListening,
+                notifyEnqueued = false,
+              )
+            }
           if (!recorded && resolvedLibraryType == LibraryType.LIBRARY && progress.currentTotalTime > 0.0) {
-            localCacheRepository.enqueuePositionSync(detailedItem, progress)
+            if (expectedGeneration != null) {
+              localCacheRepository.enqueuePositionSync(
+                detailedItem = detailedItem,
+                progress = progress,
+                now = System.currentTimeMillis(),
+                notifyEnqueued = true,
+                expectedGeneration = expectedGeneration,
+              )
+            } else {
+              localCacheRepository.enqueuePositionSync(
+                detailedItem = detailedItem,
+                progress = progress,
+              )
+            }
           }
           OperationResult.Success(Unit)
         }
@@ -285,7 +366,7 @@ class LissenMediaProvider
 
     suspend fun fetchBookCover(bookId: String): OperationResult<File> {
       Timber.d("Fetching book cover: bookId=$bookId")
-      val localCover = localCacheRepository.fetchBookCover(bookId)
+      val localCover = withContext(Dispatchers.IO) { localCacheRepository.fetchBookCover(bookId) }
       if (localCover is OperationResult.Success || preferences.isForceCache()) {
         return localCover
       }
@@ -298,38 +379,50 @@ class LissenMediaProvider
       authorName: String? = null,
     ): OperationResult<File> {
       Timber.d("Fetching author cover: authorId=$authorId, updatedAt=$updatedAt")
+      if (preferences.isForceCache()) {
+        return fetchPersistentAuthorCover(authorId, authorName)
+      }
+      if ((updatedAt ?: 0L) > 0L) {
+        val remote =
+          cachedCoverProvider.provideAuthorCover(
+            channel = providePreferredChannel(),
+            authorId = authorId,
+            updatedAt = updatedAt,
+          )
+        return when (remote) {
+          is OperationResult.Success -> {
+            remote
+          }
+
+          is OperationResult.Error -> {
+            val fallback = fetchPersistentAuthorCover(authorId, authorName)
+            if (fallback is OperationResult.Success) fallback else remote
+          }
+        }
+      }
+
       val localCover = fetchPersistentAuthorCover(authorId, authorName)
-      if (localCover is OperationResult.Success || preferences.isForceCache()) {
+      if (localCover is OperationResult.Success) {
         return localCover
       }
-      val remote =
-        cachedCoverProvider.provideAuthorCover(
-          channel = providePreferredChannel(),
-          authorId = authorId,
-          updatedAt = updatedAt,
-        )
-      return when (remote) {
-        is OperationResult.Success -> {
-          remote
-        }
-
-        is OperationResult.Error -> {
-          val fallback = fetchPersistentAuthorCover(authorId, authorName)
-          if (fallback is OperationResult.Success) fallback else remote
-        }
-      }
+      return cachedCoverProvider.provideAuthorCover(
+        channel = providePreferredChannel(),
+        authorId = authorId,
+        updatedAt = updatedAt,
+      )
     }
 
-    private fun fetchPersistentAuthorCover(
+    suspend fun fetchPersistentAuthorCover(
       authorId: String,
-      authorName: String?,
-    ): OperationResult<File> {
-      val byId = localCacheRepository.fetchAuthorCover(authorId)
-      if (byId is OperationResult.Success) return byId
-      val trimmedName = authorName?.trim()?.takeIf { it.isNotEmpty() && it != authorId } ?: return byId
-      val byName = localCacheRepository.fetchAuthorCover(trimmedName)
-      return if (byName is OperationResult.Success) byName else byId
-    }
+      authorName: String? = null,
+    ): OperationResult<File> =
+      withContext(Dispatchers.IO) {
+        val byId = localCacheRepository.fetchAuthorCover(authorId)
+        if (byId is OperationResult.Success) return@withContext byId
+        val trimmedName = authorName?.trim()?.takeIf { it.isNotEmpty() && it != authorId } ?: return@withContext byId
+        val byName = localCacheRepository.fetchAuthorCover(trimmedName)
+        if (byName is OperationResult.Success) byName else byId
+      }
 
     suspend fun searchBooks(
       libraryId: String,
@@ -347,6 +440,7 @@ class LissenMediaProvider
               .searchBooksLocalFirst(libraryId = libraryId, query = query, limit = limit)
               ?.let { return@cacheOrChannel OperationResult.Success(it) }
           }
+          localFirstCatalogDelegate.clearLastLocalSearch()
 
           val gen = outboxGate.generation()
           when (val result = providePreferredChannel().searchBooks(libraryId = libraryId, query = query, limit = limit)) {
@@ -376,6 +470,7 @@ class LissenMediaProvider
                   }
                 val fallback = catalogFallback ?: downloadedFallback
                 if (!fallback.isNullOrEmpty()) {
+                  localFirstCatalogDelegate.recordLocalSearchServed(libraryId, query)
                   OperationResult.Success(fallback)
                 } else {
                   result
@@ -403,7 +498,7 @@ class LissenMediaProvider
 
         !refreshScope.isActive &&
           isAudiobookLibrary(libraryId, null) &&
-          localFirstCatalogDelegate.shouldSkipAuthorSearch(libraryId) -> {
+          localFirstCatalogDelegate.shouldSkipAuthorSearch(libraryId, query) -> {
           OperationResult.Success(emptyList())
         }
 
@@ -471,22 +566,15 @@ class LissenMediaProvider
         },
         remote = {
           val audiobookLibrary = isAudiobookLibrary(libraryId, libraryType)
-          if (
-            !refreshScope.isActive &&
-            localFirstCatalogDelegate.shouldServeLibraryLocalFirst(
-              libraryId = libraryId,
-              libraryType = libraryType,
-              grouping = grouping,
-              isAudiobookLibrary = audiobookLibrary,
-              forceCache = false,
-            )
-          ) {
+          if (!refreshScope.isActive) {
             localFirstCatalogDelegate
               .fetchLibraryPageLocalFirst(
                 libraryId = libraryId,
                 grouping = grouping,
                 pageNumber = pageNumber,
                 pageSize = pageSize,
+                libraryType = libraryType,
+                isAudiobookLibrary = audiobookLibrary,
               )?.let { return@cacheOrChannel OperationResult.Success(it) }
           }
 
@@ -517,7 +605,7 @@ class LissenMediaProvider
                       libraryId = libraryId,
                       grouping = grouping,
                       ordering = preferences.getLibraryOrdering(grouping).effectiveIn(grouping, LibraryType.LIBRARY),
-                      hideCompleted = preferences.getHideCompleted(),
+                      hideCompleted = grouping.supportsHideCompleted() && preferences.getHideCompleted(),
                       page = pageNumber,
                       pageSize = pageSize,
                     )
@@ -552,45 +640,43 @@ class LissenMediaProvider
       )
     }
 
+    private suspend fun fetchLocalGroup(
+      operation: String,
+      fromCatalog: suspend () -> List<Book>,
+      fromDownloaded: suspend () -> OperationResult<List<Book>>,
+    ): List<Book> =
+      if (preferences.isForceCache()) {
+        runCatalogFallback("${operation}ForceCache") {
+          (fromDownloaded() as? OperationResult.Success)?.data
+        }.orEmpty()
+      } else {
+        runCatalogFallback(operation) {
+          fromCatalog()
+        }.orEmpty().ifEmpty {
+          runCatalogFallback("${operation}Downloaded") {
+            (fromDownloaded() as? OperationResult.Success)?.data
+          }.orEmpty()
+        }
+      }
+
     suspend fun fetchLocalSeriesItems(
       libraryId: String,
       seriesId: String,
       includeFinished: Boolean = false,
     ): List<Book> =
-      if (preferences.isForceCache()) {
-        runCatalogFallback("fetchLocalSeriesItemsForceCache") {
-          (
-            localCacheRepository.fetchSeriesItems(
-              libraryId = libraryId,
-              seriesId = seriesId,
-              includeFinished = includeFinished,
-            ) as? OperationResult.Success
-          )?.data
-        }.orEmpty()
-      } else {
-        runCatalogFallback("fetchLocalSeriesItems") {
-          localFirstCatalogDelegate.fetchLocalSeriesItems(
+      fetchLocalGroup(
+        operation = "fetchLocalSeriesItems",
+        fromCatalog = {
+          localFirstCatalogDelegate.fetchLocalSeriesItems(seriesId = seriesId)
+        },
+        fromDownloaded = {
+          localCacheRepository.fetchSeriesItems(
             libraryId = libraryId,
             seriesId = seriesId,
             includeFinished = includeFinished,
           )
-        }.orEmpty().ifEmpty {
-          runCatalogFallback("fetchLocalSeriesItemsDownloaded") {
-            (
-              localCacheRepository.fetchSeriesItems(
-                libraryId = libraryId,
-                seriesId = seriesId,
-                includeFinished = includeFinished,
-              ) as? OperationResult.Success
-            )?.data
-          }.orEmpty()
-        }
-      }
-
-    suspend fun fetchLocalAuthorBooks(
-      libraryId: String,
-      authorName: String,
-    ): List<Book> = fetchLocalAuthorBooks(libraryId = libraryId, authorId = authorName, authorName = authorName)
+        },
+      )
 
     suspend fun fetchLocalAuthorBooks(
       libraryId: String,
@@ -598,56 +684,32 @@ class LissenMediaProvider
       authorName: String?,
     ): List<Book> {
       val lookupKey = authorName?.trim()?.takeIf { it.isNotEmpty() } ?: authorId
-      return if (preferences.isForceCache()) {
-        runCatalogFallback("fetchLocalAuthorBooksForceCache") {
-          (localCacheRepository.fetchAuthorItems(libraryId = libraryId, authorId = lookupKey) as? OperationResult.Success)?.data
-        }.orEmpty()
-      } else {
-        runCatalogFallback("fetchLocalAuthorBooks") {
-          localFirstCatalogDelegate.fetchLocalAuthorBooks(libraryId = libraryId, authorName = lookupKey)
-        }.orEmpty().ifEmpty {
-          runCatalogFallback("fetchLocalAuthorBooksDownloaded") {
-            (localCacheRepository.fetchAuthorItems(libraryId = libraryId, authorId = lookupKey) as? OperationResult.Success)?.data
-          }.orEmpty()
-        }
-      }
+      return fetchLocalGroup(
+        operation = "fetchLocalAuthorBooks",
+        fromCatalog = { localFirstCatalogDelegate.fetchLocalAuthorBooks(libraryId = libraryId, authorName = lookupKey) },
+        fromDownloaded = { localCacheRepository.fetchAuthorItems(libraryId = libraryId, authorId = lookupKey) },
+      )
     }
 
     suspend fun fetchLocalGenreBooks(
       libraryId: String,
       genre: String,
     ): List<Book> =
-      if (preferences.isForceCache()) {
-        runCatalogFallback("fetchLocalGenreBooksForceCache") {
-          (localCacheRepository.fetchGenreItems(libraryId = libraryId, genre = genre) as? OperationResult.Success)?.data
-        }.orEmpty()
-      } else {
-        runCatalogFallback("fetchLocalGenreBooks") {
-          localFirstCatalogDelegate.fetchLocalGenreBooks(libraryId = libraryId, genre = genre)
-        }.orEmpty().ifEmpty {
-          runCatalogFallback("fetchLocalGenreBooksDownloaded") {
-            (localCacheRepository.fetchGenreItems(libraryId = libraryId, genre = genre) as? OperationResult.Success)?.data
-          }.orEmpty()
-        }
-      }
+      fetchLocalGroup(
+        operation = "fetchLocalGenreBooks",
+        fromCatalog = { localFirstCatalogDelegate.fetchLocalGenreBooks(libraryId = libraryId, genre = genre) },
+        fromDownloaded = { localCacheRepository.fetchGenreItems(libraryId = libraryId, genre = genre) },
+      )
 
     suspend fun fetchLocalNarratorBooks(
       libraryId: String,
       narrator: String,
     ): List<Book> =
-      if (preferences.isForceCache()) {
-        runCatalogFallback("fetchLocalNarratorBooksForceCache") {
-          (localCacheRepository.fetchNarratorItems(libraryId = libraryId, narrator = narrator) as? OperationResult.Success)?.data
-        }.orEmpty()
-      } else {
-        runCatalogFallback("fetchLocalNarratorBooks") {
-          localFirstCatalogDelegate.fetchLocalNarratorBooks(libraryId = libraryId, narrator = narrator)
-        }.orEmpty().ifEmpty {
-          runCatalogFallback("fetchLocalNarratorBooksDownloaded") {
-            (localCacheRepository.fetchNarratorItems(libraryId = libraryId, narrator = narrator) as? OperationResult.Success)?.data
-          }.orEmpty()
-        }
-      }
+      fetchLocalGroup(
+        operation = "fetchLocalNarratorBooks",
+        fromCatalog = { localFirstCatalogDelegate.fetchLocalNarratorBooks(libraryId = libraryId, narrator = narrator) },
+        fromDownloaded = { localCacheRepository.fetchNarratorItems(libraryId = libraryId, narrator = narrator) },
+      )
 
     suspend fun fetchLocalContinueListening(libraryId: String): ContinueListening =
       runCatalogFallback("fetchLocalContinueListening") {
@@ -928,6 +990,7 @@ class LissenMediaProvider
                     catalogRepository.upsertContinueListening(feed, libraryId, System.currentTimeMillis())
                   }
                 }
+                val fetchStartedAt = System.currentTimeMillis()
                 val remoteProgressResult =
                   try {
                     providePreferredChannel().fetchMediaProgress()
@@ -944,6 +1007,7 @@ class LissenMediaProvider
                       libraryId = libraryId,
                       progress = remoteProgressResult.data,
                       pendingBookIds = pendingIds,
+                      fetchStartedAt = fetchStartedAt,
                     )
                   }
                 }
@@ -1003,6 +1067,7 @@ class LissenMediaProvider
     suspend fun invalidateProgressCache() {
       progressVersionTracker.invalidate()
       conditionalCache.invalidateAll()
+      catalogRepository.invalidateHideCompletedGroupingCache()
       val _ = apiHttpCache.evictProgressPaths()
     }
 
@@ -1039,9 +1104,12 @@ class LissenMediaProvider
             ?: OperationResult.Error(OperationError.InternalError)
         },
         remote = {
-          localFirstBookReconciler
-            .fetchCachedBookPrepared(bookId = bookId, forceCache = false)
-            ?.let { return@cacheOrChannel OperationResult.Success(it) }
+          if (isOffline() || libraryType != LibraryType.PODCAST) {
+            localFirstBookReconciler
+              .fetchCachedBookPrepared(bookId = bookId, forceCache = false)
+              ?.takeUnless { !isOffline() && isPodcastItem(it, libraryType) }
+              ?.let { return@cacheOrChannel OperationResult.Success(it) }
+          }
 
           val gen = outboxGate.generation()
           provideChannelFor(libraryType)
@@ -1239,6 +1307,16 @@ class LissenMediaProvider
         true -> local()
         false -> remote()
       }
+
+    private fun isPodcastItem(
+      item: DetailedItem,
+      requestedType: LibraryType?,
+    ): Boolean {
+      val effectiveType = requestedType ?: item.libraryType
+      if (effectiveType == LibraryType.PODCAST) return true
+      if (effectiveType == LibraryType.LIBRARY) return false
+      return isPodcastLibrary(item.libraryId, null)
+    }
 
     private fun isAudiobookLibrary(
       libraryId: String?,

@@ -68,9 +68,7 @@ class LocalFirstBookReconciler
         canonical = reconciled,
         preserveFinishedProgress = false,
         reconcileDiskAvailability = false,
-      ).fold(
-        onSuccess = { it },
-        onFailure = { null },
+        alreadyNormalized = true,
       )
     }
 
@@ -79,10 +77,12 @@ class LocalFirstBookReconciler
       preserveFinishedProgress: Boolean = false,
     ): OperationResult<DetailedItem> {
       val merged = mergeLocalItemProgress(canonical)
-      return prepareForPlayback(
-        canonical = merged,
-        preserveFinishedProgress = preserveFinishedProgress,
-        reconcileDiskAvailability = true,
+      return OperationResult.Success(
+        prepareForPlayback(
+          canonical = merged,
+          preserveFinishedProgress = preserveFinishedProgress,
+          reconcileDiskAvailability = true,
+        ),
       )
     }
 
@@ -91,7 +91,6 @@ class LocalFirstBookReconciler
         .canonical(item)
         .let { mergeLocalItemProgress(it) }
         .let { prepareForPlayback(it, preserveFinishedProgress = false, reconcileDiskAvailability = true) }
-        .fold(onSuccess = { it }, onFailure = { item })
 
     suspend fun reconcileServerBookFiles(remoteCanonical: DetailedItem): DetailedItem =
       withContext(ioDispatcher) {
@@ -165,12 +164,14 @@ class LocalFirstBookReconciler
       canonical: DetailedItem,
       preserveFinishedProgress: Boolean = false,
       reconcileDiskAvailability: Boolean = true,
-    ): OperationResult<DetailedItem> {
-      val normalized = canonical.normalizedChapters()
+      alreadyNormalized: Boolean = false,
+    ): DetailedItem {
+      val normalized = if (alreadyNormalized) canonical else canonical.normalizedChapters()
       val reconciled = if (reconcileDiskAvailability) reconcileDiskAvailabilityIfLocal(normalized) else normalized
-      return moveToAvailableChapter(applyOrdering(reconciled)).map {
-        trimProgress(it, preserveFinishedProgress = preserveFinishedProgress)
-      }
+      return trimProgress(
+        detailedItem = moveToAvailableChapter(applyOrdering(reconciled)),
+        preserveFinishedProgress = preserveFinishedProgress,
+      )
     }
 
     private fun DetailedItem.normalizedChapters(): DetailedItem =
@@ -218,14 +219,14 @@ class LocalFirstBookReconciler
       return ChapterOrdering.apply(canonical, configuration)
     }
 
-    private fun moveToAvailableChapter(detailedItem: DetailedItem): OperationResult<DetailedItem> {
-      if (detailedItem.chapters.isEmpty()) return OperationResult.Success(detailedItem)
+    private fun moveToAvailableChapter(detailedItem: DetailedItem): DetailedItem {
+      if (detailedItem.chapters.isEmpty()) return detailedItem
 
       val position = detailedItem.progress?.currentTime ?: 0.0
       val currentChapter = calculateChapterIndex(detailedItem, position)
 
       if (detailedItem.chapters.getOrNull(currentChapter)?.available == true) {
-        return OperationResult.Success(detailedItem)
+        return detailedItem
       }
 
       // nothing on the device to move to: streaming and caching must stay possible
@@ -235,17 +236,15 @@ class LocalFirstBookReconciler
           .filter { it.value.available }
           .minByOrNull { abs(it.index - currentChapter) }
           ?.value
-          ?: return OperationResult.Success(detailedItem)
+          ?: return detailedItem
 
-      return OperationResult.Success(
-        detailedItem.copy(
-          progress =
-            MediaProgress(
-              currentTime = fallback.start,
-              isFinished = false,
-              lastUpdate = FALLBACK_PROGRESS_TIMESTAMP,
-            ),
-        ),
+      return detailedItem.copy(
+        progress =
+          MediaProgress(
+            currentTime = fallback.start,
+            isFinished = false,
+            lastUpdate = FALLBACK_PROGRESS_TIMESTAMP,
+          ),
       )
     }
 

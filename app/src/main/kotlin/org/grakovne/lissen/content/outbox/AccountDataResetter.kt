@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.room.withTransaction
 import dagger.Binds
 import dagger.Module
@@ -34,8 +35,10 @@ import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
 import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
 import org.grakovne.lissen.content.cache.persistent.api.DownloadQueueRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.temporary.CachedCoverProvider
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
+import org.grakovne.lissen.playback.MediaRepository
 import org.grakovne.lissen.playback.service.PlaybackSynchronizationService
 import timber.log.Timber
 import javax.inject.Inject
@@ -73,6 +76,9 @@ class AccountDataResetterImpl
     private val cachedLibraries: CachedLibraryRepository? = null,
     private val playbackPreferences: PlaybackPreferences? = null,
     private val mediaCacheProvider: Provider<Cache>? = null,
+    private val mediaRepositoryProvider: Provider<MediaRepository>? = null,
+    private val exoPlayerProvider: Provider<ExoPlayer>? = null,
+    private val cachedCoverProvider: CachedCoverProvider? = null,
   ) : AccountDataResetter {
     @Inject
     constructor(
@@ -96,6 +102,9 @@ class AccountDataResetterImpl
       cachedLibraries: CachedLibraryRepository,
       playbackPreferences: PlaybackPreferences,
       mediaCacheProvider: Provider<Cache>,
+      mediaRepositoryProvider: Provider<MediaRepository>,
+      exoPlayerProvider: Provider<ExoPlayer>,
+      cachedCoverProvider: CachedCoverProvider,
       @ApplicationContext context: Context,
     ) : this(
       outboxGate,
@@ -119,6 +128,9 @@ class AccountDataResetterImpl
       cachedLibraries,
       playbackPreferences,
       mediaCacheProvider,
+      mediaRepositoryProvider,
+      exoPlayerProvider,
+      cachedCoverProvider,
     )
 
     private val resetMutex = Mutex()
@@ -141,6 +153,11 @@ class AccountDataResetterImpl
 
         withContext(Dispatchers.Main.immediate) {
           playbackSynchronizationService.cancelSynchronization()
+          mediaRepositoryProvider?.get()?.clearPlayingBook()
+          exoPlayerProvider?.get()?.let { player ->
+            player.stop()
+            player.clearMediaItems()
+          }
         }
         pendingActionProcessor.cancelDrain()
         cachedFinishedMarkProvider.cancelPendingAndReset()
@@ -159,6 +176,9 @@ class AccountDataResetterImpl
         cacheEviction.exceptionOrNull()?.let { ex ->
           Timber.w(ex, "Unable to clear media playback cache during account reset")
         }
+        runCatching { cachedCoverProvider?.clearCache() }
+          .exceptionOrNull()
+          ?.let { ex -> Timber.w(ex, "Unable to clear cover short-term cache during account reset") }
 
         outboxGate.withDbLock {
           database.withTransaction {

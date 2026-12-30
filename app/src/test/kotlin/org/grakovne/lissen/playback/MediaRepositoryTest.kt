@@ -2225,6 +2225,45 @@ class MediaRepositoryTest {
             ?.currentTime,
         )
 
+        // 4. Downloaded podcast also bypasses fetchCachedBookPrepared when online (!forceCache && !isOffline), but uses cache when offline
+        val cachedDownloadedPodcast =
+          podcast(
+            id = "pod-cached",
+            chapters = listOf(chapter(id = "ep1", index = 0, duration = 60.0, publishedAt = 1L)),
+          ).copy(localProvided = true)
+        val serverPodcastWithNewEpisode =
+          podcast(
+            id = "pod-cached",
+            chapters =
+              listOf(
+                chapter(id = "ep1", index = 0, duration = 60.0, publishedAt = 1L),
+                chapter(id = "ep2", index = 1, duration = 60.0, publishedAt = 2L),
+              ),
+          )
+        every { mediaChannel.isOffline() } returns false
+        coEvery { mediaChannel.fetchCachedBookPrepared("pod-cached") } returns cachedDownloadedPodcast
+        coEvery { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) } returns
+          OperationResult.Success(serverPodcastWithNewEpisode)
+
+        assertTrue(repository.preparePlayback("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          listOf("ep1", "ep2"),
+          repository.playingBook.value
+            ?.chapters
+            ?.map { it.id },
+        )
+
+        every { mediaChannel.isOffline() } returns true
+        assertTrue(repository.preparePlayback("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          listOf("ep1"),
+          repository.playingBook.value
+            ?.chapters
+            ?.map { it.id },
+        )
+
         collectJob.cancel()
       }
 

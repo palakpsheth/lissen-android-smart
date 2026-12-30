@@ -35,80 +35,78 @@ class LocalFirstCatalogDelegateTest {
   }
 
   @Test
-  fun `shouldServeLibraryLocalFirst allows only NONE, SERIES, GENRE, NARRATOR when online audiobook catalog exists`() =
-    runBlocking {
-      coEvery { catalogRepository.hasCatalog("lib-1") } returns true
-      coEvery { catalogRepository.hasCatalog("lib-unsynced") } returns false
-
-      val allowed = setOf(LibraryGrouping.NONE, LibraryGrouping.SERIES, LibraryGrouping.GENRE, LibraryGrouping.NARRATOR)
-      for (grouping in LibraryGrouping.entries) {
-        val eligible =
-          delegate.shouldServeLibraryLocalFirst(
-            libraryId = "lib-1",
-            libraryType = LibraryType.LIBRARY,
-            grouping = grouping,
-            isAudiobookLibrary = true,
-            forceCache = false,
-          )
-        assertEquals(grouping in allowed, eligible, "Expected eligibility=${grouping in allowed} for $grouping")
-      }
-
-      assertFalse(
-        delegate
-          .shouldServeLibraryLocalFirst("lib-1", LibraryType.LIBRARY, LibraryGrouping.NONE, isAudiobookLibrary = true, forceCache = true),
-      )
-      assertFalse(
-        delegate
-          .shouldServeLibraryLocalFirst("lib-1", LibraryType.LIBRARY, LibraryGrouping.NONE, isAudiobookLibrary = false, forceCache = false),
-      )
-      assertFalse(
-        delegate
-          .shouldServeLibraryLocalFirst("lib-1", LibraryType.PODCAST, LibraryGrouping.NONE, isAudiobookLibrary = true, forceCache = false),
-      )
-      assertFalse(
-        delegate.shouldServeLibraryLocalFirst(
-          "lib-unsynced",
-          LibraryType.LIBRARY,
-          LibraryGrouping.NONE,
-          isAudiobookLibrary = true,
-          forceCache = false,
-        ),
-      )
-      assertTrue(
-        delegate.shouldServeLibraryLocalFirst("lib-1", null, LibraryGrouping.SERIES, isAudiobookLibrary = true, forceCache = false),
-      )
-    }
-
-  @Test
-  fun `fetchLibraryPageLocalFirst delegates with effective ordering and hideCompleted when synced, returns null otherwise`() =
+  fun `fetchLibraryPageLocalFirst allows NONE SERIES GENRE NARRATOR on audiobook catalog and gates hideCompleted`() =
     runBlocking {
       val ordering = LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING)
-      every { libraryPreferences.getLibraryOrdering(LibraryGrouping.SERIES) } returns ordering
+      every { libraryPreferences.getLibraryOrdering(any()) } returns ordering
       every { libraryPreferences.getHideCompleted() } returns true
+      every { libraryPreferences.isForceCache() } returns false
       coEvery { catalogRepository.hasCatalog("lib-1") } returns true
       coEvery { catalogRepository.hasCatalog("lib-unsynced") } returns false
 
       val expectedPage =
         PagedItems<LibraryEntry>(
           items = listOf(LibraryEntry.BookEntry(Book("b1", null, null, "Dune", "Frank Herbert"))),
-          currentPage = 1,
-          totalItems = 10,
+          currentPage = 0,
+          totalItems = 1,
         )
       coEvery {
         catalogRepository.fetchLibraryPage(
           libraryId = "lib-1",
-          grouping = LibraryGrouping.SERIES,
-          ordering = ordering,
-          hideCompleted = true,
-          page = 1,
-          pageSize = 20,
+          grouping = any(),
+          ordering = any(),
+          hideCompleted = any(),
+          page = any(),
+          pageSize = any(),
         )
       } returns expectedPage
 
-      assertEquals(expectedPage, delegate.fetchLibraryPageLocalFirst("lib-1", LibraryGrouping.SERIES, pageNumber = 1, pageSize = 20))
+      // NONE supports online hideCompleted -> passes hideCompleted = true
+      assertEquals(
+        expectedPage,
+        delegate.fetchLibraryPageLocalFirst("lib-1", LibraryGrouping.NONE, pageNumber = 0, pageSize = 20),
+      )
+      coVerify(exactly = 1) {
+        catalogRepository.fetchLibraryPage("lib-1", LibraryGrouping.NONE, any(), hideCompleted = true, page = 0, pageSize = 20)
+      }
+
+      // SERIES, GENRE, NARRATOR do NOT support online hideCompleted -> pass hideCompleted = false
+      for (grouping in listOf(LibraryGrouping.SERIES, LibraryGrouping.GENRE, LibraryGrouping.NARRATOR)) {
+        assertEquals(
+          expectedPage,
+          delegate.fetchLibraryPageLocalFirst("lib-1", grouping, pageNumber = 1, pageSize = 20),
+        )
+        coVerify(exactly = 1) {
+          catalogRepository.fetchLibraryPage("lib-1", grouping, any(), hideCompleted = false, page = 1, pageSize = 20)
+        }
+      }
+
+      // AUTHOR, PLAYLIST, podcast, non-audiobook, Force Cache, and unsynced return null
       assertNull(delegate.fetchLibraryPageLocalFirst("lib-1", LibraryGrouping.AUTHOR, pageNumber = 0, pageSize = 20))
       assertNull(delegate.fetchLibraryPageLocalFirst("lib-1", LibraryGrouping.PLAYLIST, pageNumber = 0, pageSize = 20))
+      assertNull(
+        delegate.fetchLibraryPageLocalFirst(
+          "lib-1",
+          LibraryGrouping.NONE,
+          pageNumber = 0,
+          pageSize = 20,
+          libraryType = LibraryType.PODCAST,
+        ),
+      )
+      assertNull(
+        delegate.fetchLibraryPageLocalFirst(
+          "lib-1",
+          LibraryGrouping.NONE,
+          pageNumber = 0,
+          pageSize = 20,
+          isAudiobookLibrary = false,
+        ),
+      )
       assertNull(delegate.fetchLibraryPageLocalFirst("lib-unsynced", LibraryGrouping.NONE, pageNumber = 0, pageSize = 20))
+
+      every { libraryPreferences.isForceCache() } returns true
+      assertNull(delegate.fetchLibraryPageLocalFirst("lib-1", LibraryGrouping.NONE, pageNumber = 0, pageSize = 20))
+      every { libraryPreferences.isForceCache() } returns false
 
       // DB failure falls back gracefully to null
       coEvery { catalogRepository.fetchLibraryPage("lib-1", LibraryGrouping.NONE, any(), any(), any(), any()) } throws
@@ -117,7 +115,7 @@ class LocalFirstCatalogDelegateTest {
     }
 
   @Test
-  fun `searchBooksLocalFirst returns non-empty results when synced and null when empty or unsynced`() =
+  fun `searchBooksLocalFirst returns non-empty results and shouldSkipAuthorSearch matches only locally served query`() =
     runBlocking {
       val dune = Book("b1", null, "Dune #1", "Dune", "Frank Herbert")
       coEvery { catalogRepository.hasCatalog("lib-1") } returns true
@@ -125,56 +123,37 @@ class LocalFirstCatalogDelegateTest {
       coEvery { catalogRepository.searchBooks("lib-1", "dune", 20) } returns listOf(dune)
       coEvery { catalogRepository.searchBooks("lib-1", "missing", 20) } returns emptyList()
 
+      assertFalse(delegate.shouldSkipAuthorSearch("lib-1", "dune"))
+
       assertEquals(listOf(dune), delegate.searchBooksLocalFirst("lib-1", "dune", 20))
+      assertTrue(delegate.shouldSkipAuthorSearch("lib-1", "dune"))
+      assertFalse(delegate.shouldSkipAuthorSearch("lib-1", "other"))
+      assertFalse(delegate.shouldSkipAuthorSearch("lib-2", "dune"))
+
+      // Empty local result returns null and does NOT skip remote author search for that query
       assertNull(delegate.searchBooksLocalFirst("lib-1", "missing", 20))
+      assertFalse(delegate.shouldSkipAuthorSearch("lib-1", "missing"))
+
       assertNull(delegate.searchBooksLocalFirst("lib-unsynced", "dune", 20))
       coVerify(exactly = 0) { catalogRepository.searchBooks("lib-unsynced", any(), any()) }
     }
 
   @Test
-  fun `shouldSkipAuthorSearch mirrors hasCatalog`() =
+  fun `online local group seeds do not filter completed books where remote group endpoints return all items`() =
     runBlocking {
-      coEvery { catalogRepository.hasCatalog("lib-1") } returns true
-      coEvery { catalogRepository.hasCatalog("lib-2") } returns false
-
-      assertTrue(delegate.shouldSkipAuthorSearch("lib-1"))
-      assertFalse(delegate.shouldSkipAuthorSearch("lib-2"))
-    }
-
-  @Test
-  fun `fetchLocalSeriesItems honors includeFinished and hideCompleted`() =
-    runBlocking {
-      val b1 = Book("b1", null, "Saga #1", "Book 1", "Author")
-      val b2 = Book("b2", null, "Saga #2", "Book 2", "Author")
+      val b1 = Book("b1", null, "Saga #1", "Done", "Author")
+      val b2 = Book("b2", null, "Saga #2", "Open", "Author")
       coEvery { catalogRepository.fetchSeriesBooks("ser-1") } returns listOf(b1, b2)
-      coEvery { catalogRepository.fetchFinishedBookIds("lib-1") } returns setOf("b1")
-
-      every { libraryPreferences.getHideCompleted() } returns false
-      assertEquals(listOf(b1, b2), delegate.fetchLocalSeriesItems("lib-1", "ser-1", includeFinished = false))
-
-      every { libraryPreferences.getHideCompleted() } returns true
-      assertEquals(listOf(b2), delegate.fetchLocalSeriesItems("lib-1", "ser-1", includeFinished = false))
-      assertEquals(listOf(b1, b2), delegate.fetchLocalSeriesItems("lib-1", "ser-1", includeFinished = true))
-    }
-
-  @Test
-  fun `fetchLocalAuthorBooks, fetchLocalGenreBooks, and fetchLocalNarratorBooks delegate and honor hideCompleted`() =
-    runBlocking {
-      val b1 = Book("b1", null, null, "Done", "Author")
-      val b2 = Book("b2", null, null, "Open", "Author")
       coEvery { catalogRepository.fetchAuthorBooks("lib-1", "Author") } returns listOf(b1, b2)
       coEvery { catalogRepository.fetchGenreBooks("lib-1", "Sci-Fi") } returns listOf(b1, b2)
       coEvery { catalogRepository.fetchNarratorBooks("lib-1", "Ray Porter") } returns listOf(b1, b2)
       coEvery { catalogRepository.fetchFinishedBookIds("lib-1") } returns setOf("b1")
 
-      every { libraryPreferences.getHideCompleted() } returns false
+      every { libraryPreferences.getHideCompleted() } returns true
+      assertEquals(listOf(b1, b2), delegate.fetchLocalSeriesItems("ser-1"))
       assertEquals(listOf(b1, b2), delegate.fetchLocalAuthorBooks("lib-1", "Author"))
       assertEquals(listOf(b1, b2), delegate.fetchLocalGenreBooks("lib-1", "Sci-Fi"))
       assertEquals(listOf(b1, b2), delegate.fetchLocalNarratorBooks("lib-1", "Ray Porter"))
-
-      every { libraryPreferences.getHideCompleted() } returns true
-      assertEquals(listOf(b2), delegate.fetchLocalAuthorBooks("lib-1", "Author"))
-      assertEquals(listOf(b2), delegate.fetchLocalGenreBooks("lib-1", "Sci-Fi"))
-      assertEquals(listOf(b2), delegate.fetchLocalNarratorBooks("lib-1", "Ray Porter"))
+      coVerify(exactly = 0) { catalogRepository.fetchFinishedBookIds(any()) }
     }
 }

@@ -6,7 +6,6 @@ import coil3.key.Keyer
 import coil3.request.Options
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
-import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import java.io.File
 
 data class AuthorCoverKey(
@@ -16,7 +15,6 @@ data class AuthorCoverKey(
 )
 
 class AuthorCoverFetcher(
-  private val localCacheRepository: LocalCacheRepository,
   private val mediaChannel: LissenMediaProvider,
   private val authorId: String,
   private val updatedAt: Long?,
@@ -25,27 +23,12 @@ class AuthorCoverFetcher(
 ) : ImageFetcher(options) {
   override suspend fun resolve(): OperationResult<File> =
     when {
-      localOnly -> {
-        val byId = localCacheRepository.fetchAuthorCover(authorId)
-        if (byId is OperationResult.Success) {
-          byId
-        } else {
-          val trimmedName = authorName?.trim()?.takeIf { it.isNotEmpty() && it != authorId }
-          trimmedName
-            ?.let { localCacheRepository.fetchAuthorCover(it) }
-            ?.takeIf { it is OperationResult.Success }
-            ?: byId
-        }
-      }
-
-      else -> {
-        mediaChannel.fetchAuthorCover(authorId, updatedAt, authorName)
-      }
+      localOnly -> mediaChannel.fetchPersistentAuthorCover(authorId, authorName)
+      else -> mediaChannel.fetchAuthorCover(authorId, updatedAt, authorName)
     }
 }
 
 class AuthorCoverFetcherFactory(
-  private val localCacheRepository: LocalCacheRepository,
   private val mediaChannel: LissenMediaProvider,
 ) : Fetcher.Factory<AuthorCoverKey> {
   override fun create(
@@ -54,7 +37,6 @@ class AuthorCoverFetcherFactory(
     imageLoader: ImageLoader,
   ): AuthorCoverFetcher =
     AuthorCoverFetcher(
-      localCacheRepository = localCacheRepository,
       mediaChannel = mediaChannel,
       authorId = data.authorId,
       updatedAt = data.updatedAt,

@@ -371,6 +371,7 @@ class LissenDataSourceFactoryTest {
     private val upstream = mockk<DataSource>(relaxed = true)
     private val local = mockk<DataSource>(relaxed = true)
     private val provider = mockk<LissenMediaProvider>()
+    private val notifiedUris = mutableListOf<Uri>()
 
     @Test
     fun `sets cache key on http and https specs but clears key on local file specs`() {
@@ -550,12 +551,41 @@ class LissenDataSourceFactoryTest {
       every { upstream.read(any(), any(), any()) } throws IOException("Connection reset")
       every { local.open(any()) } throws IOException("ENOENT")
 
-      val ds = LocalFallbackDataSource(upstream = upstream, local = local, mediaProvider = provider)
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          onUpstreamNetworkError = { notifiedUris += it },
+        )
       ds.open(DataSpec.Builder().setUri(lissenUri).build())
 
       val thrown = assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
       assertEquals("Connection reset", thrown.message)
       verify(exactly = 1) { local.close() }
+      assertEquals(listOf(remoteUri), notifiedUris)
+    }
+
+    @Test
+    fun `notifies onUpstreamNetworkError when upstream open fails without local file available`() {
+      val remoteUri = stubUri(scheme = "http", segments = listOf("api", "items"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+      val notifiedUris = mutableListOf<Uri>()
+
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
+      every { upstream.open(any()) } throws IOException("LAN unreachable on open")
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          onUpstreamNetworkError = { notifiedUris += it },
+        )
+
+      val thrown = assertThrows(IOException::class.java) { ds.open(DataSpec.Builder().setUri(lissenUri).build()) }
+      assertEquals("LAN unreachable on open", thrown.message)
+      assertEquals(listOf(remoteUri), notifiedUris)
     }
   }
 

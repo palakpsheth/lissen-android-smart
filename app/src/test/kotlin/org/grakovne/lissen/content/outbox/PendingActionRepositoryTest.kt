@@ -47,7 +47,7 @@ class PendingActionRepositoryTest {
     }
 
   @Test
-  fun `re-enqueueing a book keeps createdAt and overwrites the intent`() =
+  fun `re-enqueueing a book stamps fresh createdAt and overwrites the intent`() =
     runBlocking {
       coEvery { dao.fetchById("progress:b1") } returns
         PendingActionEntity("progress:b1", "PROGRESS_UPDATE", "{}", 10L, 10L, 3, "old", "BLOCKED")
@@ -56,7 +56,7 @@ class PendingActionRepositoryTest {
 
       repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = false)), now = 500L)
 
-      assertEquals(10L, saved.captured.createdAt)
+      assertEquals(500L, saved.captured.createdAt)
       assertEquals(500L, saved.captured.updatedAt)
       assertEquals(0, saved.captured.attempts)
       assertEquals("PENDING", saved.captured.state)
@@ -380,5 +380,76 @@ class PendingActionRepositoryTest {
       coEvery { dao.fetchByType("OFFLINE_SESSION") } returns emptyList()
 
       assertEquals(setOf("book-pos-1", "book-pos-fallback"), repository.pendingBookIds())
+    }
+
+  @Test
+  fun `enqueueOfflineSession and enqueuePositionUpdate delete non-delete progress rows but coexist after deleteProgressId rows`() =
+    runBlocking {
+      val rows = linkedMapOf<String, PendingActionEntity>()
+      coEvery { dao.fetchById(any()) } answers { rows[firstArg()] }
+      coEvery { dao.upsert(any()) } answers {
+        val entity = firstArg<PendingActionEntity>()
+        rows[entity.id] = entity
+      }
+      coEvery { dao.delete(any()) } answers {
+        if (rows.remove(firstArg()) != null) 1 else 0
+      }
+
+      // 1. Non-delete progress:b1 (isFinished = true) is deleted by newer enqueuePositionUpdate
+      repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = true)), now = 100L)
+      assertTrue("progress:b1" in rows)
+
+      repository.enqueuePositionUpdate(
+        payload = ProgressUpdatePayload("b1", currentTime = 45.0, progress = 0.15, duration = 300.0),
+        now = 200L,
+      )
+      assertFalse("progress:b1" in rows)
+      assertTrue("position:b1" in rows)
+
+      // 2. Non-delete progress:b1 (isFinished = false) is deleted by newer enqueueOfflineSession
+      repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = false)), now = 300L)
+      assertTrue("progress:b1" in rows)
+      assertFalse("position:b1" in rows)
+
+      val session =
+        OfflineSession(
+          id = "s-listen",
+          libraryItemId = "b1",
+          episodeId = null,
+          libraryType = LibraryType.LIBRARY,
+          displayTitle = "Dune",
+          displayAuthor = "Frank Herbert",
+          duration = 300.0,
+          startTime = 0.0,
+          currentTime = 60.0,
+          timeListening = 60.0,
+          startedAt = 350L,
+          updatedAt = 410L,
+        )
+      repository.enqueueOfflineSession(session, now = 410L)
+      assertFalse("progress:b1" in rows)
+      assertTrue("offline_session:s-listen" in rows)
+      rows.clear()
+
+      // 3. Delete progress:b1 (deleteProgressId != null) coexists with both position:b1 and offline_session:* and drains first
+      repository.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", deleteProgressId = "mp-1")), now = 500L)
+      val posCoexisting =
+        repository.enqueuePositionUpdate(
+          payload = ProgressUpdatePayload("b1", currentTime = 90.0, progress = 0.3, duration = 300.0),
+          now = 500L,
+        )
+      assertTrue("progress:b1" in rows)
+      assertTrue("position:b1" in rows)
+      assertTrue(posCoexisting.createdAt > rows["progress:b1"]!!.createdAt)
+
+      val sessSameMs =
+        repository.enqueueOfflineSession(
+          session = session.copy(id = "s-after-delete", startedAt = 500L, updatedAt = 500L),
+          now = 500L,
+        )
+      assertTrue("progress:b1" in rows)
+      assertFalse("position:b1" in rows)
+      assertTrue("offline_session:s-after-delete" in rows)
+      assertTrue(sessSameMs.createdAt > rows["progress:b1"]!!.createdAt)
     }
 }

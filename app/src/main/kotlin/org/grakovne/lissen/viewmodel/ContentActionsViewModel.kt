@@ -199,12 +199,6 @@ class ContentActionsViewModel
           }
         }
 
-      localCacheRepository.applyProgressMark(
-        bookIds = targetIds,
-        isFinished = isFinished,
-        outboxPayloads = payloads,
-      )
-
       val playingId = mediaRepository.playingBook.value?.id
       if (playingId != null && playingId in targetIds) {
         withContext(Dispatchers.Main.immediate) {
@@ -214,6 +208,12 @@ class ContentActionsViewModel
           }
         }
       }
+
+      localCacheRepository.applyProgressMark(
+        bookIds = targetIds,
+        isFinished = isFinished,
+        outboxPayloads = payloads,
+      )
 
       pendingActionProcessor.requestDrain()
       progressChangeNotifier.notify(targetIds.toSet())

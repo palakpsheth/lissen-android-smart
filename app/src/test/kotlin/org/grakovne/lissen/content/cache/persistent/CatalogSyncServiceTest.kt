@@ -297,6 +297,48 @@ class CatalogSyncServiceTest {
     }
 
   @Test
+  fun `forced syncOnce cancels an in-flight non-forced requestSync job before acquiring syncMutex`() =
+    runTest {
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+      val bgGate = CompletableDeferred<OperationResult<PagedItems<LibraryItem>>>()
+      val bgStarted = CompletableDeferred<Unit>()
+      val observedRevalidating = mutableListOf<Boolean>()
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } coAnswers {
+        val isRevalidating = refreshScope.isActive
+        observedRevalidating += isRevalidating
+        if (!bgStarted.isCompleted) {
+          bgStarted.complete(Unit)
+          bgGate.await()
+        } else {
+          OperationResult.Success(PagedItems(emptyList(), 0, 0))
+        }
+      }
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+
+      service.requestSync(force = false)
+      bgStarted.await()
+
+      val committed =
+        withContext(Dispatchers.Default) {
+          withTimeoutOrNull(3_000L) { service.syncOnce(force = true) }
+        }
+      assertEquals(true, committed)
+      assertEquals(listOf(false, true), observedRevalidating)
+      service.cancelAndJoin()
+    }
+
+  @Test
   fun `syncOnce reads pendingBookIds and applies remote progress inside the same outboxGate dbMutex lock and aborts on generation bump`() =
     runTest {
       val outboxGate = OutboxGate()

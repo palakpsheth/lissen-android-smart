@@ -252,6 +252,7 @@ class MediaLibrarySessionCallbackTest {
       assertEquals(1, result.startIndex)
       assertEquals(20000, result.startPositionMs)
       verify(atLeast = 1) { playbackSynchronizationService.startPlaybackSynchronization(book) }
+      verify(exactly = 1) { playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = false, refreshFinishedMark = true) }
       verify(exactly = 1) { mediaRepository.registerPlayingBook(book) }
       verify(exactly = 1) { preferences.savePlayingItem(book) }
       assertEquals(Looper.getMainLooper().thread, synchronizationThread.get())

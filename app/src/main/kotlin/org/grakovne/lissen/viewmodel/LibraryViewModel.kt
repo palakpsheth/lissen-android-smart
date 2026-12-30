@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.yield
 import org.grakovne.lissen.common.LibraryGrouping
 import org.grakovne.lissen.common.effectiveIn
 import org.grakovne.lissen.common.sortedForAuthorGroup
@@ -42,6 +43,7 @@ import org.grakovne.lissen.ui.screens.library.paging.LibraryDefaultPagingSource
 import org.grakovne.lissen.ui.screens.library.paging.LibrarySearchPagingSource
 import timber.log.Timber
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
@@ -66,9 +68,16 @@ class LibraryViewModel
     val finishedChanges: StateFlow<Long> = _finishedChanges.asStateFlow()
     private var handledFinishedChanges = _finishedChanges.value
 
+    private data class CatalogChangeEvent(
+      val seq: Long = 0L,
+      val refreshContinueListening: Boolean = true,
+    )
+
+    private val _catalogChangeEvents = MutableStateFlow(CatalogChangeEvent())
     private val _catalogChanges = MutableStateFlow(0L)
     val catalogChanges: StateFlow<Long> = _catalogChanges.asStateFlow()
     private var handledCatalogChanges = 0L
+    private val revalidatingRefreshDepth = AtomicInteger(0)
 
     private var continueListeningLibraryId: String? = null
 
@@ -97,14 +106,21 @@ class LibraryViewModel
           if (preferredLibraryId != null && preferredLibraryId != libraryId) {
             return@collect
           }
-          _catalogChanges.update { it + 1 }
+          val shouldRefreshContinueListening = revalidatingRefreshDepth.get() == 0
+          _catalogChangeEvents.update { prev ->
+            val nextSeq = prev.seq + 1
+            _catalogChanges.value = nextSeq
+            CatalogChangeEvent(seq = nextSeq, refreshContinueListening = shouldRefreshContinueListening)
+          }
         }
       }
 
       viewModelScope.launch {
-        _catalogChanges.drop(1).collectLatest {
+        _catalogChangeEvents.drop(1).collectLatest { event ->
           coroutineScope {
-            launch { refreshContinueListening() }
+            if (event.refreshContinueListening) {
+              launch { refreshContinueListening() }
+            }
             launch { refreshGroupsAfterCatalogUpdate() }
           }
         }
@@ -491,10 +507,15 @@ class LibraryViewModel
 
     fun hasCredentials() = session.hasCredentials()
 
-    suspend fun <T> revalidating(block: suspend () -> T): T = mediaChannel.revalidating(block)
-
-    fun requestCatalogSync() {
-      catalogSyncService.requestSync(force = true)
+    suspend fun <T> revalidating(block: suspend () -> T): T {
+      revalidatingRefreshDepth.incrementAndGet()
+      return try {
+        val result = mediaChannel.revalidating(block)
+        yield()
+        result
+      } finally {
+        revalidatingRefreshDepth.decrementAndGet()
+      }
     }
 
     suspend fun syncCatalogNow(): Boolean = catalogSyncService.syncOnce(force = true)

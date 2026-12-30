@@ -75,9 +75,16 @@ class OfflineSessionSyncService
      * Uploads all pending offline sessions except [excluding] and returns the set of [OfflineSession.libraryItemId]s
      * acknowledged and dropped during this pass.
      */
-    suspend fun uploadOnceWithIds(excluding: String?): Pair<OfflineSessionUploadResult, Set<String>> {
+    suspend fun uploadOnceWithIds(excluding: String?): Pair<OfflineSessionUploadResult, Set<String>> =
+      uploadOnceWithIds(excluding = excluding, snapshot = null)
+
+    suspend fun uploadOnceWithIds(
+      excluding: String?,
+      snapshot: List<OfflineSession>?,
+    ): Pair<OfflineSessionUploadResult, Set<String>> {
       val generation = outboxGate.generation()
-      val pending = orderSessionsForUpload(offlineSessions.fetch().filterNot { it.id == excluding })
+      val source = snapshot ?: offlineSessions.fetch()
+      val pending = orderSessionsForUpload(source.filterNot { it.id == excluding })
 
       if (pending.isEmpty()) return OfflineSessionUploadResult.Acknowledged to emptySet()
 
@@ -119,17 +126,16 @@ class OfflineSessionSyncService
       batch: List<OfflineSession>,
       deviceId: String,
       generation: Long,
-    ): Pair<OfflineSessionUploadResult, Set<String>> {
-      val orderedBatch = orderSessionsForUpload(batch)
-      return mediaProvider
-        .syncOfflineSessions(orderedBatch, deviceId)
+    ): Pair<OfflineSessionUploadResult, Set<String>> =
+      mediaProvider
+        .syncOfflineSessions(batch, deviceId)
         .foldAsync(
           onSuccess = { results ->
             results
               .filterNot { it.success }
               .forEach { Timber.w("Server rejected offline session ${it.id}: ${it.error}") }
 
-            val expectedIds = orderedBatch.map { it.id }.toSet()
+            val expectedIds = batch.map { it.id }.toSet()
             val respondedIds = results.map { it.id }.toSet() intersect expectedIds
             val committed =
               outboxGate.withDbLockIfGeneration(generation) {
@@ -140,7 +146,7 @@ class OfflineSessionSyncService
               OfflineSessionUploadResult.Acknowledged to emptySet()
             } else {
               val acknowledgedBooks =
-                orderedBatch
+                batch
                   .asSequence()
                   .filter { it.id in respondedIds }
                   .map { it.libraryItemId }
@@ -165,7 +171,6 @@ class OfflineSessionSyncService
             failure to emptySet()
           },
         )
-    }
   }
 
 /**

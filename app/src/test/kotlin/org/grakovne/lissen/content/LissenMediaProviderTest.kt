@@ -1333,6 +1333,63 @@ class LissenMediaProviderTest {
 
         coVerify(exactly = 1) { localCacheRepository.enqueuePositionSync(audiobook, progress, any(), true) }
       }
+
+    @Test
+    fun `syncProgress with explicit expectedGeneration skips writes after OutboxGate bump and threads generation when current`() =
+      runBlocking {
+        val audiobook = item.copy(libraryType = LibraryType.LIBRARY)
+        every { channelProvider.resolveLibraryType(LibraryType.LIBRARY) } returns LibraryType.LIBRARY
+        val genBeforeReset = outboxGate.generation()
+        val _ = outboxGate.nextGeneration()
+
+        val staleResult =
+          provider.syncProgress(
+            session = local,
+            detailedItem = audiobook,
+            chapterIndex = 0,
+            progress = progress,
+            timeListened = 12.0,
+            allowZeroListening = false,
+            expectedGeneration = genBeforeReset,
+          )
+
+        assertInstanceOf(OperationResult.Success::class.java, staleResult)
+        coVerify(exactly = 0) { localCacheRepository.syncProgress(any(), any(), any()) }
+        coVerify(exactly = 0) {
+          localCacheRepository.recordOfflineSession(any(), any(), any(), any(), any(), any(), any(), any(), any())
+        }
+
+        val currentGen = outboxGate.generation()
+        coEvery {
+          localCacheRepository.recordOfflineSession(any(), any(), any(), any(), any(), any(), any(), any(), currentGen)
+        } returns false
+
+        provider.syncProgress(
+          session = local,
+          detailedItem = audiobook,
+          chapterIndex = 0,
+          progress = progress,
+          timeListened = 0.0,
+          allowZeroListening = false,
+          expectedGeneration = currentGen,
+        )
+
+        coVerify(exactly = 1) { localCacheRepository.syncProgress(audiobook, progress, currentGen) }
+        coVerify(exactly = 1) {
+          localCacheRepository.recordOfflineSession(
+            sessionId = local.sessionId,
+            detailedItem = audiobook,
+            libraryType = LibraryType.LIBRARY,
+            chapterIndex = 0,
+            progress = progress,
+            timeListened = 0.0,
+            allowZeroListening = false,
+            notifyEnqueued = false,
+            expectedGeneration = currentGen,
+          )
+        }
+        coVerify(exactly = 1) { localCacheRepository.enqueuePositionSync(audiobook, progress, any(), true, currentGen) }
+      }
   }
 
   @Nested
@@ -1601,6 +1658,7 @@ class LissenMediaProviderTest {
         provider.invalidateProgressCache()
 
         verify(exactly = 1) { conditionalCache.invalidateAll() }
+        verify(exactly = 1) { catalogRepository.invalidateHideCompletedGroupingCache(null) }
         coVerify(exactly = 1) { apiHttpCache.evictProgressPaths() }
       }
 
@@ -1683,7 +1741,9 @@ class LissenMediaProviderTest {
         coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns
           OperationResult.Success(listOf(localBook, localSeriesBook))
 
+        val beforeFetch = System.currentTimeMillis()
         val result = provider.fetchContinueListening("l1") as OperationResult.Success
+        val afterFetch = System.currentTimeMillis()
 
         assertEquals(
           75,
@@ -1697,7 +1757,14 @@ class LissenMediaProviderTest {
             .single()
             .book.listenedPercentage,
         )
-        coVerify(exactly = 1) { catalogRepository.applyRemoteProgress("l1", remoteProgress, setOf("pending-1")) }
+        coVerify(exactly = 1) {
+          catalogRepository.applyRemoteProgress(
+            "l1",
+            remoteProgress,
+            setOf("pending-1"),
+            match { it in beforeFetch..afterFetch && it < Long.MAX_VALUE },
+          )
+        }
       }
 
     @Test
@@ -1710,10 +1777,17 @@ class LissenMediaProviderTest {
         coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
         coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns setOf("pending-offline", "pending-mark")
 
+        val beforeFetch = System.currentTimeMillis()
         assertEquals(OperationResult.Success(feed), provider.fetchContinueListening("l1"))
+        val afterFetch = System.currentTimeMillis()
         coVerify(exactly = 1) { localCacheRepository.fetchPendingSyncBookIds() }
         coVerify(exactly = 1) {
-          catalogRepository.applyRemoteProgress("l1", emptyList(), setOf("pending-offline", "pending-mark"))
+          catalogRepository.applyRemoteProgress(
+            "l1",
+            emptyList(),
+            setOf("pending-offline", "pending-mark"),
+            match { it in beforeFetch..afterFetch && it < Long.MAX_VALUE },
+          )
         }
       }
 
@@ -2216,8 +2290,18 @@ class LissenMediaProviderTest {
 
         every { localCacheRepository.fetchAuthorCover("aut-uuid") } returns OperationResult.Error(OperationError.InternalError)
         every { localCacheRepository.fetchAuthorCover("Frank Herbert") } returns OperationResult.Success(authorFile)
-        assertEquals(OperationResult.Success(authorFile), provider.fetchAuthorCover("aut-uuid", 123L, "Frank Herbert"))
+        // Without versioned updatedAt, persistent local cover serves without hitting cachedCoverProvider
+        assertEquals(OperationResult.Success(authorFile), provider.fetchAuthorCover("aut-uuid", null, "Frank Herbert"))
         coVerify(exactly = 0) { cachedCoverProvider.provideAuthorCover(any(), any(), any()) }
+
+        // With versioned updatedAt > 0, cachedCoverProvider is checked first so fresh portraits win, with persistent fallback on error
+        val refreshedAuthorFile = File("refreshed-author.jpg")
+        coEvery { cachedCoverProvider.provideAuthorCover(mediaChannel, "aut-uuid", 123L) } returns
+          OperationResult.Success(refreshedAuthorFile)
+        assertEquals(OperationResult.Success(refreshedAuthorFile), provider.fetchAuthorCover("aut-uuid", 123L, "Frank Herbert"))
+        coEvery { cachedCoverProvider.provideAuthorCover(mediaChannel, "aut-uuid", 456L) } returns
+          OperationResult.Error(OperationError.NetworkError)
+        assertEquals(OperationResult.Success(authorFile), provider.fetchAuthorCover("aut-uuid", 456L, "Frank Herbert"))
 
         // 2. fetchLibraries serves non-empty cached libraries local-first, bypasses on revalidating, and falls back on error
         val cachedLibs = listOf(Library("lib-1", "Audiobooks", LibraryType.LIBRARY))
@@ -2253,28 +2337,71 @@ class LissenMediaProviderTest {
         )
         coVerify(exactly = 1) { mediaChannel.fetchLibrary("lib-1", 20, 0, LibraryGrouping.AUTHOR) }
 
-        // 4. searchBooksByAuthors skips second HTTP page when synced catalog exists
+        // 4. searchBooksByAuthors skips second HTTP page ONLY when searchBooks actually served locally for that (libraryId, query)
+        val localHit = listOf(Book("b1", null, null, "Dune", "Frank Herbert"))
+        coEvery { catalogRepository.searchBooks("lib-1", "frank", 20) } returns localHit
+        assertEquals(OperationResult.Success(localHit), provider.searchBooks("lib-1", "frank", 20))
         assertEquals(OperationResult.Success(emptyList<Book>()), provider.searchBooksByAuthors("lib-1", "frank", 20))
         coVerify(exactly = 0) { mediaChannel.searchBooksByAuthors(any(), any(), any(), any()) }
 
-        // 5. isChapterDownloadedLocally and isLocalPlaybackPreferred check chapter files on disk
-        val partialItem =
+        // When local search misses (0 local hits) and falls through to remote /search, searchBooksByAuthors MUST run on remote!
+        val remoteAuthorBook = Book("b-new", null, null, "Unindexed Book", "Brand New Author")
+        coEvery { catalogRepository.searchBooks("lib-1", "Brand New Author", 20) } returns emptyList()
+        coEvery { mediaChannel.searchBooks("lib-1", "Brand New Author", 20) } returns OperationResult.Success(emptyList())
+        coEvery { mediaChannel.searchBooksByAuthors("lib-1", "Brand New Author", 20, emptySet()) } returns
+          OperationResult.Success(listOf(remoteAuthorBook))
+        assertEquals(OperationResult.Success(emptyList<Book>()), provider.searchBooks("lib-1", "Brand New Author", 20))
+        assertEquals(
+          OperationResult.Success(listOf(remoteAuthorBook)),
+          provider.searchBooksByAuthors("lib-1", "Brand New Author", 20),
+        )
+        coVerify(exactly = 1) { mediaChannel.searchBooksByAuthors("lib-1", "Brand New Author", 20, emptySet()) }
+
+        // 5. isChapterDownloadedLocally resolves chapterIndex directly (including duplicate chapter IDs) without false match
+        val duplicateIdItem =
           detailedItem(
-            id = "book-partial",
-            chapters = listOf(chapter("c0", 0, 30.0), chapter("c1", 1, 30.0)),
+            id = "book-dup",
+            chapters =
+              listOf(
+                chapter("p4", 0, 30.0),
+                chapter("p4", 1, 30.0),
+              ),
             files =
               listOf(
                 BookFile("f0", "01.mp3", 30.0, 100L, "audio/mpeg"),
                 BookFile("f1", "02.mp3", 30.0, 100L, "audio/mpeg"),
               ),
           )
-        every { localCacheRepository.provideFileUri("book-partial", "f0") } returns mockk(relaxed = true)
-        every { localCacheRepository.provideFileUri("book-partial", "f1") } returns null
+        every { localCacheRepository.provideFileUri("book-dup", "f0") } returns mockk(relaxed = true)
+        every { localCacheRepository.provideFileUri("book-dup", "f1") } returns null
+        assertTrue(provider.isChapterDownloadedLocally(duplicateIdItem, 0))
+        assertFalse(provider.isChapterDownloadedLocally(duplicateIdItem, 1))
 
-        assertTrue(provider.isChapterDownloadedLocally(partialItem, 0))
-        assertFalse(provider.isChapterDownloadedLocally(partialItem, 1))
-        assertTrue(provider.isLocalPlaybackPreferred(partialItem, 0))
-        assertFalse(provider.isLocalPlaybackPreferred(partialItem, 1))
+        // 6. fetchBook bypasses cached short-circuit for online PODCAST so newly published episodes appear
+        val cachedPodcast =
+          detailedItem(
+            id = "pod-dl",
+            chapters = listOf(chapter("ep1", 0, 60.0)),
+            files = listOf(BookFile("ep1-file", "ep1.mp3", 60.0, 100L, "audio/mpeg")),
+            localProvided = true,
+          ).copy(libraryType = LibraryType.PODCAST)
+        val freshPodcast =
+          cachedPodcast.copy(
+            localProvided = false,
+            chapters = listOf(chapter("ep1", 0, 60.0), chapter("ep2", 1, 60.0)),
+            files =
+              listOf(
+                BookFile("ep1-file", "ep1.mp3", 60.0, 100L, "audio/mpeg"),
+                BookFile("ep2-file", "ep2.mp3", 60.0, 100L, "audio/mpeg"),
+              ),
+          )
+        coEvery { localCacheRepository.fetchBook("pod-dl") } returns cachedPodcast
+        every { localCacheRepository.provideFileUri("pod-dl", "ep1-file") } returns mockk(relaxed = true)
+        coEvery { mediaChannel.fetchBook("pod-dl") } returns OperationResult.Success(freshPodcast)
+
+        val fetchedOnlinePodcast = provider.fetchBook("pod-dl", LibraryType.PODCAST) as OperationResult.Success
+        assertEquals(listOf("ep1", "ep2"), fetchedOnlinePodcast.data.chapters.map { it.id })
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-dl") }
       }
   }
 }

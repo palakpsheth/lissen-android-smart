@@ -1016,32 +1016,49 @@ class CatalogRepositoryUnitTest {
       assertEquals(3, page0.totalItems)
       coVerify(exactly = 1) { catalogDao.fetchBooksRaw(any()) }
 
-      // applyRemoteProgress invalidates hideCompleted = true entries without invalidating hideCompleted = false
+      // Progress invalidation clears hideCompleted = true entries while keeping hideCompleted = false
       repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, true, 0, 2)
       coVerify(exactly = 2) { catalogDao.fetchBooksRaw(any()) }
 
-      repository.applyRemoteProgress("lib-1", emptyList(), emptySet())
+      // Changing ordering on name-sorted groupings (GENRE/NARRATOR/AUTHOR) reuses the same cache entry
+      repository.fetchLibraryPage(
+        "lib-1",
+        LibraryGrouping.GENRE,
+        LibraryOrderingConfiguration(LibraryOrderingOption.PUBLISHED_YEAR, LibraryOrderingDirection.DESCENDING),
+        false,
+        0,
+        2,
+      )
+      coVerify(exactly = 2) { catalogDao.fetchBooksRaw(any()) }
+
+      repository.invalidateHideCompletedGroupingCache("lib-1")
       repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
       coVerify(exactly = 2) { catalogDao.fetchBooksRaw(any()) }
       repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, true, 0, 2)
       coVerify(exactly = 3) { catalogDao.fetchBooksRaw(any()) }
 
+      repository.applyRemoteProgress("lib-1", emptyList(), emptySet())
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 3) { catalogDao.fetchBooksRaw(any()) }
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, true, 0, 2)
+      coVerify(exactly = 4) { catalogDao.fetchBooksRaw(any()) }
+
       // upsertBooks invalidates all entries for the library
       repository.upsertBooks(listOf(Book("b2", null, null, "Two", "Author")), "lib-1", 2_000L)
       repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
-      coVerify(exactly = 4) { catalogDao.fetchBooksRaw(any()) }
+      coVerify(exactly = 5) { catalogDao.fetchBooksRaw(any()) }
 
       // clearAll invalidates everything
       repository.clearAll()
       repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
-      coVerify(exactly = 5) { catalogDao.fetchBooksRaw(any()) }
+      coVerify(exactly = 6) { catalogDao.fetchBooksRaw(any()) }
 
       // Switching libraries evicts prior library cache entries
       coEvery { catalogDao.fetchLastSyncedAt("lib-2") } returns 2_000L
       repository.fetchLibraryPage("lib-2", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
-      coVerify(exactly = 6) { catalogDao.fetchBooksRaw(any()) }
-      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
       coVerify(exactly = 7) { catalogDao.fetchBooksRaw(any()) }
+      repository.fetchLibraryPage("lib-1", LibraryGrouping.GENRE, LibraryOrderingConfiguration.default, false, 0, 2)
+      coVerify(exactly = 8) { catalogDao.fetchBooksRaw(any()) }
     }
 
   @Test

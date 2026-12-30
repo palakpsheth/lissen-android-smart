@@ -21,21 +21,29 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.outbox.OutboxGate
+import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.PlaybackSessionSource
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
+import org.grakovne.lissen.playback.PlaybackCommand
+import org.grakovne.lissen.playback.PlaybackEventBus
 import org.grakovne.lissen.playback.PlaybackFixtures.chapter
 import org.grakovne.lissen.playback.PlaybackFixtures.podcast
 import org.grakovne.lissen.playback.PlaybackFixtures.progress
@@ -762,6 +770,59 @@ class ForegroundRefreshTest {
     scheduler.advanceUntilIdle()
     coVerify(exactly = 4) { mediaProvider.persistReconciledCachedBook(refreshed) }
     coVerify(exactly = 1) { mediaProvider.updateFinished(item) }
+  }
+
+  @Test
+  fun `requestBackgroundRefresh captures pre-HTTP generation and rebuilds paused queue when files or chapters drifted`() {
+    val gate = OutboxGate()
+    val playbackPrefs = mockk<PlaybackPreferences>(relaxed = true)
+    val bus = PlaybackEventBus()
+    val syncedService =
+      PlaybackSynchronizationService(
+        exoPlayer = player,
+        mediaProvider = mediaProvider,
+        sharedPreferences = sessionPreferences,
+        syncState = syncState,
+        outboxGate = gate,
+        playbackPreferences = playbackPrefs,
+        playbackEventBus = bus,
+        mediaRepositoryProvider = null,
+      ).apply {
+        ioDispatcher = StandardTestDispatcher(scheduler)
+      }
+
+    val initial =
+      podcast().copy(
+        files = listOf(BookFile("old-ino", "book.mp3", 120.0, 1000L, "audio/mpeg")),
+      )
+    val drifted =
+      initial.copy(
+        files = listOf(BookFile("new-ino", "book.mp3", 120.0, 1000L, "audio/mpeg")),
+        progress = progress(100.0),
+      )
+
+    syncedService.startPlaybackSynchronization(initial)
+    val preFetchGen = gate.generation()
+    coEvery { mediaProvider.persistReconciledCachedBook(any(), any()) } returns Unit
+    coEvery { mediaProvider.fetchBookFromServer("podcast", any(), preserveLocalFileIds = true) } answers {
+      gate.nextGeneration()
+      OperationResult.Success(drifted)
+    }
+
+    syncedService.requestBackgroundRefresh()
+    scheduler.advanceUntilIdle()
+
+    // 1. Pre-HTTP generation (not post-HTTP bumped generation!) is passed to persistReconciledCachedBook
+    coVerify(exactly = 1) { mediaProvider.persistReconciledCachedBook(drifted, preFetchGen) }
+    // 2. Saves refreshed item with drifted file IDs to PlaybackPreferences and rebuilds queue with reconcileInBackground = false
+    verify(exactly = 1) { playbackPrefs.savePlayingItem(match { it.files.map { f -> f.id } == listOf("new-ino") }) }
+    val capturedCommand = runBlocking { withTimeoutOrNull(100L) { bus.commands.first() } }
+    assertTrue(capturedCommand is PlaybackCommand.PreparePlayback)
+    val prepare = capturedCommand as PlaybackCommand.PreparePlayback
+    assertEquals(listOf("new-ino"), prepare.book.files.map { it.id })
+    assertEquals(false, prepare.reconcileInBackground)
+    assertEquals(100.0, prepare.book.progress?.currentTime)
+    syncedService.cancelSynchronization()
   }
 
   private fun engageByUserSeek() {

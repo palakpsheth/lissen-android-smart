@@ -252,8 +252,7 @@ class PendingActionProcessor
           PendingActionType.OFFLINE_SESSION -> {
             if (!offlineSessionsAttempted) {
               offlineSessionsAttempted = true
-              val offlineRows = primaryActions.filter { it.type == PendingActionType.OFFLINE_SESSION }
-              val retryDelay = processOfflineSessions(offlineRows, generation)
+              val retryDelay = processOfflineSessions(generation)
               if (retryDelay != null) return retryDelay
             }
             index++
@@ -660,26 +659,75 @@ class PendingActionProcessor
       }
     }
 
-    private suspend fun processOfflineSessions(
-      offlineRows: List<PendingAction>,
-      generation: Long,
-    ): Long? {
-      val activeSessionId = syncState.value.localSession?.sessionId
-      val activeActionId = activeSessionId?.let(PendingActionRepository::offlineSessionActionId)
-      val eligibleRows = offlineRows.filterNot { it.id == activeActionId }
-      val eligibleBookIds =
-        eligibleRows
+    private suspend fun processOfflineSessions(generation: Long): Long? {
+      val initialSnapshot =
+        outboxGate.withDbLockIfGeneration(generation) {
+          val activeSessionId = syncState.value.localSession?.sessionId
+          val activeActionId = activeSessionId?.let(PendingActionRepository::offlineSessionActionId)
+          val rows =
+            pendingActions
+              .fetchPending()
+              .filter { it.type == PendingActionType.OFFLINE_SESSION && it.id != activeActionId }
+          activeSessionId to rows
+        } ?: return null
+
+      val (_, initialRows) = initialSnapshot
+      if (initialRows.isEmpty()) return null
+
+      val initialBookIds =
+        initialRows
           .mapNotNull { row ->
             decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
               ?.libraryItemId
               ?.takeIf { it.isNotBlank() }
           }.toSet()
 
+      var lockedRows = initialRows
+      var aborted = false
       val (outcome, uploadedBookIds) =
-        withProgressAccess(eligibleBookIds) {
-          offlineSessionSyncService.uploadOnceWithIds(excluding = activeSessionId)
+        withProgressAccess(initialBookIds) {
+          val refreshedSnapshot =
+            outboxGate.withDbLockIfGeneration(generation) {
+              val activeSessionId = syncState.value.localSession?.sessionId
+              val activeActionId = activeSessionId?.let(PendingActionRepository::offlineSessionActionId)
+              val rows =
+                pendingActions
+                  .fetchPending()
+                  .filter { row ->
+                    if (row.type != PendingActionType.OFFLINE_SESSION || row.id == activeActionId) {
+                      false
+                    } else {
+                      val bookId =
+                        decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
+                          ?.libraryItemId
+                          ?.takeIf { it.isNotBlank() }
+                      bookId == null || bookId in initialBookIds
+                    }
+                  }
+              activeSessionId to rows
+            }
+          if (refreshedSnapshot == null) {
+            aborted = true
+            return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
+          }
+          val (activeSessionId, currentRows) = refreshedSnapshot
+          lockedRows = currentRows
+          if (currentRows.isEmpty()) {
+            return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
+          }
+          val decodedSessions =
+            currentRows.mapNotNull { row ->
+              decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
+            }
+          val explicitSnapshot =
+            if (decodedSessions.size == currentRows.size) {
+              decodedSessions.sortedBy { it.startedAt }
+            } else {
+              null
+            }
+          offlineSessionSyncService.uploadOnceWithIds(excluding = activeSessionId, snapshot = explicitSnapshot)
         }
-      if (outboxGate.generation() != generation) return null
+      if (aborted || outboxGate.generation() != generation) return null
 
       return when (outcome) {
         OfflineSessionUploadResult.Acknowledged -> {
@@ -689,15 +737,20 @@ class PendingActionProcessor
 
         is OfflineSessionUploadResult.TransientError -> {
           flushProgressInvalidation(uploadedBookIds, generation)
-          val firstEligible = eligibleRows.firstOrNull() ?: return null
-          handleFailure(firstEligible, outcome.error, generation)
+          val remainingTarget =
+            outboxGate.withDbLockIfGeneration(generation) {
+              val currentById = pendingActions.fetchPending().associateBy { it.id }
+              lockedRows.firstOrNull { currentById[it.id]?.updatedAt == it.updatedAt }
+                ?: lockedRows.firstOrNull()
+            } ?: return null
+          handleFailure(remainingTarget, outcome.error, generation)
         }
 
         is OfflineSessionUploadResult.PermanentError -> {
           flushProgressInvalidation(uploadedBookIds, generation)
           val now = System.currentTimeMillis()
           outboxGate.withDbLockIfGeneration(generation) {
-            eligibleRows.forEach { row ->
+            lockedRows.forEach { row ->
               pendingActions.markFailure(
                 id = row.id,
                 expectedUpdatedAt = row.updatedAt,
@@ -798,7 +851,7 @@ class PendingActionProcessor
       return currentPending.any { candidate ->
         when {
           candidate.id == manualId -> {
-            candidate.updatedAt >= positionRow.updatedAt || candidate.createdAt >= positionRow.createdAt
+            candidate.updatedAt >= positionRow.updatedAt || candidate.createdAt > positionRow.createdAt
           }
 
           candidate.type == PendingActionType.OFFLINE_SESSION -> {

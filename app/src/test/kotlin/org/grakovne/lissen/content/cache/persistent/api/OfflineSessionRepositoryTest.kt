@@ -6,6 +6,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
@@ -20,7 +21,8 @@ import org.junit.jupiter.api.Test
 
 class OfflineSessionRepositoryTest {
   private val pendingActions = mockk<PendingActionRepository>(relaxed = true)
-  private val repository = OfflineSessionRepository(pendingActions)
+  private val outboxGate = OutboxGate()
+  private val repository = OfflineSessionRepository(pendingActions, outboxGate)
 
   @Test
   fun `fetch returns only pending decoded offline sessions ordered by startedAt and ignores blocked rows`() =
@@ -85,15 +87,54 @@ class OfflineSessionRepositoryTest {
   fun `a first snapshot with listened time enqueues an offline session`() =
     runTest {
       val stored = slot<OfflineSession>()
-      coEvery { pendingActions.fetchById("offline_session:session") } returns null
+      var lockedDuringFetch = false
+      var lockedDuringEnqueue = false
+      var lockedDuringNotify = true
+      coEvery { pendingActions.fetchById("offline_session:session") } answers {
+        lockedDuringFetch = outboxGate.dbMutex.isLocked
+        null
+      }
+      coEvery { pendingActions.enqueueOfflineSession(capture(stored), any(), notifyEnqueued = false) } answers {
+        lockedDuringEnqueue = outboxGate.dbMutex.isLocked
+        offlineAction(firstArg())
+      }
+      io.mockk.every { pendingActions.notifyEnqueued() } answers {
+        lockedDuringNotify = outboxGate.dbMutex.isLocked
+      }
 
       val written = repository.record("session", item(), LibraryType.LIBRARY, 0, PlaybackProgress(5.0, 5.0), timeListened = 4.0)
 
       assertTrue(written)
-      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any(), notifyEnqueued = true) }
+      assertTrue(lockedDuringFetch)
+      assertTrue(lockedDuringEnqueue)
+      assertFalse(lockedDuringNotify)
       assertEquals("session", stored.captured.id)
       assertEquals(4.0, stored.captured.timeListening)
       assertEquals(5.0, stored.captured.startTime)
+    }
+
+  @Test
+  fun `record skips read and write when expectedGeneration mismatches`() =
+    runTest {
+      val staleGen = outboxGate.generation()
+      outboxGate.nextGeneration()
+
+      val written =
+        repository.record(
+          sessionId = "session",
+          item = item(),
+          libraryType = LibraryType.LIBRARY,
+          chapterIndex = 0,
+          progress = PlaybackProgress(5.0, 5.0),
+          timeListened = 4.0,
+          allowZeroListening = false,
+          notifyEnqueued = true,
+          expectedGeneration = staleGen,
+        )
+
+      assertFalse(written)
+      coVerify(exactly = 0) { pendingActions.fetchById(any()) }
+      coVerify(exactly = 0) { pendingActions.enqueueOfflineSession(any(), any(), any()) }
     }
 
   @Test
@@ -112,7 +153,7 @@ class OfflineSessionRepositoryTest {
         timeListened = 15.0,
       )
 
-      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any()) }
+      coVerify { pendingActions.enqueueOfflineSession(capture(stored), any(), notifyEnqueued = false) }
       assertEquals("s1", stored.captured.id)
       assertEquals(45.0, stored.captured.currentTime)
       assertEquals(35.0, stored.captured.timeListening)

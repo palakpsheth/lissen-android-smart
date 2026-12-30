@@ -104,6 +104,9 @@ class PendingActionProcessorTest {
     coEvery { offlineSessionSyncService.uploadOnceWithIds(any()) } coAnswers {
       offlineSessionSyncService.uploadOnce(firstArg()) to emptySet()
     }
+    coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any()) } coAnswers {
+      offlineSessionSyncService.uploadOnceWithIds(firstArg())
+    }
 
     processor =
       PendingActionProcessor(
@@ -570,16 +573,12 @@ class PendingActionProcessorTest {
           lastError = null,
           state = PendingActionState.PENDING,
         )
-      coEvery { pendingActions.fetchPending() } returnsMany
-        listOf(
-          listOf(offlineAction),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-        )
-      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } returns OfflineSessionUploadResult.Acknowledged
+      var pendingRows = listOf(offlineAction)
+      coEvery { pendingActions.fetchPending() } answers { pendingRows }
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } answers {
+        pendingRows = emptyList()
+        OfflineSessionUploadResult.Acknowledged
+      }
       coEvery { mediaProvider.uploadFinishedMarks() } returnsMany
         listOf(
           listOf(OperationError.NetworkError),
@@ -1030,13 +1029,20 @@ class PendingActionProcessorTest {
         assertEquals(0.25, savedPayload.progress)
         assertEquals(500.0, savedPayload.duration)
 
-        // 3. Skips when manual progress:b1 exists
+        // 3. Supersedes non-delete manual progress:b1, but coexists with deleteProgressId progress:b1
         daoRows.remove("position:b1")
-        daoRows["progress:b1"] =
-          PendingActionEntity("progress:b1", "PROGRESS_UPDATE", "{}", 20L, 20L, 0, null, "PENDING")
-        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 250.0, currentChapterTime = 50.0))
-        assertNull(daoRows["position:b1"])
+        pendingRepo.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = true)), now = 20L)
+        assertTrue("progress:b1" in daoRows)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 250.0, currentChapterTime = 50.0), now = 30L)
+        assertNull(daoRows["progress:b1"])
+        assertEquals(250.0, moshi.adapter(ProgressUpdatePayload::class.java).fromJson(daoRows["position:b1"]!!.payload)!!.currentTime)
         assertTrue(repo.hasPendingProgressAction("b1"))
+
+        daoRows.clear()
+        pendingRepo.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", deleteProgressId = "mp-1")), now = 40L)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 300.0, currentChapterTime = 100.0), now = 50L)
+        assertTrue("progress:b1" in daoRows)
+        assertTrue("position:b1" in daoRows)
 
         // 4. recordOfflineSession forwards allowZeroListening & notifyEnqueued and returns Boolean
         assertTrue(
@@ -1053,6 +1059,44 @@ class PendingActionProcessorTest {
         )
       } finally {
         unmockkAll()
+      }
+    }
+
+  @Test
+  fun `processOfflineSessions re-fetches updated rows locks exact books and passes fresh updatedAt to markFailure CAS`() =
+    runTest {
+      val firstPatch = progressAction(ProgressUpdatePayload("b-early", isFinished = true), updatedAt = 10L)
+      val initialOfflineB1 = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 20L, updatedAt = 25L, actionUpdatedAt = 25L)
+      val updatedOfflineB1 = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 20L, updatedAt = 80L, actionUpdatedAt = 80L)
+      val newlyReleasedOfflineB2 =
+        offlineSessionAction(id = "s2", libraryItemId = "b2", startedAt = 30L, updatedAt = 90L, actionUpdatedAt = 90L)
+
+      var currentPending = listOf(firstPatch, initialOfflineB1)
+      coEvery { pendingActions.fetchPending() } answers { currentPending }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } answers {
+        // While earlier primary action drains, s1 accumulates newer updatedAt=80L and s2 (for b2) is released!
+        currentPending = listOf(updatedOfflineB1, newlyReleasedOfflineB2)
+        OperationResult.Success(Unit)
+      }
+
+      val lockedBookIdsList = mutableListOf<Set<String>>()
+      coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(any(), any()) } coAnswers {
+        lockedBookIdsList += firstArg<Collection<String>>().toSet()
+        secondArg<suspend () -> Any?>().invoke()
+      }
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } returns
+        OfflineSessionUploadResult.PermanentError(OperationError.HttpError(400))
+
+      assertNull(processor.drainOnce())
+
+      // Second withBookProgressAccess call (for offline sessions) MUST lock both b1 and b2
+      assertEquals(setOf("b1", "b2"), lockedBookIdsList.last())
+      // And markFailure MUST use the refreshed updatedAt (80L and 90L), NOT stale 25L!
+      coVerify(exactly = 1) {
+        pendingActions.markFailure("offline_session:s1", 80L, any(), PendingActionState.BLOCKED, any())
+      }
+      coVerify(exactly = 1) {
+        pendingActions.markFailure("offline_session:s2", 90L, any(), PendingActionState.BLOCKED, any())
       }
     }
 }

@@ -1,6 +1,7 @@
 package org.grakovne.lissen.playback.service
 
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -34,6 +35,7 @@ class LissenDataSourceFactory(
   private val session: SessionPreferences,
   private val connection: ConnectionPreferences,
   private val mediaProvider: LissenMediaProvider,
+  private val onUpstreamNetworkError: ((Uri) -> Unit)? = null,
 ) : DataSource.Factory {
   private data class UpstreamConfig(
     val bypassSsl: Boolean,
@@ -107,6 +109,7 @@ class LissenDataSourceFactory(
       local = FileDataSource(),
       mediaProvider = mediaProvider,
       cacheKeyProvider = { itemId, fileId -> stableCacheKey(session.getHost(), itemId, fileId) },
+      onUpstreamNetworkError = onUpstreamNetworkError,
     )
 }
 
@@ -166,6 +169,7 @@ internal class LocalFallbackDataSource(
   private val local: DataSource,
   private val mediaProvider: LissenMediaProvider,
   private val cacheKeyProvider: (String, String) -> String? = { _, _ -> null },
+  private val onUpstreamNetworkError: ((Uri) -> Unit)? = null,
 ) : DataSource by upstream {
   private var activeDataSource: DataSource = upstream
 
@@ -212,7 +216,18 @@ internal class LocalFallbackDataSource(
     bytesRead = 0L
     lastLocalCheckBytes = 0L
 
-    return activeDataSource.open(spec)
+    return try {
+      activeDataSource.open(spec)
+    } catch (networkError: IOException) {
+      if (!usingLocal) {
+        val localLength = switchToLocalWithLength()
+        if (localLength != null) {
+          return localLength
+        }
+        onUpstreamNetworkError?.invoke(resolvedUri)
+      }
+      throw networkError
+    }
   }
 
   override fun read(
@@ -234,6 +249,9 @@ internal class LocalFallbackDataSource(
       if (switchToLocalIfAvailable()) {
         activeDataSource.read(buffer, offset, length).also { if (it > 0) bytesRead += it }
       } else {
+        if (!usingLocal) {
+          resolvedSpec?.uri?.let { uri -> onUpstreamNetworkError?.invoke(uri) }
+        }
         throw networkError
       }
     }
@@ -251,20 +269,22 @@ internal class LocalFallbackDataSource(
     return upstream.open(dataSpec)
   }
 
-  private fun switchToLocalIfAvailable(): Boolean {
-    if (usingLocal) return false
+  private fun switchToLocalIfAvailable(): Boolean = switchToLocalWithLength() != null
 
-    val itemId = resolvedItemId ?: return false
-    val fileId = resolvedFileId ?: return false
-    val spec = resolvedSpec ?: return false
-    if (spec.length != C.LENGTH_UNSET.toLong() && bytesRead >= spec.length) return false
+  private fun switchToLocalWithLength(): Long? {
+    if (usingLocal) return null
+
+    val itemId = resolvedItemId ?: return null
+    val fileId = resolvedFileId ?: return null
+    val spec = resolvedSpec ?: return null
+    if (spec.length != C.LENGTH_UNSET.toLong() && bytesRead >= spec.length) return null
 
     val localUri =
       mediaProvider
         .provideFileUri(itemId, fileId)
         .fold(onSuccess = { it }, onFailure = { null })
         ?.takeIf { it.scheme == "file" }
-        ?: return false
+        ?: return null
 
     val resumeSpec =
       spec
@@ -275,17 +295,17 @@ internal class LocalFallbackDataSource(
         .build()
 
     return try {
-      local.open(resumeSpec)
+      val openedLength = local.open(resumeSpec)
       val _ = runCatching { activeDataSource.close() }
       activeDataSource = local
       usingLocal = true
 
       Timber.d("Seamlessly switched to local file $localUri at offset ${spec.position + bytesRead}")
-      true
+      openedLength
     } catch (localError: IOException) {
       val _ = runCatching { local.close() }
       Timber.w(localError, "Failed to fall back to local file for itemId = $itemId, fileId = $fileId")
-      false
+      null
     }
   }
 
