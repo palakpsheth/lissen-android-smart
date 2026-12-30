@@ -238,6 +238,26 @@ class OfflineSessionSyncServiceTest {
       assertEquals(listOf("p1-new", "p1-old"), sent.filter { it.episodeId == "ep-1" }.map { it.id })
     }
 
+  @Test
+  fun `uploadOnceWithIds aborts immediately when expectedGeneration mismatches outboxGate`() =
+    runTest {
+      val staleGeneration = outboxGate.generation()
+      outboxGate.nextGeneration()
+
+      val (outcome, uploadedIds) =
+        service.uploadOnceWithIds(
+          excluding = null,
+          snapshot = listOf(session("a")),
+          expectedGeneration = staleGeneration,
+        )
+
+      assertEquals(OfflineSessionUploadResult.Acknowledged, outcome)
+      assertTrue(uploadedIds.isEmpty())
+      coVerify(exactly = 0) { offlineSessions.fetch() }
+      coVerify(exactly = 0) { mediaProvider.syncOfflineSessions(any(), any()) }
+      coVerify(exactly = 0) { offlineSessions.drop(any()) }
+    }
+
   private fun session(
     id: String,
     libraryType: LibraryType = LibraryType.LIBRARY,

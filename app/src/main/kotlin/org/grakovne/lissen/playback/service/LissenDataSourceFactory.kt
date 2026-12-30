@@ -9,6 +9,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
@@ -26,6 +27,7 @@ import java.net.URI
 import java.util.Locale
 
 private const val CACHE_KEY_HOST_HASH_LENGTH = 12
+private const val MAX_CAUSE_CHAIN_DEPTH = 16
 
 @OptIn(UnstableApi::class)
 class LissenDataSourceFactory(
@@ -35,7 +37,8 @@ class LissenDataSourceFactory(
   private val session: SessionPreferences,
   private val connection: ConnectionPreferences,
   private val mediaProvider: LissenMediaProvider,
-  private val onUpstreamNetworkError: ((Uri) -> Unit)? = null,
+  private val networkGenerationProvider: (() -> Long)? = null,
+  private val onUpstreamNetworkError: ((Uri, Long?) -> Unit)? = null,
 ) : DataSource.Factory {
   private data class UpstreamConfig(
     val bypassSsl: Boolean,
@@ -109,6 +112,7 @@ class LissenDataSourceFactory(
       local = FileDataSource(),
       mediaProvider = mediaProvider,
       cacheKeyProvider = { itemId, fileId -> stableCacheKey(session.getHost(), itemId, fileId) },
+      networkGenerationProvider = networkGenerationProvider,
       onUpstreamNetworkError = onUpstreamNetworkError,
     )
 }
@@ -164,23 +168,40 @@ private fun canonicalizeExternalHost(externalHost: String?): String? {
 }
 
 @OptIn(UnstableApi::class)
+internal fun isHttpResponseCodeError(error: Throwable): Boolean {
+  var current: Throwable? = error
+  var depth = 0
+  while (current != null && depth < MAX_CAUSE_CHAIN_DEPTH) {
+    if (current is HttpDataSource.InvalidResponseCodeException) {
+      return true
+    }
+    current = current.cause
+    depth++
+  }
+  return false
+}
+
+@OptIn(UnstableApi::class)
 internal class LocalFallbackDataSource(
   private val upstream: DataSource,
   private val local: DataSource,
   private val mediaProvider: LissenMediaProvider,
   private val cacheKeyProvider: (String, String) -> String? = { _, _ -> null },
-  private val onUpstreamNetworkError: ((Uri) -> Unit)? = null,
+  private val networkGenerationProvider: (() -> Long)? = null,
+  private val onUpstreamNetworkError: ((Uri, Long?) -> Unit)? = null,
 ) : DataSource by upstream {
   private var activeDataSource: DataSource = upstream
 
   private var resolvedItemId: String? = null
   private var resolvedFileId: String? = null
   private var resolvedSpec: DataSpec? = null
+  private var resolvedNetworkGeneration: Long? = null
   private var bytesRead: Long = 0L
   private var lastLocalCheckBytes: Long = 0L
   private var usingLocal: Boolean = false
 
   override fun open(dataSpec: DataSpec): Long {
+    resolvedNetworkGeneration = networkGenerationProvider?.invoke()
     val (itemId, fileId) = parseLissenUri(dataSpec.uri) ?: return openPassthrough(dataSpec)
 
     val resolvedUri =
@@ -224,7 +245,9 @@ internal class LocalFallbackDataSource(
         if (localLength != null) {
           return localLength
         }
-        onUpstreamNetworkError?.invoke(resolvedUri)
+        if (!isHttpResponseCodeError(networkError)) {
+          onUpstreamNetworkError?.invoke(resolvedUri, resolvedNetworkGeneration)
+        }
       }
       throw networkError
     }
@@ -249,8 +272,8 @@ internal class LocalFallbackDataSource(
       if (switchToLocalIfAvailable()) {
         activeDataSource.read(buffer, offset, length).also { if (it > 0) bytesRead += it }
       } else {
-        if (!usingLocal) {
-          resolvedSpec?.uri?.let { uri -> onUpstreamNetworkError?.invoke(uri) }
+        if (!usingLocal && !isHttpResponseCodeError(networkError)) {
+          resolvedSpec?.uri?.let { uri -> onUpstreamNetworkError?.invoke(uri, resolvedNetworkGeneration) }
         }
         throw networkError
       }
@@ -263,6 +286,7 @@ internal class LocalFallbackDataSource(
     resolvedItemId = null
     resolvedFileId = null
     resolvedSpec = null
+    resolvedNetworkGeneration = null
     bytesRead = 0L
     lastLocalCheckBytes = 0L
 
@@ -311,7 +335,13 @@ internal class LocalFallbackDataSource(
 
   override fun getUri() = activeDataSource.uri
 
-  override fun close() = activeDataSource.close()
+  override fun close() {
+    try {
+      activeDataSource.close()
+    } finally {
+      resolvedNetworkGeneration = null
+    }
+  }
 
   internal companion object {
     const val LOCAL_UPGRADE_CHECK_BYTES = 512L * 1024L

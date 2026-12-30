@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -25,9 +26,11 @@ import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import java.io.IOException
@@ -332,6 +335,43 @@ class LissenDataSourceFactoryTest {
       val expectedPrefix = "https://books.example.org".toFileKey().take(12)
       assertEquals("lissen:$expectedPrefix:b1:f1", specSlot.captured.key)
     }
+
+    @Test
+    fun `factory forwards networkGenerationProvider and onUpstreamNetworkError into created data sources`() {
+      every { connection.getSslBypass() } returns false
+      every { connection.getClientCertAlias() } returns null
+      every { requestHeadersProvider.fetchRequestHeaders() } returns emptyList()
+      val lanUri = stubUri(scheme = "http", segments = listOf("api", "items", "b1", "file", "f1"))
+      every { playbackMediaProvider.provideFileUri("b1", "f1") } returns OperationResult.Success(lanUri)
+
+      mockDataSourceFactories()
+      val upstream = mockk<CacheDataSource>(relaxed = true)
+      val cacheFactory = mockk<CacheDataSource.Factory>(relaxed = true)
+      every { anyConstructed<CacheDataSource.Factory>().setCache(any()) } returns cacheFactory
+      every { cacheFactory.setUpstreamDataSourceFactory(any()) } returns cacheFactory
+      every { cacheFactory.setCacheWriteDataSinkFactory(any()) } returns cacheFactory
+      every { cacheFactory.setFlags(any<Int>()) } returns cacheFactory
+      every { cacheFactory.createDataSource() } returns upstream
+      every { upstream.open(any()) } throws IOException("ConnectException")
+
+      val notified = mutableListOf<Pair<Uri, Long?>>()
+      val factoryWithCallbacks =
+        LissenDataSourceFactory(
+          baseContext = context,
+          mediaCache = cache,
+          requestHeadersProvider = requestHeadersProvider,
+          session = session,
+          connection = connection,
+          mediaProvider = playbackMediaProvider,
+          networkGenerationProvider = { 13L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
+        )
+
+      assertThrows(IOException::class.java) {
+        factoryWithCallbacks.createDataSource().open(DataSpec.Builder().setUri(stubUri("lissen", listOf("b1", "f1"))).build())
+      }
+      assertEquals(listOf(lanUri to 13L), notified)
+    }
   }
 
   @Nested
@@ -371,7 +411,7 @@ class LissenDataSourceFactoryTest {
     private val upstream = mockk<DataSource>(relaxed = true)
     private val local = mockk<DataSource>(relaxed = true)
     private val provider = mockk<LissenMediaProvider>()
-    private val notifiedUris = mutableListOf<Uri>()
+    private val notifiedErrors = mutableListOf<Pair<Uri, Long?>>()
 
     @Test
     fun `sets cache key on http and https specs but clears key on local file specs`() {
@@ -551,26 +591,42 @@ class LissenDataSourceFactoryTest {
       every { upstream.read(any(), any(), any()) } throws IOException("Connection reset")
       every { local.open(any()) } throws IOException("ENOENT")
 
+      var currentGeneration = 7L
       val ds =
         LocalFallbackDataSource(
           upstream = upstream,
           local = local,
           mediaProvider = provider,
-          onUpstreamNetworkError = { notifiedUris += it },
+          networkGenerationProvider = { currentGeneration },
+          onUpstreamNetworkError = { uri, gen -> notifiedErrors += uri to gen },
         )
       ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      currentGeneration = 99L
 
       val thrown = assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
       assertEquals("Connection reset", thrown.message)
       verify(exactly = 1) { local.close() }
-      assertEquals(listOf(remoteUri), notifiedUris)
+      assertEquals(listOf(remoteUri to 7L), notifiedErrors)
+
+      // close() clears resolvedNetworkGeneration, and openPassthrough clears resolved state
+      ds.close()
+      notifiedErrors.clear()
+      assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
+      assertEquals(listOf(remoteUri to null), notifiedErrors)
+
+      notifiedErrors.clear()
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      ds.open(DataSpec.Builder().setUri(remoteUri).build())
+      every { upstream.read(any(), any(), any()) } throws IOException("Passthrough read failure")
+      assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
+      assertTrue(notifiedErrors.isEmpty())
     }
 
     @Test
-    fun `notifies onUpstreamNetworkError when upstream open fails without local file available`() {
+    fun `notifies onUpstreamNetworkError with captured generation when upstream open fails without local file available`() {
       val remoteUri = stubUri(scheme = "http", segments = listOf("api", "items"))
       val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
-      val notifiedUris = mutableListOf<Uri>()
+      val notified = mutableListOf<Pair<Uri, Long?>>()
 
       every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
       every { upstream.open(any()) } throws IOException("LAN unreachable on open")
@@ -580,12 +636,88 @@ class LissenDataSourceFactoryTest {
           upstream = upstream,
           local = local,
           mediaProvider = provider,
-          onUpstreamNetworkError = { notifiedUris += it },
+          networkGenerationProvider = { 42L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
         )
 
       val thrown = assertThrows(IOException::class.java) { ds.open(DataSpec.Builder().setUri(lissenUri).build()) }
       assertEquals("LAN unreachable on open", thrown.message)
-      assertEquals(listOf(remoteUri), notifiedUris)
+      assertEquals(listOf(remoteUri to 42L), notified)
+    }
+
+    @Test
+    fun `does not notify onUpstreamNetworkError for direct or wrapped InvalidResponseCodeException`() {
+      val remoteUri = stubUri(scheme = "http", segments = listOf("api", "items"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+      val spec = DataSpec.Builder().setUri(remoteUri).build()
+      val http404 =
+        HttpDataSource.InvalidResponseCodeException(
+          404,
+          "Not Found",
+          null,
+          emptyMap(),
+          spec,
+          ByteArray(0),
+        )
+      val wrappedHttp500 =
+        IOException(
+          "Cache wrapper",
+          HttpDataSource.InvalidResponseCodeException(
+            500,
+            "Internal Server Error",
+            null,
+            emptyMap(),
+            spec,
+            ByteArray(0),
+          ),
+        )
+
+      assertTrue(isHttpResponseCodeError(http404))
+      assertTrue(isHttpResponseCodeError(wrappedHttp500))
+      assertFalse(isHttpResponseCodeError(IOException("SocketTimeout")))
+
+      var tooDeep: Throwable = http404
+      repeat(16) { depth -> tooDeep = IOException("wrap-$depth", tooDeep) }
+      assertFalse(isHttpResponseCodeError(tooDeep))
+
+      val notified = mutableListOf<Pair<Uri, Long?>>()
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          networkGenerationProvider = { 11L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
+        )
+
+      // 1. Direct InvalidResponseCodeException on open()
+      every { upstream.open(any()) } throws http404
+      assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) {
+        ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      }
+      assertTrue(notified.isEmpty())
+
+      // 2. Wrapped InvalidResponseCodeException on open()
+      every { upstream.open(any()) } throws wrappedHttp500
+      assertThrows(IOException::class.java) {
+        ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      }
+      assertTrue(notified.isEmpty())
+
+      // 3. Direct & wrapped InvalidResponseCodeException on read()
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      every { upstream.read(any(), any(), any()) } throws http404
+      assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) {
+        ds.read(ByteArray(16), 0, 16)
+      }
+      every { upstream.read(any(), any(), any()) } throws wrappedHttp500
+      assertThrows(IOException::class.java) {
+        ds.read(ByteArray(16), 0, 16)
+      }
+      assertTrue(notified.isEmpty())
     }
   }
 

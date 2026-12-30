@@ -104,7 +104,7 @@ class PendingActionProcessorTest {
     coEvery { offlineSessionSyncService.uploadOnceWithIds(any()) } coAnswers {
       offlineSessionSyncService.uploadOnce(firstArg()) to emptySet()
     }
-    coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any()) } coAnswers {
+    coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) } coAnswers {
       offlineSessionSyncService.uploadOnceWithIds(firstArg())
     }
 
@@ -281,17 +281,7 @@ class PendingActionProcessorTest {
   @Test
   fun `offline session handler excludes the active local session`() =
     runTest {
-      val action =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
-          updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
-        )
+      val action = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 1L, updatedAt = 1L, actionUpdatedAt = 1L)
       syncState.update { state ->
         state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
       }
@@ -308,26 +298,20 @@ class PendingActionProcessorTest {
   fun `offline session permanent failure marks non-active rows blocked`() =
     runTest {
       val activeAction =
-        PendingAction(
-          id = "offline_session:active-session",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
+        offlineSessionAction(
+          id = "active-session",
+          libraryItemId = "b1",
+          startedAt = 1L,
           updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
+          actionUpdatedAt = 1L,
         )
       val staleAction =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 2L,
+        offlineSessionAction(
+          id = "s1",
+          libraryItemId = "b1",
+          startedAt = 2L,
           updatedAt = 2L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
+          actionUpdatedAt = 2L,
         )
       syncState.update { state ->
         state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
@@ -562,17 +546,7 @@ class PendingActionProcessorTest {
   @Test
   fun `pending marks upload after offline sessions and retry with exponential backoff reset on clean pass or cancelDrain`() =
     runTest {
-      val offlineAction =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
-          updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
-        )
+      val offlineAction = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 1L, updatedAt = 1L, actionUpdatedAt = 1L)
       var pendingRows = listOf(offlineAction)
       coEvery { pendingActions.fetchPending() } answers { pendingRows }
       coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } answers {
@@ -1098,5 +1072,79 @@ class PendingActionProcessorTest {
       coVerify(exactly = 1) {
         pendingActions.markFailure("offline_session:s2", 90L, any(), PendingActionState.BLOCKED, any())
       }
+    }
+
+  @Test
+  fun `processOfflineSessions marks malformed OFFLINE_SESSION rows BLOCKED passes sorted valid snapshot and threads expectedGeneration`() =
+    runTest {
+      val malformedRow =
+        PendingAction(
+          id = "offline_session:bad",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{not-valid-json",
+          createdAt = 5L,
+          updatedAt = 15L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      val laterRow = offlineSessionAction(id = "s2", libraryItemId = "b1", startedAt = 30L, updatedAt = 40L, actionUpdatedAt = 40L)
+      val earlierRow = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 10L, updatedAt = 20L, actionUpdatedAt = 20L)
+
+      outboxGate.nextGeneration()
+      val expectedGen = outboxGate.generation()
+      var capturedSnapshot: List<OfflineSession>? = null
+      var capturedGeneration: Long? = null
+
+      coEvery { pendingActions.fetchPending() } returns listOf(malformedRow, laterRow, earlierRow)
+      coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) } answers {
+        capturedSnapshot = secondArg()
+        capturedGeneration = thirdArg()
+        OfflineSessionUploadResult.Acknowledged to setOf("b1")
+      }
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) {
+        pendingActions.markFailure(
+          "offline_session:bad",
+          15L,
+          "Invalid outbox payload",
+          PendingActionState.BLOCKED,
+          any(),
+        )
+      }
+      assertEquals(listOf("s1", "s2"), capturedSnapshot?.map { it.id })
+      assertEquals(expectedGen, capturedGeneration)
+    }
+
+  @Test
+  fun `processOfflineSessions marks sole malformed OFFLINE_SESSION row BLOCKED and skips upload when no valid sessions remain`() =
+    runTest {
+      val malformedOnly =
+        PendingAction(
+          id = "offline_session:bad-only",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 5L,
+          updatedAt = 25L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      coEvery { pendingActions.fetchPending() } returns listOf(malformedOnly)
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) {
+        pendingActions.markFailure(
+          "offline_session:bad-only",
+          25L,
+          "Invalid outbox payload",
+          PendingActionState.BLOCKED,
+          any(),
+        )
+      }
+      coVerify(exactly = 0) { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) }
     }
 }

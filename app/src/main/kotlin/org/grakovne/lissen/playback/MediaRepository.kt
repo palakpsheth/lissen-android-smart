@@ -854,6 +854,8 @@ class MediaRepository
         preferences.savePlayingItem(book)
         queueRebuildInFlight = true
         queueBuildingItemId = book.id
+        book.progress?.let { _totalPosition.value = it.currentTime }
+        updateCurrentTrackData()
         eventBus.send(
           PlaybackCommand.PreparePlayback(
             book = book,
@@ -861,6 +863,12 @@ class MediaRepository
             suppressBackgroundSeek = true,
           ),
         )
+        if (_timerOption.value is ChaptersTimerOption) {
+          adjustTimer(
+            position = totalPosition.value,
+            retarget = current.chapters.map { it.id } != book.chapters.map { it.id },
+          )
+        }
       }
     }
 

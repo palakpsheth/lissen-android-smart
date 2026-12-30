@@ -76,13 +76,17 @@ class OfflineSessionSyncService
      * acknowledged and dropped during this pass.
      */
     suspend fun uploadOnceWithIds(excluding: String?): Pair<OfflineSessionUploadResult, Set<String>> =
-      uploadOnceWithIds(excluding = excluding, snapshot = null)
+      uploadOnceWithIds(excluding = excluding, snapshot = null, expectedGeneration = null)
 
     suspend fun uploadOnceWithIds(
       excluding: String?,
       snapshot: List<OfflineSession>?,
+      expectedGeneration: Long? = null,
     ): Pair<OfflineSessionUploadResult, Set<String>> {
-      val generation = outboxGate.generation()
+      val generation = expectedGeneration ?: outboxGate.generation()
+      if (outboxGate.generation() != generation) {
+        return OfflineSessionUploadResult.Acknowledged to emptySet()
+      }
       val source = snapshot ?: offlineSessions.fetch()
       val pending = orderSessionsForUpload(source.filterNot { it.id == excluding })
 

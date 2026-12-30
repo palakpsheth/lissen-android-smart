@@ -711,21 +711,37 @@ class PendingActionProcessor
             return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
           }
           val (activeSessionId, currentRows) = refreshedSnapshot
-          lockedRows = currentRows
           if (currentRows.isEmpty()) {
+            lockedRows = emptyList()
             return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
           }
-          val decodedSessions =
-            currentRows.mapNotNull { row ->
-              decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
-            }
-          val explicitSnapshot =
-            if (decodedSessions.size == currentRows.size) {
-              decodedSessions.sortedBy { it.startedAt }
+          val validRows = mutableListOf<PendingAction>()
+          val decodedSessions = mutableListOf<OfflineSession>()
+          val invalidRows = mutableListOf<PendingAction>()
+          for (row in currentRows) {
+            val session = decodeOrNull { offlineSessionAdapter.fromJson(row.payload) }
+            if (session != null) {
+              validRows += row
+              decodedSessions += session
             } else {
-              null
+              invalidRows += row
             }
-          offlineSessionSyncService.uploadOnceWithIds(excluding = activeSessionId, snapshot = explicitSnapshot)
+          }
+          for (invalidRow in invalidRows) {
+            if (markInvalidPayloadBlocked(invalidRow, generation) == null) {
+              aborted = true
+              return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
+            }
+          }
+          lockedRows = validRows
+          if (decodedSessions.isEmpty()) {
+            return@withProgressAccess OfflineSessionUploadResult.Acknowledged to emptySet()
+          }
+          offlineSessionSyncService.uploadOnceWithIds(
+            excluding = activeSessionId,
+            snapshot = decodedSessions.sortedBy { it.startedAt },
+            expectedGeneration = generation,
+          )
         }
       if (aborted || outboxGate.generation() != generation) return null
 

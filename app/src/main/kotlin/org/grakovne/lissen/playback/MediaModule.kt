@@ -25,6 +25,7 @@ import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.HostType
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvider
 import org.grakovne.lissen.common.AudioFocusLossPolicy
+import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -71,6 +72,7 @@ object MediaModule {
     requestHeadersProvider: RequestHeadersProvider,
     mediaProvider: LissenMediaProvider,
     hostProvider: AudiobookshelfHostProvider,
+    networkService: NetworkService,
   ): ExoPlayer {
     val renderersFactory =
       when (playbackPreferences.getSoftwareCodecsEnabled()) {
@@ -105,7 +107,8 @@ object MediaModule {
                   session = sessionPreferences,
                   connection = connectionPreferences,
                   mediaProvider = mediaProvider,
-                  onUpstreamNetworkError = { failedUri ->
+                  networkGenerationProvider = { networkService.getNetworkGeneration() },
+                  onUpstreamNetworkError = { failedUri, failedGeneration ->
                     val currentHost = hostProvider.provideHost()
                     val baseUrl = currentHost?.url?.trimEnd('/')
                     val uriText = failedUri.toString()
@@ -114,7 +117,11 @@ object MediaModule {
                       !baseUrl.isNullOrEmpty() &&
                       (uriText == baseUrl || uriText.startsWith("$baseUrl/"))
                     ) {
-                      val _ = hostProvider.fallbackToExternalHost(failedHost = currentHost)
+                      val _ =
+                        hostProvider.fallbackToExternalHost(
+                          failedHost = currentHost,
+                          failedGeneration = failedGeneration,
+                        )
                     }
                   },
                 ),

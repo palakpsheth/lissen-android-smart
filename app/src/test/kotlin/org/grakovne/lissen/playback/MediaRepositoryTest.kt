@@ -2290,4 +2290,119 @@ class MediaRepositoryTest {
         coVerify(exactly = 0) { mediaChannel.updateFinished(any()) }
       }
   }
+
+  @Nested
+  inner class BackgroundReconciliation {
+    @Test
+    fun `reconciled paused book updates metadata without readiness flicker and preserves position across PlaybackReady for paused seeks`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = false)
+        clearMocks(preferences, answers = false)
+
+        val reconciled =
+          podcast(
+            progress = progress(85.0),
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 30.0, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 40.0, publishedAt = 2L),
+                chapter(id = "c2", index = 2, duration = 50.0, publishedAt = 3L),
+                chapter(id = "c3", index = 3, duration = 60.0, publishedAt = 4L),
+              ),
+          )
+
+        repository.applyBackgroundReconciledBook(reconciled)
+
+        assertEquals(reconciled, repository.playingBook.value)
+        assertEquals(85.0, repository.totalPosition.value)
+        assertEquals(2, repository.currentChapterIndex.value)
+        assertEquals(15.0, repository.currentChapterPosition.value)
+        assertEquals(50.0, repository.currentChapterDuration.value)
+        assertTrue(repository.isPlaybackReady.value)
+        verify(exactly = 1) { preferences.savePlayingItem(reconciled) }
+        assertEquals(
+          PlaybackCommand.PreparePlayback(
+            book = reconciled,
+            reconcileInBackground = false,
+            suppressBackgroundSeek = true,
+          ),
+          eventBus.commands.first(),
+        )
+
+        eventBus.emit(PlaybackEvent.PlaybackReady("podcast"))
+
+        assertTrue(repository.isPlaybackReady.value)
+        assertFalse(repository.isPlaying.value)
+        assertEquals(85.0, repository.totalPosition.value)
+        assertEquals(2, repository.currentChapterIndex.value)
+
+        repository.forward()
+        assertEquals(listOf("seekTo(2, 45000)"), player.calls)
+        assertEquals(115.0, repository.totalPosition.value)
+
+        player.calls.clear()
+        repository.nextTrack()
+        assertEquals(listOf("seekTo(3, 0)"), player.calls)
+        assertEquals(120.0, repository.totalPosition.value)
+        assertEquals(3, repository.currentChapterIndex.value)
+      }
+
+    @Test
+    fun `reconciled paused book retargets ChaptersTimerOption when chapter IDs change`() =
+      runTest {
+        playing(fourChapterBook(at = 0.0), playing = false)
+        repository.updateTimer(ChaptersTimerOption(2))
+        assertEquals(PlaybackCommand.SetTimer(70.0, ChaptersTimerOption(2)), eventBus.commands.first())
+
+        val rechaptered =
+          podcast(
+            progress = progress(5.0),
+            chapters =
+              listOf(
+                chapter(id = "n0", index = 0, duration = 20.0, publishedAt = 1L),
+                chapter(id = "n1", index = 1, duration = 30.0, publishedAt = 2L),
+                chapter(id = "n2", index = 2, duration = 40.0, publishedAt = 3L),
+              ),
+          )
+
+        repository.applyBackgroundReconciledBook(rechaptered)
+
+        assertEquals(
+          listOf(
+            PlaybackCommand.PreparePlayback(
+              book = rechaptered,
+              reconcileInBackground = false,
+              suppressBackgroundSeek = true,
+            ),
+            PlaybackCommand.SetTimer(45.0, ChaptersTimerOption(2)),
+          ),
+          listOf(eventBus.commands.first(), eventBus.commands.first()),
+        )
+        assertEquals(ChaptersTimerOption(2), repository.timerOption.value)
+      }
+
+    @Test
+    fun `reconciled paused book adjusts ChaptersTimerOption on position advance when chapter IDs are unchanged`() =
+      runTest {
+        playing(fourChapterBook(at = 0.0), playing = false)
+        repository.updateTimer(ChaptersTimerOption(3))
+        assertEquals(PlaybackCommand.SetTimer(120.0, ChaptersTimerOption(3)), eventBus.commands.first())
+
+        val advanced = fourChapterBook(at = 40.0)
+        repository.applyBackgroundReconciledBook(advanced)
+
+        assertEquals(
+          listOf(
+            PlaybackCommand.PreparePlayback(
+              book = advanced,
+              reconcileInBackground = false,
+              suppressBackgroundSeek = true,
+            ),
+            PlaybackCommand.SetTimer(80.0, ChaptersTimerOption(2)),
+          ),
+          listOf(eventBus.commands.first(), eventBus.commands.first()),
+        )
+        assertEquals(ChaptersTimerOption(2), repository.timerOption.value)
+      }
+  }
 }
