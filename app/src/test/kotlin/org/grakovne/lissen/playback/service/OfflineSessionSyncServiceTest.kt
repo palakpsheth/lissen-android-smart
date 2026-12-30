@@ -194,6 +194,70 @@ class OfflineSessionSyncServiceTest {
       coVerify(exactly = 1) { mediaProvider.dropFinishedMarks() }
     }
 
+  @Test
+  fun `sessions for the same item and episode are sorted descending by updatedAt and uploadOnceWithIds tracks uploaded books`() =
+    runTest {
+      val sOld = session("s-old").copy(libraryItemId = "book-1", episodeId = null, startedAt = 1_000L, updatedAt = 2_000L)
+      val pEp1Old =
+        session("p1-old", LibraryType.PODCAST).copy(
+          libraryItemId = "pod-1",
+          episodeId = "ep-1",
+          startedAt = 1_500L,
+          updatedAt = 2_500L,
+        )
+      val sNew = session("s-new").copy(libraryItemId = "book-1", episodeId = null, startedAt = 3_000L, updatedAt = 9_000L)
+      val pEp1New =
+        session("p1-new", LibraryType.PODCAST).copy(
+          libraryItemId = "pod-1",
+          episodeId = "ep-1",
+          startedAt = 4_000L,
+          updatedAt = 8_000L,
+        )
+      val pEp2 =
+        session("p2", LibraryType.PODCAST).copy(
+          libraryItemId = "pod-1",
+          episodeId = "ep-2",
+          startedAt = 5_000L,
+          updatedAt = 6_000L,
+        )
+
+      val captured = mutableListOf<List<OfflineSession>>()
+      coEvery { offlineSessions.fetch() } returns listOf(sOld, pEp1Old, sNew, pEp1New, pEp2)
+      coEvery { mediaProvider.syncOfflineSessions(capture(captured), "device") } answers {
+        OperationResult.Success(
+          firstArg<List<OfflineSession>>().map { OfflineSessionSyncResult(it.id, success = true, error = null) },
+        )
+      }
+
+      val (outcome, uploadedIds) = service.uploadOnceWithIds(excluding = null)
+
+      assertEquals(OfflineSessionUploadResult.Acknowledged, outcome)
+      assertEquals(setOf("book-1", "pod-1"), uploadedIds)
+      val sent = captured.single()
+      assertEquals(listOf("s-new", "s-old"), sent.filter { it.libraryItemId == "book-1" }.map { it.id })
+      assertEquals(listOf("p1-new", "p1-old"), sent.filter { it.episodeId == "ep-1" }.map { it.id })
+    }
+
+  @Test
+  fun `uploadOnceWithIds aborts immediately when expectedGeneration mismatches outboxGate`() =
+    runTest {
+      val staleGeneration = outboxGate.generation()
+      outboxGate.nextGeneration()
+
+      val (outcome, uploadedIds) =
+        service.uploadOnceWithIds(
+          excluding = null,
+          snapshot = listOf(session("a")),
+          expectedGeneration = staleGeneration,
+        )
+
+      assertEquals(OfflineSessionUploadResult.Acknowledged, outcome)
+      assertTrue(uploadedIds.isEmpty())
+      coVerify(exactly = 0) { offlineSessions.fetch() }
+      coVerify(exactly = 0) { mediaProvider.syncOfflineSessions(any(), any()) }
+      coVerify(exactly = 0) { offlineSessions.drop(any()) }
+    }
+
   private fun session(
     id: String,
     libraryType: LibraryType = LibraryType.LIBRARY,

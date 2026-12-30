@@ -252,6 +252,7 @@ class MediaLibrarySessionCallbackTest {
       assertEquals(1, result.startIndex)
       assertEquals(20000, result.startPositionMs)
       verify(atLeast = 1) { playbackSynchronizationService.startPlaybackSynchronization(book) }
+      verify(exactly = 1) { playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = false, refreshFinishedMark = true) }
       verify(exactly = 1) { mediaRepository.registerPlayingBook(book) }
       verify(exactly = 1) { preferences.savePlayingItem(book) }
       assertEquals(Looper.getMainLooper().thread, synchronizationThread.get())
@@ -534,6 +535,58 @@ class MediaLibrarySessionCallbackTest {
           .get(5, TimeUnit.SECONDS)
 
       assertEquals(listOf("chapter:book-2:0", "chapter:book-2:1"), result.mediaItems.map { it.mediaId })
+    }
+
+  @Test
+  fun onPlaybackResumption_downloadedBook_resolvesImmediatelyWithoutBlockingOnNetworkAndTriggersBackgroundRefresh() =
+    runBlocking {
+      val storedBook = makeDetailedItem("book-1", "Stored Book", MediaProgress(170.0, false, 0L))
+      val cachedBook = makeDetailedItem("book-1", "Cached Book", MediaProgress(190.0, false, 10L)).copy(localProvided = true)
+      every { preferences.getLastPlayingItem() } returns storedBook
+      every { lissenMediaProvider.isForceCacheEnabled() } returns false
+      every { lissenMediaProvider.isOffline() } returns false
+      coEvery { lissenMediaProvider.fetchCachedBookPrepared("book-1") } returns cachedBook
+      coEvery { lissenMediaProvider.fetchBook("book-1") } coAnswers {
+        delay(5_000)
+        OperationResult.Success(storedBook)
+      }
+
+      val startedAt = System.nanoTime()
+      val result =
+        callback
+          .onPlaybackResumption(session, controller, isForPlayback = true)
+          .get(2, TimeUnit.SECONDS)
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+      assertTrue("Downloaded resumption must resolve without REFRESH_TIMEOUT wait (took ${elapsedMs}ms)", elapsedMs < 1_000)
+      assertEquals(1, result.startIndex)
+      assertEquals(40000, result.startPositionMs)
+      coVerify(exactly = 0) { lissenMediaProvider.fetchBook(any(), any()) }
+      verify(exactly = 1) { preferences.savePlayingItem(cachedBook) }
+      verify(exactly = 1) { playbackSynchronizationService.startPlaybackSynchronization(cachedBook) }
+      verify(exactly = 1) { mediaRepository.registerPlayingBook(cachedBook) }
+      verify(exactly = 1) { playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = false, refreshFinishedMark = true) }
+    }
+
+  @Test
+  fun onPlaybackResumption_offlineOrForceCache_skipsNetworkTimeoutAndSkipsBackgroundRefresh() =
+    runBlocking {
+      val storedBook = makeDetailedItem("book-1", "Offline Stored Book", MediaProgress(170.0, false, 0L))
+      every { preferences.getLastPlayingItem() } returns storedBook
+      every { lissenMediaProvider.isForceCacheEnabled() } returns false
+      every { lissenMediaProvider.isOffline() } returns true
+      coEvery { lissenMediaProvider.fetchCachedBookPrepared("book-1") } returns null
+
+      val result =
+        callback
+          .onPlaybackResumption(session, controller, isForPlayback = true)
+          .get(2, TimeUnit.SECONDS)
+
+      assertEquals(1, result.startIndex)
+      assertEquals(20000, result.startPositionMs)
+      coVerify(exactly = 0) { lissenMediaProvider.fetchBook(any(), any()) }
+      verify(exactly = 1) { playbackSynchronizationService.startPlaybackSynchronization(storedBook) }
+      verify(exactly = 0) { playbackSynchronizationService.requestBackgroundRefresh(any(), any()) }
     }
 
   @Test

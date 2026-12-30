@@ -619,8 +619,9 @@ class AmbientTailControllerTest {
           every { player.playWhenReady } answers { playerPlayWhenReady }
           every { player.isPlaying } answers { playerPlayWhenReady }
           every { sessionPreferences.getDeviceId() } returns "dev-1"
-          coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
-          coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+          every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+          coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
+          coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
 
           val syncService =
             PlaybackSynchronizationService(player, mediaProvider, sessionPreferences, syncState).apply {
@@ -634,7 +635,7 @@ class AmbientTailControllerTest {
           val seekTo = Player.PositionInfo(null, 1, bookItem, null, 1, 12_000L, 12_000L, -1, -1)
           listenerSlot.captured.onPositionDiscontinuity(seekFrom, seekTo, Player.DISCONTINUITY_REASON_SEEK)
           scheduler.runCurrent()
-          coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+          coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
 
           // Mandatory flush writes exact rewound paused progress
           syncService.flushPausedProgressAndSuspendSync(book, totalSeconds = 42.0, chapterSeconds = 12.0)
@@ -646,6 +647,7 @@ class AmbientTailControllerTest {
               chapterIndex = 1,
               progress = PlaybackProgress(currentTotalTime = 42.0, currentChapterTime = 12.0),
               timeListened = any(),
+              allowZeroListening = true,
             )
           }
 
@@ -661,7 +663,7 @@ class AmbientTailControllerTest {
           syncService.reportChapterEnd(0)
           scheduler.advanceUntilIdle()
 
-          coVerify(exactly = 1) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+          coVerify(exactly = 1) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
 
           // Resuming non-ambient book clears syncSuspendedForFlush and resumes syncing
           currentItem = bookItem
@@ -669,7 +671,7 @@ class AmbientTailControllerTest {
           listenerSlot.captured.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
           listenerSlot.captured.onEvents(player, events)
           scheduler.runCurrent()
-          coVerify(exactly = 2) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+          coVerify(exactly = 2) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
           syncService.cancelSynchronization()
         } finally {
           unmockkStatic(SystemClock::class)
@@ -712,8 +714,9 @@ class AmbientTailControllerTest {
           val firstSyncStarted = CompletableDeferred<Unit>()
           val releaseFirstSync = CompletableDeferred<Unit>()
           var syncCalls = 0
-          coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
-          coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } coAnswers {
+          every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+          coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
+          coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } coAnswers {
             syncCalls++
             if (syncCalls == 1) {
               firstSyncStarted.complete(Unit)
@@ -748,6 +751,7 @@ class AmbientTailControllerTest {
               chapterIndex = 1,
               progress = PlaybackProgress(currentTotalTime = 42.0, currentChapterTime = 12.0),
               timeListened = any(),
+              allowZeroListening = true,
             )
           }
         } finally {

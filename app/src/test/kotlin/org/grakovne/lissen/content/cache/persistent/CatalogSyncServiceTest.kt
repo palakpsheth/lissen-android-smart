@@ -5,11 +5,13 @@ import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -33,6 +35,7 @@ import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -94,7 +97,7 @@ class CatalogSyncServiceTest {
         mediaProvider.fetchAllLibraryItems("lib-1")
         mediaProvider.fetchMediaProgress()
         catalogRepository.replaceCatalog("lib-1", any(), any(), any())
-        catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book"))
+        catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book"), any())
       }
       coVerify(exactly = 0) { catalogRepository.markSynced(any(), any()) }
     }
@@ -294,6 +297,48 @@ class CatalogSyncServiceTest {
     }
 
   @Test
+  fun `forced syncOnce cancels an in-flight non-forced requestSync job before acquiring syncMutex`() =
+    runTest {
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+      val bgGate = CompletableDeferred<OperationResult<PagedItems<LibraryItem>>>()
+      val bgStarted = CompletableDeferred<Unit>()
+      val observedRevalidating = mutableListOf<Boolean>()
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } coAnswers {
+        val isRevalidating = refreshScope.isActive
+        observedRevalidating += isRevalidating
+        if (!bgStarted.isCompleted) {
+          bgStarted.complete(Unit)
+          bgGate.await()
+        } else {
+          OperationResult.Success(PagedItems(emptyList(), 0, 0))
+        }
+      }
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+
+      service.requestSync(force = false)
+      bgStarted.await()
+
+      val committed =
+        withContext(Dispatchers.Default) {
+          withTimeoutOrNull(3_000L) { service.syncOnce(force = true) }
+        }
+      assertEquals(true, committed)
+      assertEquals(listOf(false, true), observedRevalidating)
+      service.cancelAndJoin()
+    }
+
+  @Test
   fun `syncOnce reads pendingBookIds and applies remote progress inside the same outboxGate dbMutex lock and aborts on generation bump`() =
     runTest {
       val outboxGate = OutboxGate()
@@ -324,7 +369,7 @@ class CatalogSyncServiceTest {
       coEvery { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) } answers {
         lockedDuringReplace = outboxGate.dbMutex.isLocked
       }
-      coEvery { catalogRepository.applyRemoteProgress("lib-1", any(), any()) } answers {
+      coEvery { catalogRepository.applyRemoteProgress("lib-1", any(), any(), any()) } answers {
         lockedDuringApplyProgress = outboxGate.dbMutex.isLocked
       }
 
@@ -341,7 +386,7 @@ class CatalogSyncServiceTest {
 
       assertFalse(service.syncOnce(force = true))
       coVerify(exactly = 1) { catalogRepository.replaceCatalog(any(), any(), any(), any()) }
-      coVerify(exactly = 1) { catalogRepository.applyRemoteProgress(any(), any(), any()) }
+      coVerify(exactly = 1) { catalogRepository.applyRemoteProgress(any(), any(), any(), any()) }
     }
 
   @Test
@@ -372,7 +417,202 @@ class CatalogSyncServiceTest {
       coVerify(exactly = 1) { localCacheRepository.fetchPendingSyncBookIds() }
       coVerify(exactly = 0) { pendingActionRepository.pendingBookIds() }
       coVerify(exactly = 1) {
-        catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book", "mark-book"))
+        catalogRepository.applyRemoteProgress("lib-1", emptyList(), setOf("pending-book", "mark-book"), any())
       }
+    }
+
+  @Test
+  fun `catalogUpdated emits library id only after committed sync and does not replay`() =
+    runTest {
+      val outboxGate = OutboxGate()
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+          outboxGate = outboxGate,
+        )
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+
+      val emissions = mutableListOf<String>()
+      val collector =
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+          service.catalogUpdated.collect { emissions += it }
+        }
+
+      assertTrue(service.syncOnce(force = true))
+      assertEquals(listOf("lib-1"), emissions)
+
+      // Late collector must not receive replayed emission (replay = 0)
+      val lateEmissions = mutableListOf<String>()
+      val lateCollector =
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+          service.catalogUpdated.collect { lateEmissions += it }
+        }
+      assertTrue(lateEmissions.isEmpty())
+
+      // Aborted commit must not emit
+      coEvery { mediaProvider.fetchMediaProgress() } answers {
+        outboxGate.nextGeneration()
+        OperationResult.Success(emptyList())
+      }
+      assertFalse(service.syncOnce(force = true))
+      assertEquals(listOf("lib-1"), emissions)
+
+      // Failed fetch must not emit
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } returns
+        OperationResult.Error(OperationError.NetworkError)
+      assertFalse(service.syncOnce(force = true))
+      assertEquals(listOf("lib-1"), emissions)
+
+      collector.cancel()
+      lateCollector.cancel()
+    }
+
+  @Test
+  fun `syncOnce honors custom maxAgeMs including FOREGROUND_SYNC_STALE_MS`() =
+    runTest {
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+      val baseNow = 10_000_000L
+      service.nowProvider = { baseNow }
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+
+      // 20 minutes old: skipped under default 6h CATALOG_STALE_MS, synced under 15m FOREGROUND_SYNC_STALE_MS
+      coEvery { catalogRepository.lastSyncedAt("lib-1") } returns baseNow - (20L * 60L * 1000L)
+      assertFalse(service.syncOnce(force = false))
+      assertTrue(service.syncOnce(force = false, maxAgeMs = CatalogSyncService.FOREGROUND_SYNC_STALE_MS))
+
+      // 10 minutes old: skipped even under 15m FOREGROUND_SYNC_STALE_MS
+      coEvery { catalogRepository.lastSyncedAt("lib-1") } returns baseNow - (10L * 60L * 1000L)
+      assertFalse(service.syncOnce(force = false, maxAgeMs = CatalogSyncService.FOREGROUND_SYNC_STALE_MS))
+
+      // requestSync forwards maxAgeMs to syncOnce
+      val syncedViaRequest = CompletableDeferred<Unit>()
+      coEvery { catalogRepository.lastSyncedAt("lib-1") } returns baseNow - (20L * 60L * 1000L)
+      coEvery { mediaProvider.fetchMediaProgress() } coAnswers {
+        syncedViaRequest.complete(Unit)
+        OperationResult.Success(emptyList())
+      }
+      service.requestSync(force = false, maxAgeMs = CatalogSyncService.FOREGROUND_SYNC_STALE_MS)
+      withContext(Dispatchers.Default) {
+        withTimeoutOrNull(5_000L) { syncedViaRequest.await() }
+      }
+      assertTrue(syncedViaRequest.isCompleted)
+      service.cancelAndJoin()
+    }
+
+  @Test
+  fun `syncOnce captures fetchStartedAt right before fetchMediaProgress and forwards it to applyRemoteProgress`() =
+    runTest {
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+      var clock = 1_000L
+      service.nowProvider = { clock }
+
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed("lib-1") } answers {
+        clock = 2_000L
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      }
+      coEvery { mediaProvider.fetchAllLibraryItems("lib-1") } answers {
+        clock = 3_000L
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      }
+      coEvery { mediaProvider.fetchMediaProgress() } answers {
+        clock = 4_000L
+        OperationResult.Success(emptyList())
+      }
+
+      val fetchStartedAtSlot = slot<Long>()
+      coEvery { catalogRepository.applyRemoteProgress("lib-1", any(), any(), capture(fetchStartedAtSlot)) } returns Unit
+
+      assertTrue(service.syncOnce(force = true))
+      assertEquals(3_000L, fetchStartedAtSlot.captured)
+    }
+
+  @Test
+  fun `onCreate combines preferredLibraryIdFlow so switching libraries cancels stale sync and syncs the new library`() =
+    runTest {
+      val onlineFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+      val authFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+      val forceCacheFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+      val preferredLibIdFlow = kotlinx.coroutines.flow.MutableStateFlow<String?>("lib-1")
+
+      every { networkService.networkAvailable } returns onlineFlow
+      every { sessionPreferences.authenticatedFlow } returns authFlow
+      every { libraryPreferences.forceCacheFlow } returns forceCacheFlow
+      every { libraryPreferences.preferredLibraryIdFlow } returns preferredLibIdFlow
+      every { libraryPreferences.getPreferredLibrary() } answers {
+        preferredLibIdFlow.value?.let { id -> Library(id, "Library $id", LibraryType.LIBRARY) }
+      }
+      coEvery { catalogRepository.lastSyncedAt(any()) } returns null
+
+      val lib1Synced = CompletableDeferred<Unit>()
+      val lib2Synced = CompletableDeferred<Unit>()
+      coEvery { mediaProvider.fetchAllLibrarySeriesCollapsed(any()) } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchAllLibraryItems(any()) } returns
+        OperationResult.Success(PagedItems(emptyList(), 0, 0))
+      coEvery { mediaProvider.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+      coEvery { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) } answers {
+        lib1Synced.complete(Unit)
+      }
+      coEvery { catalogRepository.replaceCatalog("lib-2", any(), any(), any()) } answers {
+        lib2Synced.complete(Unit)
+      }
+
+      service =
+        CatalogSyncService(
+          mediaProvider = mediaProvider,
+          catalogRepository = catalogRepository,
+          libraryPreferences = libraryPreferences,
+          networkService = networkService,
+          sessionPreferences = sessionPreferences,
+          pendingActionRepository = pendingActionRepository,
+          refreshScope = refreshScope,
+        )
+
+      service.onCreate()
+      withContext(Dispatchers.Default) {
+        assertNotNull(withTimeoutOrNull(5_000L) { lib1Synced.await() })
+      }
+
+      preferredLibIdFlow.value = "lib-2"
+      withContext(Dispatchers.Default) {
+        assertNotNull(withTimeoutOrNull(5_000L) { lib2Synced.await() })
+      }
+
+      onlineFlow.value = false
+      service.cancelAndJoin()
+      coVerify(exactly = 1) { catalogRepository.replaceCatalog("lib-1", any(), any(), any()) }
+      coVerify(exactly = 1) { catalogRepository.replaceCatalog("lib-2", any(), any(), any()) }
     }
 }

@@ -82,6 +82,8 @@ class ResetForManualMarkTest {
     every { player.isPlaying } answers { playWhenReady }
 
     every { sessionPreferences.getDeviceId() } returns "device"
+    every { mediaProvider.isForceCacheEnabled() } returns false
+    every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
     coEvery { mediaProvider.updateFinished(any()) } returns Unit
 
     service =
@@ -103,13 +105,13 @@ class ResetForManualMarkTest {
     val localSession = PlaybackSession.local(item.id)
     val remoteSession = PlaybackSession.remote("r1", item.id)
     var startCalls = 0
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } answers {
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } answers {
       startCalls++
       OperationResult.Success(if (startCalls == 1) remoteSession else localSession)
     }
-    coEvery { mediaProvider.syncProgress(remoteSession, any(), any(), any(), any()) } returns
+    coEvery { mediaProvider.syncProgress(remoteSession, any(), any(), any(), any(), any()) } returns
       OperationResult.Error(OperationError.NetworkError)
-    coEvery { mediaProvider.syncProgress(localSession, any(), any(), any(), any()) } returns
+    coEvery { mediaProvider.syncProgress(localSession, any(), any(), any(), any(), any()) } returns
       OperationResult.Success(Unit)
 
     // Start playing so a localSession is adopted while playing
@@ -142,23 +144,23 @@ class ResetForManualMarkTest {
     listener.captured.onPositionDiscontinuity(from, position(index = 0, posMs = 0L), Player.DISCONTINUITY_REASON_SEEK)
 
     // Foreground refresh while paused after manual mark must also stay suspended
-    coEvery { mediaProvider.fetchBookFromServer(any(), any()) } returns
+    coEvery { mediaProvider.fetchBookFromServer(any(), any(), any()) } returns
       OperationResult.Success(podcast(progress = progress(100.0)))
     service.onForeground()
     scheduler.advanceUntilIdle()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.fetchBookFromServer(any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.fetchBookFromServer(any(), any(), any()) }
   }
 
   @Test
   fun `resumes sync from position zero with a fresh session and clean listening time when played again`() {
     val firstSession = PlaybackSession.remote("s-before", item.id)
     val freshSession = PlaybackSession.remote("s-after", item.id)
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returnsMany
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returnsMany
       listOf(OperationResult.Success(firstSession), OperationResult.Success(freshSession))
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
 
     playWhenReady = true
     emitEvents(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_IS_PLAYING_CHANGED)
@@ -191,6 +193,7 @@ class ResetForManualMarkTest {
         supportedMimeTypes = any(),
         deviceId = "device",
         libraryType = any(),
+        preferLocal = false,
       )
     }
     coVerify(exactly = 1) {
@@ -200,6 +203,7 @@ class ResetForManualMarkTest {
         chapterIndex = 0,
         progress = PlaybackProgress(currentTotalTime = 5.0, currentChapterTime = 5.0),
         timeListened = 5.0,
+        allowZeroListening = false,
       )
     }
   }
@@ -208,9 +212,9 @@ class ResetForManualMarkTest {
   fun `marking another book leaves the loaded book session and sync untouched`() {
     val localSession = PlaybackSession.local(item.id)
     syncState.update { it.engage().adopt(localSession, chapterIndex = 1) }
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns
       OperationResult.Success(PlaybackSession.remote("r1", item.id))
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
 
     service.resetForManualMark("other-book")
 
@@ -227,6 +231,7 @@ class ResetForManualMarkTest {
         1,
         PlaybackProgress(currentTotalTime = 50.0, currentChapterTime = 20.0),
         any(),
+        false,
       )
     }
   }

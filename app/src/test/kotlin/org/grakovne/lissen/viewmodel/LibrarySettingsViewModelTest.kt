@@ -77,6 +77,7 @@ class LibrarySettingsViewModelTest {
     every { libraryPreferences.hideCompletedFlow } returns flowOf(false)
     every { libraryPreferences.getPreferredLibraryType() } answers { typeFlow.value }
     every { libraryPreferences.preferredLibraryTypeFlow } returns typeFlow
+    coEvery { mediaChannel.fetchCachedLibraries() } returns emptyList()
 
     viewModel = buildViewModel()
   }
@@ -185,6 +186,74 @@ class LibrarySettingsViewModelTest {
         request.await()
 
         assertEquals(listOf(books), viewModel.libraries.value)
+      }
+
+    @Test
+    fun `fetchLibraries seeds cached libraries immediately before remote request completes`() =
+      runTest {
+        every { libraryPreferences.getPreferredLibrary() } returns podcasts
+        coEvery { mediaChannel.fetchCachedLibraries() } returns listOf(books, podcasts)
+        val response = CompletableDeferred<OperationResult<List<Library>>>()
+        coEvery { mediaChannel.fetchLibraries() } coAnswers { response.await() }
+        viewModel = buildViewModel()
+
+        val request = async { viewModel.fetchLibraries() }
+        runCurrent()
+
+        assertEquals(listOf(books, podcasts), viewModel.libraries.value)
+        assertEquals(podcasts, viewModel.preferredLibrary.value)
+        assertFalse(request.isCompleted)
+
+        val updatedPodcasts = podcasts.copy(title = "Podcasts Fresh")
+        response.complete(OperationResult.Success(listOf(books, updatedPodcasts)))
+        request.await()
+
+        assertEquals(listOf(books, updatedPodcasts), viewModel.libraries.value)
+        assertEquals(updatedPodcasts, viewModel.preferredLibrary.value)
+      }
+
+    @Test
+    fun `fetchLibraries keeps seeded cached libraries on error instead of shrinking to preferred library`() =
+      runTest {
+        every { libraryPreferences.getPreferredLibrary() } returns books
+        coEvery { mediaChannel.fetchCachedLibraries() } returns listOf(books, podcasts)
+        coEvery { mediaChannel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+        viewModel = buildViewModel()
+
+        viewModel.fetchLibraries()
+
+        assertEquals(listOf(books, podcasts), viewModel.libraries.value)
+        assertEquals(books, viewModel.preferredLibrary.value)
+      }
+
+    @Test
+    fun `fetchLibraries keeps previously loaded libraries on subsequent error`() =
+      runTest {
+        every { libraryPreferences.getPreferredLibrary() } returns books
+        coEvery { mediaChannel.fetchLibraries() } returns OperationResult.Success(listOf(books, podcasts))
+        viewModel = buildViewModel()
+        viewModel.fetchLibraries()
+
+        coEvery { mediaChannel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+        viewModel.fetchLibraries()
+
+        assertEquals(listOf(books, podcasts), viewModel.libraries.value)
+        assertEquals(books, viewModel.preferredLibrary.value)
+      }
+
+    @Test
+    fun `fetchLibraries preserves preferred library when absent from cached and remote results`() =
+      runTest {
+        val custom = Library(id = "l3", title = "Custom", type = LibraryType.LIBRARY)
+        every { libraryPreferences.getPreferredLibrary() } returns custom
+        coEvery { mediaChannel.fetchCachedLibraries() } returns listOf(books)
+        coEvery { mediaChannel.fetchLibraries() } returns OperationResult.Success(listOf(books, podcasts))
+        viewModel = buildViewModel()
+
+        viewModel.fetchLibraries()
+
+        assertEquals(listOf(books, podcasts), viewModel.libraries.value)
+        assertEquals(custom, viewModel.preferredLibrary.value)
       }
   }
 

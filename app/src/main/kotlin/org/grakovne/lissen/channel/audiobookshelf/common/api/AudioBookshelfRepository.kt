@@ -94,15 +94,15 @@ class AudioBookshelfRepository
 
     suspend fun fetchLibraries(): OperationResult<LibrariesResponse> =
       audioBookShelfApiService
-        .makeRequest { it.fetchLibraries() }
+        .makeRequest(idempotent = true) { it.fetchLibraries() }
 
     suspend fun fetchLibrary(libraryId: String): OperationResult<LibraryResponse> =
       audioBookShelfApiService
-        .makeRequest { it.fetchLibrary(libraryId) }
+        .makeRequest(idempotent = true) { it.fetchLibrary(libraryId) }
 
     suspend fun fetchAuthorItems(authorId: String): OperationResult<AuthorItemsResponse> =
       audioBookShelfApiService
-        .makeRequest {
+        .makeRequest(idempotent = true) {
           it.fetchAuthorLibraryItems(
             authorId = authorId,
           )
@@ -122,7 +122,7 @@ class AudioBookshelfRepository
       limit: Int,
     ): OperationResult<PodcastSearchResponse> =
       audioBookShelfApiService
-        .makeRequest {
+        .makeRequest(idempotent = true) {
           it.searchPodcasts(
             libraryId = libraryId,
             request = query,
@@ -136,7 +136,7 @@ class AudioBookshelfRepository
       limit: Int,
     ): OperationResult<LibrarySearchResponse> =
       audioBookShelfApiService
-        .makeRequest {
+        .makeRequest(idempotent = true) {
           it.searchLibraryItems(
             libraryId = libraryId,
             request = query,
@@ -229,7 +229,7 @@ class AudioBookshelfRepository
       collapseSeries: Boolean,
       progressVersion: Long?,
     ): OperationResult<LibraryItemsResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryItems(
           libraryId = libraryId,
           pageSize = pageSize,
@@ -247,7 +247,7 @@ class AudioBookshelfRepository
       pageSize: Int,
       pageNumber: Int,
     ): OperationResult<LibraryAuthorsResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryAuthors(
           libraryId = libraryId,
           limit = pageSize,
@@ -258,20 +258,20 @@ class AudioBookshelfRepository
       }
 
     suspend fun fetchLibraryStats(libraryId: String): OperationResult<LibraryStatsResponse> =
-      audioBookShelfApiService.makeRequest { it.fetchLibraryStats(libraryId = libraryId) }
+      audioBookShelfApiService.makeRequest(idempotent = true) { it.fetchLibraryStats(libraryId = libraryId) }
 
     suspend fun fetchLibraryNarrators(libraryId: String): OperationResult<LibraryNarratorsResponse> =
-      audioBookShelfApiService.makeRequest { it.fetchLibraryNarrators(libraryId = libraryId) }
+      audioBookShelfApiService.makeRequest(idempotent = true) { it.fetchLibraryNarrators(libraryId = libraryId) }
 
     suspend fun fetchLibraryPlaylists(libraryId: String): OperationResult<LibraryPlaylistsResponse> =
-      audioBookShelfApiService.makeRequest { it.fetchLibraryPlaylists(libraryId = libraryId) }
+      audioBookShelfApiService.makeRequest(idempotent = true) { it.fetchLibraryPlaylists(libraryId = libraryId) }
 
     suspend fun fetchAuthorImage(
       authorId: String,
       width: Int?,
     ): OperationResult<File> =
       audioBookShelfApiService
-        .makeRequest { it.getAuthorImage(authorId = authorId, width = width) }
+        .makeRequest(idempotent = true) { it.getAuthorImage(authorId = authorId, width = width) }
         .flatMap { response ->
           withContext(Dispatchers.IO) {
             response.use { writeBounded(it, "image of author $authorId") }
@@ -284,7 +284,7 @@ class AudioBookshelfRepository
       pageSize: Int,
       pageNumber: Int,
     ): OperationResult<LibraryItemsResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryItems(
           libraryId = libraryId,
           pageSize = pageSize,
@@ -303,7 +303,7 @@ class AudioBookshelfRepository
       direction: String,
     ): OperationResult<PodcastItemsResponse> =
       audioBookShelfApiService
-        .makeRequest {
+        .makeRequest(idempotent = true) {
           it.fetchPodcastItems(
             libraryId = libraryId,
             pageSize = pageSize,
@@ -314,14 +314,14 @@ class AudioBookshelfRepository
         }
 
     suspend fun fetchBook(itemId: String): OperationResult<BookResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryItem(
           itemId = itemId,
         )
       }
 
     suspend fun fetchPodcastItem(itemId: String): OperationResult<PodcastResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchPodcastEpisode(
           itemId = itemId,
         )
@@ -329,7 +329,7 @@ class AudioBookshelfRepository
 
     suspend fun fetchBookmarks(libraryItemId: String): OperationResult<BookmarksResponse> =
       audioBookShelfApiService
-        .makeRequest<BookmarksResponse> { it.fetchBookmarksForItem(libraryItemId) }
+        .makeRequest<BookmarksResponse>(idempotent = true) { it.fetchBookmarksForItem(libraryItemId) }
         .fold(
           onSuccess = { OperationResult.Success(it) },
           onFailure = {
@@ -364,26 +364,26 @@ class AudioBookshelfRepository
         }
 
     suspend fun fetchServerStatus(): OperationResult<ServerStatusResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchServerStatus()
       }
 
     suspend fun fetchPersonalizedFeed(libraryId: String): OperationResult<List<PersonalizedFeedResponse>> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchPersonalizedFeed(
           libraryId = libraryId,
         )
       }
 
     suspend fun fetchLibraryItemProgress(itemId: String): OperationResult<MediaProgressResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryItemProgress(
           itemId = itemId,
         )
       }
 
     suspend fun fetchLibraryItemProgressUncached(itemId: String): OperationResult<MediaProgressResponse> =
-      audioBookShelfApiService.makeRequest {
+      audioBookShelfApiService.makeRequest(idempotent = true) {
         it.fetchLibraryItemProgressUncached(
           itemId = itemId,
         )
@@ -391,7 +391,7 @@ class AudioBookshelfRepository
 
     suspend fun fetchUserInfoResponse(): OperationResult<UserResponse> =
       audioBookShelfApiService
-        .makeRequest { it.fetchUserState() }
+        .makeRequest(idempotent = true) { it.fetchUserState() }
         .map { UserResponse(it.mediaProgress) }
 
     suspend fun updateMediaProgress(
@@ -475,7 +475,7 @@ class AudioBookshelfRepository
       width: Int?,
     ): OperationResult<File> =
       audioBookShelfApiService
-        .makeRequest {
+        .makeRequest(idempotent = true) {
           when (width == null) {
             true -> it.getItemCover(itemId = itemId)
             false -> it.getItemCover(itemId = itemId, width)

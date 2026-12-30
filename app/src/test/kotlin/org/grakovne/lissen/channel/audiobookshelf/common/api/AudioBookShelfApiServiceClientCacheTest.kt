@@ -6,6 +6,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,10 +17,12 @@ import mockwebserver3.MockWebServer
 import okhttp3.Cache
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
 import org.grakovne.lissen.channel.audiobookshelf.Host
 import org.grakovne.lissen.channel.audiobookshelf.common.client.AudiobookshelfApiClient
 import org.grakovne.lissen.channel.audiobookshelf.common.converter.LoginResponseConverter
+import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.domain.UserAccount
@@ -37,6 +40,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import retrofit2.Response
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
 class AudioBookShelfApiServiceClientCacheTest {
@@ -61,7 +65,9 @@ class AudioBookShelfApiServiceClientCacheTest {
   fun setup() {
     coEvery { hostProvider.resolveHost() } returns Host.external("https://example.org")
     every { hostProvider.invalidateInternalHost() } just Runs
+    every { hostProvider.fallbackToExternalHost(any(), any()) } returns false
     every { hostProvider.hasAlternateHost() } returns false
+    every { session.getHost() } returns "https://example.org"
     every { session.getAccessToken() } returns "access-token"
     every { connection.getSslBypass() } returns false
     every { connection.getClientCertAlias() } returns null
@@ -408,5 +414,211 @@ class AudioBookShelfApiServiceClientCacheTest {
       }
 
       assertEquals(1, factoryCalls.get())
+    }
+
+  @Test
+  fun `idempotent request falls back to external host on NetworkError and retries once including 401 token refresh`() =
+    runTest {
+      val internalHost = Host.internal("http://192.168.1.5:13378/")
+      val externalHost = Host.external("https://example.org")
+      var currentHost = internalHost
+      var alternateAvailable = true
+
+      coEvery { hostProvider.resolveHost() } answers { currentHost }
+      every { hostProvider.hasAlternateHost() } answers { alternateAvailable }
+      every { hostProvider.fallbackToExternalHost(any(), any()) } answers {
+        currentHost = externalHost
+        alternateAvailable = false
+        true
+      }
+
+      val internalApi = mockk<AudiobookshelfApiClient>()
+      val externalApi = mockk<AudiobookshelfApiClient>()
+      service.clientFactory = { resolved ->
+        AudioBookShelfApiService.ChannelClients(
+          api = if (resolved == internalHost) internalApi else externalApi,
+          http = OkHttpClient.Builder().cache(apiHttpCache.cache).build(),
+        )
+      }
+
+      var currentAccess = "stale-token"
+      every { session.getAccessToken() } answers { currentAccess }
+      every { session.getRefreshToken() } returns "refresh-1"
+      every { session.saveAccessToken(any()) } answers { currentAccess = firstArg() }
+
+      coEvery { internalApi.fetchServerStatus() } throws IOException("LAN unreachable")
+      var externalCalls = 0
+      coEvery { externalApi.fetchServerStatus() } coAnswers {
+        externalCalls++
+        if (externalCalls == 1) {
+          Response.error(401, "".toResponseBody())
+        } else {
+          Response.success(mockk(relaxed = true))
+        }
+      }
+      coEvery { externalApi.refreshToken("refresh-1") } returns Response.success(mockk(relaxed = true))
+      every { loginResponseConverter.apply(any()) } returns
+        UserAccount(
+          token = "t",
+          accessToken = "fresh-token",
+          refreshToken = "refresh-2",
+          username = "u1",
+          preferredLibraryId = "lib1",
+        )
+
+      val result = service.makeRequest(idempotent = true) { it.fetchServerStatus() }
+
+      assertTrue(result is OperationResult.Success)
+      assertEquals(externalHost, currentHost)
+      assertEquals("fresh-token", currentAccess)
+      assertEquals(2, externalCalls)
+      verify(exactly = 1) { hostProvider.fallbackToExternalHost(internalHost, any()) }
+      verify(exactly = 0) { hostProvider.invalidateInternalHost() }
+    }
+
+  @Test
+  fun `idempotent request does not retry dead internal host when fallbackToExternalHost returns false`() =
+    runTest {
+      val internalHost = Host.internal("http://192.168.1.5:13378/")
+      coEvery { hostProvider.resolveHost() } returns internalHost
+      every { hostProvider.hasAlternateHost() } returns true
+      every { hostProvider.fallbackToExternalHost(internalHost, any()) } returns false
+
+      var calls = 0
+      val result =
+        service.makeRequest<String>(idempotent = true) {
+          calls++
+          throw IOException("offline LAN miss")
+        }
+
+      assertEquals(OperationResult.Error<String>(OperationError.NetworkError), result)
+      assertEquals(1, calls)
+      verify(exactly = 1) { hostProvider.fallbackToExternalHost(internalHost, any()) }
+    }
+
+  @Test
+  fun `createClients binds hasAlternateHost to INTERNAL resolvedHost so parallel LAN failures fail over to external`() =
+    runTest {
+      val deadLanServer = MockWebServer()
+      deadLanServer.start()
+      val lanUrl = deadLanServer.url("/").toString()
+      val externalServer = MockWebServer()
+      externalServer.start()
+      val externalUrl = externalServer.url("/").toString()
+
+      try {
+        every { session.getHost() } returns externalUrl
+        var currentHost = Host.internal(lanUrl)
+        var alternateAvailable = true
+        coEvery { hostProvider.resolveHost() } answers { currentHost }
+        every { hostProvider.hasAlternateHost() } answers { alternateAvailable }
+        every { hostProvider.fallbackToExternalHost(any(), any()) } answers {
+          currentHost = Host.external(externalUrl)
+          alternateAvailable = false
+          true
+        }
+
+        val realService =
+          AudioBookShelfApiService(
+            context = context,
+            hostProvider = hostProvider,
+            session = session,
+            connection = connection,
+            requestHeadersProvider = requestHeadersProvider,
+            loginResponseConverter = loginResponseConverter,
+            conditionalCache = conditionalCache,
+            networkService = networkService,
+            apiHttpCache = apiHttpCache,
+            refreshScope = RefreshScope(),
+          )
+
+        // Seed an old response into the shared disk HTTP cache under the LAN URL
+        deadLanServer.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Cache-Control", "private, max-age=1")
+            .body("""{"libraries":[{"id":"stale-lan-cache","name":"Stale","mediaType":"book","displayOrder":1}]}""")
+            .build(),
+        )
+        val seeded = realService.makeRequest(idempotent = true) { it.fetchLibraries() }
+        assertTrue(seeded is OperationResult.Success)
+        deadLanServer.close()
+
+        // Simulate sibling 1 flipping hasAlternateHost() -> false while sibling 2 uses cached INTERNAL client
+        alternateAvailable = false
+
+        externalServer.enqueue(
+          MockResponse
+            .Builder()
+            .code(200)
+            .addHeader("Content-Type", "application/json")
+            .body("""{"libraries":[{"id":"live-external","name":"Live External","mediaType":"book","displayOrder":1}]}""")
+            .build(),
+        )
+
+        val refreshScope = RefreshScope()
+        val freshService =
+          AudioBookShelfApiService(
+            context = context,
+            hostProvider = hostProvider,
+            session = session,
+            connection = connection,
+            requestHeadersProvider = requestHeadersProvider,
+            loginResponseConverter = loginResponseConverter,
+            conditionalCache = conditionalCache,
+            networkService = networkService,
+            apiHttpCache = apiHttpCache,
+            refreshScope = refreshScope,
+          )
+        currentHost = Host.internal(lanUrl)
+        // Even if hostProvider.hasAlternateHost() was already flipped to false by a concurrent request,
+        // the INTERNAL client's OfflineFallbackInterceptor must rethrow IOException so executeWithRetry fails over to external!
+        alternateAvailable = false
+
+        val failover = refreshScope.revalidating { freshService.makeRequest(idempotent = true) { it.fetchLibraries() } }
+        assertTrue(failover is OperationResult.Success, "Expected failover to live external, got $failover")
+        assertEquals(
+          "live-external",
+          (failover as OperationResult.Success)
+            .data
+            .libraries
+            .single()
+            .id,
+        )
+      } finally {
+        runCatching { deadLanServer.close() }
+        runCatching { externalServer.close() }
+      }
+    }
+
+  @Test
+  fun `non-idempotent request pins external host on NetworkError without replaying the call`() =
+    runTest {
+      val internalHost = Host.internal("http://192.168.1.5:13378/")
+      val externalHost = Host.external("https://example.org")
+      var currentHost = internalHost
+      var alternateAvailable = true
+
+      coEvery { hostProvider.resolveHost() } answers { currentHost }
+      every { hostProvider.hasAlternateHost() } answers { alternateAvailable }
+      every { hostProvider.fallbackToExternalHost(any(), any()) } answers {
+        currentHost = externalHost
+        alternateAvailable = false
+        true
+      }
+
+      var calls = 0
+      val result =
+        service.makeRequest<String> {
+          calls++
+          throw IOException("LAN write broken")
+        }
+
+      assertEquals(OperationResult.Error<String>(OperationError.NetworkError), result)
+      assertEquals(1, calls)
+      assertEquals(externalHost, currentHost)
+      verify(exactly = 1) { hostProvider.fallbackToExternalHost(internalHost, any()) }
     }
 }

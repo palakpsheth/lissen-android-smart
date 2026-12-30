@@ -20,6 +20,8 @@ class LibraryPreferences
   constructor(
     private val store: SecurePreferenceStore,
   ) {
+    val preferredLibraryIdFlow: Flow<String?> =
+      store.asFlow(KEY_PREFERRED_LIBRARY_ID, ::activeLibraryId)
     val preferredLibraryTypeFlow: Flow<LibraryType> =
       store.asFlow(KEY_PREFERRED_LIBRARY_TYPE, ::getPreferredLibraryType)
     val hideCompletedFlow: Flow<Boolean> = store.asFlow(KEY_HIDE_COMPLETED, ::getHideCompleted)
@@ -29,7 +31,7 @@ class LibraryPreferences
     val libraryGroupingFlow: Flow<LibraryGrouping> =
       combine(
         store.asFlow(KEY_LIBRARY_GROUPINGS, ::getLibraryGroupings),
-        store.asFlow(KEY_PREFERRED_LIBRARY_ID, ::activeLibraryId),
+        preferredLibraryIdFlow,
       ) { groupings, libraryId -> groupings.groupingOf(libraryId) }
 
     val libraryOrderingsFlow: Flow<Map<LibraryGrouping, LibraryOrderingConfiguration>> =

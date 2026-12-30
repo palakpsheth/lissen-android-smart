@@ -15,7 +15,6 @@ import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.common.ensureSrgb
 import org.grakovne.lissen.content.cache.common.withBlur
-import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
 import org.grakovne.lissen.ui.components.AuthorCoverFetcherFactory
 import org.grakovne.lissen.ui.components.AuthorCoverKey
 import org.grakovne.lissen.ui.components.AuthorCoverKeyer
@@ -51,14 +50,13 @@ class CachedCoverProviderTest {
   fun `AuthorCoverFetcher forwards updatedAt to mediaChannel fetchAuthorCover`(
     @TempDir dir: File,
   ) = runBlocking {
-    val localCache = mockk<LocalCacheRepository>(relaxed = true)
     val mediaProvider = mockk<LissenMediaProvider>(relaxed = true)
     val options = Options(context = mockk(relaxed = true))
     val file = File(dir, "portrait.jpg").apply { writeText("JPEG1") }
     coEvery { mediaProvider.fetchAuthorCover("aut-1", 42_000L) } returns OperationResult.Success(file)
 
     val fetcher =
-      AuthorCoverFetcherFactory(localCache, mediaProvider)
+      AuthorCoverFetcherFactory(mediaProvider)
         .create(AuthorCoverKey("aut-1", 42_000L), options, mockk(relaxed = true))
     fetcher.fetch()
 

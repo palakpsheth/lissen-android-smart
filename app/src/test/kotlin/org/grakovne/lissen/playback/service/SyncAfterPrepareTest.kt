@@ -70,8 +70,9 @@ class SyncAfterPrepareTest {
     every { events.contains(any()) } returns true
 
     every { sessionPreferences.getDeviceId() } returns "device"
-    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
-    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
+    every { mediaProvider.isLocalPlaybackPreferred(any(), any()) } returns false
+    coEvery { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(Unit)
+    coEvery { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) } returns OperationResult.Success(session)
 
     service =
       PlaybackSynchronizationService(player, mediaProvider, sessionPreferences, syncState).apply {
@@ -94,8 +95,8 @@ class SyncAfterPrepareTest {
     playerEvent()
     playerEvent()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
   }
 
   @Test
@@ -103,7 +104,7 @@ class SyncAfterPrepareTest {
     playWhenReady = true
     playerEvent()
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, PlaybackProgress(10.123, 10.123), any()) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, PlaybackProgress(10.123, 10.123), any(), false) }
   }
 
   @Test
@@ -111,7 +112,7 @@ class SyncAfterPrepareTest {
     seek(5_000L)
     scheduler.runCurrent()
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, PlaybackProgress(5.0, 5.0), any()) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, PlaybackProgress(5.0, 5.0), any(), false) }
   }
 
   @Test
@@ -119,8 +120,8 @@ class SyncAfterPrepareTest {
     discontinuity(positionMs + 50L, Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
     playerEvent()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
   }
 
   @Test
@@ -128,8 +129,8 @@ class SyncAfterPrepareTest {
     discontinuity(7_000L, Player.DISCONTINUITY_REASON_REMOVE)
     playerEvent()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any()) }
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(any(), any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
   }
 
   @Test
@@ -139,7 +140,7 @@ class SyncAfterPrepareTest {
     playWhenReady = false
     playerEvent()
 
-    coVerify(exactly = 2) { mediaProvider.syncProgress(session, item, 0, any(), any()) }
+    coVerify(exactly = 2) { mediaProvider.syncProgress(session, item, 0, any(), any(), false) }
   }
 
   @Test
@@ -152,7 +153,7 @@ class SyncAfterPrepareTest {
     positionMs = 3_000L
     playerEvent()
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), any()) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, item, 0, any(), any(), false) }
   }
 
   @Test
@@ -162,12 +163,12 @@ class SyncAfterPrepareTest {
     service.startPlaybackSynchronization(opened)
     playerEvent()
 
-    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.syncProgress(any(), any(), any(), any(), any(), any()) }
 
     playWhenReady = true
     playerEvent()
 
-    coVerify(exactly = 1) { mediaProvider.syncProgress(session, opened, 1, PlaybackProgress(30.0, 30.0), any()) }
+    coVerify(exactly = 1) { mediaProvider.syncProgress(session, opened, 1, PlaybackProgress(30.0, 30.0), any(), false) }
   }
 
   @Test
@@ -180,7 +181,23 @@ class SyncAfterPrepareTest {
     service.startPlaybackSynchronization(other)
     playerEvent()
 
-    coVerify(exactly = 0) { mediaProvider.startPlayback(other.id, any(), any(), any(), any()) }
+    coVerify(exactly = 0) { mediaProvider.startPlayback(other.id, any(), any(), any(), any(), any()) }
+  }
+
+  @Test
+  fun `downloaded chapter adopts preferred local session without retrying remote upgrades`() {
+    val localSession = PlaybackSession.local(item.id)
+    every { mediaProvider.isLocalPlaybackPreferred(item, 0) } returns true
+    coEvery { mediaProvider.startPlayback(item.id, any(), any(), any(), any(), preferLocal = true) } returns
+      OperationResult.Success(localSession)
+
+    playWhenReady = true
+    playerEvent()
+    positionMs = 15_000L
+    playerEvent()
+
+    coVerify(exactly = 1) { mediaProvider.startPlayback(item.id, "c0", any(), "device", item.libraryType, preferLocal = true) }
+    coVerify(exactly = 2) { mediaProvider.syncProgress(localSession, item, 0, any(), any(), false) }
   }
 
   private fun seek(toMs: Long) {

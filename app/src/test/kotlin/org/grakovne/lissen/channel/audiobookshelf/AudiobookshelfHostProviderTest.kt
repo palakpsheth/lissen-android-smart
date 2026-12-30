@@ -337,6 +337,83 @@ class AudiobookshelfHostProviderTest {
     assertEquals(Host.external(external), provider.provideHost())
   }
 
+  @Test
+  fun `fallbackToExternalHost pins external host without re-probing internal route until network changes`() {
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertTrue(provider.hasAlternateHost())
+    assertProbed(times = 1)
+
+    assertTrue(provider.fallbackToExternalHost())
+
+    assertFalse(provider.hasAlternateHost())
+    assertEquals(Host.external(external), provider.provideHost())
+    repeat(3) {
+      assertEquals(Host.external(external), resolveHost())
+    }
+    assertProbed(times = 1)
+    assertFalse(provider.fallbackToExternalHost())
+
+    every { networkService.getNetworkGeneration() } returns 2L
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertProbed(times = 2)
+  }
+
+  @Test
+  fun `fallbackToExternalHost preserves cached internal host and returns false while offline`() {
+    assertEquals(Host.internal(route.route), resolveHost())
+
+    every { networkService.isNetworkAvailable() } returns false
+    assertFalse(provider.fallbackToExternalHost())
+
+    assertEquals(Host.internal(route.route), provider.provideHost())
+    assertEquals(Host.internal(route.route), resolveHost())
+    assertProbed(times = 1)
+  }
+
+  @Test
+  fun `fallbackToExternalHost rejects stale generation or mismatched host and never logs raw URLs`() {
+    val internalHost = Host.internal(route.route)
+    assertEquals(internalHost, resolveHost())
+
+    // Network generation advances to 2 and freshly probes healthy INTERNAL
+    every { networkService.getNetworkGeneration() } returns 2L
+    assertEquals(internalHost, resolveHost())
+    assertProbed(times = 2)
+
+    // Delayed timeout from generation 1 must NOT clobber generation 2's INTERNAL decision
+    assertFalse(provider.fallbackToExternalHost(failedHost = internalHost, failedGeneration = 1L))
+    assertEquals(internalHost, provider.provideHost())
+
+    // Mismatched failedHost must NOT clobber current decision
+    assertFalse(provider.fallbackToExternalHost(failedHost = Host.internal("http://192.168.1.99:13378/"), failedGeneration = 2L))
+    assertEquals(internalHost, provider.provideHost())
+
+    // Log capture check: fallback log line must contain zero raw URLs
+    val loggedMessages = mutableListOf<String>()
+    val tree =
+      object : timber.log.Timber.Tree() {
+        override fun log(
+          priority: Int,
+          tag: String?,
+          message: String,
+          t: Throwable?,
+        ) {
+          loggedMessages += message
+        }
+      }
+    timber.log.Timber.plant(tree)
+    try {
+      assertTrue(provider.fallbackToExternalHost(failedHost = internalHost, failedGeneration = 2L))
+      // Concurrent sibling from same generation 2 also gets true so its idempotent GET retries external without extra log
+      assertTrue(provider.fallbackToExternalHost(failedHost = internalHost, failedGeneration = 2L))
+      assertEquals(Host.external(external), provider.provideHost())
+      assertEquals(listOf("Falling back from internal host to external host"), loggedMessages)
+      assertTrue(loggedMessages.none { it.contains("192.168") || it.contains("external.example") })
+    } finally {
+      timber.log.Timber.uproot(tree)
+    }
+  }
+
   private fun resolveHost(): Host? = runBlocking { provider.resolveHost() }
 
   private fun reprobeHost(): Host? = runBlocking { provider.reprobeHost() }

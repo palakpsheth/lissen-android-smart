@@ -88,8 +88,19 @@ class PlaybackService : MediaLibraryService() {
       playbackEventBus.commands.collect { command ->
         when (command) {
           is PlaybackCommand.PreparePlayback -> {
-            Timber.d("Command received: PREPARE_PLAYBACK bookId=${command.book.id}")
-            preparePlayback(command.book)
+            if (command.refreshOnly) {
+              Timber.d("Command received: PREPARE_PLAYBACK (refreshOnly) bookId=${command.book.id}")
+              playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = command.suppressBackgroundSeek)
+            } else {
+              Timber.d(
+                "Command received: PREPARE_PLAYBACK bookId=${command.book.id}, reconcileInBackground=${command.reconcileInBackground}",
+              )
+              preparePlayback(
+                book = command.book,
+                reconcileInBackground = command.reconcileInBackground,
+                suppressBackgroundSeek = command.suppressBackgroundSeek,
+              )
+            }
           }
 
           is PlaybackCommand.SetTimer -> {
@@ -178,7 +189,11 @@ class PlaybackService : MediaLibraryService() {
   }
 
   @OptIn(UnstableApi::class)
-  private suspend fun preparePlayback(book: DetailedItem) {
+  private suspend fun preparePlayback(
+    book: DetailedItem,
+    reconcileInBackground: Boolean = false,
+    suppressBackgroundSeek: Boolean = false,
+  ) {
     smartSleepTimerService.cancelPendingExpiry()
     ambientTailController.cancelWithoutRestore()
     exoPlayer.playWhenReady = false
@@ -189,6 +204,9 @@ class PlaybackService : MediaLibraryService() {
 
         withContext(Dispatchers.Main) {
           playbackSynchronizationService.startPlaybackSynchronization(book)
+          if (reconcileInBackground) {
+            playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = suppressBackgroundSeek)
+          }
         }
       } else {
         val itemsWithPosition = bookToChapterMediaItems(book)
@@ -201,6 +219,9 @@ class PlaybackService : MediaLibraryService() {
           // same main task as the queue swap, so no player event combines the old queue with the new item
           // after the seek, so it does not engage the item
           playbackSynchronizationService.startPlaybackSynchronization(book)
+          if (reconcileInBackground) {
+            playbackSynchronizationService.requestBackgroundRefresh(suppressSeek = suppressBackgroundSeek)
+          }
         }
       }
 

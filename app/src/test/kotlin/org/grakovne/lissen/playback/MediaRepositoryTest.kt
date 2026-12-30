@@ -2159,6 +2159,115 @@ class MediaRepositoryTest {
       }
 
     @Test
+    fun `preparePlayback uses downloaded book or stored lastPlayingItem audiobook immediately and reconciles in background`() =
+      runTest {
+        val commands = mutableListOf<PlaybackCommand>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) { eventBus.commands.collect { commands.add(it) } }
+        every { mediaChannel.isForceCacheEnabled() } returns false
+
+        // 1. Non-downloaded audiobook matching lastPlayingItem prepares immediately in 0 ms without calling fetchBook
+        val storedAudiobook =
+          podcast(id = "audiobook-1", progress = progress(42.0)).copy(
+            libraryType = org.grakovne.lissen.domain.LibraryType.LIBRARY,
+            localProvided = true,
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 30.0, publishedAt = 1L, available = true),
+                chapter(id = "c1", index = 1, duration = 40.0, publishedAt = 2L, available = false),
+              ),
+          )
+        every { preferences.getLastPlayingItem() } returns storedAudiobook
+        coEvery { mediaChannel.fetchCachedBookPrepared("audiobook-1") } returns null
+        coEvery { mediaChannel.withLatestProgress(any()) } answers { firstArg() }
+
+        assertTrue(repository.preparePlayback("audiobook-1", org.grakovne.lissen.domain.LibraryType.LIBRARY, chapterId = "c1"))
+        coVerify(exactly = 0) { mediaChannel.fetchBook("audiobook-1", any()) }
+        val preparedBook = repository.playingBook.value!!
+        assertFalse(preparedBook.localProvided)
+        assertTrue(preparedBook.chapters.all { it.available })
+        assertTrue(
+          commands.any {
+            it is PlaybackCommand.PreparePlayback &&
+              it.book.id == "audiobook-1" &&
+              it.reconcileInBackground &&
+              it.suppressBackgroundSeek
+          },
+        )
+
+        // 2. Same-book re-prepare triggers background refresh command when not in Force Cache
+        commands.clear()
+        eventBus.emit(PlaybackEvent.PlaybackReady("audiobook-1"))
+        assertTrue(repository.preparePlayback("audiobook-1", org.grakovne.lissen.domain.LibraryType.LIBRARY))
+        assertTrue(
+          commands.any {
+            it is PlaybackCommand.PreparePlayback &&
+              it.book.id == "audiobook-1" &&
+              it.reconcileInBackground &&
+              it.refreshOnly &&
+              !it.suppressBackgroundSeek
+          },
+        )
+
+        // 3. Non-downloaded podcast stays network-first online even if stored in lastPlayingItem
+        val storedPodcast = podcast(id = "pod-online", progress = progress(10.0))
+        val freshPodcast = podcast(id = "pod-online", progress = progress(50.0))
+        every { preferences.getLastPlayingItem() } returns storedPodcast
+        coEvery { mediaChannel.fetchCachedBookPrepared("pod-online") } returns null
+        coEvery { mediaChannel.fetchBook("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST) } returns
+          OperationResult.Success(freshPodcast)
+
+        assertTrue(repository.preparePlayback("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-online", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          50.0,
+          repository.playingBook.value
+            ?.progress
+            ?.currentTime,
+        )
+
+        // 4. Downloaded podcast also bypasses fetchCachedBookPrepared when online (!forceCache && !isOffline), but uses cache when offline
+        val cachedDownloadedPodcast =
+          podcast(
+            id = "pod-cached",
+            chapters = listOf(chapter(id = "ep1", index = 0, duration = 60.0, publishedAt = 1L)),
+          ).copy(localProvided = true)
+        val serverPodcastWithNewEpisode =
+          podcast(
+            id = "pod-cached",
+            chapters =
+              listOf(
+                chapter(id = "ep1", index = 0, duration = 60.0, publishedAt = 1L),
+                chapter(id = "ep2", index = 1, duration = 60.0, publishedAt = 2L),
+              ),
+          )
+        every { mediaChannel.isOffline() } returns false
+        coEvery { mediaChannel.fetchCachedBookPrepared("pod-cached") } returns cachedDownloadedPodcast
+        coEvery { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) } returns
+          OperationResult.Success(serverPodcastWithNewEpisode)
+
+        assertTrue(repository.preparePlayback("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          listOf("ep1", "ep2"),
+          repository.playingBook.value
+            ?.chapters
+            ?.map { it.id },
+        )
+
+        every { mediaChannel.isOffline() } returns true
+        assertTrue(repository.preparePlayback("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST))
+        coVerify(exactly = 1) { mediaChannel.fetchBook("pod-cached", org.grakovne.lissen.domain.LibraryType.PODCAST) }
+        assertEquals(
+          listOf("ep1"),
+          repository.playingBook.value
+            ?.chapters
+            ?.map { it.id },
+        )
+
+        collectJob.cancel()
+      }
+
+    @Test
     fun `the mark is set at the playing position and does not touch playback`() =
       runTest {
         val item = podcast(progress = progress(35.0))
@@ -2179,6 +2288,121 @@ class MediaRepositoryTest {
 
         coVerify(exactly = 0) { mediaChannel.setFinished(any(), any(), any()) }
         coVerify(exactly = 0) { mediaChannel.updateFinished(any()) }
+      }
+  }
+
+  @Nested
+  inner class BackgroundReconciliation {
+    @Test
+    fun `reconciled paused book updates metadata without readiness flicker and preserves position across PlaybackReady for paused seeks`() =
+      runTest {
+        playing(podcast(progress = progress(10.0)), playing = false)
+        clearMocks(preferences, answers = false)
+
+        val reconciled =
+          podcast(
+            progress = progress(85.0),
+            chapters =
+              listOf(
+                chapter(id = "c0", index = 0, duration = 30.0, publishedAt = 1L),
+                chapter(id = "c1", index = 1, duration = 40.0, publishedAt = 2L),
+                chapter(id = "c2", index = 2, duration = 50.0, publishedAt = 3L),
+                chapter(id = "c3", index = 3, duration = 60.0, publishedAt = 4L),
+              ),
+          )
+
+        repository.applyBackgroundReconciledBook(reconciled)
+
+        assertEquals(reconciled, repository.playingBook.value)
+        assertEquals(85.0, repository.totalPosition.value)
+        assertEquals(2, repository.currentChapterIndex.value)
+        assertEquals(15.0, repository.currentChapterPosition.value)
+        assertEquals(50.0, repository.currentChapterDuration.value)
+        assertTrue(repository.isPlaybackReady.value)
+        verify(exactly = 1) { preferences.savePlayingItem(reconciled) }
+        assertEquals(
+          PlaybackCommand.PreparePlayback(
+            book = reconciled,
+            reconcileInBackground = false,
+            suppressBackgroundSeek = true,
+          ),
+          eventBus.commands.first(),
+        )
+
+        eventBus.emit(PlaybackEvent.PlaybackReady("podcast"))
+
+        assertTrue(repository.isPlaybackReady.value)
+        assertFalse(repository.isPlaying.value)
+        assertEquals(85.0, repository.totalPosition.value)
+        assertEquals(2, repository.currentChapterIndex.value)
+
+        repository.forward()
+        assertEquals(listOf("seekTo(2, 45000)"), player.calls)
+        assertEquals(115.0, repository.totalPosition.value)
+
+        player.calls.clear()
+        repository.nextTrack()
+        assertEquals(listOf("seekTo(3, 0)"), player.calls)
+        assertEquals(120.0, repository.totalPosition.value)
+        assertEquals(3, repository.currentChapterIndex.value)
+      }
+
+    @Test
+    fun `reconciled paused book retargets ChaptersTimerOption when chapter IDs change`() =
+      runTest {
+        playing(fourChapterBook(at = 0.0), playing = false)
+        repository.updateTimer(ChaptersTimerOption(2))
+        assertEquals(PlaybackCommand.SetTimer(70.0, ChaptersTimerOption(2)), eventBus.commands.first())
+
+        val rechaptered =
+          podcast(
+            progress = progress(5.0),
+            chapters =
+              listOf(
+                chapter(id = "n0", index = 0, duration = 20.0, publishedAt = 1L),
+                chapter(id = "n1", index = 1, duration = 30.0, publishedAt = 2L),
+                chapter(id = "n2", index = 2, duration = 40.0, publishedAt = 3L),
+              ),
+          )
+
+        repository.applyBackgroundReconciledBook(rechaptered)
+
+        assertEquals(
+          listOf(
+            PlaybackCommand.PreparePlayback(
+              book = rechaptered,
+              reconcileInBackground = false,
+              suppressBackgroundSeek = true,
+            ),
+            PlaybackCommand.SetTimer(45.0, ChaptersTimerOption(2)),
+          ),
+          listOf(eventBus.commands.first(), eventBus.commands.first()),
+        )
+        assertEquals(ChaptersTimerOption(2), repository.timerOption.value)
+      }
+
+    @Test
+    fun `reconciled paused book adjusts ChaptersTimerOption on position advance when chapter IDs are unchanged`() =
+      runTest {
+        playing(fourChapterBook(at = 0.0), playing = false)
+        repository.updateTimer(ChaptersTimerOption(3))
+        assertEquals(PlaybackCommand.SetTimer(120.0, ChaptersTimerOption(3)), eventBus.commands.first())
+
+        val advanced = fourChapterBook(at = 40.0)
+        repository.applyBackgroundReconciledBook(advanced)
+
+        assertEquals(
+          listOf(
+            PlaybackCommand.PreparePlayback(
+              book = advanced,
+              reconcileInBackground = false,
+              suppressBackgroundSeek = true,
+            ),
+            PlaybackCommand.SetTimer(80.0, ChaptersTimerOption(2)),
+          ),
+          listOf(eventBus.commands.first(), eventBus.commands.first()),
+        )
+        assertEquals(ChaptersTimerOption(2), repository.timerOption.value)
       }
   }
 }

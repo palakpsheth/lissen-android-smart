@@ -1,11 +1,14 @@
 package org.grakovne.lissen.content.outbox
 
+import androidx.room.withTransaction
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
 import io.mockk.slot
+import io.mockk.unmockkAll
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,17 +26,33 @@ import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.common.moshi
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
+import org.grakovne.lissen.content.cache.persistent.LocalCacheStorage
+import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedBookmarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedFinishedMarkRepository
+import org.grakovne.lissen.content.cache.persistent.api.CachedLibraryRepository
+import org.grakovne.lissen.content.cache.persistent.api.CatalogRepository
+import org.grakovne.lissen.content.cache.persistent.api.OfflineSessionRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.persistent.dao.PendingActionDao
+import org.grakovne.lissen.content.cache.persistent.entity.PendingActionEntity
 import org.grakovne.lissen.content.cache.temporary.CachedFinishedMarkProvider
 import org.grakovne.lissen.domain.Bookmark
 import org.grakovne.lissen.domain.BookmarkPayload
 import org.grakovne.lissen.domain.BookmarkSyncState
 import org.grakovne.lissen.domain.CreateBookmarkRequest
+import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.FinishedMark
+import org.grakovne.lissen.domain.FinishedMarkSyncState
+import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.OfflineSession
 import org.grakovne.lissen.domain.PendingAction
 import org.grakovne.lissen.domain.PendingActionState
 import org.grakovne.lissen.domain.PendingActionType
+import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
 import org.grakovne.lissen.domain.PlaybackSessionSource
+import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.ProgressUpdatePayload
 import org.grakovne.lissen.domain.UpdateMediaProgressRequest
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
@@ -81,6 +100,12 @@ class PendingActionProcessorTest {
     }
     coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(any(), any()) } coAnswers {
       secondArg<suspend () -> Any?>().invoke()
+    }
+    coEvery { offlineSessionSyncService.uploadOnceWithIds(any()) } coAnswers {
+      offlineSessionSyncService.uploadOnce(firstArg()) to emptySet()
+    }
+    coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) } coAnswers {
+      offlineSessionSyncService.uploadOnceWithIds(firstArg())
     }
 
     processor =
@@ -256,17 +281,7 @@ class PendingActionProcessorTest {
   @Test
   fun `offline session handler excludes the active local session`() =
     runTest {
-      val action =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
-          updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
-        )
+      val action = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 1L, updatedAt = 1L, actionUpdatedAt = 1L)
       syncState.update { state ->
         state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
       }
@@ -283,26 +298,20 @@ class PendingActionProcessorTest {
   fun `offline session permanent failure marks non-active rows blocked`() =
     runTest {
       val activeAction =
-        PendingAction(
-          id = "offline_session:active-session",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
+        offlineSessionAction(
+          id = "active-session",
+          libraryItemId = "b1",
+          startedAt = 1L,
           updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
+          actionUpdatedAt = 1L,
         )
       val staleAction =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 2L,
+        offlineSessionAction(
+          id = "s1",
+          libraryItemId = "b1",
+          startedAt = 2L,
           updatedAt = 2L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
+          actionUpdatedAt = 2L,
         )
       syncState.update { state ->
         state.copy(session = PlaybackSession("active-session", "b1", PlaybackSessionSource.LOCAL))
@@ -537,27 +546,13 @@ class PendingActionProcessorTest {
   @Test
   fun `pending marks upload after offline sessions and retry with exponential backoff reset on clean pass or cancelDrain`() =
     runTest {
-      val offlineAction =
-        PendingAction(
-          id = "offline_session:s1",
-          type = PendingActionType.OFFLINE_SESSION,
-          payload = "{}",
-          createdAt = 1L,
-          updatedAt = 1L,
-          attempts = 0,
-          lastError = null,
-          state = PendingActionState.PENDING,
-        )
-      coEvery { pendingActions.fetchPending() } returnsMany
-        listOf(
-          listOf(offlineAction),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-          emptyList(),
-        )
-      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } returns OfflineSessionUploadResult.Acknowledged
+      val offlineAction = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 1L, updatedAt = 1L, actionUpdatedAt = 1L)
+      var pendingRows = listOf(offlineAction)
+      coEvery { pendingActions.fetchPending() } answers { pendingRows }
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } answers {
+        pendingRows = emptyList()
+        OfflineSessionUploadResult.Acknowledged
+      }
       coEvery { mediaProvider.uploadFinishedMarks() } returnsMany
         listOf(
           listOf(OperationError.NetworkError),
@@ -759,5 +754,397 @@ class PendingActionProcessorTest {
       coVerify(exactly = 0) { mediaProvider.updateMediaProgress("b2", any()) }
       coVerify(exactly = 1) { pendingActions.deleteIfUnchanged("progress:b1", 1L) }
       coVerify(exactly = 0) { pendingActions.deleteIfUnchanged("progress:b2", any()) }
+    }
+
+  private fun positionAction(
+    payload: ProgressUpdatePayload,
+    createdAt: Long = 1L,
+    updatedAt: Long = createdAt,
+  ) = PendingAction(
+    id = PendingActionRepository.positionActionId(payload.libraryItemId),
+    type = PendingActionType.PROGRESS_UPDATE,
+    payload = moshi.adapter(ProgressUpdatePayload::class.java).toJson(payload),
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+    attempts = 0,
+    lastError = null,
+    state = PendingActionState.PENDING,
+  )
+
+  private fun offlineSessionAction(
+    id: String,
+    libraryItemId: String,
+    startedAt: Long = 10L,
+    updatedAt: Long = 20L,
+    actionUpdatedAt: Long = updatedAt,
+  ): PendingAction {
+    val session =
+      OfflineSession(
+        id = id,
+        libraryItemId = libraryItemId,
+        episodeId = null,
+        libraryType = LibraryType.LIBRARY,
+        displayTitle = "Book",
+        displayAuthor = "Author",
+        duration = 600.0,
+        startTime = 0.0,
+        currentTime = 120.0,
+        timeListening = 120.0,
+        startedAt = startedAt,
+        updatedAt = updatedAt,
+      )
+    return PendingAction(
+      id = PendingActionRepository.offlineSessionActionId(id),
+      type = PendingActionType.OFFLINE_SESSION,
+      payload = moshi.adapter(OfflineSession::class.java).toJson(session),
+      createdAt = startedAt,
+      updatedAt = actionUpdatedAt,
+      attempts = 0,
+      lastError = null,
+      state = PendingActionState.PENDING,
+    )
+  }
+
+  @Test
+  fun `drainOnce processes offline sessions before position updates and calls expectReset with duration`() =
+    runTest {
+      val manualRow = progressAction(ProgressUpdatePayload("b-manual", isFinished = true), updatedAt = 10L)
+      val posRow =
+        positionAction(
+          ProgressUpdatePayload("b1", currentTime = 240.0, progress = 0.4, duration = 600.0),
+          createdAt = 50L,
+          updatedAt = 50L,
+        )
+      val offlineRow = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 20L, updatedAt = 40L, actionUpdatedAt = 40L)
+
+      var remaining = listOf(manualRow, posRow, offlineRow)
+      coEvery { pendingActions.fetchPending() } answers { remaining }
+      coEvery { offlineSessionSyncService.uploadOnceWithIds(excluding = null) } answers {
+        remaining = remaining.filterNot { it.id == offlineRow.id }
+        OfflineSessionUploadResult.Acknowledged to setOf("b1")
+      }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } returns OperationResult.Success(Unit)
+
+      assertNull(processor.drainOnce())
+
+      coVerifyOrder {
+        mediaProvider.batchUpdateMediaProgress(
+          listOf(UpdateMediaProgressRequest(libraryItemId = "b-manual", isFinished = true)),
+        )
+        offlineSessionSyncService.uploadOnceWithIds(excluding = null)
+        cachedFinishedMarkProvider.expectReset("b1", any())
+        mediaProvider.batchUpdateMediaProgress(
+          listOf(
+            UpdateMediaProgressRequest(
+              libraryItemId = "b1",
+              currentTime = 240.0,
+              progress = 0.4,
+              duration = 600.0,
+            ),
+          ),
+        )
+        mediaProvider.uploadFinishedMarks()
+      }
+      coVerify { progressChangeNotifier.notify(setOf("b1")) }
+    }
+
+  @Test
+  fun `processProgressSlice skips and deletes position update when a newer offline session exists for that book`() =
+    runTest {
+      val posRow =
+        positionAction(
+          ProgressUpdatePayload("b1", currentTime = 100.0, progress = 0.2, duration = 500.0),
+          createdAt = 100L,
+          updatedAt = 100L,
+        )
+      val activeNewerOffline =
+        offlineSessionAction(
+          id = "active-s",
+          libraryItemId = "b1",
+          startedAt = 80L,
+          updatedAt = 200L,
+          actionUpdatedAt = 200L,
+        )
+
+      syncState.update { state ->
+        state.copy(session = PlaybackSession("active-s", "b1", PlaybackSessionSource.LOCAL))
+      }
+      coEvery { pendingActions.fetchPending() } returns listOf(posRow, activeNewerOffline)
+      coEvery { offlineSessionSyncService.uploadOnceWithIds(excluding = "active-s") } returns
+        (OfflineSessionUploadResult.Acknowledged to emptySet())
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) { pendingActions.deleteIfUnchanged("position:b1", 100L) }
+      coVerify(exactly = 0) { cachedFinishedMarkProvider.expectReset("b1", any()) }
+      coVerify(exactly = 0) { mediaProvider.batchUpdateMediaProgress(any()) }
+      coVerify(exactly = 0) { mediaProvider.updateMediaProgress(any(), any()) }
+    }
+
+  @Test
+  fun `processOfflineSessions acquires withBookProgressAccess for eligible books and flushes invalidation on success`() =
+    runTest {
+      val activeOffline = offlineSessionAction(id = "active-s", libraryItemId = "b-active")
+      val eligibleOffline = offlineSessionAction(id = "s-done", libraryItemId = "b-done")
+      val lockedBookIds = slot<Collection<String>>()
+
+      syncState.update { state ->
+        state.copy(session = PlaybackSession("active-s", "b-active", PlaybackSessionSource.LOCAL))
+      }
+      coEvery { pendingActions.fetchPending() } returns listOf(activeOffline, eligibleOffline)
+      coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(capture(lockedBookIds), any()) } coAnswers {
+        secondArg<suspend () -> Any?>().invoke()
+      }
+      coEvery { offlineSessionSyncService.uploadOnceWithIds(excluding = "active-s") } returns
+        (OfflineSessionUploadResult.Acknowledged to setOf("b-done"))
+
+      assertNull(processor.drainOnce())
+
+      assertEquals(setOf("b-done"), lockedBookIds.captured.toSet())
+      coVerifyOrder {
+        mediaProvider.invalidateProgressCache()
+        progressChangeNotifier.notify(setOf("b-done"))
+      }
+    }
+
+  @Test
+  fun `LocalCacheRepository enqueuePositionSync honors manual progress and pending finished marks`() =
+    runTest {
+      mockkStatic("androidx.room.RoomDatabaseKt")
+      try {
+        val daoRows = linkedMapOf<String, PendingActionEntity>()
+        val dao = mockk<PendingActionDao>(relaxed = true)
+        val finishedMarks = mockk<CachedFinishedMarkRepository>(relaxed = true)
+        val db = mockk<LocalCacheStorage>(relaxed = true)
+        val gate = OutboxGate()
+        val pendingRepo = PendingActionRepository(dao, gate)
+        val offlineRepo = OfflineSessionRepository(pendingRepo)
+
+        coEvery { db.withTransaction(captureCoroutine<suspend () -> Any?>()) } coAnswers {
+          coroutine<suspend () -> Any?>().captured.invoke()
+        }
+        coEvery { dao.fetchById(any()) } answers { daoRows[firstArg()] }
+        coEvery { dao.upsert(any()) } answers {
+          val entity = firstArg<PendingActionEntity>()
+          daoRows[entity.id] = entity
+        }
+        coEvery { dao.delete(any()) } answers {
+          if (daoRows.remove(firstArg()) != null) 1 else 0
+        }
+
+        val repo =
+          LocalCacheRepository(
+            cachedBookRepository = mockk<CachedBookRepository>(relaxed = true),
+            cachedLibraryRepository = mockk<CachedLibraryRepository>(relaxed = true),
+            cachedBookmarkRepository = mockk<CachedBookmarkRepository>(relaxed = true),
+            cachedFinishedMarkRepository = finishedMarks,
+            offlineSessionRepository = offlineRepo,
+            catalogRepository = mockk<CatalogRepository>(relaxed = true),
+            database = db,
+            pendingActionDao = dao,
+            pendingActionRepository = pendingRepo,
+            outboxGate = gate,
+          )
+
+        val item =
+          DetailedItem(
+            id = "b1",
+            title = "Book",
+            subtitle = null,
+            author = "Author",
+            narrator = null,
+            publisher = null,
+            series = emptyList(),
+            year = null,
+            abstract = null,
+            files = emptyList(),
+            chapters =
+              listOf(
+                PlayingChapter(
+                  id = "c0",
+                  title = "Ch 0",
+                  start = 0.0,
+                  end = 200.0,
+                  duration = 200.0,
+                  available = true,
+                  podcastEpisodeState = null,
+                ),
+                PlayingChapter(
+                  id = "c1",
+                  title = "Ch 1",
+                  start = 200.0,
+                  end = 500.0,
+                  duration = 300.0,
+                  available = true,
+                  podcastEpisodeState = null,
+                ),
+              ),
+            progress = null,
+            libraryId = "lib",
+            libraryType = LibraryType.LIBRARY,
+            localProvided = true,
+            createdAt = 0L,
+            updatedAt = 0L,
+          )
+
+        // 1. Skips when non-SYNCED finished mark exists
+        coEvery { finishedMarks.fetchMark("b1") } returns
+          FinishedMark("b1", 0.0, 500.0, 10L, FinishedMarkSyncState.PENDING_CREATE)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 125.0, currentChapterTime = 125.0))
+        assertFalse(repo.hasPendingProgressAction("b1"))
+
+        // 2. Enqueues when finished mark is SYNCED (or null)
+        coEvery { finishedMarks.fetchMark("b1") } returns
+          FinishedMark("b1", 500.0, 500.0, 10L, FinishedMarkSyncState.SYNCED)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 125.0, currentChapterTime = 125.0))
+        assertTrue(repo.hasPendingProgressAction("b1"))
+        val savedPayload = moshi.adapter(ProgressUpdatePayload::class.java).fromJson(daoRows["position:b1"]!!.payload)!!
+        assertEquals(125.0, savedPayload.currentTime)
+        assertEquals(0.25, savedPayload.progress)
+        assertEquals(500.0, savedPayload.duration)
+
+        // 3. Supersedes non-delete manual progress:b1, but coexists with deleteProgressId progress:b1
+        daoRows.remove("position:b1")
+        pendingRepo.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", isFinished = true)), now = 20L)
+        assertTrue("progress:b1" in daoRows)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 250.0, currentChapterTime = 50.0), now = 30L)
+        assertNull(daoRows["progress:b1"])
+        assertEquals(250.0, moshi.adapter(ProgressUpdatePayload::class.java).fromJson(daoRows["position:b1"]!!.payload)!!.currentTime)
+        assertTrue(repo.hasPendingProgressAction("b1"))
+
+        daoRows.clear()
+        pendingRepo.enqueueProgressUpdates(listOf(ProgressUpdatePayload("b1", deleteProgressId = "mp-1")), now = 40L)
+        repo.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 300.0, currentChapterTime = 100.0), now = 50L)
+        assertTrue("progress:b1" in daoRows)
+        assertTrue("position:b1" in daoRows)
+
+        // 4. recordOfflineSession forwards allowZeroListening & notifyEnqueued and returns Boolean
+        assertTrue(
+          repo.recordOfflineSession(
+            sessionId = "zero-sess",
+            detailedItem = item,
+            libraryType = LibraryType.PODCAST,
+            chapterIndex = 0,
+            progress = PlaybackProgress(200.0, 200.0),
+            timeListened = 0.0,
+            allowZeroListening = true,
+            notifyEnqueued = false,
+          ),
+        )
+      } finally {
+        unmockkAll()
+      }
+    }
+
+  @Test
+  fun `processOfflineSessions re-fetches updated rows locks exact books and passes fresh updatedAt to markFailure CAS`() =
+    runTest {
+      val firstPatch = progressAction(ProgressUpdatePayload("b-early", isFinished = true), updatedAt = 10L)
+      val initialOfflineB1 = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 20L, updatedAt = 25L, actionUpdatedAt = 25L)
+      val updatedOfflineB1 = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 20L, updatedAt = 80L, actionUpdatedAt = 80L)
+      val newlyReleasedOfflineB2 =
+        offlineSessionAction(id = "s2", libraryItemId = "b2", startedAt = 30L, updatedAt = 90L, actionUpdatedAt = 90L)
+
+      var currentPending = listOf(firstPatch, initialOfflineB1)
+      coEvery { pendingActions.fetchPending() } answers { currentPending }
+      coEvery { mediaProvider.batchUpdateMediaProgress(any()) } answers {
+        // While earlier primary action drains, s1 accumulates newer updatedAt=80L and s2 (for b2) is released!
+        currentPending = listOf(updatedOfflineB1, newlyReleasedOfflineB2)
+        OperationResult.Success(Unit)
+      }
+
+      val lockedBookIdsList = mutableListOf<Set<String>>()
+      coEvery { cachedFinishedMarkProvider.withBookProgressAccess<Any?>(any(), any()) } coAnswers {
+        lockedBookIdsList += firstArg<Collection<String>>().toSet()
+        secondArg<suspend () -> Any?>().invoke()
+      }
+      coEvery { offlineSessionSyncService.uploadOnce(excluding = null) } returns
+        OfflineSessionUploadResult.PermanentError(OperationError.HttpError(400))
+
+      assertNull(processor.drainOnce())
+
+      // Second withBookProgressAccess call (for offline sessions) MUST lock both b1 and b2
+      assertEquals(setOf("b1", "b2"), lockedBookIdsList.last())
+      // And markFailure MUST use the refreshed updatedAt (80L and 90L), NOT stale 25L!
+      coVerify(exactly = 1) {
+        pendingActions.markFailure("offline_session:s1", 80L, any(), PendingActionState.BLOCKED, any())
+      }
+      coVerify(exactly = 1) {
+        pendingActions.markFailure("offline_session:s2", 90L, any(), PendingActionState.BLOCKED, any())
+      }
+    }
+
+  @Test
+  fun `processOfflineSessions marks malformed OFFLINE_SESSION rows BLOCKED passes sorted valid snapshot and threads expectedGeneration`() =
+    runTest {
+      val malformedRow =
+        PendingAction(
+          id = "offline_session:bad",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{not-valid-json",
+          createdAt = 5L,
+          updatedAt = 15L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      val laterRow = offlineSessionAction(id = "s2", libraryItemId = "b1", startedAt = 30L, updatedAt = 40L, actionUpdatedAt = 40L)
+      val earlierRow = offlineSessionAction(id = "s1", libraryItemId = "b1", startedAt = 10L, updatedAt = 20L, actionUpdatedAt = 20L)
+
+      outboxGate.nextGeneration()
+      val expectedGen = outboxGate.generation()
+      var capturedSnapshot: List<OfflineSession>? = null
+      var capturedGeneration: Long? = null
+
+      coEvery { pendingActions.fetchPending() } returns listOf(malformedRow, laterRow, earlierRow)
+      coEvery { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) } answers {
+        capturedSnapshot = secondArg()
+        capturedGeneration = thirdArg()
+        OfflineSessionUploadResult.Acknowledged to setOf("b1")
+      }
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) {
+        pendingActions.markFailure(
+          "offline_session:bad",
+          15L,
+          "Invalid outbox payload",
+          PendingActionState.BLOCKED,
+          any(),
+        )
+      }
+      assertEquals(listOf("s1", "s2"), capturedSnapshot?.map { it.id })
+      assertEquals(expectedGen, capturedGeneration)
+    }
+
+  @Test
+  fun `processOfflineSessions marks sole malformed OFFLINE_SESSION row BLOCKED and skips upload when no valid sessions remain`() =
+    runTest {
+      val malformedOnly =
+        PendingAction(
+          id = "offline_session:bad-only",
+          type = PendingActionType.OFFLINE_SESSION,
+          payload = "{}",
+          createdAt = 5L,
+          updatedAt = 25L,
+          attempts = 0,
+          lastError = null,
+          state = PendingActionState.PENDING,
+        )
+      coEvery { pendingActions.fetchPending() } returns listOf(malformedOnly)
+
+      assertNull(processor.drainOnce())
+
+      coVerify(exactly = 1) {
+        pendingActions.markFailure(
+          "offline_session:bad-only",
+          25L,
+          "Invalid outbox payload",
+          PendingActionState.BLOCKED,
+          any(),
+        )
+      }
+      coVerify(exactly = 0) { offlineSessionSyncService.uploadOnceWithIds(any(), any(), any()) }
     }
 }

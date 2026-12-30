@@ -63,6 +63,18 @@ class LibrarySettingsViewModel
       combine(library.libraryGroupingFlow, library.preferredLibraryTypeFlow) { grouping, type -> grouping.effectiveIn(type) }
 
     suspend fun fetchLibraries() {
+      val cached = mediaChannel.fetchCachedLibraries()
+      if (cached.isNotEmpty()) {
+        _libraries.value = cached
+
+        val preferredLibrary = library.getPreferredLibrary()
+        _preferredLibrary.value =
+          when (preferredLibrary) {
+            null -> _preferredLibrary.value ?: cached.firstOrNull()
+            else -> cached.find { it.id == preferredLibrary.id } ?: preferredLibrary
+          }
+      }
+
       when (val response = mediaChannel.fetchLibraries()) {
         is OperationResult.Success -> {
           val libraries = response.data
@@ -72,13 +84,15 @@ class LibrarySettingsViewModel
 
           _preferredLibrary.value =
             when (preferredLibrary) {
-              null -> libraries.firstOrNull()
-              else -> libraries.find { it.id == preferredLibrary.id }
+              null -> libraries.firstOrNull() ?: _preferredLibrary.value
+              else -> libraries.find { it.id == preferredLibrary.id } ?: preferredLibrary
             }
         }
 
         is OperationResult.Error -> {
-          _libraries.value = library.getPreferredLibrary()?.let { listOf(it) } ?: emptyList()
+          if (_libraries.value.isEmpty()) {
+            _libraries.value = library.getPreferredLibrary()?.let { listOf(it) } ?: emptyList()
+          }
         }
       }
     }

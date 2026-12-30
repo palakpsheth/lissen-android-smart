@@ -51,6 +51,19 @@ class PendingActionRepository
       onEnqueued?.invoke()
     }
 
+    private suspend fun resolveRetainedDeleteProgressCreatedAt(libraryItemId: String): Long? {
+      if (libraryItemId.isBlank()) return null
+      val progressId = progressActionId(libraryItemId)
+      val existing = dao.fetchById(progressId)?.takeIf { it.id == progressId } ?: return null
+      val decoded = runCatching { progressAdapter.fromJson(existing.payload) }.getOrNull()
+      return if (decoded != null && !decoded.deleteProgressId.isNullOrBlank()) {
+        existing.createdAt
+      } else {
+        dao.delete(progressId)
+        null
+      }
+    }
+
     suspend fun enqueueProgressUpdates(
       payloads: List<ProgressUpdatePayload>,
       now: Long = System.currentTimeMillis(),
@@ -60,6 +73,9 @@ class PendingActionRepository
       val actions =
         outboxGate.withDbLock {
           payloads.map { payload ->
+            if (payload.libraryItemId.isNotBlank()) {
+              dao.delete(positionActionId(payload.libraryItemId))
+            }
             val id = progressActionId(payload.libraryItemId)
             val existing = dao.fetchById(id)?.takeIf { it.id == id }
             val entity =
@@ -67,7 +83,7 @@ class PendingActionRepository
                 id = id,
                 type = PendingActionType.PROGRESS_UPDATE.name,
                 payload = progressAdapter.toJson(payload),
-                createdAt = existing?.createdAt ?: now,
+                createdAt = now,
                 updatedAt = nextWriteToken(now, existing?.updatedAt),
                 attempts = 0,
                 lastError = null,
@@ -80,6 +96,40 @@ class PendingActionRepository
 
       notifyEnqueued()
       return actions
+    }
+
+    suspend fun enqueuePositionUpdate(
+      payload: ProgressUpdatePayload,
+      now: Long = System.currentTimeMillis(),
+      notifyEnqueued: Boolean = true,
+    ): PendingAction {
+      val id = positionActionId(payload.libraryItemId)
+      val payloadJson = progressAdapter.toJson(payload)
+
+      val action =
+        outboxGate.withDbLock {
+          val retainedDeleteCreatedAt = resolveRetainedDeleteProgressCreatedAt(payload.libraryItemId)
+          val createdAt = if (retainedDeleteCreatedAt != null) maxOf(now, retainedDeleteCreatedAt + 1L) else now
+          val existing = dao.fetchById(id)?.takeIf { it.id == id }
+          val entity =
+            PendingActionEntity(
+              id = id,
+              type = PendingActionType.PROGRESS_UPDATE.name,
+              payload = payloadJson,
+              createdAt = createdAt,
+              updatedAt = nextWriteToken(now, existing?.updatedAt),
+              attempts = 0,
+              lastError = null,
+              state = PendingActionState.PENDING.name,
+            )
+          dao.upsert(entity)
+          entity.toDomain()
+        }
+
+      if (notifyEnqueued) {
+        notifyEnqueued()
+      }
+      return action
     }
 
     suspend fun enqueueBookmarkCreate(
@@ -171,19 +221,29 @@ class PendingActionRepository
     suspend fun enqueueOfflineSession(
       session: OfflineSession,
       now: Long = System.currentTimeMillis(),
+      notifyEnqueued: Boolean = true,
     ): PendingAction {
       val id = offlineSessionActionId(session.id)
       val payloadJson = offlineSessionAdapter.toJson(session)
 
       val action =
         outboxGate.withDbLock {
+          val retainedDeleteCreatedAt =
+            if (session.libraryItemId.isNotBlank()) {
+              dao.delete(positionActionId(session.libraryItemId))
+              resolveRetainedDeleteProgressCreatedAt(session.libraryItemId)
+            } else {
+              null
+            }
           val existing = dao.fetchById(id)?.takeIf { it.id == id }
+          val baseCreatedAt = existing?.createdAt ?: session.startedAt
+          val createdAt = if (retainedDeleteCreatedAt != null) maxOf(baseCreatedAt, retainedDeleteCreatedAt + 1L) else baseCreatedAt
           val entity =
             PendingActionEntity(
               id = id,
               type = PendingActionType.OFFLINE_SESSION.name,
               payload = payloadJson,
-              createdAt = existing?.createdAt ?: session.startedAt,
+              createdAt = createdAt,
               updatedAt = nextWriteToken(now, existing?.updatedAt),
               attempts = 0,
               lastError = null,
@@ -193,7 +253,9 @@ class PendingActionRepository
           entity.toDomain()
         }
 
-      notifyEnqueued()
+      if (notifyEnqueued) {
+        notifyEnqueued()
+      }
       return action
     }
 
@@ -264,7 +326,7 @@ class PendingActionRepository
               runCatching { progressAdapter.fromJson(entity.payload)?.libraryItemId }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
-                ?: entity.id.removePrefix(PROGRESS_PREFIX).takeIf { it.isNotBlank() }
+                ?: extractProgressBookId(entity.id)
             }
         val offlineSessionBookIds =
           dao
@@ -308,11 +370,21 @@ class PendingActionRepository
 
     private fun PendingActionEntity.toDomainOrNull(): PendingAction? = runCatching { toDomain() }.getOrNull()
 
+    private fun extractProgressBookId(entityId: String): String? =
+      when {
+        entityId.startsWith(PROGRESS_PREFIX) -> entityId.removePrefix(PROGRESS_PREFIX)
+        entityId.startsWith(POSITION_PREFIX) -> entityId.removePrefix(POSITION_PREFIX)
+        else -> null
+      }?.takeIf { it.isNotBlank() }
+
     companion object {
-      private const val PROGRESS_PREFIX = "progress:"
+      const val PROGRESS_PREFIX = "progress:"
+      const val POSITION_PREFIX = "position:"
       private const val SQLITE_BIND_CHUNK_SIZE = 500
 
-      fun progressActionId(libraryItemId: String): String = "progress:$libraryItemId"
+      fun progressActionId(libraryItemId: String): String = "$PROGRESS_PREFIX$libraryItemId"
+
+      fun positionActionId(libraryItemId: String): String = "$POSITION_PREFIX$libraryItemId"
 
       fun bookmarkCreateActionId(
         libraryItemId: String,

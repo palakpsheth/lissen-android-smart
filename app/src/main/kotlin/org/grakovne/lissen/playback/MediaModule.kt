@@ -21,8 +21,11 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import org.grakovne.lissen.R
+import org.grakovne.lissen.channel.audiobookshelf.AudiobookshelfHostProvider
+import org.grakovne.lissen.channel.audiobookshelf.HostType
 import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvider
 import org.grakovne.lissen.common.AudioFocusLossPolicy
+import org.grakovne.lissen.common.NetworkService
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
@@ -68,6 +71,8 @@ object MediaModule {
     mediaCache: Cache,
     requestHeadersProvider: RequestHeadersProvider,
     mediaProvider: LissenMediaProvider,
+    hostProvider: AudiobookshelfHostProvider,
+    networkService: NetworkService,
   ): ExoPlayer {
     val renderersFactory =
       when (playbackPreferences.getSoftwareCodecsEnabled()) {
@@ -102,6 +107,23 @@ object MediaModule {
                   session = sessionPreferences,
                   connection = connectionPreferences,
                   mediaProvider = mediaProvider,
+                  networkGenerationProvider = { networkService.getNetworkGeneration() },
+                  onUpstreamNetworkError = { failedUri, failedGeneration ->
+                    val currentHost = hostProvider.provideHost()
+                    val baseUrl = currentHost?.url?.trimEnd('/')
+                    val uriText = failedUri.toString()
+                    if (
+                      currentHost?.type == HostType.INTERNAL &&
+                      !baseUrl.isNullOrEmpty() &&
+                      (uriText == baseUrl || uriText.startsWith("$baseUrl/"))
+                    ) {
+                      val _ =
+                        hostProvider.fallbackToExternalHost(
+                          failedHost = currentHost,
+                          failedGeneration = failedGeneration,
+                        )
+                    }
+                  },
                 ),
                 playbackExtractorsFactory(),
               ),

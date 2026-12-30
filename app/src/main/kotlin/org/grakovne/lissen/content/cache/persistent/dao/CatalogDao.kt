@@ -179,6 +179,36 @@ interface CatalogDao {
     pattern: String,
   ): List<CatalogBookEntity>
 
+  @Query(
+    """
+    SELECT *
+    FROM catalog_books
+    WHERE libraryId = :libraryId
+      AND genresJson IS NOT NULL
+      AND genresJson LIKE :pattern ESCAPE '\'
+    ORDER BY title COLLATE NOCASE ASC, id ASC
+    """,
+  )
+  suspend fun fetchBooksByGenreLike(
+    libraryId: String,
+    pattern: String,
+  ): List<CatalogBookEntity>
+
+  @Query(
+    """
+    SELECT *
+    FROM catalog_books
+    WHERE libraryId = :libraryId
+      AND narrator IS NOT NULL
+      AND narrator LIKE :pattern ESCAPE '\'
+    ORDER BY title COLLATE NOCASE ASC, id ASC
+    """,
+  )
+  suspend fun fetchBooksByNarratorLike(
+    libraryId: String,
+    pattern: String,
+  ): List<CatalogBookEntity>
+
   @RawQuery
   suspend fun fetchBooksRaw(query: SupportSQLiteQuery): List<CatalogBookEntity>
 
@@ -202,6 +232,42 @@ interface CatalogDao {
     """,
   )
   suspend fun fetchProgressForLibrary(libraryId: String): List<CatalogProgressRow>
+
+  @Query(
+    """
+    SELECT b.id AS bookId,
+           b.title AS title,
+           b.subtitle AS subtitle,
+           b.author AS author,
+           b.duration AS duration,
+           b.seriesNames AS seriesNames,
+           p.currentTime AS currentTime,
+           p.isFinished AS isFinished,
+           p.lastUpdate AS lastUpdate
+    FROM catalog_books b
+    INNER JOIN media_progress p ON p.bookId = b.id
+    WHERE b.libraryId = :libraryId
+      AND p.isFinished = 0
+      AND p.currentTime > 0
+    ORDER BY p.lastUpdate DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun fetchRecentProgressForLibrary(
+    libraryId: String,
+    limit: Int,
+  ): List<CatalogProgressRow>
+
+  @Query(
+    """
+    SELECT b.id
+    FROM catalog_books b
+    INNER JOIN media_progress p ON p.bookId = b.id
+    WHERE b.libraryId = :libraryId
+      AND p.isFinished = 1
+    """,
+  )
+  suspend fun fetchFinishedBookIdsForLibrary(libraryId: String): List<String>
 
   companion object {
     private const val BULK_INSERT_CHUNK_SIZE = 500

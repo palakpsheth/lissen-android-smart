@@ -2,12 +2,17 @@ package org.grakovne.lissen.playback.service
 
 import android.content.Context
 import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
+import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
@@ -15,13 +20,20 @@ import org.grakovne.lissen.channel.audiobookshelf.common.api.RequestHeadersProvi
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.cache.common.toFileKey
 import org.grakovne.lissen.domain.connection.ServerRequestHeader
 import org.grakovne.lissen.persistence.preferences.ConnectionPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import java.io.IOException
 
 class LissenDataSourceFactoryTest {
   private val mediaProvider = mockk<LissenMediaProvider>()
@@ -296,6 +308,417 @@ class LissenDataSourceFactoryTest {
         verify(exactly = 2) { anyConstructed<OkHttpDataSource.Factory>().setDefaultRequestProperties(any()) }
         verify(exactly = 2) { anyConstructed<CacheDataSource.Factory>().setCache(any()) }
       }
+
+    @Test
+    fun `factory wires stableCacheKey from session external host into remote DataSpec`() {
+      every { connection.getSslBypass() } returns false
+      every { connection.getClientCertAlias() } returns null
+      every { requestHeadersProvider.fetchRequestHeaders() } returns emptyList()
+      every { session.getHost() } returns "HTTPS://Books.Example.ORG/"
+      val lanUri = stubUri(scheme = "http", segments = listOf("api", "items", "b1", "file", "f1"))
+      every { playbackMediaProvider.provideFileUri("b1", "f1") } returns OperationResult.Success(lanUri)
+
+      mockDataSourceFactories()
+      val upstream = mockk<CacheDataSource>(relaxed = true)
+      val cacheFactory = mockk<CacheDataSource.Factory>(relaxed = true)
+      val specSlot = slot<DataSpec>()
+      every { anyConstructed<CacheDataSource.Factory>().setCache(any()) } returns cacheFactory
+      every { cacheFactory.setUpstreamDataSourceFactory(any()) } returns cacheFactory
+      every { cacheFactory.setCacheWriteDataSinkFactory(any()) } returns cacheFactory
+      every { cacheFactory.setFlags(any<Int>()) } returns cacheFactory
+      every { cacheFactory.createDataSource() } returns upstream
+      every { upstream.open(capture(specSlot)) } returns 1024L
+
+      val dataSource = factory().createDataSource()
+      dataSource.open(DataSpec.Builder().setUri(stubUri("lissen", listOf("b1", "f1"))).build())
+
+      val expectedPrefix = "https://books.example.org".toFileKey().take(12)
+      assertEquals("lissen:$expectedPrefix:b1:f1", specSlot.captured.key)
+    }
+
+    @Test
+    fun `factory forwards networkGenerationProvider and onUpstreamNetworkError into created data sources`() {
+      every { connection.getSslBypass() } returns false
+      every { connection.getClientCertAlias() } returns null
+      every { requestHeadersProvider.fetchRequestHeaders() } returns emptyList()
+      val lanUri = stubUri(scheme = "http", segments = listOf("api", "items", "b1", "file", "f1"))
+      every { playbackMediaProvider.provideFileUri("b1", "f1") } returns OperationResult.Success(lanUri)
+
+      mockDataSourceFactories()
+      val upstream = mockk<CacheDataSource>(relaxed = true)
+      val cacheFactory = mockk<CacheDataSource.Factory>(relaxed = true)
+      every { anyConstructed<CacheDataSource.Factory>().setCache(any()) } returns cacheFactory
+      every { cacheFactory.setUpstreamDataSourceFactory(any()) } returns cacheFactory
+      every { cacheFactory.setCacheWriteDataSinkFactory(any()) } returns cacheFactory
+      every { cacheFactory.setFlags(any<Int>()) } returns cacheFactory
+      every { cacheFactory.createDataSource() } returns upstream
+      every { upstream.open(any()) } throws IOException("ConnectException")
+
+      val notified = mutableListOf<Pair<Uri, Long?>>()
+      val factoryWithCallbacks =
+        LissenDataSourceFactory(
+          baseContext = context,
+          mediaCache = cache,
+          requestHeadersProvider = requestHeadersProvider,
+          session = session,
+          connection = connection,
+          mediaProvider = playbackMediaProvider,
+          networkGenerationProvider = { 13L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
+        )
+
+      assertThrows(IOException::class.java) {
+        factoryWithCallbacks.createDataSource().open(DataSpec.Builder().setUri(stubUri("lissen", listOf("b1", "f1"))).build())
+      }
+      assertEquals(listOf(lanUri to 13L), notified)
+    }
+  }
+
+  @Nested
+  inner class StableCacheKeyGeneration {
+    @Test
+    fun `returns null for null blank or malformed host`() {
+      assertNull(stableCacheKey(null, "book-1", "file-1"))
+      assertNull(stableCacheKey("", "book-1", "file-1"))
+      assertNull(stableCacheKey("   ", "book-1", "file-1"))
+      assertNull(stableCacheKey("https:///", "book-1", "file-1"))
+    }
+
+    @Test
+    fun `canonicalizes scheme authority case and trailing slashes while preserving path case`() {
+      val k1 = stableCacheKey("HTTPS://ABS.Example.COM/", "item-1", "ino-1")
+      val k2 = stableCacheKey("https://abs.example.com", "item-1", "ino-1")
+      val k3 = stableCacheKey("  HTTPS://ABS.EXAMPLE.COM///  ", "item-1", "ino-1")
+
+      val expectedHash = "https://abs.example.com".toFileKey().take(12)
+      assertEquals("lissen:$expectedHash:item-1:ino-1", k1)
+      assertEquals(k1, k2)
+      assertEquals(k1, k3)
+
+      val sub1 = stableCacheKey("HTTPS://ABS.Example.COM:8443/AudioBooks/", "item-1", "ino-1")
+      val sub2 = stableCacheKey("https://abs.example.com:8443/AudioBooks", "item-1", "ino-1")
+      val expectedSubHash = "https://abs.example.com:8443/AudioBooks".toFileKey().take(12)
+      assertEquals("lissen:$expectedSubHash:item-1:ino-1", sub1)
+      assertEquals(sub1, sub2)
+
+      val otherServer = stableCacheKey("https://other.example.com", "item-1", "ino-1")
+      assertNotEquals(k1, otherServer)
+    }
+  }
+
+  @Nested
+  inner class LocalFallbackStreamingBehavior {
+    private val upstream = mockk<DataSource>(relaxed = true)
+    private val local = mockk<DataSource>(relaxed = true)
+    private val provider = mockk<LissenMediaProvider>()
+    private val notifiedErrors = mutableListOf<Pair<Uri, Long?>>()
+
+    @Test
+    fun `sets cache key on http and https specs but clears key on local file specs`() {
+      val remoteUri = stubUri(scheme = "https", segments = listOf("api", "items"))
+      val localUri = stubUri(scheme = "file", segments = listOf("cache", "f1"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+
+      val upstreamSpec = slot<DataSpec>()
+      val localSpec = slot<DataSpec>()
+      every { upstream.open(capture(upstreamSpec)) } returns C.LENGTH_UNSET.toLong()
+      every { local.open(capture(localSpec)) } returns 1000L
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          cacheKeyProvider = { item, file -> "lissen:abcdef123456:$item:$file" },
+        )
+
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      assertEquals("lissen:abcdef123456:b1:f1", upstreamSpec.captured.key)
+
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(localUri)
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      assertNull(localSpec.captured.key)
+    }
+
+    @Test
+    fun `upgrades seamlessly to local file after 512KB with null cache key and closes upstream after local open`() {
+      val remoteUri = stubUri(scheme = "https", segments = listOf("api", "items"))
+      val localUri = stubUri(scheme = "file", segments = listOf("cache", "f1"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+
+      var currentUri = remoteUri
+      every { provider.provideFileUri("b1", "f1") } answers { OperationResult.Success(currentUri) }
+
+      val chunkSize = 256 * 1024
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      every { upstream.read(any(), any(), any()) } returns chunkSize
+
+      val resumeSpec = slot<DataSpec>()
+      var upstreamClosedWhenLocalOpened = false
+      var upstreamClosed = false
+      every { upstream.close() } answers { upstreamClosed = true }
+      every { local.open(capture(resumeSpec)) } answers {
+        upstreamClosedWhenLocalOpened = upstreamClosed
+        1024L
+      }
+      every { local.read(any(), any(), any()) } returns 128
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          cacheKeyProvider = { item, file -> "lissen:abcdef123456:$item:$file" },
+        )
+
+      ds.open(
+        DataSpec
+          .Builder()
+          .setUri(lissenUri)
+          .setPosition(1000L)
+          .build(),
+      )
+
+      val buf = ByteArray(chunkSize)
+      // 256 KB read: below 512 KB threshold, no re-query yet (only initial open() call = 1)
+      currentUri = localUri
+      assertEquals(chunkSize, ds.read(buf, 0, buf.size))
+      verify(exactly = 1) { provider.provideFileUri("b1", "f1") }
+
+      // 512 KB cumulative read: triggers upgrade check -> switches to local at offset 1000 + 512KB
+      assertEquals(chunkSize, ds.read(buf, 0, buf.size))
+      verify(exactly = 2) { provider.provideFileUri("b1", "f1") }
+      assertEquals(false, upstreamClosedWhenLocalOpened)
+      assertEquals(true, upstreamClosed)
+      assertEquals(1000L + LocalFallbackDataSource.LOCAL_UPGRADE_CHECK_BYTES, resumeSpec.captured.position)
+      assertNull(resumeSpec.captured.key)
+
+      // Next read comes from local
+      assertEquals(128, ds.read(buf, 0, 128))
+      verify(exactly = 1) { local.read(any(), any(), any()) }
+    }
+
+    @Test
+    fun `keeps upstream open if local open fails during periodic upgrade check`() {
+      val remoteUri = stubUri(scheme = "https", segments = listOf("api", "items"))
+      val localUri = stubUri(scheme = "file", segments = listOf("cache", "f1"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+
+      var callCount = 0
+      every { provider.provideFileUri("b1", "f1") } answers {
+        callCount++
+        OperationResult.Success(if (callCount == 1) remoteUri else localUri)
+      }
+
+      val threshold = LocalFallbackDataSource.LOCAL_UPGRADE_CHECK_BYTES.toInt()
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      every { upstream.read(any(), any(), any()) } returnsMany listOf(threshold, 64)
+      every { local.open(any()) } throws IOException("File corrupted")
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          cacheKeyProvider = { _, _ -> "lissen:key" },
+        )
+
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+
+      val buf = ByteArray(threshold)
+      assertEquals(threshold, ds.read(buf, 0, threshold))
+      verify(exactly = 1) { local.open(any()) }
+      verify(exactly = 1) { local.close() }
+      verify(exactly = 0) { upstream.close() }
+
+      // Upstream remains active and serves subsequent reads
+      assertEquals(64, ds.read(buf, 0, 64))
+      verify(exactly = 2) { upstream.read(any(), any(), any()) }
+    }
+
+    @Test
+    fun `does not switch to local when bounded spec length has already been fully read`() {
+      val remoteUri = stubUri(scheme = "https", segments = listOf("api", "items"))
+      val localUri = stubUri(scheme = "file", segments = listOf("cache", "f1"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+
+      var callCount = 0
+      every { provider.provideFileUri("b1", "f1") } answers {
+        callCount++
+        OperationResult.Success(if (callCount == 1) remoteUri else localUri)
+      }
+
+      val exactLength = LocalFallbackDataSource.LOCAL_UPGRADE_CHECK_BYTES
+      every { upstream.open(any()) } returns exactLength
+      every { upstream.read(any(), any(), any()) } returns exactLength.toInt()
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+        )
+
+      ds.open(
+        DataSpec
+          .Builder()
+          .setUri(lissenUri)
+          .setPosition(0L)
+          .setLength(exactLength)
+          .build(),
+      )
+
+      val buf = ByteArray(exactLength.toInt())
+      assertEquals(exactLength.toInt(), ds.read(buf, 0, buf.size))
+      verify(exactly = 0) { local.open(any()) }
+      verify(exactly = 0) { upstream.close() }
+    }
+
+    @Test
+    fun `rethrows network IOException when local fallback open also fails`() {
+      val remoteUri = stubUri(scheme = "https", segments = listOf("api", "items"))
+      val localUri = stubUri(scheme = "file", segments = listOf("cache", "f1"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+
+      var callCount = 0
+      every { provider.provideFileUri("b1", "f1") } answers {
+        callCount++
+        OperationResult.Success(if (callCount == 1) remoteUri else localUri)
+      }
+
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      every { upstream.read(any(), any(), any()) } throws IOException("Connection reset")
+      every { local.open(any()) } throws IOException("ENOENT")
+
+      var currentGeneration = 7L
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          networkGenerationProvider = { currentGeneration },
+          onUpstreamNetworkError = { uri, gen -> notifiedErrors += uri to gen },
+        )
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      currentGeneration = 99L
+
+      val thrown = assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
+      assertEquals("Connection reset", thrown.message)
+      verify(exactly = 1) { local.close() }
+      assertEquals(listOf(remoteUri to 7L), notifiedErrors)
+
+      // close() clears resolvedNetworkGeneration, and openPassthrough clears resolved state
+      ds.close()
+      notifiedErrors.clear()
+      assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
+      assertEquals(listOf(remoteUri to null), notifiedErrors)
+
+      notifiedErrors.clear()
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      ds.open(DataSpec.Builder().setUri(remoteUri).build())
+      every { upstream.read(any(), any(), any()) } throws IOException("Passthrough read failure")
+      assertThrows(IOException::class.java) { ds.read(ByteArray(16), 0, 16) }
+      assertTrue(notifiedErrors.isEmpty())
+    }
+
+    @Test
+    fun `notifies onUpstreamNetworkError with captured generation when upstream open fails without local file available`() {
+      val remoteUri = stubUri(scheme = "http", segments = listOf("api", "items"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+      val notified = mutableListOf<Pair<Uri, Long?>>()
+
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
+      every { upstream.open(any()) } throws IOException("LAN unreachable on open")
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          networkGenerationProvider = { 42L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
+        )
+
+      val thrown = assertThrows(IOException::class.java) { ds.open(DataSpec.Builder().setUri(lissenUri).build()) }
+      assertEquals("LAN unreachable on open", thrown.message)
+      assertEquals(listOf(remoteUri to 42L), notified)
+    }
+
+    @Test
+    fun `does not notify onUpstreamNetworkError for direct or wrapped InvalidResponseCodeException`() {
+      val remoteUri = stubUri(scheme = "http", segments = listOf("api", "items"))
+      val lissenUri = stubUri(scheme = "lissen", segments = listOf("b1", "f1"))
+      val spec = DataSpec.Builder().setUri(remoteUri).build()
+      val http404 =
+        HttpDataSource.InvalidResponseCodeException(
+          404,
+          "Not Found",
+          null,
+          emptyMap(),
+          spec,
+          ByteArray(0),
+        )
+      val wrappedHttp500 =
+        IOException(
+          "Cache wrapper",
+          HttpDataSource.InvalidResponseCodeException(
+            500,
+            "Internal Server Error",
+            null,
+            emptyMap(),
+            spec,
+            ByteArray(0),
+          ),
+        )
+
+      assertTrue(isHttpResponseCodeError(http404))
+      assertTrue(isHttpResponseCodeError(wrappedHttp500))
+      assertFalse(isHttpResponseCodeError(IOException("SocketTimeout")))
+
+      var tooDeep: Throwable = http404
+      repeat(16) { depth -> tooDeep = IOException("wrap-$depth", tooDeep) }
+      assertFalse(isHttpResponseCodeError(tooDeep))
+
+      val notified = mutableListOf<Pair<Uri, Long?>>()
+      every { provider.provideFileUri("b1", "f1") } returns OperationResult.Success(remoteUri)
+
+      val ds =
+        LocalFallbackDataSource(
+          upstream = upstream,
+          local = local,
+          mediaProvider = provider,
+          networkGenerationProvider = { 11L },
+          onUpstreamNetworkError = { uri, gen -> notified += uri to gen },
+        )
+
+      // 1. Direct InvalidResponseCodeException on open()
+      every { upstream.open(any()) } throws http404
+      assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) {
+        ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      }
+      assertTrue(notified.isEmpty())
+
+      // 2. Wrapped InvalidResponseCodeException on open()
+      every { upstream.open(any()) } throws wrappedHttp500
+      assertThrows(IOException::class.java) {
+        ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      }
+      assertTrue(notified.isEmpty())
+
+      // 3. Direct & wrapped InvalidResponseCodeException on read()
+      every { upstream.open(any()) } returns C.LENGTH_UNSET.toLong()
+      ds.open(DataSpec.Builder().setUri(lissenUri).build())
+      every { upstream.read(any(), any(), any()) } throws http404
+      assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) {
+        ds.read(ByteArray(16), 0, 16)
+      }
+      every { upstream.read(any(), any(), any()) } throws wrappedHttp500
+      assertThrows(IOException::class.java) {
+        ds.read(ByteArray(16), 0, 16)
+      }
+      assertTrue(notified.isEmpty())
+    }
   }
 
   private fun stubUri(

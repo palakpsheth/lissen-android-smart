@@ -769,7 +769,7 @@ class DownloadCoordinator
 
       while (true) {
         if (!isCurrent(row.itemId, generation)) return null
-        when (val result = mediaProvider.fetchBook(row.itemId, row.libraryType)) {
+        when (val result = mediaProvider.fetchBookFromServer(row.itemId, row.libraryType, preserveLocalFileIds = true)) {
           is OperationResult.Success -> {
             return result.data to (row.attempts + retryIndex)
           }

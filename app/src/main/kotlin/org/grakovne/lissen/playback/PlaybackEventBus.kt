@@ -68,6 +68,9 @@ sealed class PlaybackEvent {
 sealed class PlaybackCommand {
   data class PreparePlayback(
     val book: DetailedItem,
+    val reconcileInBackground: Boolean = false,
+    val suppressBackgroundSeek: Boolean = false,
+    val refreshOnly: Boolean = false,
   ) : PlaybackCommand()
 
   data class SetTimer(

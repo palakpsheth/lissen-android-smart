@@ -48,7 +48,18 @@ class AccumulateOfflineSessionTest {
     progress: PlaybackProgress = PlaybackProgress(currentTotalTime = 150.0, currentChapterTime = 50.0),
     timeListened: Double = 12.0,
     now: Long = 1_000L,
-  ) = accumulateOfflineSession(existing, "s1", item, libraryType, chapterIndex, progress, timeListened, now)
+    allowZeroListening: Boolean = false,
+  ) = accumulateOfflineSession(
+    existing = existing,
+    sessionId = "s1",
+    item = item,
+    libraryType = libraryType,
+    chapterIndex = chapterIndex,
+    progress = progress,
+    timeListened = timeListened,
+    now = now,
+    allowZeroListening = allowZeroListening,
+  )
 
   @Test
   fun `first snapshot of a book creates a session over the whole item`() {
@@ -93,6 +104,24 @@ class AccumulateOfflineSessionTest {
   @Test
   fun `a first snapshot with nothing listened creates nothing`() {
     assertNull(accumulate(timeListened = 0.0))
+  }
+
+  @Test
+  fun `allowZeroListening creates a new session even when timeListened is zero`() {
+    val podcastEnd =
+      accumulate(
+        libraryType = LibraryType.PODCAST,
+        chapterIndex = 1,
+        progress = PlaybackProgress(currentTotalTime = 300.0, currentChapterTime = 200.0),
+        timeListened = 0.0,
+        allowZeroListening = true,
+      )!!
+
+    assertEquals("s1", podcastEnd.id)
+    assertEquals("c1", podcastEnd.episodeId)
+    assertEquals(200.0, podcastEnd.startTime)
+    assertEquals(200.0, podcastEnd.currentTime)
+    assertEquals(0.0, podcastEnd.timeListening)
   }
 
   @Test

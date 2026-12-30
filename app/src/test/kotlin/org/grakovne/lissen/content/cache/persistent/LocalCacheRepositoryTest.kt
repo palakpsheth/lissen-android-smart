@@ -616,14 +616,85 @@ class LocalCacheRepositoryTest {
     fun `forceCache uses only downloaded books and downloaded series progress`() =
       runBlocking {
         val recent = RecentBook("b1", "Book 1", null, null, 40, 100L)
+        val catalogOnly = RecentBook("b2", "Book 2", null, null, 70, 500L)
         val downloadedSeries = SeriesInProgress("s1", "Saga", "1", recent, SeriesInProgressKind.CURRENT)
         coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns listOf(recent)
+        coEvery { catalogRepository.fetchRecentBooks("lib") } returns listOf(catalogOnly)
         coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns listOf(downloadedSeries)
 
         val result = repository.fetchContinueListening("lib", forceCache = true) as OperationResult.Success
 
         assertEquals(ContinueListening(books = listOf(recent), series = listOf(downloadedSeries)), result.data)
+        coVerify(exactly = 0) { catalogRepository.fetchRecentBooks(any(), any()) }
         coVerify(exactly = 0) { catalogRepository.fetchSeriesInProgress(any(), any()) }
+      }
+
+    @Test
+    fun `offline mode merges downloaded and catalog recent books deduped by newest timestamp and capped at 10`() =
+      runBlocking {
+        val downloadedBooks =
+          listOf(
+            RecentBook("shared-cat-newer", "Downloaded Old", null, null, 20, 100L),
+            RecentBook("shared-dl-newer", "Downloaded New", null, null, 80, 900L),
+            RecentBook("shared-null-vs-ts", "Downloaded Null", null, null, 10, null),
+            RecentBook("dl-1", "DL 1", null, null, 30, 850L),
+            RecentBook("dl-2", "DL 2", null, null, 30, 650L),
+            RecentBook("dl-3", "DL 3", null, null, 30, 450L),
+            RecentBook("dl-4", "DL 4", null, null, 30, 250L),
+            RecentBook("dl-oldest", "DL Oldest", null, null, 30, 50L),
+          )
+        val catalogBooks =
+          listOf(
+            RecentBook("shared-cat-newer", "Catalog New", null, null, 60, 1000L),
+            RecentBook("shared-dl-newer", "Catalog Old", null, null, 40, 300L),
+            RecentBook("shared-null-vs-ts", "Catalog Timestamped", null, null, 55, 750L),
+            RecentBook("cat-1", "Cat 1", null, null, 50, 950L),
+            RecentBook("cat-2", "Cat 2", null, null, 50, 800L),
+            RecentBook("cat-3", "Cat 3", null, null, 50, 600L),
+            RecentBook("cat-4", "Cat 4", null, null, 50, 400L),
+            RecentBook("cat-null", "Cat Null", null, null, 50, null),
+          )
+        coEvery { cachedBookRepository.fetchRecentBooks("lib") } returns downloadedBooks
+        coEvery { catalogRepository.fetchRecentBooks("lib") } returns catalogBooks
+        coEvery { catalogRepository.fetchSeriesInProgress("lib") } returns emptyList()
+        coEvery { cachedBookRepository.fetchDownloadedSeriesProgress("lib") } returns emptyList()
+
+        val result = repository.fetchContinueListening("lib", forceCache = false) as OperationResult.Success
+
+        assertEquals(10, result.data.books.size)
+        assertEquals(
+          listOf(
+            "shared-cat-newer",
+            "cat-1",
+            "shared-dl-newer",
+            "dl-1",
+            "cat-2",
+            "shared-null-vs-ts",
+            "dl-2",
+            "cat-3",
+            "dl-3",
+            "cat-4",
+          ),
+          result.data.books.map { it.id },
+        )
+        assertEquals(
+          "Catalog New",
+          result.data.books
+            .first { it.id == "shared-cat-newer" }
+            .title,
+        )
+        assertEquals(
+          "Downloaded New",
+          result.data.books
+            .first { it.id == "shared-dl-newer" }
+            .title,
+        )
+        assertEquals(
+          "Catalog Timestamped",
+          result.data.books
+            .first { it.id == "shared-null-vs-ts" }
+            .title,
+        )
       }
 
     @Test
@@ -740,7 +811,7 @@ class LocalCacheRepositoryTest {
       }
 
     @Test
-    fun `same-millisecond replacement applyProgressMark advances outbox updatedAt monotonically`() =
+    fun `same-millisecond replacement applyProgressMark advances outbox updatedAt monotonically and updates createdAt`() =
       runBlocking {
         val rows = linkedMapOf<String, PendingActionEntity>()
         coEvery { pendingActionDao.fetchById(any()) } answers { rows[firstArg()] }
@@ -757,16 +828,73 @@ class LocalCacheRepositoryTest {
           now = 500L,
         )
         val firstToken = rows["progress:b1"]!!.updatedAt
+        assertEquals(500L, rows["progress:b1"]!!.createdAt)
 
         repository.applyProgressMark(
           bookIds = listOf("b1"),
           isFinished = false,
           outboxPayload = ProgressUpdatePayload("b1", isFinished = false),
-          now = 500L,
+          now = 900L,
         )
         val secondToken = rows["progress:b1"]!!.updatedAt
 
+        assertEquals(900L, rows["progress:b1"]!!.createdAt)
         assertTrue(secondToken > firstToken)
+        coVerify(atLeast = 2) { catalogRepository.invalidateHideCompletedGroupingCache(any()) }
+      }
+
+    @Test
+    fun `progress mutations invalidate catalog hideCompleted grouping cache and guard generation`() =
+      runBlocking {
+        val item = cachedItem(listOf(chapter("c0", 0.0, 100.0)))
+
+        // 1. syncProgress with unchanged finish state (false -> false) does NOT invalidate grouping cache
+        coEvery { cachedBookRepository.fetchMediaProgress("book") } returns MediaProgress(10.0, isFinished = false, lastUpdate = 1L)
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } returns false
+        repository.syncProgress(item, PlaybackProgress(currentTotalTime = 20.0, currentChapterTime = 20.0))
+        coVerify(exactly = 0) { catalogRepository.invalidateHideCompletedGroupingCache(any()) }
+
+        // 2. syncProgress changing finish state (false -> true) invalidates grouping cache
+        coEvery { cachedBookRepository.syncProgress(item, any(), any()) } returns true
+        repository.syncProgress(item, PlaybackProgress(currentTotalTime = 100.0, currentChapterTime = 100.0))
+        coVerify(exactly = 1) { catalogRepository.invalidateHideCompletedGroupingCache("lib") }
+
+        // 3. Stale generation skips syncProgress and enqueuePositionSync without touching DB
+        val staleGen = outboxGate.generation()
+        outboxGate.nextGeneration()
+        repository.syncProgress(item, PlaybackProgress(currentTotalTime = 30.0, currentChapterTime = 30.0), expectedGeneration = staleGen)
+        repository.enqueuePositionSync(
+          detailedItem = item,
+          progress = PlaybackProgress(currentTotalTime = 30.0, currentChapterTime = 30.0),
+          now = 777L,
+          notifyEnqueued = true,
+          expectedGeneration = staleGen,
+        )
+        coVerify(exactly = 2) { cachedBookRepository.syncProgress(any(), any(), any()) }
+        coVerify(exactly = 0) { pendingActionRepository.enqueuePositionUpdate(any(), any(), any()) }
+
+        // 4. Current generation enqueuePositionSync delegates to PendingActionRepository.enqueuePositionUpdate
+        repository.enqueuePositionSync(item, PlaybackProgress(currentTotalTime = 25.0, currentChapterTime = 25.0), now = 777L)
+        coVerify(exactly = 1) {
+          pendingActionRepository.enqueuePositionUpdate(
+            ProgressUpdatePayload(libraryItemId = "book", currentTime = 25.0, progress = 0.25, duration = 100.0),
+            now = 777L,
+            notifyEnqueued = false,
+          )
+        }
+        io.mockk.verify(exactly = 1) { pendingActionRepository.notifyEnqueued() }
+
+        // 5. setFinished, dropFinishedMark (when dropped), adoptProgress, and dropAllMediaProgress invalidate hideCompleted cache
+        repository.setFinished(item, finished = true, totalPosition = 100.0)
+        coVerify(exactly = 2) { catalogRepository.invalidateHideCompletedGroupingCache("lib") }
+
+        coEvery { cachedFinishedMarkRepository.deleteMark("book", FinishedMarkSyncState.PENDING_DELETE, null) } returns true
+        repository.dropFinishedMark("book", FinishedMarkSyncState.PENDING_DELETE)
+        coVerify(atLeast = 1) { catalogRepository.invalidateHideCompletedGroupingCache(null) }
+
+        repository.adoptProgress("book", MediaProgress(currentTime = 50.0, isFinished = true, lastUpdate = 50L))
+        repository.dropAllMediaProgress()
+        coVerify(atLeast = 3) { catalogRepository.invalidateHideCompletedGroupingCache(null) }
       }
   }
 

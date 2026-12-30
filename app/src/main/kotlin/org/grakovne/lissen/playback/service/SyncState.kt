@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.updateAndGet
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlaybackSession
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -15,35 +16,82 @@ data class SyncState(
   val chapterIndex: Int? = null,
   val session: PlaybackSession? = null,
   val engaged: Boolean = false,
+  val localPreferred: Boolean = false,
+  val libraryType: LibraryType? = null,
 ) {
   val localSession: PlaybackSession?
     get() = session?.takeIf { it.isLocal }
 
-  fun start(item: DetailedItem): SyncState = SyncState(item = item)
+  fun start(item: DetailedItem): SyncState = SyncState(item = item, libraryType = item.libraryType)
 
   /** The user has sought or means to play. */
   fun engage(): SyncState = copy(engaged = true)
 
   fun cancel(): SyncState = SyncState()
 
-  /** A session for another item is ignored. A local session for a chapter already written locally means a failed server retry, and its row is kept. */
+  /** A session for another item is ignored. A local session already valid for this item/chapter is kept. */
   fun adopt(
     opened: PlaybackSession,
     chapterIndex: Int,
-  ): SyncState =
-    when {
-      item?.id != opened.itemId -> this
-      opened.isLocal && localSession != null && sessionStale(opened.itemId, chapterIndex).not() -> this
-      else -> copy(session = opened, chapterIndex = chapterIndex)
+    localPreferred: Boolean = false,
+    libraryType: LibraryType? = null,
+  ): SyncState {
+    if (item?.id != opened.itemId) return this
+    val resolvedLibraryType = libraryType ?: this.libraryType ?: item.libraryType
+    val nextLocalPreferred = opened.isLocal && localPreferred
+    val keepExistingLocal =
+      opened.isLocal &&
+        localSession != null &&
+        !copy(libraryType = resolvedLibraryType).sessionStale(opened.itemId, chapterIndex)
+
+    return when {
+      keepExistingLocal &&
+        this.chapterIndex == chapterIndex &&
+        this.localPreferred == nextLocalPreferred &&
+        this.libraryType == resolvedLibraryType -> {
+        this
+      }
+
+      keepExistingLocal -> {
+        copy(
+          chapterIndex = chapterIndex,
+          localPreferred = nextLocalPreferred,
+          libraryType = resolvedLibraryType,
+        )
+      }
+
+      else -> {
+        copy(
+          session = opened,
+          chapterIndex = chapterIndex,
+          localPreferred = nextLocalPreferred,
+          libraryType = resolvedLibraryType,
+        )
+      }
     }
+  }
 
   /** Removes the local session so the uploader can take it. A remote session is kept as is. */
-  fun releaseLocal(): SyncState = copy(session = session?.takeUnless { it.isLocal })
+  fun releaseLocal(): SyncState =
+    copy(
+      session = session?.takeUnless { it.isLocal },
+      localPreferred = false,
+    )
 
   fun sessionStale(
     itemId: String,
     chapterIndex: Int,
-  ): Boolean = session == null || session.itemId != itemId || chapterIndex != this.chapterIndex
+  ): Boolean {
+    if (session == null || session.itemId != itemId) return true
+    if (
+      session.isLocal &&
+      (libraryType == LibraryType.LIBRARY || item?.libraryType == LibraryType.LIBRARY) &&
+      libraryType != LibraryType.PODCAST
+    ) {
+      return false
+    }
+    return chapterIndex != this.chapterIndex
+  }
 }
 
 @Singleton

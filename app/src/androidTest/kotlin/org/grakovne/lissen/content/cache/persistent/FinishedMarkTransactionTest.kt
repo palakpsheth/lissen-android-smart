@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import org.grakovne.lissen.content.cache.persistent.api.CachedBookRepository
 import org.grakovne.lissen.content.cache.persistent.api.CachedFinishedMarkRepository
 import org.grakovne.lissen.content.cache.persistent.api.PendingActionRepository
+import org.grakovne.lissen.content.cache.persistent.converter.MediaProgressEntityConverter
 import org.grakovne.lissen.content.cache.persistent.dao.CachedFinishedMarkDao
 import org.grakovne.lissen.content.cache.persistent.entity.CachedFinishedMarkEntity
 import org.grakovne.lissen.content.cache.persistent.entity.MediaProgressEntity
@@ -67,7 +68,7 @@ class FinishedMarkTransactionTest {
             cachedBookEntityConverter = mockk(),
             cachedBookEntityDetailedConverter = mockk(),
             cachedBookEntityRecentConverter = mockk(),
-            mediaProgressEntityConverter = mockk(),
+            mediaProgressEntityConverter = MediaProgressEntityConverter(),
             cachedLibraryRepository = mockk(),
             preferences = mockk(),
           ),
@@ -75,7 +76,7 @@ class FinishedMarkTransactionTest {
         cachedBookmarkRepository = mockk(),
         cachedFinishedMarkRepository = CachedFinishedMarkRepository(observedDao),
         offlineSessionRepository = mockk(),
-        catalogRepository = mockk(),
+        catalogRepository = mockk(relaxed = true),
         database = db,
         pendingActionDao = db.pendingActionDao(),
         outboxGate = outboxGate,

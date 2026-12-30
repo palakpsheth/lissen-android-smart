@@ -1,6 +1,9 @@
 package org.grakovne.lissen.content.cache.persistent.api
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.grakovne.lissen.common.moshi
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.OfflineSession
@@ -18,7 +21,10 @@ class OfflineSessionRepository
   @Inject
   constructor(
     private val pendingActions: PendingActionRepository,
+    private val outboxGate: OutboxGate,
   ) {
+    constructor(pendingActions: PendingActionRepository) : this(pendingActions, OutboxGate())
+
     private val adapter = moshi.adapter(OfflineSession::class.java)
 
     suspend fun record(
@@ -28,31 +34,67 @@ class OfflineSessionRepository
       chapterIndex: Int,
       progress: PlaybackProgress,
       timeListened: Double,
-    ) {
-      val actionId = PendingActionRepository.offlineSessionActionId(sessionId)
-      val existing =
-        pendingActions
-          .fetchById(actionId)
-          ?.takeIf { it.type == PendingActionType.OFFLINE_SESSION }
-          ?.let { decodeSession(it.payload) }
-      val now = Instant.now().toEpochMilli()
-
-      val session =
-        accumulateOfflineSession(
-          existing = existing,
-          sessionId = sessionId,
-          item = item,
-          libraryType = libraryType,
-          chapterIndex = chapterIndex,
-          progress = progress,
-          timeListened = timeListened,
-          now = now,
-        ) ?: return
-
-      Timber.d(
-        "Recording offline session $sessionId for ${item.id}: position=${session.currentTime.toInt()}s, listened=${session.timeListening.toInt()}s",
+      allowZeroListening: Boolean = false,
+      notifyEnqueued: Boolean = true,
+    ): Boolean =
+      record(
+        sessionId = sessionId,
+        item = item,
+        libraryType = libraryType,
+        chapterIndex = chapterIndex,
+        progress = progress,
+        timeListened = timeListened,
+        allowZeroListening = allowZeroListening,
+        notifyEnqueued = notifyEnqueued,
+        expectedGeneration = outboxGate.generation(),
       )
-      pendingActions.enqueueOfflineSession(session, now = now)
+
+    suspend fun record(
+      sessionId: String,
+      item: DetailedItem,
+      libraryType: LibraryType,
+      chapterIndex: Int,
+      progress: PlaybackProgress,
+      timeListened: Double,
+      allowZeroListening: Boolean,
+      notifyEnqueued: Boolean,
+      expectedGeneration: Long,
+    ): Boolean {
+      val actionId = PendingActionRepository.offlineSessionActionId(sessionId)
+      val recorded =
+        outboxGate.withDbLockIfGeneration(expectedGeneration) {
+          currentCoroutineContext().ensureActive()
+          val existing =
+            pendingActions
+              .fetchById(actionId)
+              ?.takeIf { it.type == PendingActionType.OFFLINE_SESSION }
+              ?.let { decodeSession(it.payload) }
+          val now = Instant.now().toEpochMilli()
+
+          val session =
+            accumulateOfflineSession(
+              existing = existing,
+              sessionId = sessionId,
+              item = item,
+              libraryType = libraryType,
+              chapterIndex = chapterIndex,
+              progress = progress,
+              timeListened = timeListened,
+              now = now,
+              allowZeroListening = allowZeroListening,
+            ) ?: return@withDbLockIfGeneration false
+
+          Timber.d(
+            "Recording offline session $sessionId for ${item.id}: position=${session.currentTime.toInt()}s, listened=${session.timeListening.toInt()}s",
+          )
+          pendingActions.enqueueOfflineSession(session, now = now, notifyEnqueued = false)
+          true
+        } == true
+
+      if (recorded && notifyEnqueued) {
+        pendingActions.notifyEnqueued()
+      }
+      return recorded
     }
 
     suspend fun fetch(): List<OfflineSession> =

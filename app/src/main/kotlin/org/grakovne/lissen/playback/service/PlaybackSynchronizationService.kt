@@ -15,7 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -23,34 +25,84 @@ import kotlinx.coroutines.yield
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.common.RunningComponent
 import org.grakovne.lissen.content.LissenMediaProvider
+import org.grakovne.lissen.content.outbox.OutboxGate
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.MediaProgress
 import org.grakovne.lissen.domain.PlaybackProgress
 import org.grakovne.lissen.domain.PlaybackSession
+import org.grakovne.lissen.persistence.preferences.PlaybackPreferences
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
+import org.grakovne.lissen.playback.MediaRepository
+import org.grakovne.lissen.playback.PlaybackCommand
+import org.grakovne.lissen.playback.PlaybackEventBus
 import org.grakovne.lissen.playback.PlaybackGeometry
 import org.grakovne.lissen.playback.service.PlaybackService.Companion.CHAPTER_START_MS
 import org.grakovne.lissen.playback.smart.isAmbientMediaActive
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
 
 @Singleton
 class PlaybackSynchronizationService
-  @Inject
-  constructor(
+  internal constructor(
     private val exoPlayer: ExoPlayer,
     private val mediaProvider: LissenMediaProvider,
     private val sharedPreferences: SessionPreferences,
     private val syncState: SyncStateStore,
+    private val outboxGate: OutboxGate?,
+    private val playbackPreferences: PlaybackPreferences?,
+    private val playbackEventBus: PlaybackEventBus?,
+    private val mediaRepositoryProvider: Provider<MediaRepository>?,
   ) : RunningComponent {
+    @Inject
+    constructor(
+      exoPlayer: ExoPlayer,
+      mediaProvider: LissenMediaProvider,
+      sharedPreferences: SessionPreferences,
+      syncState: SyncStateStore,
+      outboxGate: OutboxGate,
+      playbackPreferences: PlaybackPreferences,
+      mediaRepositoryProvider: Provider<MediaRepository>,
+      playbackEventBus: PlaybackEventBus,
+    ) : this(
+      exoPlayer,
+      mediaProvider,
+      sharedPreferences,
+      syncState,
+      outboxGate,
+      playbackPreferences,
+      playbackEventBus,
+      mediaRepositoryProvider,
+    )
+
+    constructor(
+      exoPlayer: ExoPlayer,
+      mediaProvider: LissenMediaProvider,
+      sharedPreferences: SessionPreferences,
+      syncState: SyncStateStore,
+    ) : this(
+      exoPlayer,
+      mediaProvider,
+      sharedPreferences,
+      syncState,
+      null,
+      null,
+      null,
+      null,
+    )
+
     private var listeningMark = ListeningMark(playingSince = null, unsyncedMs = 0)
     private val serviceScope = MainScope()
+    private val syncEpoch = AtomicLong(0L)
 
     @VisibleForTesting
     internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     private var syncJob: Job? = null
     private var foregroundRefreshJob: Job? = null
+    private var backgroundRefreshJob: Job? = null
     private var refreshSeekTarget: Pair<Int, Long>? = null
     private var refreshAdoptedPosition: Pair<Int, Long>? = null
     private val syncRunner = CoalescingRunner<SyncSnapshot>()
@@ -94,7 +146,7 @@ class PlaybackSynchronizationService
             if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
             // a queue swap and the prepare seek's adjustment carry other reasons
             if (reason != Player.DISCONTINUITY_REASON_SEEK) return
-            // the foreground refresh seeks to a position the server already has: reporting it
+            // the foreground/background refresh seeks to a position the server already has: reporting it
             // back would open a session for nothing and could drop a finished mark. The
             // position stays adopted until the player leaves it, so the events the seek
             // itself raises do not sync it either. Media3 may clamp a target slightly past
@@ -149,11 +201,14 @@ class PlaybackSynchronizationService
       if (foregroundRefreshJob?.isActive == true) return
       foregroundRefreshJob =
         serviceScope.launch {
+          if (mediaProvider.isForceCacheEnabled()) return@launch
           refreshPausedProgress()
 
           // a mark dropped elsewhere must not come back with the next sync
-          syncState.value.item?.let { item ->
-            withContext(ioDispatcher) { mediaProvider.updateFinished(item) }
+          if (!mediaProvider.isForceCacheEnabled()) {
+            syncState.value.item?.let { item ->
+              withContext(ioDispatcher) { mediaProvider.updateFinished(item) }
+            }
           }
         }
     }
@@ -162,6 +217,94 @@ class PlaybackSynchronizationService
     internal fun onBackground() {
       foregroundRefreshJob?.cancel()
       foregroundRefreshJob = null
+    }
+
+    fun requestBackgroundRefresh(
+      suppressSeek: Boolean = false,
+      refreshFinishedMark: Boolean = false,
+    ) {
+      if (syncSuspendedForFlush) return
+      backgroundRefreshJob?.cancel()
+      backgroundRefreshJob =
+        serviceScope.launch {
+          try {
+            val item = syncState.value.item ?: return@launch
+            if (syncSuspendedForFlush || mediaProvider.isForceCacheEnabled()) return@launch
+
+            val preFetchSnapshot =
+              if (
+                !suppressSeek &&
+                !syncState.value.engaged &&
+                !exoPlayer.isPlaying &&
+                !exoPlayer.playWhenReady &&
+                exoPlayer.playbackState != Player.STATE_IDLE &&
+                !exoPlayer.isAmbientMediaActive()
+              ) {
+                currentPosition(item)
+              } else {
+                null
+              }
+
+            val preFetchGeneration = outboxGate?.generation()
+            val refreshed =
+              withContext(ioDispatcher) {
+                mediaProvider
+                  .fetchBookFromServer(item.id, item.libraryType, preserveLocalFileIds = true)
+                  .foldAsync(
+                    onSuccess = { fetched ->
+                      if (preFetchGeneration != null) {
+                        mediaProvider.persistReconciledCachedBook(fetched, preFetchGeneration)
+                      } else {
+                        mediaProvider.persistReconciledCachedBook(fetched)
+                      }
+                      fetched
+                    },
+                    onFailure = { null },
+                  )
+              }
+
+            if (refreshFinishedMark && !mediaProvider.isForceCacheEnabled() && syncState.value.item?.id == item.id) {
+              withContext(ioDispatcher) { mediaProvider.updateFinished(item) }
+            }
+
+            val refreshedItem = refreshed?.takeIf { it.id == item.id } ?: return@launch
+            if (
+              suppressSeek ||
+              syncState.value.item?.id != item.id ||
+              syncState.value.engaged ||
+              exoPlayer.isPlaying ||
+              exoPlayer.playWhenReady ||
+              exoPlayer.playbackState == Player.STATE_IDLE ||
+              exoPlayer.isAmbientMediaActive() ||
+              syncSuspendedForFlush
+            ) {
+              return@launch
+            }
+
+            val snapshot = preFetchSnapshot ?: currentPosition(item) ?: return@launch
+            if (preFetchSnapshot != null && currentPosition(item) != preFetchSnapshot) return@launch
+
+            if (refreshedItem.files != item.files || refreshedItem.chapters != item.chapters) {
+              rebuildQueueWithRefreshedStructureIfEligible(
+                item = item,
+                refreshed = refreshedItem,
+                snapshot = snapshot,
+              )
+              return@launch
+            }
+
+            applyRefreshedProgressIfEligible(
+              item = item,
+              refreshed = refreshedItem,
+              snapshot = snapshot,
+              requireUnengaged = true,
+            )
+          } finally {
+            if (backgroundRefreshJob === coroutineContext[Job]) {
+              backgroundRefreshJob = null
+            }
+          }
+        }
     }
 
     // The loaded queue stays in place while the process lives, so a book listened to on
@@ -177,29 +320,93 @@ class PlaybackSynchronizationService
       if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return
       val snapshot = currentPosition(item) ?: return
 
+      val preFetchGeneration = outboxGate?.generation()
       val refreshed =
-        withContext(ioDispatcher) { mediaProvider.fetchBookFromServer(item.id, item.libraryType) }.fold(
-          onSuccess = { it },
-          onFailure = { null },
-        ) ?: return
-      val refreshedProgress = refreshed.progress?.takeIf { refreshed.id == item.id } ?: return
+        withContext(ioDispatcher) {
+          mediaProvider
+            .fetchBookFromServer(item.id, item.libraryType, preserveLocalFileIds = true)
+            .foldAsync(
+              onSuccess = { fetched ->
+                if (preFetchGeneration != null) {
+                  mediaProvider.persistReconciledCachedBook(fetched, preFetchGeneration)
+                } else {
+                  mediaProvider.persistReconciledCachedBook(fetched)
+                }
+                fetched
+              },
+              onFailure = { null },
+            )
+        } ?: return
+
+      val refreshedItem = refreshed.takeIf { it.id == item.id } ?: return
+      applyRefreshedProgressIfEligible(
+        item = item,
+        refreshed = refreshedItem,
+        snapshot = snapshot,
+        requireUnengaged = false,
+      )
+    }
+
+    private suspend fun rebuildQueueWithRefreshedStructureIfEligible(
+      item: DetailedItem,
+      refreshed: DetailedItem,
+      snapshot: PositionSnapshot,
+    ) {
+      if (!canSeekRefreshedItem(item, snapshot, requireUnengaged = true)) return
+      val hasPendingSync = withContext(ioDispatcher) { mediaProvider.hasPendingLocalSync(item.id) }
+      if (!canSeekRefreshedItem(item, snapshot, requireUnengaged = true)) return
+
+      val preservedTime = translateToLoadedTimeline(item, refreshed, snapshot.totalPosition) ?: snapshot.totalPosition
+      val refreshedProgress = refreshed.progress
+      val canAdoptForwardProgress =
+        !hasPendingSync &&
+          refreshedProgress != null &&
+          (
+            refreshedProgress.isFinished ||
+              refreshedProgress.currentTime - preservedTime > PROGRESS_REFRESH_THRESHOLD_S
+          )
+      val effectiveProgress =
+        when {
+          canAdoptForwardProgress -> refreshedProgress
+          item.progress != null -> item.progress.copy(currentTime = preservedTime)
+          preservedTime > 0.0 -> MediaProgress(currentTime = preservedTime, isFinished = false, lastUpdate = 0L)
+          else -> null
+        }
+      val rebuiltItem = refreshed.copy(progress = effectiveProgress)
+
+      Timber.d("Background refresh: rebuilding paused queue for ${item.id} after file/chapter update")
+      playbackPreferences?.savePlayingItem(rebuiltItem)
+      val mediaRepository = mediaRepositoryProvider?.get()
+      if (mediaRepository != null) {
+        mediaRepository.applyBackgroundReconciledBook(rebuiltItem)
+      } else {
+        playbackEventBus?.send(
+          PlaybackCommand.PreparePlayback(
+            book = rebuiltItem,
+            reconcileInBackground = false,
+            suppressBackgroundSeek = true,
+          ),
+        )
+      }
+    }
+
+    private suspend fun applyRefreshedProgressIfEligible(
+      item: DetailedItem,
+      refreshed: DetailedItem,
+      snapshot: PositionSnapshot,
+      requireUnengaged: Boolean,
+    ) {
+      val refreshedProgress = refreshed.progress ?: return
       val translatedPosition = translateToLoadedTimeline(refreshed, item, refreshedProgress.currentTime)
       val isForward =
         translatedPosition != null &&
           translatedPosition - snapshot.totalPosition > PROGRESS_REFRESH_THRESHOLD_S
       if (!refreshedProgress.isFinished && !isForward) return
 
-      if (
-        syncState.value.item?.id != item.id ||
-        exoPlayer.isPlaying ||
-        exoPlayer.playWhenReady ||
-        exoPlayer.playbackState == Player.STATE_IDLE ||
-        exoPlayer.isAmbientMediaActive() ||
-        syncSuspendedForFlush
-      ) {
-        return
-      }
-      if (currentPosition(item) != snapshot) return
+      if (!canSeekRefreshedItem(item, snapshot, requireUnengaged)) return
+
+      val hasPendingSync = withContext(ioDispatcher) { mediaProvider.hasPendingLocalSync(item.id) }
+      if (hasPendingSync || !canSeekRefreshedItem(item, snapshot, requireUnengaged)) return
 
       val target =
         if (isForward) {
@@ -208,17 +415,30 @@ class PlaybackSynchronizationService
           null
         }
       if (target != null && target.totalPosition - snapshot.totalPosition > PROGRESS_REFRESH_THRESHOLD_S) {
-        Timber.d("Foreground refresh: seeking ${item.id} from ${snapshot.totalPosition.toInt()}s to ${target.totalPosition.toInt()}s")
+        Timber.d("Progress refresh: seeking ${item.id} from ${snapshot.totalPosition.toInt()}s to ${target.totalPosition.toInt()}s")
         val adoptedProgress = refreshedProgress.copy(currentTime = target.totalPosition)
-        syncState.update { state -> state.copy(item = state.item?.copy(progress = adoptedProgress)) }
+        val _ = syncState.update { state -> state.copy(item = state.item?.copy(progress = adoptedProgress)) }
         refreshSeekTarget = target.chapterIndex to target.chapterPositionMs
         exoPlayer.seekTo(target.chapterIndex, target.chapterPositionMs)
       } else if (refreshedProgress.isFinished) {
-        Timber.d("Foreground refresh: adopting finished progress for ${item.id}")
+        Timber.d("Progress refresh: adopting finished progress for ${item.id}")
         val adoptedProgress = refreshedProgress.copy(currentTime = translatedPosition ?: snapshot.totalPosition)
-        syncState.update { state -> state.copy(item = state.item?.copy(progress = adoptedProgress)) }
+        val _ = syncState.update { state -> state.copy(item = state.item?.copy(progress = adoptedProgress)) }
         refreshAdoptedPosition = snapshot.chapterIndex to snapshot.positionMs
       }
+    }
+
+    private fun canSeekRefreshedItem(
+      item: DetailedItem,
+      snapshot: PositionSnapshot,
+      requireUnengaged: Boolean,
+    ): Boolean {
+      if (syncState.value.item?.id != item.id) return false
+      if (requireUnengaged && syncState.value.engaged) return false
+      if (exoPlayer.isPlaying || exoPlayer.playWhenReady) return false
+      if (exoPlayer.playbackState == Player.STATE_IDLE) return false
+      if (exoPlayer.isAmbientMediaActive() || syncSuspendedForFlush) return false
+      return currentPosition(item) == snapshot
     }
 
     private fun translateToLoadedTimeline(
@@ -254,33 +474,39 @@ class PlaybackSynchronizationService
 
     fun startPlaybackSynchronization(item: DetailedItem) {
       Timber.d("Starting playback synchronization for ${item.id}")
+      syncEpoch.incrementAndGet()
       syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       foregroundRefreshJob = null
+      backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
-      syncState.update { it.start(item) }
+      val _ = syncState.update { it.start(item) }
       listeningMark = listeningMark.copy(playingSince = null)
     }
 
     fun cancelSynchronization() {
       Timber.d("Cancelling playback synchronization for ${syncState.value.item?.id}")
+      syncEpoch.incrementAndGet()
       syncSuspendedForFlush = false
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       foregroundRefreshJob = null
+      backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
       listeningMark = listeningMark.copy(playingSince = null)
-      syncState.update { it.cancel() }
+      val _ = syncState.update { it.cancel() }
     }
 
     fun suspendSyncForExpirySeek() {
+      syncEpoch.incrementAndGet()
       syncSuspendedForFlush = true
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       foregroundRefreshJob = null
+      backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
     }
@@ -290,17 +516,19 @@ class PlaybackSynchronizationService
       if (currentItem?.id != bookId && syncState.value.localSession?.itemId != bookId) return
 
       Timber.d("Resetting playback synchronization for manual mark on $bookId")
+      syncEpoch.incrementAndGet()
       if (currentItem?.id == bookId) {
         suspendSyncForExpirySeek()
         listeningMark = ListeningMark(playingSince = null, unsyncedMs = 0)
       }
-      syncState.update { state ->
-        when {
-          state.item?.id == bookId -> state.start(state.item)
-          state.localSession?.itemId == bookId -> state.releaseLocal()
-          else -> state
+      val _ =
+        syncState.update { state ->
+          when {
+            state.item?.id == bookId -> state.start(state.item)
+            state.localSession?.itemId == bookId -> state.releaseLocal()
+            else -> state
+          }
         }
-      }
     }
 
     private fun handleSyncEvent() {
@@ -335,6 +563,7 @@ class PlaybackSynchronizationService
       serviceScope.coroutineContext.cancelChildren()
       syncJob = null
       foregroundRefreshJob = null
+      backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
 
@@ -352,6 +581,8 @@ class PlaybackSynchronizationService
           paused = true,
           chapter = ReportedChapter(item, chapterIndex),
           onCompleted = completed,
+          generation = outboxGate?.generation(),
+          epoch = syncEpoch.get(),
         )
 
       syncRunner.enqueueMandatory(snapshot)
@@ -383,6 +614,8 @@ class PlaybackSynchronizationService
           timeListened = 0.0,
           paused = false,
           chapter = ReportedChapter(currentItem, chapterIndex),
+          generation = outboxGate?.generation(),
+          epoch = syncEpoch.get(),
         )
 
       Timber.d("Reporting the end of chapter $chapterIndex of ${currentItem.id}")
@@ -401,7 +634,9 @@ class PlaybackSynchronizationService
       // before the return below: a pause that lands on the very start still ends the listening stretch
       listeningMark = accumulateListening(listeningMark, exoPlayer.isPlaying, SystemClock.elapsedRealtime())
       // before the return below: an early pause after play from the start must still report
-      if (exoPlayer.playWhenReady) syncState.update { it.engage() }
+      if (exoPlayer.playWhenReady) {
+        val _ = syncState.update { it.engage() }
+      }
 
       if (overallProgress.currentTotalTime == 0.0) {
         Timber.d("Skipping sync for ${currentItem.id} due to playing doesn't started ")
@@ -430,6 +665,8 @@ class PlaybackSynchronizationService
           progress = overallProgress,
           timeListened = listeningMark.unsyncedMs / 1000.0,
           paused = exoPlayer.syncTicking.not(),
+          generation = outboxGate?.generation(),
+          epoch = syncEpoch.get(),
         )
 
       // before the thread switch, in order with the mandatory reports
@@ -469,21 +706,42 @@ class PlaybackSynchronizationService
       currentItem: DetailedItem,
       snapshot: SyncSnapshot,
     ) {
+      currentCoroutineContext().ensureActive()
+      if (snapshot.epoch != syncEpoch.get()) return
+      val expectedGeneration = snapshot.generation ?: outboxGate?.generation()
+      if (expectedGeneration != null && outboxGate != null && outboxGate.generation() != expectedGeneration) return
+
       val chapterIndex = snapshot.chapterIndexIn(currentItem)
+      val localPreferred = mediaProvider.isLocalPlaybackPreferred(currentItem, chapterIndex)
       val current = syncState.value
 
-      // a local session keeps retrying the server, to move back to a remote session
-      if (current.sessionStale(currentItem.id, chapterIndex) || current.localSession != null) {
-        openPlaybackSession(currentItem, snapshot.progress, chapterIndex)
+      // only a non-preferred local session retries the server to upgrade back to a remote session
+      if (current.sessionStale(currentItem.id, chapterIndex) || (!localPreferred && current.localSession != null)) {
+        openPlaybackSession(currentItem, snapshot.progress, chapterIndex, localPreferred)
+      } else if (localPreferred && current.localSession != null && !current.localPreferred) {
+        val _ =
+          syncState.update {
+            val local = it.localSession ?: return@update it
+            it.adopt(
+              opened = local,
+              chapterIndex = chapterIndex,
+              localPreferred = true,
+              libraryType = currentItem.libraryType,
+            )
+          }
       }
 
+      currentCoroutineContext().ensureActive()
+      if (snapshot.epoch != syncEpoch.get()) return
+      if (expectedGeneration != null && outboxGate != null && outboxGate.generation() != expectedGeneration) return
+
       syncState.value.session?.let { session ->
-        syncSnapshot(session, currentItem, chapterIndex, snapshot)
+        syncSnapshot(session, currentItem, chapterIndex, snapshot, localPreferred, expectedGeneration)
       }
 
       // nothing retries while paused, so the offline row is passed to the uploader now
-      if (snapshot.paused) {
-        syncState.update { it.releaseLocal() }
+      if (snapshot.paused && snapshot.epoch == syncEpoch.get()) {
+        val _ = syncState.update { it.releaseLocal() }
       }
     }
 
@@ -493,29 +751,49 @@ class PlaybackSynchronizationService
       item: DetailedItem,
       chapterIndex: Int,
       snapshot: SyncSnapshot,
-    ): Unit =
-      mediaProvider
-        .syncProgress(
-          session = session,
-          detailedItem = item,
-          chapterIndex = chapterIndex,
-          progress = snapshot.progress,
-          timeListened = snapshot.timeListened,
-        ).foldAsync(
-          onSuccess = { markSynced(snapshot) },
-          onFailure = { error ->
-            when (error.code) {
-              OperationError.NotFoundError,
-              OperationError.NetworkError,
-              -> {
-                openPlaybackSession(item, snapshot.progress, chapterIndex)
-                syncState.value.localSession?.let { local -> syncSnapshot(local, item, chapterIndex, snapshot) }
+      localPreferred: Boolean,
+      expectedGeneration: Long?,
+    ) {
+      val result =
+        if (expectedGeneration != null) {
+          mediaProvider.syncProgress(
+            session = session,
+            detailedItem = item,
+            chapterIndex = chapterIndex,
+            progress = snapshot.progress,
+            timeListened = snapshot.timeListened,
+            allowZeroListening = snapshot.chapter != null,
+            expectedGeneration = expectedGeneration,
+          )
+        } else {
+          mediaProvider.syncProgress(
+            session = session,
+            detailedItem = item,
+            chapterIndex = chapterIndex,
+            progress = snapshot.progress,
+            timeListened = snapshot.timeListened,
+            allowZeroListening = snapshot.chapter != null,
+          )
+        }
+      result.foldAsync(
+        onSuccess = { markSynced(snapshot) },
+        onFailure = { error ->
+          when (error.code) {
+            OperationError.NotFoundError,
+            OperationError.NetworkError,
+            -> {
+              if (snapshot.epoch != syncEpoch.get()) return@foldAsync
+              openPlaybackSession(item, snapshot.progress, chapterIndex, localPreferred)
+              syncState.value.localSession?.let { local ->
+                syncSnapshot(local, item, chapterIndex, snapshot, localPreferred, expectedGeneration)
               }
-
-              else -> {}
             }
-          },
-        )
+
+            else -> {}
+          }
+        },
+      )
+    }
 
     private suspend fun markSynced(snapshot: SyncSnapshot) =
       withContext(serviceScope.coroutineContext) {
@@ -527,18 +805,33 @@ class PlaybackSynchronizationService
       item: DetailedItem,
       overallProgress: PlaybackProgress,
       chapterIndex: Int,
+      localPreferred: Boolean,
     ) {
-      Timber.d("Opening new playback session for ${item.id} at position=${overallProgress.currentTotalTime.toInt()}s")
+      val chapterId = item.chapters.getOrNull(chapterIndex)?.id ?: return
+      Timber.d(
+        "Opening new playback session for ${item.id} at position=${overallProgress.currentTotalTime.toInt()}s (localPreferred=$localPreferred)",
+      )
 
       mediaProvider
         .startPlayback(
           itemId = item.id,
           deviceId = sharedPreferences.getDeviceId(),
           supportedMimeTypes = MimeTypeProvider.getSupportedMimeTypes(),
-          chapterId = item.chapters[chapterIndex].id,
+          chapterId = chapterId,
           libraryType = item.libraryType,
+          preferLocal = localPreferred,
         ).fold(
-          onSuccess = { opened -> syncState.update { it.adopt(opened, chapterIndex) } },
+          onSuccess = { opened ->
+            val _ =
+              syncState.update {
+                it.adopt(
+                  opened = opened,
+                  chapterIndex = chapterIndex,
+                  localPreferred = localPreferred,
+                  libraryType = item.libraryType,
+                )
+              }
+          },
           onFailure = {},
         )
     }
@@ -574,6 +867,8 @@ private data class SyncSnapshot(
   val paused: Boolean,
   val chapter: ReportedChapter? = null,
   val onCompleted: CompletableDeferred<Unit>? = null,
+  val generation: Long? = null,
+  val epoch: Long = 0L,
 ) {
   fun itemOr(current: DetailedItem): DetailedItem = chapter?.item ?: current
 

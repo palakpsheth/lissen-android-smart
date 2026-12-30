@@ -36,10 +36,10 @@ fun AuthorComposable(
   val context = LocalContext.current
 
   val imageRequest =
-    remember(author.id, author.updatedAt) {
+    remember(author.id, author.updatedAt, author.name) {
       ImageRequest
         .Builder(context)
-        .data(AuthorCoverKey(author.id, author.updatedAt))
+        .data(AuthorCoverKey(author.id, author.updatedAt, author.name))
         .build()
     }
 

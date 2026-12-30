@@ -239,19 +239,26 @@ fun LibraryScreen(
           false -> 0L
         }
 
-      libraryViewModel.revalidating {
-        withMinimumTime(minimumTime) {
-          refreshLibraryContent(
-            refreshPaging = library::refresh,
-            fetchLibraries = settingsViewModel::fetchLibraries,
-            fetchRecentListening = libraryViewModel::fetchRecentListening,
-          )
+      try {
+        libraryViewModel.revalidating {
+          withMinimumTime(minimumTime) {
+            if (showPullRefreshing) {
+              libraryViewModel.syncCatalogNow()
+            }
+            refreshLibraryContent(
+              refreshPaging = library::refresh,
+              fetchLibraries = settingsViewModel::fetchLibraries,
+              fetchRecentListening = { libraryViewModel.fetchRecentListening() },
+            )
+          }
         }
+
+        if (!showPullRefreshing && !cachingModelView.localCacheUsing()) {
+          libraryViewModel.requestBackgroundCatalogSync()
+        }
+      } finally {
+        pullRefreshing = false
       }
-
-      libraryViewModel.requestCatalogSync()
-
-      pullRefreshing = false
     }
   }
 
@@ -267,7 +274,7 @@ fun LibraryScreen(
         return@derivedStateOf false
       }
 
-      pullRefreshing || (!silentRefreshing && (recentBookRefreshing || library.loadState.refresh is LoadState.Loading))
+      pullRefreshing || recentBookRefreshing || (!silentRefreshing && library.loadState.refresh is LoadState.Loading)
     }
   }
 
@@ -368,10 +375,14 @@ fun LibraryScreen(
       refreshLibraryContent(
         refreshPaging = library::refresh,
         fetchLibraries = settingsViewModel::fetchLibraries,
-        fetchRecentListening = libraryViewModel::fetchRecentListening,
+        fetchRecentListening = { libraryViewModel.fetchRecentListening() },
       )
     } else {
       settingsViewModel.fetchLibraries()
+    }
+
+    if (!isForceCache && libraryViewModel.hasCredentials()) {
+      libraryViewModel.requestBackgroundCatalogSync()
     }
 
     if (libraryViewModel.hasCredentials().not()) {
@@ -384,8 +395,21 @@ fun LibraryScreen(
 
     libraryViewModel.finishedChanges.collect {
       libraryViewModel.refreshOnFinishedChange {
-        silentRefreshing = library.itemCount > 0
+        silentRefreshing = !isPlaceholderRequired && library.itemCount > 0
         library.refresh()
+      }
+    }
+  }
+
+  LaunchedEffect(library, searchRequested) {
+    if (searchRequested) return@LaunchedEffect
+
+    libraryViewModel.catalogChanges.collect {
+      libraryViewModel.refreshOnCatalogChange {
+        if (!pullRefreshing) {
+          silentRefreshing = !isPlaceholderRequired && library.itemCount > 0
+          library.refresh()
+        }
       }
     }
   }
@@ -615,6 +639,12 @@ fun LibraryScreen(
                   )
 
                   Spacer(modifier = Modifier.height(RECENT_SECTION_SPACING))
+                }
+
+                else -> {
+                  // Keep item 0 non-zero height so LazyVerticalGrid (offset + height <= 0) never
+                  // treats it as scrolled past the top and strands later content above item 1.
+                  Spacer(modifier = Modifier.height(with(LocalDensity.current) { 1.toDp() }))
                 }
               }
             }
@@ -867,8 +897,8 @@ fun LibraryScreen(
       onForceLocalToggled = {
         cachingModelView.toggleCacheForce()
         playerViewModel.book.value?.let { book ->
-          val representationMismatch = cachingModelView.localCacheUsing() != book.localProvided
-          if (representationMismatch || playerViewModel.isPlaybackReady.value.not()) {
+          val preparationRequired = playerViewModel.requiresBookPreparation(book.id, cachingModelView.localCacheUsing())
+          if (preparationRequired || playerViewModel.isPlaybackReady.value.not()) {
             playerViewModel.preparePlayback(book.id, book.libraryType)
           }
         }

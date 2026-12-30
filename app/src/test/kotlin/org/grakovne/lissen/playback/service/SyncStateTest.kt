@@ -1,6 +1,7 @@
 package org.grakovne.lissen.playback.service
 
 import org.grakovne.lissen.domain.DetailedItem
+import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlaybackSession
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -154,5 +155,89 @@ class SyncStateTest {
     assertEquals(SyncState(item = book), updated)
     assertEquals(updated, store.value)
     assertEquals(updated, store.state.value)
+  }
+
+  @Test
+  fun `audiobook local session stays non-stale and continuous across chapter transitions`() {
+    val audiobook = item("audiobook").copy(libraryType = LibraryType.LIBRARY)
+    val firstLocal = PlaybackSession.local("audiobook")
+    val state =
+      SyncState()
+        .start(audiobook)
+        .engage()
+        .adopt(firstLocal, chapterIndex = 0, localPreferred = true, libraryType = LibraryType.LIBRARY)
+
+    assertEquals(LibraryType.LIBRARY, state.libraryType)
+    assertTrue(state.localPreferred)
+    assertFalse(state.sessionStale("audiobook", 0))
+    assertFalse(state.sessionStale("audiobook", 1))
+    assertFalse(state.sessionStale("audiobook", 5))
+    assertTrue(state.sessionStale("other-book", 0))
+
+    val nextAttempt = PlaybackSession.local("audiobook")
+    val transitioned = state.adopt(nextAttempt, chapterIndex = 2, localPreferred = true, libraryType = LibraryType.LIBRARY)
+    assertEquals(firstLocal, transitioned.session)
+    assertEquals(2, transitioned.chapterIndex)
+    assertTrue(transitioned.localPreferred)
+    assertEquals(LibraryType.LIBRARY, transitioned.libraryType)
+  }
+
+  @Test
+  fun `audiobook local session stays non-stale when libraryType is passed via adopt on item without libraryType`() {
+    val firstLocal = PlaybackSession.local("book")
+    val state =
+      SyncState()
+        .start(book)
+        .engage()
+        .adopt(firstLocal, chapterIndex = 0, localPreferred = true, libraryType = LibraryType.LIBRARY)
+
+    assertFalse(state.sessionStale("book", 3))
+    val transitioned = state.adopt(PlaybackSession.local("book"), chapterIndex = 3, localPreferred = true)
+    assertEquals(firstLocal, transitioned.session)
+    assertEquals(LibraryType.LIBRARY, transitioned.libraryType)
+  }
+
+  @Test
+  fun `podcast local session remains stale across episode transitions`() {
+    val podcast = item("pod").copy(libraryType = LibraryType.PODCAST)
+    val ep0Local = PlaybackSession.local("pod")
+    val ep1Local = PlaybackSession.local("pod")
+    val state =
+      SyncState()
+        .start(podcast)
+        .engage()
+        .adopt(ep0Local, chapterIndex = 0, localPreferred = true, libraryType = LibraryType.PODCAST)
+
+    assertFalse(state.sessionStale("pod", 0))
+    assertTrue(state.sessionStale("pod", 1))
+
+    val nextState = state.adopt(ep1Local, chapterIndex = 1, localPreferred = true, libraryType = LibraryType.PODCAST)
+    assertEquals(ep1Local, nextState.session)
+    assertEquals(1, nextState.chapterIndex)
+  }
+
+  @Test
+  fun `localPreferred resets on start, cancel and releaseLocal while libraryType stays consistent`() {
+    val audiobook = item("audiobook").copy(libraryType = LibraryType.LIBRARY)
+    val podcast = item("pod").copy(libraryType = LibraryType.PODCAST)
+    val active =
+      SyncState()
+        .start(audiobook)
+        .engage()
+        .adopt(PlaybackSession.local("audiobook"), chapterIndex = 1, localPreferred = true, libraryType = LibraryType.LIBRARY)
+
+    val released = active.releaseLocal()
+    assertNull(released.session)
+    assertFalse(released.localPreferred)
+    assertEquals(LibraryType.LIBRARY, released.libraryType)
+
+    val restarted = active.start(podcast)
+    assertNull(restarted.session)
+    assertFalse(restarted.localPreferred)
+    assertEquals(LibraryType.PODCAST, restarted.libraryType)
+
+    val cancelled = active.cancel()
+    assertFalse(cancelled.localPreferred)
+    assertNull(cancelled.libraryType)
   }
 }

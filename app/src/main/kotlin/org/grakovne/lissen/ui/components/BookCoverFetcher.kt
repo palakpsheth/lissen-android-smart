@@ -10,6 +10,8 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.LissenMediaProvider
 import org.grakovne.lissen.content.cache.persistent.LocalCacheRepository
@@ -29,7 +31,7 @@ class BookCoverFetcher(
 ) : ImageFetcher(options) {
   override suspend fun resolve(): OperationResult<File> =
     when {
-      localOnly -> localCacheRepository.fetchBookCover(bookId)
+      localOnly -> withContext(Dispatchers.IO) { localCacheRepository.fetchBookCover(bookId) }
       else -> mediaChannel.fetchBookCover(bookId)
     }
 }
@@ -64,10 +66,8 @@ object ImageLoaderModule {
 
   @Singleton
   @Provides
-  fun provideAuthorCoverFetcherFactory(
-    localCacheRepository: LocalCacheRepository,
-    mediaChannel: LissenMediaProvider,
-  ): AuthorCoverFetcherFactory = AuthorCoverFetcherFactory(localCacheRepository, mediaChannel)
+  fun provideAuthorCoverFetcherFactory(mediaChannel: LissenMediaProvider): AuthorCoverFetcherFactory =
+    AuthorCoverFetcherFactory(mediaChannel)
 
   @Singleton
   @Provides

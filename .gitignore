@@ -37,6 +37,9 @@ play-service-account.json
 .gradle-wt/
 .gradle-user-home/
 .superpowers/
+.swarm/
+.worktrees/
+docs/superpowers/
 
 # Google Services (e.g. APIs or Firebase)
 google-services.json

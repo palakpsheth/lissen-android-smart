@@ -508,6 +508,92 @@ class AudioBookshelfRepositoryIntegrationTest {
       assertEquals(7, (fallbackHit as OperationResult.Success).data.total)
     }
 
+  @Test
+  fun `GET reads retry transparently on external host after internal NetworkError while POST mutations do not retry blindly`() =
+    runBlocking {
+      val deadInternal = MockWebServer()
+      deadInternal.start()
+      val deadInternalUrl = deadInternal.url("").toString()
+      deadInternal.close()
+
+      val externalUrl = server.url("").toString()
+      every { session.getHost() } returns externalUrl
+      var activeHost = Host.internal(deadInternalUrl)
+      coEvery { hostProvider.resolveHost() } answers { activeHost }
+      every { hostProvider.hasAlternateHost() } returns true
+      every { hostProvider.fallbackToExternalHost(any(), any()) } answers {
+        activeHost = Host.external(externalUrl)
+        true
+      }
+
+      val failoverService =
+        AudioBookShelfApiService(
+          context = context,
+          hostProvider = hostProvider,
+          session = session,
+          connection = connection,
+          requestHeadersProvider = requestHeadersProvider,
+          loginResponseConverter = loginResponseConverter,
+          conditionalCache = ConditionalCache(),
+          networkService = networkService,
+          apiHttpCache = ApiHttpCache(Cache(File(cacheDir, "failover_http_cache"), 10L * 1024 * 1024)),
+          refreshScope = refreshScope,
+        )
+      failoverService.clientFactory = { resolvedHost ->
+        val http = OkHttpClient.Builder().build()
+        val api =
+          Retrofit
+            .Builder()
+            .baseUrl(resolvedHost!!.url)
+            .client(http)
+            .addConverterFactory(MoshiConverterFactory.create(Moshi.Builder().build()))
+            .build()
+            .create(AudiobookshelfApiClient::class.java)
+        AudioBookShelfApiService.ChannelClients(api = api, http = http)
+      }
+      val failoverRepo = AudioBookshelfRepository(context, failoverService, networkService, refreshScope)
+
+      // 1. Idempotent GET (fetchLibraries) falls back to external host and retries once transparently
+      server.enqueue(json("""{"libraries":[{"id":"lib-ext","name":"External Books","mediaType":"book","displayOrder":1}]}"""))
+      val readResult = failoverRepo.fetchLibraries()
+      assertTrue(readResult is OperationResult.Success, "Expected GET fetchLibraries to succeed on external host retry, got $readResult")
+      assertEquals(listOf("lib-ext"), (readResult as OperationResult.Success).data.libraries.map { it.id })
+      assertEquals(1, server.requestCount)
+
+      // 2. Non-idempotent POST (startPlayback) switches hostProvider to external host without blindly retrying the POST
+      activeHost = Host.internal(deadInternalUrl)
+      server.enqueue(
+        MockResponse
+          .Builder()
+          .code(200)
+          .body("{}")
+          .build(),
+      )
+      val postResult =
+        failoverRepo.startPlayback(
+          itemId = "book-1",
+          request =
+            org.grakovne.lissen.channel.audiobookshelf.common.model.playback.PlaybackStartRequest(
+              supportedMimeTypes = listOf("audio/mpeg"),
+              deviceInfo =
+                org.grakovne.lissen.channel.audiobookshelf.common.model.playback.DeviceInfo(
+                  clientName = "Lissen",
+                  deviceId = "dev-1",
+                  deviceName = "Pixel",
+                ),
+              forceTranscode = false,
+              forceDirectPlay = false,
+              mediaPlayer = "exo-player",
+            ),
+        )
+      assertEquals(
+        OperationResult.Error<Any>(OperationError.NetworkError),
+        postResult,
+      )
+      assertEquals(Host.external(externalUrl), activeHost)
+      assertEquals(1, server.requestCount)
+    }
+
   private fun mockDisk(availableBytes: Long) {
     mockkConstructor(StatFs::class)
     every { anyConstructed<StatFs>().availableBytes } returns availableBytes

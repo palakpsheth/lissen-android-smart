@@ -6,9 +6,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -115,7 +119,16 @@ class CatalogSyncService
     private val commitMutex = Mutex()
     private val jobLock = Any()
     private var currentJob: Job? = null
+    private var currentJobForced: Boolean = false
     private val sessionGeneration = AtomicLong(0L)
+
+    private val _catalogUpdated =
+      MutableSharedFlow<String>(
+        replay = 0,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+      )
+    val catalogUpdated: SharedFlow<String> = _catalogUpdated.asSharedFlow()
 
     private val scope =
       CoroutineScope(
@@ -129,38 +142,51 @@ class CatalogSyncService
 
     override fun onCreate() {
       scope.launch {
+        var activeLibraryId: String? = null
         combine(
           networkService.networkAvailable,
           sessionPreferences.authenticatedFlow,
           libraryPreferences.forceCacheFlow,
-        ) { online, authed, forceCache ->
-          online && authed && !forceCache
+          libraryPreferences.preferredLibraryIdFlow,
+        ) { online, authed, forceCache, libraryId ->
+          val trimmedId = libraryId?.takeIf { it.isNotBlank() }
+          if (online && authed && !forceCache) trimmedId else null
         }.distinctUntilChanged()
-          .collectLatest { ready ->
-            if (ready) {
+          .collectLatest { readyLibraryId ->
+            if (readyLibraryId != null) {
+              if (activeLibraryId != null && activeLibraryId != readyLibraryId) {
+                cancel()
+              }
+              activeLibraryId = readyLibraryId
               delay(CATALOG_SYNC_START_DELAY_MS)
               requestSync(force = false)
             } else {
+              activeLibraryId = null
               cancel()
             }
           }
       }
     }
 
-    fun requestSync(force: Boolean = false) {
+    fun requestSync(
+      force: Boolean = false,
+      maxAgeMs: Long = CATALOG_STALE_MS,
+    ) {
       synchronized(jobLock) {
         val existingJob = currentJob?.takeIf { it.isActive }
         if (existingJob != null && !force) return
         existingJob?.cancel()
+        currentJobForced = force
         val launched =
           scope.launch {
             try {
               existingJob?.join()
-              syncOnce(force = force)
+              syncOnceInternal(force = force, maxAgeMs = maxAgeMs)
             } finally {
               synchronized(jobLock) {
                 if (currentJob === coroutineContext[Job]) {
                   currentJob = null
+                  currentJobForced = false
                 }
               }
             }
@@ -169,7 +195,30 @@ class CatalogSyncService
       }
     }
 
-    suspend fun syncOnce(force: Boolean = false): Boolean =
+    suspend fun syncOnce(
+      force: Boolean = false,
+      maxAgeMs: Long = CATALOG_STALE_MS,
+    ): Boolean {
+      if (force) {
+        val callerJob = currentCoroutineContext()[Job]
+        val nonForcedJob =
+          synchronized(jobLock) {
+            currentJob
+              ?.takeIf { it.isActive && !currentJobForced && it !== callerJob }
+              ?.also {
+                currentJob = null
+                currentJobForced = false
+              }
+          }
+        nonForcedJob?.cancelAndJoin()
+      }
+      return syncOnceInternal(force = force, maxAgeMs = maxAgeMs)
+    }
+
+    private suspend fun syncOnceInternal(
+      force: Boolean = false,
+      maxAgeMs: Long = CATALOG_STALE_MS,
+    ): Boolean =
       syncMutex.withLock {
         val library = libraryPreferences.getPreferredLibrary() ?: return@withLock false
         if (library.type != LibraryType.LIBRARY || libraryPreferences.getPreferredLibraryType() != LibraryType.LIBRARY) {
@@ -185,7 +234,7 @@ class CatalogSyncService
         val startNow = nowProvider()
         if (!force) {
           val lastSynced = catalogRepository.lastSyncedAt(library.id)
-          if (lastSynced != null && (startNow - lastSynced) < CATALOG_STALE_MS) {
+          if (lastSynced != null && (startNow - lastSynced) < maxAgeMs) {
             return@withLock false
           }
         }
@@ -202,50 +251,57 @@ class CatalogSyncService
 
         currentCoroutineContext().ensureActive()
 
-        commitMutex.withLock {
-          currentCoroutineContext().ensureActive()
-          if (
-            sessionGeneration.get() != syncGeneration ||
-            outboxGate.generation() != outboxGeneration ||
-            !isAuthenticated() ||
-            libraryPreferences.isForceCache()
-          ) {
-            return@withLock false
-          }
-
-          val activeLibrary = libraryPreferences.getPreferredLibrary()
-          if (activeLibrary == null || activeLibrary.id != library.id || activeLibrary.type != LibraryType.LIBRARY) {
-            return@withLock false
-          }
-
-          val committed =
-            outboxGate.withDbLockIfGeneration(outboxGeneration) {
-              if (sessionGeneration.get() != syncGeneration) {
-                return@withDbLockIfGeneration false
-              }
-              val commitNow = nowProvider()
-              val pendingIds = localCacheRepository?.fetchPendingSyncBookIds() ?: pendingActionRepository.pendingBookIds()
-              catalogRepository.replaceCatalog(
-                libraryId = library.id,
-                items = fetched.items,
-                collapsedSeriesItems = fetched.collapsedSeries,
-                now = commitNow,
-              )
-              catalogRepository.applyRemoteProgress(
-                libraryId = library.id,
-                progress = fetched.progress,
-                pendingBookIds = pendingIds,
-              )
-              true
+        val committed =
+          commitMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            if (
+              sessionGeneration.get() != syncGeneration ||
+              outboxGate.generation() != outboxGeneration ||
+              !isAuthenticated() ||
+              libraryPreferences.isForceCache()
+            ) {
+              return@withLock false
             }
-          committed == true
+
+            val activeLibrary = libraryPreferences.getPreferredLibrary()
+            if (activeLibrary == null || activeLibrary.id != library.id || activeLibrary.type != LibraryType.LIBRARY) {
+              return@withLock false
+            }
+
+            val result =
+              outboxGate.withDbLockIfGeneration(outboxGeneration) {
+                if (sessionGeneration.get() != syncGeneration) {
+                  return@withDbLockIfGeneration false
+                }
+                val commitNow = nowProvider()
+                val pendingIds = localCacheRepository?.fetchPendingSyncBookIds() ?: pendingActionRepository.pendingBookIds()
+                catalogRepository.replaceCatalog(
+                  libraryId = library.id,
+                  items = fetched.items,
+                  collapsedSeriesItems = fetched.collapsedSeries,
+                  now = commitNow,
+                )
+                catalogRepository.applyRemoteProgress(
+                  libraryId = library.id,
+                  progress = fetched.progress,
+                  pendingBookIds = pendingIds,
+                  fetchStartedAt = fetched.fetchStartedAt,
+                )
+                true
+              }
+            result == true
+          }
+        if (committed) {
+          _catalogUpdated.tryEmit(library.id)
         }
+        committed
       }
 
     suspend fun cancel() {
       sessionGeneration.incrementAndGet()
       val jobToCancel =
         synchronized(jobLock) {
+          currentJobForced = false
           currentJob.also { currentJob = null }
         }
       jobToCancel?.cancelAndJoin()
@@ -269,6 +325,7 @@ class CatalogSyncService
       if (itemsResult !is OperationResult.Success) return null
       if (sessionGeneration.get() != syncGeneration || outboxGate.generation() != outboxGeneration) return null
 
+      val fetchStartedAt = nowProvider()
       val progressResult = mediaProvider.fetchMediaProgress()
       if (progressResult !is OperationResult.Success) return null
       if (sessionGeneration.get() != syncGeneration || outboxGate.generation() != outboxGeneration) return null
@@ -277,6 +334,7 @@ class CatalogSyncService
         collapsedSeries = collapsedResult.data.items,
         items = itemsResult.data.items,
         progress = progressResult.data,
+        fetchStartedAt = fetchStartedAt,
       )
     }
 
@@ -284,10 +342,12 @@ class CatalogSyncService
       val collapsedSeries: List<LibraryItem>,
       val items: List<LibraryItem>,
       val progress: List<BookProgress>,
+      val fetchStartedAt: Long,
     )
 
     companion object {
-      internal const val CATALOG_STALE_MS = 6L * 60L * 60L * 1000L
+      const val CATALOG_STALE_MS = 6L * 60L * 60L * 1000L
+      const val FOREGROUND_SYNC_STALE_MS = 15L * 60L * 1000L
       internal const val CATALOG_SYNC_START_DELAY_MS = 2_000L
     }
   }
