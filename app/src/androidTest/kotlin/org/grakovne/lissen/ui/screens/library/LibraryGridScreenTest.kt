@@ -34,6 +34,7 @@ import coil3.ImageLoader
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import org.grakovne.lissen.R
@@ -98,6 +99,7 @@ class LibraryGridScreenTest {
   private val preferences = LibraryPreferences(store)
 
   private val finishedChanges = MutableStateFlow(0L)
+  private val catalogUpdated = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
   @Volatile
   private var markedFinished = emptySet<String>()
@@ -131,8 +133,14 @@ class LibraryGridScreenTest {
         }
     val volumes = (1..50).map { Book("v$it", null, "Series #$it", "Volume $it", "Author") }
     val media = mockk<LissenMediaProvider>()
+    coEvery { media.fetchCachedLibraries() } returns listOf(library)
     coEvery { media.fetchLibraries() } returns OperationResult.Success(listOf(library))
+    coEvery { media.fetchLocalContinueListening("lib") } returns ContinueListening()
     coEvery { media.fetchContinueListening("lib") } returns OperationResult.Success(continueListening)
+    coEvery { media.fetchLocalSeriesItems("lib", any(), any()) } returns emptyList()
+    coEvery { media.fetchLocalAuthorBooks("lib", any(), any()) } returns emptyList()
+    coEvery { media.fetchLocalGenreBooks("lib", any()) } returns emptyList()
+    coEvery { media.fetchLocalNarratorBooks("lib", any()) } returns emptyList()
     coEvery { media.revalidating<Any?>(any()) } coAnswers { firstArg<suspend () -> Any?>().invoke() }
     every { media.finishedChanges } returns finishedChanges
     coEvery { media.fetchUnsentFinishedIds() } answers { markedFinished }
@@ -155,7 +163,10 @@ class LibraryGridScreenTest {
 
     val session = mockk<SessionPreferences> { every { hasCredentials() } returns true }
     val progressChangeNotifier = ProgressChangeNotifier()
-    val catalogSyncService = mockk<CatalogSyncService>(relaxed = true)
+    val catalogSyncService =
+      mockk<CatalogSyncService>(relaxed = true) {
+        every { catalogUpdated } returns this@LibraryGridScreenTest.catalogUpdated
+      }
     val viewModel = LibraryViewModel(media, preferences, session, progressChangeNotifier, catalogSyncService)
     val settingsViewModel = LibrarySettingsViewModel(media, preferences)
     val player =
@@ -562,5 +573,18 @@ class LibraryGridScreenTest {
       LibraryOrderingConfiguration(LibraryOrderingOption.TITLE, LibraryOrderingDirection.ASCENDING),
       preferences.getLibraryOrdering(LibraryGrouping.NONE),
     )
+  }
+
+  @Test
+  fun catalogUpdateSilentlyRefreshesLibraryWithoutBlocking() {
+    showLibrary(LibraryViewType.LIST, LibraryGrouping.NONE)
+    composeRule.waitForIdle()
+    val loadsBeforeSync = libraryLoads.get()
+
+    catalogUpdated.tryEmit("lib")
+
+    composeRule.waitUntil(5_000) { libraryLoads.get() > loadsBeforeSync }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("bookItem_b1").assertIsDisplayed()
   }
 }

@@ -12,6 +12,7 @@ import java.io.File
 data class AuthorCoverKey(
   val authorId: String,
   val updatedAt: Long? = null,
+  val authorName: String? = null,
 )
 
 class AuthorCoverFetcher(
@@ -20,11 +21,26 @@ class AuthorCoverFetcher(
   private val authorId: String,
   private val updatedAt: Long?,
   options: Options,
+  private val authorName: String? = null,
 ) : ImageFetcher(options) {
   override suspend fun resolve(): OperationResult<File> =
     when {
-      localOnly -> localCacheRepository.fetchAuthorCover(authorId)
-      else -> mediaChannel.fetchAuthorCover(authorId, updatedAt)
+      localOnly -> {
+        val byId = localCacheRepository.fetchAuthorCover(authorId)
+        if (byId is OperationResult.Success) {
+          byId
+        } else {
+          val trimmedName = authorName?.trim()?.takeIf { it.isNotEmpty() && it != authorId }
+          trimmedName
+            ?.let { localCacheRepository.fetchAuthorCover(it) }
+            ?.takeIf { it is OperationResult.Success }
+            ?: byId
+        }
+      }
+
+      else -> {
+        mediaChannel.fetchAuthorCover(authorId, updatedAt, authorName)
+      }
     }
 }
 
@@ -36,7 +52,15 @@ class AuthorCoverFetcherFactory(
     data: AuthorCoverKey,
     options: Options,
     imageLoader: ImageLoader,
-  ): AuthorCoverFetcher = AuthorCoverFetcher(localCacheRepository, mediaChannel, data.authorId, data.updatedAt, options)
+  ): AuthorCoverFetcher =
+    AuthorCoverFetcher(
+      localCacheRepository = localCacheRepository,
+      mediaChannel = mediaChannel,
+      authorId = data.authorId,
+      updatedAt = data.updatedAt,
+      options = options,
+      authorName = data.authorName,
+    )
 }
 
 class AuthorCoverKeyer : Keyer<AuthorCoverKey> {

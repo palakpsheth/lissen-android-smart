@@ -12,6 +12,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -56,13 +57,21 @@ class LibraryViewModelTest {
   private val progressChangeNotifier = ProgressChangeNotifier()
   private val catalogSyncService = mockk<CatalogSyncService>(relaxed = true)
   private val finishedChanges = MutableStateFlow(3L)
+  private val catalogUpdated = MutableSharedFlow<String>(extraBufferCapacity = 4)
   private lateinit var viewModel: LibraryViewModel
 
   @BeforeEach
   fun setup() {
     Dispatchers.setMain(testDispatcher)
     every { mediaChannel.finishedChanges } returns finishedChanges
+    every { catalogSyncService.catalogUpdated } returns catalogUpdated
+    every { preferences.isForceCache() } returns false
     every { preferences.getLibraryOrdering(any()) } answers { firstArg<LibraryGrouping>().defaultOrdering() }
+    coEvery { mediaChannel.fetchLocalContinueListening(any()) } returns ContinueListening()
+    coEvery { mediaChannel.fetchLocalSeriesItems(any(), any(), any()) } returns emptyList()
+    coEvery { mediaChannel.fetchLocalAuthorBooks(any(), any(), any()) } returns emptyList()
+    coEvery { mediaChannel.fetchLocalGenreBooks(any(), any()) } returns emptyList()
+    coEvery { mediaChannel.fetchLocalNarratorBooks(any(), any()) } returns emptyList()
     viewModel =
       LibraryViewModel(
         mediaChannel = mediaChannel,
@@ -371,6 +380,119 @@ class LibraryViewModelTest {
 
       verify(exactly = 1) { catalogSyncService.requestSync(force = true) }
     }
+
+    @Test
+    fun `syncCatalogNow delegates to syncOnce with force true`() =
+      runTest {
+        coEvery { catalogSyncService.syncOnce(force = true) } returns true
+
+        assertTrue(viewModel.syncCatalogNow())
+        coVerify(exactly = 1) { catalogSyncService.syncOnce(force = true) }
+      }
+
+    @Test
+    fun `requestBackgroundCatalogSync requests non-forced sync with foreground stale threshold`() {
+      viewModel.requestBackgroundCatalogSync()
+
+      verify(exactly = 1) {
+        catalogSyncService.requestSync(
+          force = false,
+          maxAgeMs = CatalogSyncService.FOREGROUND_SYNC_STALE_MS,
+        )
+      }
+    }
+
+    @Test
+    fun `fetchRecentListening seeds local continue listening without flicker and reconciles silently`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val localFeed = ContinueListening(books = listOf(RecentBook("b1", "Local Book", null, "Author", 30, 1_000L)))
+        val remoteFeed = ContinueListening(books = listOf(RecentBook("b1", "Local Book", null, "Author", 55, 2_000L)))
+        val remoteGate = CompletableDeferred<OperationResult<ContinueListening>>()
+        coEvery { mediaChannel.fetchLocalContinueListening("lib-1") } returns localFeed
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } coAnswers { remoteGate.await() }
+
+        val observedUpdating = mutableListOf<Boolean>()
+        val updatingCollector = launch { viewModel.recentBookUpdating.collect { observedUpdating += it } }
+
+        val request = async { viewModel.fetchRecentListening() }
+        runCurrent()
+
+        assertEquals(localFeed, viewModel.continueListening.value)
+        assertFalse(viewModel.recentBookUpdating.value)
+        assertEquals(listOf(false), observedUpdating)
+        assertFalse(request.isCompleted)
+
+        remoteGate.complete(OperationResult.Success(remoteFeed))
+        request.await()
+
+        assertEquals(remoteFeed, viewModel.continueListening.value)
+        assertEquals(listOf(false), observedUpdating)
+        updatingCollector.cancel()
+      }
+
+    @Test
+    fun `fetchRecentListening shows updating indicator when showUpdating is true even with local seed`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val localFeed = ContinueListening(books = listOf(RecentBook("b1", "Local Book", null, "Author", 30, 1_000L)))
+        val remoteGate = CompletableDeferred<OperationResult<ContinueListening>>()
+        coEvery { mediaChannel.fetchLocalContinueListening("lib-1") } returns localFeed
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } coAnswers { remoteGate.await() }
+
+        val request = async { viewModel.fetchRecentListening(showUpdating = true) }
+        runCurrent()
+
+        assertEquals(localFeed, viewModel.continueListening.value)
+        assertTrue(viewModel.recentBookUpdating.value)
+
+        remoteGate.complete(OperationResult.Success(localFeed))
+        request.await()
+
+        assertFalse(viewModel.recentBookUpdating.value)
+      }
+
+    @Test
+    fun `fetchRecentListening in Force Cache mode serves local items without remote fetch`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        every { preferences.isForceCache() } returns true
+        val localFeed = ContinueListening(books = listOf(RecentBook("b1", "Downloaded Book", null, "Author", 40, 1_000L)))
+        coEvery { mediaChannel.fetchLocalContinueListening("lib-1") } returns localFeed
+
+        viewModel.fetchRecentListening()
+
+        assertEquals(localFeed, viewModel.continueListening.value)
+        assertFalse(viewModel.recentBookUpdating.value)
+        coVerify(exactly = 0) { mediaChannel.fetchContinueListening(any()) }
+      }
+
+    @Test
+    fun `fetchRecentListening replaces previous library items when preferred library changes`() =
+      runTest {
+        val lib2 = Library(id = "lib-2", title = "Sci-Fi", type = LibraryType.LIBRARY)
+        val lib1Feed = ContinueListening(books = listOf(RecentBook("b1", "Lib 1 Book", null, "Author", 40, 1_000L)))
+        val lib2LocalFeed = ContinueListening(books = listOf(RecentBook("b2", "Lib 2 Book", null, "Author", 20, 2_000L)))
+        val remoteGate = CompletableDeferred<OperationResult<ContinueListening>>()
+
+        every { preferences.getPreferredLibrary() } returns library
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(lib1Feed)
+        viewModel.fetchRecentListening()
+        assertEquals(lib1Feed, viewModel.continueListening.value)
+
+        every { preferences.getPreferredLibrary() } returns lib2
+        coEvery { mediaChannel.fetchLocalContinueListening("lib-2") } returns lib2LocalFeed
+        coEvery { mediaChannel.fetchContinueListening("lib-2") } coAnswers { remoteGate.await() }
+
+        val request = async { viewModel.fetchRecentListening() }
+        runCurrent()
+
+        assertEquals(lib2LocalFeed, viewModel.continueListening.value)
+        assertFalse(viewModel.recentBookUpdating.value)
+
+        remoteGate.complete(OperationResult.Success(lib2LocalFeed))
+        request.await()
+      }
   }
 
   @Nested
@@ -755,6 +877,223 @@ class LibraryViewModelTest {
         runCurrent()
 
         assertEquals(LibraryGroupsState(expanded = setOf("ser-1")), viewModel.groups.value)
+      }
+
+    @Test
+    fun `toggleGroup seeds series locally without loading spinner and updates in place on remote refresh`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val remoteGate = CompletableDeferred<OperationResult<List<Book>>>()
+        coEvery { mediaChannel.fetchLocalSeriesItems("lib-1", "ser-1", any()) } returns listOf(seqBook("2"), seqBook("1"))
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } coAnswers { remoteGate.await() }
+
+        val sawLoading = mutableListOf<Boolean>()
+        val collector = launch { viewModel.groups.collect { sawLoading += ("ser-1" in it.loading) } }
+
+        viewModel.toggleGroup(series())
+        runCurrent()
+
+        assertTrue("ser-1" in viewModel.groups.value.expanded)
+        assertTrue(
+          viewModel.groups.value.loading
+            .isEmpty(),
+        )
+        assertEquals(
+          listOf("1", "2"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+
+        remoteGate.complete(OperationResult.Success(listOf(seqBook("3"), seqBook("1"), seqBook("2"))))
+        runCurrent()
+
+        assertEquals(
+          listOf("1", "2", "3"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+        assertTrue(sawLoading.none { it })
+        collector.cancel()
+      }
+
+    @Test
+    fun `toggleGroup keeps locally seeded books when silent remote refresh fails`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        coEvery { mediaChannel.fetchLocalSeriesItems("lib-1", "ser-1", any()) } returns listOf(book("b1"))
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } returns OperationResult.Error(OperationError.NetworkError)
+
+        viewModel.toggleGroup(series())
+        runCurrent()
+
+        assertEquals(
+          listOf("b1"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+        assertTrue(
+          viewModel.groups.value.loading
+            .isEmpty(),
+        )
+      }
+
+    @Test
+    fun `toggleGroup in Force Cache mode serves local group books without remote fetch`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        every { preferences.isForceCache() } returns true
+        coEvery { mediaChannel.fetchLocalSeriesItems("lib-1", "ser-1", any()) } returns listOf(book("b1"))
+
+        viewModel.toggleGroup(series())
+        runCurrent()
+
+        assertEquals(
+          listOf("b1"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+        coVerify(exactly = 0) { mediaChannel.fetchSeriesItems(any(), any()) }
+      }
+
+    @Test
+    fun `toggleGroup seeds author, genre, and narrator groups from local cache before remote refresh`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val authorGate = CompletableDeferred<OperationResult<List<Book>>>()
+        val genreGate = CompletableDeferred<OperationResult<List<Book>>>()
+        val narratorGate = CompletableDeferred<OperationResult<List<Book>>>()
+        coEvery { mediaChannel.fetchLocalAuthorBooks("lib-1", "aut-1", "Frank Herbert") } returns listOf(book("a-local"))
+        coEvery { mediaChannel.fetchAuthorBooks("lib-1", "aut-1", "Frank Herbert", LibraryType.LIBRARY) } coAnswers {
+          authorGate.await()
+        }
+        coEvery { mediaChannel.fetchLocalGenreBooks("lib-1", "Fantasy") } returns listOf(book("g-local"))
+        coEvery { mediaChannel.fetchGenreBooks("lib-1", "Fantasy") } coAnswers { genreGate.await() }
+        coEvery { mediaChannel.fetchLocalNarratorBooks("lib-1", "Jim Dale") } returns listOf(book("n-local"))
+        coEvery { mediaChannel.fetchNarratorBooks("lib-1", "Jim Dale") } coAnswers { narratorGate.await() }
+
+        viewModel.toggleGroup(author())
+        viewModel.toggleGroup(LibraryEntry.GenreEntry("Fantasy", "Fantasy", 1))
+        viewModel.toggleGroup(LibraryEntry.NarratorEntry("Jim Dale", "Jim Dale", 1))
+        runCurrent()
+
+        assertTrue(
+          viewModel.groups.value.loading
+            .isEmpty(),
+        )
+        assertEquals(
+          listOf("a-local"),
+          viewModel.groups.value.books["aut-1"]
+            ?.map { it.id },
+        )
+        assertEquals(
+          listOf("g-local"),
+          viewModel.groups.value.books["Fantasy"]
+            ?.map { it.id },
+        )
+        assertEquals(
+          listOf("n-local"),
+          viewModel.groups.value.books["Jim Dale"]
+            ?.map { it.id },
+        )
+
+        authorGate.complete(OperationResult.Success(listOf(book("a-remote"))))
+        genreGate.complete(OperationResult.Success(listOf(book("g-remote"))))
+        narratorGate.complete(OperationResult.Success(listOf(book("n-remote"))))
+        runCurrent()
+
+        assertEquals(
+          listOf("a-remote"),
+          viewModel.groups.value.books["aut-1"]
+            ?.map { it.id },
+        )
+        assertEquals(
+          listOf("g-remote"),
+          viewModel.groups.value.books["Fantasy"]
+            ?.map { it.id },
+        )
+        assertEquals(
+          listOf("n-remote"),
+          viewModel.groups.value.books["Jim Dale"]
+            ?.map { it.id },
+        )
+      }
+
+    @Test
+    fun `resetGroupExpansion drops stale silent remote refresh after local seed via groupEpoch`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        val remoteGate = CompletableDeferred<OperationResult<List<Book>>>()
+        coEvery { mediaChannel.fetchLocalSeriesItems("lib-1", "ser-1", any()) } returns listOf(book("local-1"))
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } coAnswers { remoteGate.await() }
+
+        viewModel.toggleGroup(series())
+        runCurrent()
+        assertEquals(
+          listOf("local-1"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+
+        viewModel.resetGroupExpansion()
+        assertEquals(LibraryGroupsState(), viewModel.groups.value)
+
+        remoteGate.complete(OperationResult.Success(listOf(book("stale"))))
+        runCurrent()
+
+        assertEquals(LibraryGroupsState(), viewModel.groups.value)
+      }
+
+    @Test
+    fun `catalogUpdated bumps cursor, refreshes continueListening and expanded groups, clears collapsed, never loops`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } returns OperationResult.Success(listOf(book("s1-old")))
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-2") } returns OperationResult.Success(listOf(book("s2-old")))
+
+        viewModel.toggleGroup(series("ser-1"))
+        viewModel.toggleGroup(series("ser-2"))
+        viewModel.toggleGroup(series("ser-2")) // collapse ser-2 while keeping its books cached
+        runCurrent()
+        assertEquals(setOf("ser-1"), viewModel.groups.value.expanded)
+        assertEquals(setOf("ser-1", "ser-2"), viewModel.groups.value.books.keys)
+
+        val refreshedFeed = ContinueListening(books = listOf(RecentBook("b-sync", "Synced", null, "Author", 80, 3_000L)))
+        coEvery { mediaChannel.fetchContinueListening("lib-1") } returns OperationResult.Success(refreshedFeed)
+        coEvery { mediaChannel.fetchLocalSeriesItems("lib-1", "ser-1", any()) } returns listOf(book("s1-fresh"))
+        coEvery { mediaChannel.fetchSeriesItems("lib-1", "ser-1") } returns OperationResult.Success(listOf(book("s1-fresh")))
+
+        var pagingRefreshes = 0
+        viewModel.refreshOnCatalogChange { pagingRefreshes++ }
+        assertEquals(0, pagingRefreshes)
+
+        catalogUpdated.emit("lib-1")
+        runCurrent()
+
+        assertEquals(1L, viewModel.catalogChanges.value)
+        repeat(2) { viewModel.refreshOnCatalogChange { pagingRefreshes++ } }
+        assertEquals(1, pagingRefreshes)
+        assertEquals(refreshedFeed, viewModel.continueListening.value)
+        assertFalse(viewModel.recentBookUpdating.value)
+        assertEquals(setOf("ser-1"), viewModel.groups.value.expanded)
+        assertEquals(
+          listOf("s1-fresh"),
+          viewModel.groups.value.books["ser-1"]
+            ?.map { it.id },
+        )
+        assertNull(viewModel.groups.value.books["ser-2"])
+        verify(exactly = 0) { catalogSyncService.requestSync(any(), any()) }
+        coVerify(exactly = 0) { catalogSyncService.syncOnce(any(), any()) }
+      }
+
+    @Test
+    fun `catalogUpdated ignores emissions for another library`() =
+      runTest {
+        every { preferences.getPreferredLibrary() } returns library
+
+        catalogUpdated.emit("lib-other")
+        runCurrent()
+
+        assertEquals(0L, viewModel.catalogChanges.value)
       }
   }
 
