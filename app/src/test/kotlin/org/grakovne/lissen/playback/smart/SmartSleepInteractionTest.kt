@@ -1214,6 +1214,9 @@ class SmartSleepInteractionTest {
       every { sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) } returns linearSensor
       every { sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY) } returns gravitySensor
       every { sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) } returns accelSensor
+      every {
+        sensorManager.registerListener(any<SensorEventListener>(), eq(linearSensor), any<Int>(), any<Int>())
+      } returns true
 
       val collector =
         SmartSleepSignalCollector(collectorContext, travelProvider).apply {
@@ -1400,7 +1403,7 @@ class SmartSleepInteractionTest {
         advanceTimeBy(5_000L)
         runCurrent()
 
-        verify(exactly = 0) { signalCollector.start(any()) }
+        verify(exactly = 0) { signalCollector.start(any(), any()) }
         verify(exactly = 0) { signalCollector.addListener(any()) }
 
         // Resume playback -> sensors start and ticks begin
@@ -1410,7 +1413,7 @@ class SmartSleepInteractionTest {
         advanceTimeBy(2_000L)
         runCurrent()
 
-        verify(exactly = 1) { signalCollector.start(any()) }
+        verify(exactly = 1) { signalCollector.start(any(), any()) }
 
         // Pause playback -> sensors stop and tick loop cancels
         playerIsPlaying = false
@@ -1845,7 +1848,7 @@ class SmartSleepInteractionTest {
         playerIsPlaying = false
         playerPlayWhenReady = false
         service.startSmartTimer(TimerActivationSource.SCHEDULED)
-        verify(exactly = 0) { signalCollector.start(any()) }
+        verify(exactly = 0) { signalCollector.start(any(), any()) }
 
         // Listener actually presses Play at 23:30 (nocturnal window)
         clockInstant = ZonedDateTime.of(2026, 12, 13, 23, 30, 0, 0, utcZone).toInstant()
