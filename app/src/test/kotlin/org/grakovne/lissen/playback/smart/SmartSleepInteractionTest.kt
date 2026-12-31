@@ -1990,7 +1990,7 @@ class SmartSleepInteractionTest {
           elapsedRealtimeProvider = { currentElapsedMs }
         }
 
-      lateinit var repo: MediaRepository
+      val repo: MediaRepository
 
       init {
         service.destroy()

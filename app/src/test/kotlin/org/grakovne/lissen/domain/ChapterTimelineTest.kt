@@ -235,8 +235,9 @@ class ChapterTimelineTest {
       // nothing survived: the original list is returned untouched by contract
       if (result.report.keptOriginal) return@repeat
 
-      result.chapters.filter { it.end > it.start }.zipWithNext { first, second ->
-        assertTrue(first.end <= second.start + CHAPTER_EPSILON, "overlap in $result")
+      val normalizedPlayable = result.chapters.filter { it.end > it.start }
+      for (index in 0 until normalizedPlayable.lastIndex) {
+        assertTrue(normalizedPlayable[index].end <= normalizedPlayable[index + 1].start + CHAPTER_EPSILON, "overlap in $result")
       }
       result.chapters.forEach {
         // zero-length marks are preserved by design
@@ -253,8 +254,8 @@ class ChapterTimelineTest {
 
         assertEquals(expectedStart, playable.first().start, 1e-6, "lost the head for $source")
         assertTrue(playable.last().end >= max(expectedEnd, audioEnd) - CHAPTER_EPSILON, "lost audio for $source")
-        playable.zipWithNext { first, second ->
-          assertTrue(second.start - first.end <= CHAPTER_EPSILON, "interior hole in $result")
+        for (index in 0 until playable.lastIndex) {
+          assertTrue(playable[index + 1].start - playable[index].end <= CHAPTER_EPSILON, "interior hole in $result")
         }
         assertEquals(
           playable.last().end - playable.first().start,

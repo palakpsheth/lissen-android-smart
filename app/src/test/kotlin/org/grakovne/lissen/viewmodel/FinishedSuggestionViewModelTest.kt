@@ -284,7 +284,7 @@ class FinishedSuggestionViewModelTest {
     viewModel.load("book-1")
 
     assertEquals(FinishedSuggestionSource.LIBRARY, viewModel.suggestion.value?.source)
-    coVerify(exactly = 0) { mediaChannel.fetchBooks(any(), any(), any(), match { it?.first == "authors" }, any()) }
+    coVerify(exactly = 0) { mediaChannel.fetchBooks(any(), any(), any(), match { it.first == "authors" }, any()) }
   }
 
   @Test

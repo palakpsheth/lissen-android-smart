@@ -2,7 +2,6 @@ package org.grakovne.lissen.content.outbox
 
 import android.content.Context
 import android.content.Intent
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.room.withTransaction
@@ -54,7 +53,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 
-@OptIn(ExperimentalCoroutinesApi::class, UnstableApi::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 class AccountDataResetterTest {
   private val outboxGate = OutboxGate()
   private val syncService = mockk<PlaybackSynchronizationService>(relaxed = true)

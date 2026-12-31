@@ -131,13 +131,21 @@ class SchemeResolverTest {
       sockets.add(socket)
       thread(isDaemon = true) {
         val accepted = mutableListOf<java.net.Socket>()
-        runCatching {
+        try {
           while (!socket.isClosed) {
             accepted.add(socket.accept())
             connections.incrementAndGet()
           }
+        } catch (_: Throwable) {
+          // Socket closed during teardown.
         }
-        accepted.forEach { runCatching { it.close() } }
+        accepted.forEach {
+          try {
+            it.close()
+          } catch (_: Throwable) {
+            // Best-effort socket cleanup.
+          }
+        }
       }
     }
 

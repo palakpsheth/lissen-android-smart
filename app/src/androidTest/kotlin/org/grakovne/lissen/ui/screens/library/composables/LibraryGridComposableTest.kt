@@ -169,9 +169,7 @@ class LibraryGridComposableTest {
                 )
               }
 
-              else -> {
-                Unit
-              }
+              else -> {}
             }
           }
 

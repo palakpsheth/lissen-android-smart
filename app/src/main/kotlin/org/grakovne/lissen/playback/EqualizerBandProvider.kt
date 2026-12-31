@@ -81,6 +81,10 @@ class EqualizerBandProvider
       try {
         block(this)
       } finally {
-        runCatching { release() }
+        try {
+          release()
+        } catch (_: Throwable) {
+          // Best-effort native AudioEffect teardown; preserve original exception from block().
+        }
       }
   }

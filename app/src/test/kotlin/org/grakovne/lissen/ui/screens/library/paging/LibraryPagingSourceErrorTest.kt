@@ -106,8 +106,9 @@ class LibraryPagingSourceErrorTest {
       val result = source.load(refreshParams)
 
       assertTrue(result is LoadResult.Page)
-      assertEquals(1, (result as LoadResult.Page).data.size)
-      assertEquals(1, (result as LoadResult.Page).nextKey)
+      val page = result as LoadResult.Page
+      assertEquals(1, page.data.size)
+      assertEquals(1, page.nextKey)
     }
 
   @Test

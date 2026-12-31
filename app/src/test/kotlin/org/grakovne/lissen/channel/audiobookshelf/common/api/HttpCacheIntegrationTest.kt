@@ -44,7 +44,11 @@ class HttpCacheIntegrationTest {
 
   @AfterEach
   fun tearDown() {
-    runCatching { server.close() }.getOrNull()
+    try {
+      server.close()
+    } catch (_: Throwable) {
+      // Best-effort server cleanup.
+    }
   }
 
   private fun request(

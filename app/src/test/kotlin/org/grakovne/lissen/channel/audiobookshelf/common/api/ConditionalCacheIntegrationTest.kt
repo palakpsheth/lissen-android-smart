@@ -119,7 +119,11 @@ class ConditionalCacheIntegrationTest {
 
   @AfterEach
   fun tearDown() {
-    runCatching { server.close() }
+    try {
+      server.close()
+    } catch (_: Throwable) {
+      // Best-effort server cleanup.
+    }
   }
 
   private suspend fun fetchUserState() = service.makeRequest { it.fetchUserState() }
