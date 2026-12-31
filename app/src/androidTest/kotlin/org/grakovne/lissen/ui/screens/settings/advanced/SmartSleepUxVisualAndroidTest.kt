@@ -835,7 +835,7 @@ class SmartSleepUxVisualAndroidTest {
         .getOrNull(SemanticsActions.GetTextLayoutResult)
         ?.action
     assertNotNull("$label: GetTextLayoutResult action missing for '$text'", action)
-    action!!.invoke(layouts)
+    assertTrue("$label: GetTextLayoutResult failed for '$text'", action!!.invoke(layouts))
     assertTrue("$label: TextLayoutResult missing for '$text'", layouts.isNotEmpty())
     assertFalse("$label: '$text' ellipsized/truncated", layouts.first().isLineEllipsized(0))
   }

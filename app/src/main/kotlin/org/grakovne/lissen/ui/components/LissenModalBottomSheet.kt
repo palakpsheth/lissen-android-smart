@@ -2,12 +2,8 @@ package org.grakovne.lissen.ui.components
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,11 +27,7 @@ fun LissenModalBottomSheet(
 ) {
   ModalBottomSheet(
     onDismissRequest = onDismissRequest,
-    modifier =
-      Modifier
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-        .then(modifier),
-    contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom) },
+    modifier = Modifier.statusBarsPadding().then(modifier),
     containerColor = containerColor,
     sheetState =
       rememberBottomSheetState(
