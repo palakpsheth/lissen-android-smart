@@ -52,6 +52,11 @@ class SmartSleepSignalCollector
     @param:ApplicationContext private val context: Context,
     private val travelContextProvider: TravelContextProvider,
   ) {
+    enum class CollectionMode {
+      FULL,
+      ACCEL_ONLY,
+    }
+
     data class CollectedSignals(
       val snapshot: SmartSleepSignalSnapshot,
       val linearAccelRms1s: Float,
@@ -95,14 +100,30 @@ class SmartSleepSignalCollector
       }.getOrDefault(false)
     }
 
+    @VisibleForTesting
+    internal var registerSystemReceiver: (Context, BroadcastReceiver) -> Unit = { ctx, receiver ->
+      val filter =
+        IntentFilter().apply {
+          addAction(Intent.ACTION_SCREEN_ON)
+          addAction(Intent.ACTION_USER_PRESENT)
+          addAction(Intent.ACTION_POWER_DISCONNECTED)
+          addAction(ACTION_VOLUME_CHANGED)
+        }
+      ContextCompat.registerReceiver(ctx, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
     private val stateLock = Any()
-    private val activeClients = LinkedHashSet<String>()
+    private val activeClients = LinkedHashMap<String, CollectionMode>()
     private val listeners = CopyOnWriteArraySet<SignalListener>()
 
     @Volatile
     var isRunning: Boolean = false
       private set
 
+    private var accelRegistered = false
+
+    @Volatile
+    private var auxRegistered = false
     private var receiverRegistered = false
     private var highRateShakeMode = false
     private var useGravityHighPassFallback = true
@@ -182,7 +203,7 @@ class SmartSleepSignalCollector
             hardwareStationary = true
           }
           notifyDiscrete(SmartSleepEventType.HARDWARE_STATIONARY)
-          if (isRunning) {
+          if (auxRegistered) {
             requestTriggerSensorSafe(Sensor.TYPE_MOTION_DETECT, motionTriggerListener)
           }
         }
@@ -195,7 +216,7 @@ class SmartSleepSignalCollector
             hardwareStationary = false
           }
           notifyDiscrete(SmartSleepEventType.HARDWARE_MOTION)
-          if (isRunning) {
+          if (auxRegistered) {
             requestTriggerSensorSafe(Sensor.TYPE_STATIONARY_DETECT, stationaryTriggerListener)
           }
         }
@@ -208,7 +229,7 @@ class SmartSleepSignalCollector
             hardwareStationary = false
           }
           notifyDiscrete(SmartSleepEventType.HARDWARE_MOTION)
-          if (isRunning) {
+          if (auxRegistered) {
             requestTriggerSensorSafe(Sensor.TYPE_SIGNIFICANT_MOTION, this)
           }
         }
@@ -265,47 +286,79 @@ class SmartSleepSignalCollector
       listeners.remove(listener)
     }
 
-    fun start(clientId: String) {
-      val shouldStart =
-        synchronized(stateLock) {
-          val addedClient = activeClients.add(clientId)
-          if (isRunning) {
-            if (addedClient) {
-              consumerStepCursors[clientId] = totalStepsObserved
-            }
-            false
-          } else {
-            isRunning = true
-            resetTransientStateLocked()
-            consumerStepCursors[clientId] = totalStepsObserved
-            val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
-            if (readPowerInteractive()) {
-              lastUnlockElapsedMs = nowMs
-            }
-            true
-          }
+    fun start(
+      clientId: String,
+      mode: CollectionMode = CollectionMode.FULL,
+    ) {
+      val needAccel: Boolean
+      val needAux: Boolean
+      val dropAux: Boolean
+      synchronized(stateLock) {
+        if (!isRunning) {
+          isRunning = true
+          resetTransientStateLocked()
         }
+        activeClients[clientId] = mode
+        consumerStepCursors.putIfAbsent(clientId, totalStepsObserved)
+        val wantsAux = activeClients.values.any { it == CollectionMode.FULL }
+        needAccel = !accelRegistered
+        needAux = wantsAux && !auxRegistered
+        dropAux = !wantsAux && auxRegistered
+        if (needAccel) {
+          accelRegistered = true
+        }
+        if (needAux) {
+          auxRegistered = true
+          val nowMs = runCatching { elapsedRealtimeProvider() }.getOrDefault(0L)
+          if (lastUnlockElapsedMs == Long.MIN_VALUE && readPowerInteractive()) {
+            lastUnlockElapsedMs = nowMs
+          }
+        } else if (dropAux) {
+          auxRegistered = false
+        }
+      }
 
-      if (shouldStart) {
-        registerAllHardware()
+      if (needAccel) {
+        registerAccelHardware()
+      }
+      if (needAux) {
+        registerAuxHardware()
+      } else if (dropAux) {
+        unregisterAuxHardware()
       }
     }
 
     fun stop(clientId: String) {
-      val shouldStop =
-        synchronized(stateLock) {
-          activeClients.remove(clientId)
-          consumerStepCursors.remove(clientId)
-          if (activeClients.isNotEmpty() || !isRunning) {
-            false
-          } else {
+      val stopAll: Boolean
+      val dropAux: Boolean
+      synchronized(stateLock) {
+        activeClients.remove(clientId)
+        consumerStepCursors.remove(clientId)
+        when {
+          activeClients.isEmpty() && isRunning -> {
             isRunning = false
-            true
+            accelRegistered = false
+            auxRegistered = false
+            stopAll = true
+            dropAux = false
+          }
+
+          auxRegistered && activeClients.values.none { it == CollectionMode.FULL } -> {
+            auxRegistered = false
+            stopAll = false
+            dropAux = true
+          }
+
+          else -> {
+            stopAll = false
+            dropAux = false
           }
         }
+      }
 
-      if (shouldStop) {
-        unregisterAllHardware()
+      when {
+        stopAll -> unregisterAllHardware()
+        dropAux -> unregisterAuxHardware()
       }
     }
 
@@ -486,27 +539,28 @@ class SmartSleepSignalCollector
       )
     }
 
-    private fun registerAllHardware() {
+    private fun registerAccelHardware() {
+      val manager = sensorManager ?: return
+      val linearSensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) }.getOrNull()
+      val gravitySensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_GRAVITY) }.getOrNull()
+      val accelSensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }.getOrNull()
+
+      // Keep the primary accel choice identical across ACCEL_ONLY <-> FULL so mode transitions never swap sensors.
+      val useFallback = linearSensor == null || gravitySensor == null
+      val latencyUs: Int
+      synchronized(stateLock) {
+        useGravityHighPassFallback = useFallback
+        latencyUs = if (highRateShakeMode) 0 else BATCH_LATENCY_US
+      }
+
+      val primarySensor = if (useFallback) accelSensor else linearSensor
+      registerSensorSafe(manager, primarySensor, SAMPLING_PERIOD_20HZ_US, latencyUs)
+    }
+
+    private fun registerAuxHardware() {
       val manager = sensorManager
       if (manager != null) {
-        val linearSensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) }.getOrNull()
-        val gravitySensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_GRAVITY) }.getOrNull()
-        val accelSensor = runCatching { manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }.getOrNull()
-
-        val useFallback = linearSensor == null || gravitySensor == null
-        synchronized(stateLock) {
-          useGravityHighPassFallback = useFallback
-        }
-
-        val periodUs = SAMPLING_PERIOD_20HZ_US
-        val latencyUs = if (highRateShakeMode) 0 else BATCH_LATENCY_US
-
-        if (useFallback) {
-          registerSensorSafe(manager, accelSensor, periodUs, latencyUs)
-        } else {
-          registerSensorSafe(manager, linearSensor, periodUs, latencyUs)
-        }
-        registerSensorSafe(manager, gravitySensor, SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
+        registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_GRAVITY), SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
         registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE), SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
         registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR), SAMPLING_PERIOD_20HZ_US, BATCH_LATENCY_US)
         registerSensorSafe(manager, manager.getDefaultSensor(Sensor.TYPE_LIGHT), SensorManager.SENSOR_DELAY_NORMAL, 0)
@@ -545,17 +599,69 @@ class SmartSleepSignalCollector
       }
 
       try {
-        val filter =
-          IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
-            addAction(Intent.ACTION_POWER_DISCONNECTED)
-            addAction(ACTION_VOLUME_CHANGED)
-          }
-        ContextCompat.registerReceiver(context, systemReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        registerSystemReceiver(context, systemReceiver)
         synchronized(stateLock) { receiverRegistered = true }
       } catch (e: Exception) {
         Timber.w(e, "Unable to register SmartSleepSignalCollector system receiver")
+      }
+    }
+
+    private fun unregisterAuxHardware() {
+      val manager = sensorManager
+      try {
+        AUX_SENSOR_TYPES.forEach { sensorType ->
+          try {
+            manager?.getDefaultSensor(sensorType)?.let { sensor ->
+              manager.unregisterListener(sensorEventListener, sensor)
+            }
+          } catch (_: Exception) {
+          }
+        }
+      } finally {
+        try {
+          try {
+            manager?.unregisterListener(proximityEventListener)
+          } catch (_: Exception) {
+          }
+        } finally {
+          try {
+            cancelTriggerSensorSafe(Sensor.TYPE_STATIONARY_DETECT, stationaryTriggerListener)
+            cancelTriggerSensorSafe(Sensor.TYPE_MOTION_DETECT, motionTriggerListener)
+            cancelTriggerSensorSafe(Sensor.TYPE_SIGNIFICANT_MOTION, significantMotionTriggerListener)
+          } finally {
+            try {
+              val wasRegistered =
+                synchronized(stateLock) {
+                  val current = receiverRegistered
+                  receiverRegistered = false
+                  current
+                }
+              if (wasRegistered) {
+                try {
+                  context.unregisterReceiver(systemReceiver)
+                } catch (_: Exception) {
+                }
+              }
+            } finally {
+              synchronized(stateLock) {
+                gyro1s.clear()
+                gyro3s.clear()
+                stepTimestampsMs.clear()
+                latestGyroX = 0f
+                latestGyroY = 0f
+                latestGyroZ = 0f
+                hasGyroReadings = false
+                latestLux = null
+                latestPressureHpa = null
+                proximityNear = null
+                hardwareStationary = false
+                lastUnlockElapsedMs = Long.MIN_VALUE
+                lastStepCounterTotal = Float.NaN
+                lastReportedMusicVolume = -1
+              }
+            }
+          }
+        }
       }
     }
 
@@ -1113,6 +1219,16 @@ class SmartSleepSignalCollector
       private const val TOSS_RMS_FLOOR_FACTOR = 0.4f
       private const val FLAG_HIGH_RATE_SHAKE = 1
       private const val FLAG_HAS_GYRO = 2
+      private val AUX_SENSOR_TYPES =
+        intArrayOf(
+          Sensor.TYPE_GRAVITY,
+          Sensor.TYPE_GYROSCOPE,
+          Sensor.TYPE_ROTATION_VECTOR,
+          Sensor.TYPE_LIGHT,
+          Sensor.TYPE_PRESSURE,
+          Sensor.TYPE_STEP_DETECTOR,
+          Sensor.TYPE_STEP_COUNTER,
+        )
 
       fun normalizeScreenBrightness(
         rawBrightness: Int,

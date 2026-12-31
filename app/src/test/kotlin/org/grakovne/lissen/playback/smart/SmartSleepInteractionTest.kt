@@ -1782,6 +1782,12 @@ class SmartSleepInteractionTest {
         assertFalse(ambientTailController.isAmbientTailPlaying.value)
         assertTrue(playerPlayWhenReady)
         verify(exactly = 1) { exoPlayer.play() }
+        verify(exactly = 1) {
+          signalCollector.start(
+            SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID,
+            SmartSleepSignalCollector.CollectionMode.ACCEL_ONLY,
+          )
+        }
         verify(exactly = 1) { signalCollector.stop(SmartSleepTimerService.AMBIENT_WAKE_CLIENT_ID) }
         verify(exactly = 1) { defaultTimerActivator.onTimerExpired() }
         verify(exactly = 0) { defaultTimerActivator.onTimerManuallySet(any()) }
@@ -1996,7 +2002,7 @@ class SmartSleepInteractionTest {
         service.destroy()
         fadeService.cancelFadeAndRestore()
 
-        every { signalCollector.start(any()) } answers {
+        every { signalCollector.start(any(), any()) } answers {
           val client = firstArg<String>()
           activeClients += client
           startHistory += client
