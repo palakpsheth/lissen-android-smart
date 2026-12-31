@@ -7,14 +7,17 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.MediaType
@@ -38,7 +41,9 @@ import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.CurrentItemDownloadOption
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.NumberItemDownloadOption
 import org.grakovne.lissen.domain.PlayingChapter
+import org.grakovne.lissen.domain.RemainingItemsDownloadOption
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -1070,6 +1075,185 @@ class ContentCachingManagerTest {
       coEvery { bookRepository.fetchBook("book") } returns canonicalBook
 
       assertTrue(manager.isRequestedContentCached(reorderedBook, AllItemsDownloadOption, 0.0))
+    }
+
+    @Test
+    fun `returns false and does not mark cached when book has empty files list`() =
+      runBlocking {
+        val book =
+          item(
+            chapters = listOf(chapter("c0", 0.0, 10.0, available = false)),
+            files = emptyList(),
+          )
+        coEvery { bookRepository.fetchBook("book") } returns book
+
+        assertFalse(manager.isRequestedContentCached(book, AllItemsDownloadOption, 0.0))
+        coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
+      }
+
+    @Test
+    fun `falls back to zero-overlap lookup for sub-epsilon chapters and returns false when file is missing`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp3")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val book =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 0.006, available = false)),
+          files = listOf(file("f0", 10.0)),
+        )
+      coEvery { bookRepository.fetchBook("book") } returns book
+
+      assertFalse(manager.isRequestedContentCached(book, AllItemsDownloadOption, 0.0))
+      coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
+
+      f0.writeText("audio")
+      assertTrue(manager.isRequestedContentCached(book, AllItemsDownloadOption, 0.0))
+      coVerify(exactly = 1) { bookRepository.markChaptersCached("book", listOf("c0")) }
+    }
+
+    @Test
+    fun `returns false when file on disk is empty zero bytes`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.m4b").apply { createNewFile() }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val book =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 10.0, available = false)),
+          files = listOf(file("f0", 10.0)),
+        )
+      coEvery { bookRepository.fetchBook("book") } returns book
+
+      assertFalse(manager.isRequestedContentCached(book, AllItemsDownloadOption, 0.0))
+      coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
+    }
+
+    @Test
+    fun `returns false when mediaItem requires an additional missing file not in cachedBook`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp3").apply { writeText("data") }
+      val f1 = File(dir, "f1.mp3")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      val cachedBook =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 10.0, available = true)),
+          files = listOf(file("f0", 10.0)),
+        )
+      val playingBook =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 20.0, available = true)),
+          files = listOf(file("f0", 10.0), file("f1", 10.0)),
+        )
+      coEvery { bookRepository.fetchBook("book") } returns cachedBook
+
+      assertFalse(manager.isRequestedContentCached(playingBook, AllItemsDownloadOption, 0.0))
+      coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
+    }
+
+    @Test
+    fun `returns false when duplicate chapter ids include an entry whose file is missing`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp3").apply { writeText("data") }
+      val f1 = File(dir, "f1.mp3")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      val cachedBook =
+        item(
+          chapters =
+            listOf(
+              chapter("c0", 0.0, 10.0, available = false),
+              chapter("c0", 10.0, 20.0, available = false),
+            ),
+          files = listOf(file("f1", 10.0), file("f0", 10.0)),
+        )
+      val playingBook =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 10.0, available = true)),
+          files = listOf(file("f0", 10.0)),
+        )
+      coEvery { bookRepository.fetchBook("book") } returns cachedBook
+
+      assertFalse(manager.isRequestedContentCached(playingBook, AllItemsDownloadOption, 0.0))
+      coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
+    }
+
+    @Test
+    fun `NumberItem and RemainingItems at non-zero position skip probing and marking unrequested chapters`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp3")
+      val f1 = File(dir, "f1.mp3").apply { writeText("data") }
+      val f2 = File(dir, "f2.mp3").apply { writeText("data") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      every { properties.provideMediaCachePatch("book", "f1") } returns f1
+      every { properties.provideMediaCachePatch("book", "f2") } returns f2
+      val cachedBook =
+        item(
+          chapters =
+            listOf(
+              chapter("c0", 0.0, 10.0, available = false),
+              chapter("c1", 10.0, 20.0, available = true),
+              chapter("c2", 20.0, 30.0, available = false),
+            ),
+          files = listOf(file("f0", 10.0), file("f1", 10.0), file("f2", 10.0)),
+        )
+      coEvery { bookRepository.fetchBook("book") } returns cachedBook
+
+      assertTrue(manager.isRequestedContentCached(cachedBook, NumberItemDownloadOption(2), 15.0))
+      assertTrue(manager.isRequestedContentCached(cachedBook, RemainingItemsDownloadOption, 15.0))
+      verify(exactly = 0) { properties.provideMediaCachePatch("book", "f0") }
+      coVerify(exactly = 2) { bookRepository.markChaptersCached("book", listOf("c2")) }
+    }
+
+    @Test
+    fun `serializes dropCache and isRequestedContentCached so concurrent drop cannot be resurrected`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.mp3").apply { writeText("data") }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val book =
+        item(
+          chapters = listOf(chapter("c0", 0.0, 10.0, available = true)),
+          files = listOf(file("f0", 10.0)),
+        )
+      val dropEnteredRepo = CompletableDeferred<Unit>()
+      val allowDropFinish = CompletableDeferred<Unit>()
+      coEvery { bookRepository.fetchBook("book") } returns book
+      coEvery {
+        bookRepository.cacheBook(
+          book = book,
+          fetchedChapters = emptyList(),
+          droppedChapters = listOf(chapter("c0", 0.0, 10.0)),
+        )
+      } coAnswers {
+        dropEnteredRepo.complete(Unit)
+        allowDropFinish.await()
+      }
+
+      val dropJob = launch(Dispatchers.IO) { manager.dropCache(book, chapter("c0", 0.0, 10.0)) }
+      withTimeout(2_000) { dropEnteredRepo.await() }
+
+      val checkResult = CompletableDeferred<Boolean>()
+      val checkJob =
+        launch(Dispatchers.IO) {
+          checkResult.complete(manager.isRequestedContentCached(book, AllItemsDownloadOption, 0.0))
+        }
+
+      delay(50)
+      assertFalse(checkResult.isCompleted, "isRequestedContentCached must wait for in-flight dropCache")
+      allowDropFinish.complete(Unit)
+      withTimeout(2_000) {
+        dropJob.join()
+        checkJob.join()
+      }
+
+      assertFalse(f0.exists())
+      assertFalse(checkResult.await())
+      coVerify(exactly = 0) { bookRepository.markChaptersCached(any(), any()) }
     }
   }
 }

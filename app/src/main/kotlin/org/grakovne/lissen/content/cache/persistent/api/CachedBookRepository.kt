@@ -127,9 +127,10 @@ class CachedBookRepository
       chapterIds: List<String>,
     ) {
       if (chapterIds.isEmpty()) return
+      // Reserve 1 bind parameter for :bookId so total variables stay within SQLite's 999 limit on API 28-30.
       chapterIds
         .distinct()
-        .chunked(SQLITE_VARIABLES_LIMIT)
+        .chunked(SQLITE_VARIABLES_LIMIT - 1)
         .forEach { chunk -> bookDao.markChaptersCached(bookId, chunk) }
     }
 

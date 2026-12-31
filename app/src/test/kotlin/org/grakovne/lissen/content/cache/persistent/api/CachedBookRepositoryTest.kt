@@ -1205,8 +1205,8 @@ class CachedBookRepositoryTest {
       repository.markChaptersCached("book-1", ids)
 
       assertEquals(2, capturedChunks.size)
-      assertEquals(999, capturedChunks[0].size)
-      assertEquals(6, capturedChunks[1].size)
+      assertEquals(998, capturedChunks[0].size)
+      assertEquals(7, capturedChunks[1].size)
       assertEquals((1..1005).map { "ch-$it" }, capturedChunks.flatten())
     }
 

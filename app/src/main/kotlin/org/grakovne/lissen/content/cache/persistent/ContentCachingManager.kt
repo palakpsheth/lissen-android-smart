@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
@@ -19,6 +21,8 @@ import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationError
 import org.grakovne.lissen.channel.common.OperationResult
 import org.grakovne.lissen.content.cache.common.CHAPTER_FILE_OVERLAP_EPSILON
+import org.grakovne.lissen.content.cache.common.FileTimeline
+import org.grakovne.lissen.content.cache.common.buildFileTimeline
 import org.grakovne.lissen.content.cache.common.ensureSrgb
 import org.grakovne.lissen.content.cache.common.findRelatedFiles
 import org.grakovne.lissen.content.cache.common.reconcilingLocalFiles
@@ -56,6 +60,7 @@ class ContentCachingManager
     internal var retryDelay: suspend (Long) -> Unit = { delay(it) }
     internal var nowMillis: () -> Long = System::currentTimeMillis
     private val retryPolicy = DownloadRetryPolicy()
+    private val cacheStateMutex = Mutex()
 
     fun cacheMediaItem(
       mediaItem: DetailedItem,
@@ -89,9 +94,11 @@ class ContentCachingManager
             cached.chapters
               .filter { it.id in requestedIds && it.available }
               .filter { chapter ->
-                findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON).all { file ->
-                  fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
-                }
+                findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON)
+                  .ifEmpty { findRelatedFiles(chapter, cached.files) }
+                  .all { file ->
+                    fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
+                  }
               }.map { it.id }
               .toSet()
           } ?: emptySet()
@@ -139,9 +146,11 @@ class ContentCachingManager
               cached.chapters
                 .filter { it.available }
                 .filter { chapter ->
-                  findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON).all { file ->
-                    properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
-                  }
+                  findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON)
+                    .ifEmpty { findRelatedFiles(chapter, cached.files) }
+                    .all { file ->
+                      properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
+                    }
                 }.map { it.id }
                 .toSet()
             } ?: emptySet()
@@ -196,26 +205,28 @@ class ContentCachingManager
     ) {
       Timber.d("Dropping cache for ${item.id}, chapter=${chapter.id}")
 
-      val cachedBook = bookRepository.fetchBook(item.id)
+      cacheStateMutex.withLock {
+        val cachedBook = bookRepository.fetchBook(item.id)
 
-      // a file shared with a remaining cached chapter must survive the drop
-      val remainingCachedChapters =
-        cachedBook
-          ?.chapters
-          ?.filter { it.available && it.id != chapter.id }
-          .orEmpty()
+        // a file shared with a remaining cached chapter must survive the drop
+        val remainingCachedChapters =
+          cachedBook
+            ?.chapters
+            ?.filter { it.available && it.id != chapter.id }
+            .orEmpty()
 
-      val protectedFileIds =
-        findRequestedFiles(cachedBook ?: item, remainingCachedChapters).mapTo(mutableSetOf()) { it.id }
+        val protectedFileIds =
+          findRequestedFiles(cachedBook ?: item, remainingCachedChapters).mapTo(mutableSetOf()) { it.id }
 
-      bookRepository
-        .cacheBook(
-          book = item,
-          fetchedChapters = emptyList(),
-          droppedChapters = listOf(chapter),
-        )
+        bookRepository
+          .cacheBook(
+            book = item,
+            fetchedChapters = emptyList(),
+            droppedChapters = listOf(chapter),
+          )
 
-      deleteChapterFiles(item, listOf(chapter), protectedFileIds)
+        deleteChapterFiles(item, listOf(chapter), protectedFileIds)
+      }
     }
 
     private suspend fun deleteChapterFiles(
@@ -237,29 +248,33 @@ class ContentCachingManager
 
     suspend fun dropCache(itemId: String) {
       Timber.d("Dropping full cache for $itemId")
-      bookRepository.removeBook(itemId)
+      cacheStateMutex.withLock {
+        bookRepository.removeBook(itemId)
 
-      val cachedContent: File = properties.provideBookCache(itemId)
+        val cachedContent: File = properties.provideBookCache(itemId)
 
-      if (cachedContent.exists()) {
-        cachedContent.deleteRecursively()
+        if (cachedContent.exists()) {
+          cachedContent.deleteRecursively()
+        }
       }
     }
 
     suspend fun dropAllCache() {
       Timber.d("Dropping all cache")
 
-      registry
-        .cancelAll()
-        .forEach { progress.emit(it, CacheState(CacheStatus.Idle)) }
+      cacheStateMutex.withLock {
+        registry
+          .cancelAll()
+          .forEach { progress.emit(it, CacheState(CacheStatus.Idle)) }
 
-      bookRepository.dropCache()
+        bookRepository.dropCache()
 
-      withContext(Dispatchers.IO) {
-        val storage = properties.provideActiveStorage()
+        withContext(Dispatchers.IO) {
+          val storage = properties.provideActiveStorage()
 
-        if (storage.exists() && storage.deleteRecursively().not()) {
-          Timber.e("Unable to fully remove media cache at $storage")
+          if (storage.exists() && storage.deleteRecursively().not()) {
+            Timber.e("Unable to fully remove media cache at $storage")
+          }
         }
       }
     }
@@ -279,43 +294,70 @@ class ContentCachingManager
       currentTotalPosition: Double,
     ): Boolean =
       withContext(Dispatchers.IO) {
-        val requestedChapters =
-          calculateRequestedChapters(
-            book = mediaItem,
-            option = option,
-            currentTotalPosition = currentTotalPosition,
-          )
-        if (requestedChapters.isEmpty()) return@withContext true
+        cacheStateMutex.withLock {
+          val requestedChapters =
+            calculateRequestedChapters(
+              book = mediaItem,
+              option = option,
+              currentTotalPosition = currentTotalPosition,
+            )
+          if (requestedChapters.isEmpty()) return@withLock true
 
-        val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id) ?: return@withContext false
-        val cachedById = cachedBook.chapters.associateBy { it.id }
-        val fileExists = mutableMapOf<String, Boolean>()
+          val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id) ?: return@withLock false
+          val cachedById = cachedBook.chapters.groupBy { it.id }
+          val cachedTimeline = buildFileTimeline(cachedBook.files)
+          val mediaTimeline = buildFileTimeline(mediaItem.files)
+          val fileExists = mutableMapOf<String, Boolean>()
 
-        fun isFileOnDisk(fileId: String): Boolean =
-          fileExists.getOrPut(fileId) { properties.provideMediaCachePatch(mediaItem.id, fileId).exists() }
+          fun isFileOnDisk(fileId: String): Boolean =
+            fileExists.getOrPut(fileId) {
+              val file = properties.provideMediaCachePatch(mediaItem.id, fileId)
+              file.isFile && file.length() > 0L
+            }
 
-        val unmarkedChapterIds = mutableListOf<String>()
+          fun relatedWithFallback(
+            chapter: PlayingChapter,
+            timeline: FileTimeline,
+          ): List<BookFile> =
+            findRelatedFiles(chapter, timeline, CHAPTER_FILE_OVERLAP_EPSILON)
+              .ifEmpty { findRelatedFiles(chapter, timeline) }
 
-        for (chapter in requestedChapters) {
-          val cachedChapter = cachedById[chapter.id] ?: return@withContext false
-          val cachedFiles = findRelatedFiles(cachedChapter, cachedBook.files, CHAPTER_FILE_OVERLAP_EPSILON)
-          val mediaFiles = findRelatedFiles(chapter, mediaItem.files, CHAPTER_FILE_OVERLAP_EPSILON)
-          if (cachedFiles.isEmpty() && mediaFiles.isNotEmpty()) {
-            return@withContext false
+          val unmarkedChapterIds = mutableListOf<String>()
+
+          for (chapter in requestedChapters) {
+            val matchingCached = cachedById[chapter.id] ?: return@withLock false
+            val mediaFiles = relatedWithFallback(chapter, mediaTimeline)
+
+            for (cachedChapter in matchingCached) {
+              val cachedFiles = relatedWithFallback(cachedChapter, cachedTimeline)
+              when {
+                cachedFiles.isEmpty() && mediaFiles.isEmpty() -> {
+                  if (chapter.duration > 0.0 || !cachedChapter.available) {
+                    return@withLock false
+                  }
+                }
+
+                cachedFiles.isEmpty() || mediaFiles.isEmpty() -> {
+                  return@withLock false
+                }
+
+                !cachedFiles.all { isFileOnDisk(it.id) } || !mediaFiles.all { isFileOnDisk(it.id) } -> {
+                  return@withLock false
+                }
+
+                !cachedChapter.available -> {
+                  unmarkedChapterIds += cachedChapter.id
+                }
+              }
+            }
           }
-          if (!cachedFiles.all { isFileOnDisk(it.id) } || !mediaFiles.all { isFileOnDisk(it.id) }) {
-            return@withContext false
+
+          if (unmarkedChapterIds.isNotEmpty()) {
+            bookRepository.markChaptersCached(mediaItem.id, unmarkedChapterIds)
           }
-          if (!cachedChapter.available) {
-            unmarkedChapterIds += cachedChapter.id
-          }
+
+          true
         }
-
-        if (unmarkedChapterIds.isNotEmpty()) {
-          bookRepository.markChaptersCached(mediaItem.id, unmarkedChapterIds)
-        }
-
-        true
       }
 
     private suspend fun cacheBookMedia(

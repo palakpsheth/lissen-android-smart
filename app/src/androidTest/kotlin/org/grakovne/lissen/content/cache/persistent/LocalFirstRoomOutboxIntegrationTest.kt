@@ -479,6 +479,44 @@ class LocalFirstRoomOutboxIntegrationTest {
       assertEquals(listOf(25, 50), recent.map { it.listenedPercentage })
     }
 
+  @Test
+  fun markChaptersCachedUpdatesOnlyTargetBookAcrossOver999ChaptersAndReloadsInFetchBook() =
+    runBlocking {
+      val targetChapters =
+        (1..1_005).map { idx ->
+          chapter(id = "ch-%04d".format(idx), title = "Chapter $idx", start = (idx - 1) * 10.0, end = idx * 10.0)
+        }
+      val targetBook =
+        detailedBook(
+          id = "book-target",
+          title = "Large Chapter Book",
+          files = listOf(BookFile(id = "f-target", name = "target.m4b", duration = 10_050.0, size = 100_000L, mimeType = "audio/mp4")),
+          chapters = targetChapters,
+        )
+      val otherChapters =
+        listOf(
+          chapter(id = "ch-0001", title = "Other 1", start = 0.0, end = 10.0),
+          chapter(id = "ch-0002", title = "Other 2", start = 10.0, end = 20.0),
+        )
+      val otherBook =
+        detailedBook(
+          id = "book-other",
+          title = "Other Book",
+          files = listOf(BookFile(id = "f-other", name = "other.m4b", duration = 20.0, size = 1_000L, mimeType = "audio/mp4")),
+          chapters = otherChapters,
+        )
+
+      cachedBookRepository.cacheBook(targetBook, fetchedChapters = listOf(targetChapters.first()), droppedChapters = emptyList())
+      cachedBookRepository.cacheBook(otherBook, fetchedChapters = emptyList(), droppedChapters = emptyList())
+
+      val idsToMark = (2..1_005).map { idx -> "ch-%04d".format(idx) }
+      cachedBookRepository.markChaptersCached("book-target", idsToMark)
+
+      assertEquals(1_005, cachedBookRepository.provideCachedChapterIds("book-target").first().size)
+      assertTrue(cachedBookRepository.fetchBook("book-target")!!.chapters.all { it.available })
+      assertTrue(cachedBookRepository.provideCachedChapterIds("book-other").first().isEmpty())
+    }
+
   private fun createCachedMediaFile(
     bookId: String,
     fileId: String,

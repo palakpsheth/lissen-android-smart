@@ -2,6 +2,7 @@ package org.grakovne.lissen.content.cache.persistent
 
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,7 +61,15 @@ class ContentAutoCachingService
           old.first?.id == new.first?.id && old.second == new.second && old.third == new.third
         }.collectLatest { (playingItem, isPlaying, _) ->
           delayedJob?.cancel()
-          delayedJob = updatePlaybackCache(playingItem, isPlaying)
+          delayedJob =
+            try {
+              updatePlaybackCache(playingItem, isPlaying)
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (ex: Exception) {
+              Timber.e(ex, "Auto-cache update failed for ${playingItem?.id}")
+              null
+            }
         }
       }
     }
@@ -73,15 +82,7 @@ class ContentAutoCachingService
       val playbackCacheOption = downloadPreferences.getAutoDownloadOption() ?: return null
       val playingMediaItem = playingItem ?: return null
 
-      if (!isPlaying) return null
-      if (libraryPreferences.isForceCache()) return null
-      if (downloadCoordinator.isPaused(playingMediaItem.id)) return null
-      if (downloadCoordinator.isScheduled(playingMediaItem.id)) return null
-      if (!networkService.isNetworkAvailable()) return null
-
-      val currentNetwork = networkService.getCurrentNetworkType() ?: return null
-      val preferredNetwork = downloadPreferences.getAutoDownloadNetworkType()
-      if (!validNetworkType(currentNetwork, preferredNetwork)) return null
+      if (!canAutoCacheNow(playingMediaItem.id, isPlaying)) return null
 
       val playingItemLibraryType =
         playingMediaItem.libraryType
@@ -108,6 +109,7 @@ class ContentAutoCachingService
       }
 
       if (downloadPreferences.getAutoDownloadDelayed().not() || delayed) {
+        if (!canAutoCacheNow(playingMediaItem.id, mediaRepository.isPlaying.value)) return null
         Timber.d("Auto-cache triggered for ${playingMediaItem.id}: option=$playbackCacheOption, position=${currentTotalPosition.toInt()}s")
 
         downloadCoordinator.enqueueBook(
@@ -127,8 +129,27 @@ class ContentAutoCachingService
         val currentPlaying = mediaRepository.playingBook.value
         if (currentPlaying?.id != originalBookId || !mediaRepository.isPlaying.value) return@launch
 
-        updatePlaybackCache(currentPlaying, isPlaying = true, delayed = true)
+        try {
+          updatePlaybackCache(currentPlaying, isPlaying = true, delayed = true)
+        } catch (cancelled: CancellationException) {
+          throw cancelled
+        } catch (ex: Exception) {
+          Timber.e(ex, "Delayed auto-cache update failed for $originalBookId")
+        }
       }
+    }
+
+    private fun canAutoCacheNow(
+      bookId: String,
+      isPlaying: Boolean,
+    ): Boolean {
+      if (!isPlaying) return false
+      if (libraryPreferences.isForceCache()) return false
+      if (downloadCoordinator.isPaused(bookId)) return false
+      if (downloadCoordinator.isScheduled(bookId)) return false
+      if (!networkService.isNetworkAvailable()) return false
+      val currentNetwork = networkService.getCurrentNetworkType() ?: return false
+      return validNetworkType(currentNetwork, downloadPreferences.getAutoDownloadNetworkType())
     }
 
     private fun validNetworkType(

@@ -26,10 +26,14 @@ fun calculateRequestedChapters(
     }
 
     is NumberItemDownloadOption -> {
-      book.chapters.subList(
-        chapterIndex.coerceAtLeast(0),
-        (chapterIndex + option.itemsNumber).coerceIn(chapterIndex..book.chapters.size),
-      )
+      if (book.chapters.isEmpty()) {
+        emptyList()
+      } else {
+        val start = chapterIndex.coerceIn(0, book.chapters.size)
+        val count = option.itemsNumber.coerceAtLeast(0)
+        val end = (start.toLong() + count.toLong()).coerceAtMost(book.chapters.size.toLong()).toInt()
+        book.chapters.subList(start, end)
+      }
     }
 
     RemainingItemsDownloadOption -> {
