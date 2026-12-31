@@ -89,23 +89,33 @@ class ContentCachingManager
         val requestedExistingChapterIds =
           cachedBook?.let { cached ->
             val requestedIds = requestedChapters.mapTo(mutableSetOf()) { it.id }
+            val cachedTimeline = buildFileTimeline(cached.files)
             val fileExists = mutableMapOf<String, Boolean>()
 
             cached.chapters
-              .filter { it.id in requestedIds && it.available }
-              .filter { chapter ->
-                findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON)
-                  .ifEmpty { findRelatedFiles(chapter, cached.files) }
-                  .all { file ->
-                    fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
-                  }
-              }.map { it.id }
-              .toSet()
+              .filter { it.id in requestedIds }
+              .groupBy { it.id }
+              .filterValues { entries ->
+                entries.all { chapter ->
+                  if (!chapter.available) return@all false
+                  val related = relatedWithFallback(chapter, cachedTimeline)
+                  related.isNotEmpty() &&
+                    related.all { file ->
+                      fileExists.getOrPut(file.id) {
+                        isCachedFileValid(properties.provideMediaCachePatch(mediaItem.id, file.id))
+                      }
+                    }
+                }
+              }.keys
           } ?: emptySet()
 
         val cachingChapters = requestedChapters.filterNot { it.id in requestedExistingChapterIds }
 
-        val requestedFiles = findRequestedFiles(mediaItem, cachingChapters, CHAPTER_FILE_OVERLAP_EPSILON)
+        val mediaTimeline = buildFileTimeline(mediaItem.files)
+        val requestedFiles =
+          cachingChapters
+            .flatMap { relatedWithFallback(it, mediaTimeline) }
+            .distinctBy { it.id }
 
         if (requestedFiles.isEmpty()) {
           emit(CacheState(CacheStatus.Completed))
@@ -143,16 +153,19 @@ class ContentCachingManager
           // keep files a cached chapter still needs; never write a zero-chapter book row
           val existingChapterIds =
             cachedBook?.let { cached ->
+              val cachedTimeline = buildFileTimeline(cached.files)
               cached.chapters
-                .filter { it.available }
-                .filter { chapter ->
-                  findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON)
-                    .ifEmpty { findRelatedFiles(chapter, cached.files) }
-                    .all { file ->
-                      properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
-                    }
-                }.map { it.id }
-                .toSet()
+                .groupBy { it.id }
+                .filterValues { entries ->
+                  entries.all { chapter ->
+                    if (!chapter.available) return@all false
+                    val related = relatedWithFallback(chapter, cachedTimeline)
+                    related.isNotEmpty() &&
+                      related.all { file ->
+                        isCachedFileValid(properties.provideMediaCachePatch(mediaItem.id, file.id))
+                      }
+                  }
+                }.keys
             } ?: emptySet()
 
           val protectedFileIds =
@@ -163,7 +176,7 @@ class ContentCachingManager
 
           // resumed files are progress too: a later failure must not delete files an earlier attempt already wrote
           requestedFiles
-            .filter { properties.provideMediaCachePatch(mediaItem.id, it.id).exists() }
+            .filter { isCachedFileValid(properties.provideMediaCachePatch(mediaItem.id, it.id)) }
             .mapTo(protectedFileIds) { it.id }
 
           deleteChapterFiles(mediaItem, cachingChapters, protectedFileIds, CHAPTER_FILE_OVERLAP_EPSILON)
@@ -311,16 +324,8 @@ class ContentCachingManager
 
           fun isFileOnDisk(fileId: String): Boolean =
             fileExists.getOrPut(fileId) {
-              val file = properties.provideMediaCachePatch(mediaItem.id, fileId)
-              file.isFile && file.length() > 0L
+              isCachedFileValid(properties.provideMediaCachePatch(mediaItem.id, fileId))
             }
-
-          fun relatedWithFallback(
-            chapter: PlayingChapter,
-            timeline: FileTimeline,
-          ): List<BookFile> =
-            findRelatedFiles(chapter, timeline, CHAPTER_FILE_OVERLAP_EPSILON)
-              .ifEmpty { findRelatedFiles(chapter, timeline) }
 
           val unmarkedChapterIds = mutableListOf<String>()
 
@@ -332,7 +337,7 @@ class ContentCachingManager
               val cachedFiles = relatedWithFallback(cachedChapter, cachedTimeline)
               when {
                 cachedFiles.isEmpty() && mediaFiles.isEmpty() -> {
-                  if (chapter.duration > 0.0 || !cachedChapter.available) {
+                  if (!(chapter.duration <= 0.0) || !cachedChapter.available) {
                     return@withLock false
                   }
                 }
@@ -384,7 +389,7 @@ class ContentCachingManager
           .build()
 
       val destinations = files.associate { it.id to properties.provideMediaCachePatch(bookId, it.id) }
-      val pendingFiles = files.filterNot { destinations.getValue(it.id).exists() }
+      val pendingFiles = files.filterNot { isCachedFileValid(destinations.getValue(it.id)) }
 
       // a killed process leaves <name>.tmp files behind; only stale ones are removed, so a live
       // writer's fresh temp file is never deleted by a replacement download
@@ -917,7 +922,7 @@ class ContentCachingManager
           ?.takeIf { it.id == withPlaylists.id }
           ?.let { cached ->
             withPlaylists.reconcilingLocalFiles(cached) { fileId ->
-              properties.provideMediaCachePatch(withPlaylists.id, fileId).exists()
+              isCachedFileValid(properties.provideMediaCachePatch(withPlaylists.id, fileId))
             }
           }
           ?: withPlaylists
@@ -969,6 +974,15 @@ class ContentCachingManager
             CacheState(CacheStatus.Error)
           },
         )
+
+    private fun isCachedFileValid(file: File): Boolean = file.isFile && file.length() > 0L
+
+    private fun relatedWithFallback(
+      chapter: PlayingChapter,
+      timeline: FileTimeline,
+    ): List<BookFile> =
+      findRelatedFiles(chapter, timeline, CHAPTER_FILE_OVERLAP_EPSILON)
+        .ifEmpty { findRelatedFiles(chapter, timeline) }
 
     private fun findRequestedFiles(
       book: DetailedItem,

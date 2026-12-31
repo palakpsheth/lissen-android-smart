@@ -409,6 +409,72 @@ class ContentCachingManagerTest {
     }
 
     @Test
+    fun `re-downloads a corrupt zero-byte cached file instead of short-circuiting`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.m4b").apply { createNewFile() }
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val book = item(chapters = listOf(chapter("c0", 0.0, 20.0)), files = listOf(file("f0", 20.0, size = 5L)))
+      coEvery { bookRepository.fetchBook("book") } returns book
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body("bytes".toResponseBody("audio/mp4".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri("book", "f0") } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val states = manager.cacheMediaItem(book, CurrentItemDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes", f0.readText())
+    }
+
+    @Test
+    fun `downloads the backing file for a sub-epsilon-only 0_006s chapter`(
+      @TempDir dir: File,
+    ) = runBlocking {
+      val f0 = File(dir, "f0.m4b")
+      every { properties.provideMediaCachePatch("book", "f0") } returns f0
+      val book = item(chapters = listOf(chapter("c0", 0.0, 0.006, available = false)), files = listOf(file("f0", 10.0, size = 5L)))
+      coEvery { bookRepository.fetchBook("book") } returns book
+      coEvery { channel.provideDownloadClient() } returns
+        OkHttpClient
+          .Builder()
+          .addInterceptor { chain ->
+            Response
+              .Builder()
+              .request(chain.request())
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body("bytes".toResponseBody("audio/mp4".toMediaType()))
+              .build()
+          }.build()
+      val fileUri = mockk<Uri>()
+      every { fileUri.toString() } returns "https://example.test/f0"
+      every { channel.provideFileUri("book", "f0") } returns fileUri
+      coEvery { channel.fetchBookCover(any(), any()) } returns OperationResult.Error(OperationError.NetworkError)
+      coEvery { channel.fetchLibraries() } returns OperationResult.Error(OperationError.NetworkError)
+
+      val states = manager.cacheMediaItem(book, AllItemsDownloadOption, channel, 0.0).toList()
+
+      assertEquals(CacheStatus.Completed, states.last().status)
+      assertEquals("bytes", f0.readText())
+    }
+
+    @Test
     fun `a failed download does not delete a file this request never downloaded`(
       @TempDir dir: File,
     ) = runBlocking {
