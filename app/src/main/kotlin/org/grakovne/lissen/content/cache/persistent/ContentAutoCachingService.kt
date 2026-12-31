@@ -36,7 +36,9 @@ class ContentAutoCachingService
     private val libraryPreferences: LibraryPreferences,
     private val networkService: NetworkService,
     private val downloadCoordinator: DownloadCoordinator,
+    private val contentCachingManager: ContentCachingManager,
   ) : RunningComponent {
+    internal var autoDownloadDelay: suspend (Long) -> Unit = { delay(it) }
     private var delayedJob: Job? = null
     private val scope =
       CoroutineScope(
@@ -63,7 +65,7 @@ class ContentAutoCachingService
       }
     }
 
-    private suspend fun updatePlaybackCache(
+    internal suspend fun updatePlaybackCache(
       playingItem: DetailedItem?,
       isPlaying: Boolean,
       delayed: Boolean = false,
@@ -71,12 +73,15 @@ class ContentAutoCachingService
       val playbackCacheOption = downloadPreferences.getAutoDownloadOption() ?: return null
       val playingMediaItem = playingItem ?: return null
 
+      if (!isPlaying) return null
+      if (libraryPreferences.isForceCache()) return null
       if (downloadCoordinator.isPaused(playingMediaItem.id)) return null
+      if (downloadCoordinator.isScheduled(playingMediaItem.id)) return null
+      if (!networkService.isNetworkAvailable()) return null
 
-      val isNetworkAvailable = networkService.isNetworkAvailable()
       val currentNetwork = networkService.getCurrentNetworkType() ?: return null
       val preferredNetwork = downloadPreferences.getAutoDownloadNetworkType()
-      val currentTotalPosition = mediaRepository.totalPosition.value
+      if (!validNetworkType(currentNetwork, preferredNetwork)) return null
 
       val playingItemLibraryType =
         playingMediaItem.libraryType
@@ -93,16 +98,14 @@ class ContentAutoCachingService
           .getAutoDownloadLibraryTypes()
           .contains(playingItemLibraryType)
 
-      val isForceCache = libraryPreferences.isForceCache()
+      if (!requestedLibraryType) return null
 
-      val cacheAvailable =
-        isNetworkAvailable &&
-          isPlaying &&
-          isForceCache.not() &&
-          validNetworkType(currentNetwork, preferredNetwork) &&
-          requestedLibraryType
+      val currentTotalPosition = mediaRepository.totalPosition.value
 
-      if (cacheAvailable.not()) return null
+      if (contentCachingManager.isRequestedContentCached(playingMediaItem, playbackCacheOption, currentTotalPosition)) {
+        Timber.d("Auto-cache skipped for ${playingMediaItem.id}: requested chapters already cached")
+        return null
+      }
 
       if (downloadPreferences.getAutoDownloadDelayed().not() || delayed) {
         Timber.d("Auto-cache triggered for ${playingMediaItem.id}: option=$playbackCacheOption, position=${currentTotalPosition.toInt()}s")
@@ -119,12 +122,12 @@ class ContentAutoCachingService
       Timber.d("Auto-cache delayed for ${playingMediaItem.id}: will retry in ${DELAY_TIME}ms")
       return scope.launch {
         val originalBookId = playingMediaItem.id
-        delay(DELAY_TIME)
+        autoDownloadDelay(DELAY_TIME)
 
         val currentPlaying = mediaRepository.playingBook.value
-        if (currentPlaying?.id != originalBookId) return@launch
+        if (currentPlaying?.id != originalBookId || !mediaRepository.isPlaying.value) return@launch
 
-        updatePlaybackCache(currentPlaying, isPlaying, delayed = true)
+        updatePlaybackCache(currentPlaying, isPlaying = true, delayed = true)
       }
     }
 

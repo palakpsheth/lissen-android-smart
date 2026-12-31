@@ -1187,6 +1187,29 @@ class CachedBookRepositoryTest {
       assertTrue(queries.all { it.sql.contains("ORDER BY title COLLATE NOCASE ASC") })
     }
 
+  @Test
+  fun `markChaptersCached skips dao call when chapterIds is empty`() =
+    runBlocking {
+      repository.markChaptersCached("book-1", emptyList())
+
+      coVerify(exactly = 0) { bookDao.markChaptersCached(any(), any()) }
+    }
+
+  @Test
+  fun `markChaptersCached deduplicates and chunks chapter ids before updating dao`() =
+    runBlocking {
+      val ids = (1..1005).map { "ch-$it" } + listOf("ch-1", "ch-500", "ch-1005")
+      val capturedChunks = mutableListOf<List<String>>()
+      coEvery { bookDao.markChaptersCached("book-1", capture(capturedChunks)) } returns Unit
+
+      repository.markChaptersCached("book-1", ids)
+
+      assertEquals(2, capturedChunks.size)
+      assertEquals(999, capturedChunks[0].size)
+      assertEquals(6, capturedChunks[1].size)
+      assertEquals((1..1005).map { "ch-$it" }, capturedChunks.flatten())
+    }
+
   companion object {
     private const val LIBRARY_ID = "lib-1"
   }

@@ -316,6 +316,19 @@ interface CachedBookDao {
   @Query("DELETE FROM book_chapters WHERE bookId = :bookId")
   suspend fun deleteBookChapters(bookId: String)
 
+  @Query(
+    """
+    UPDATE book_chapters
+    SET isCached = 1
+    WHERE bookId = :bookId
+      AND bookChapterId IN (:chapterIds)
+    """,
+  )
+  suspend fun markChaptersCached(
+    bookId: String,
+    chapterIds: List<String>,
+  )
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertBookFiles(files: List<BookFileEntity>)
 

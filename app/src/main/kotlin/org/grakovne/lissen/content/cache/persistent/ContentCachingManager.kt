@@ -89,7 +89,7 @@ class ContentCachingManager
             cached.chapters
               .filter { it.id in requestedIds && it.available }
               .filter { chapter ->
-                findRelatedFiles(chapter, cached.files).all { file ->
+                findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON).all { file ->
                   fileExists.getOrPut(file.id) { properties.provideMediaCachePatch(mediaItem.id, file.id).exists() }
                 }
               }.map { it.id }
@@ -139,7 +139,7 @@ class ContentCachingManager
               cached.chapters
                 .filter { it.available }
                 .filter { chapter ->
-                  findRelatedFiles(chapter, cached.files).all { file ->
+                  findRelatedFiles(chapter, cached.files, CHAPTER_FILE_OVERLAP_EPSILON).all { file ->
                     properties.provideMediaCachePatch(mediaItem.id, file.id).exists()
                   }
                 }.map { it.id }
@@ -272,6 +272,51 @@ class ContentCachingManager
     ) = bookRepository.provideCacheState(mediaItemId, chapterId)
 
     fun provideCachedChapterIds(mediaItemId: String) = bookRepository.provideCachedChapterIds(mediaItemId)
+
+    suspend fun isRequestedContentCached(
+      mediaItem: DetailedItem,
+      option: DownloadOption,
+      currentTotalPosition: Double,
+    ): Boolean =
+      withContext(Dispatchers.IO) {
+        val requestedChapters =
+          calculateRequestedChapters(
+            book = mediaItem,
+            option = option,
+            currentTotalPosition = currentTotalPosition,
+          )
+        if (requestedChapters.isEmpty()) return@withContext true
+
+        val cachedBook = bookRepository.fetchBook(bookId = mediaItem.id) ?: return@withContext false
+        val cachedById = cachedBook.chapters.associateBy { it.id }
+        val fileExists = mutableMapOf<String, Boolean>()
+
+        fun isFileOnDisk(fileId: String): Boolean =
+          fileExists.getOrPut(fileId) { properties.provideMediaCachePatch(mediaItem.id, fileId).exists() }
+
+        val unmarkedChapterIds = mutableListOf<String>()
+
+        for (chapter in requestedChapters) {
+          val cachedChapter = cachedById[chapter.id] ?: return@withContext false
+          val cachedFiles = findRelatedFiles(cachedChapter, cachedBook.files, CHAPTER_FILE_OVERLAP_EPSILON)
+          val mediaFiles = findRelatedFiles(chapter, mediaItem.files, CHAPTER_FILE_OVERLAP_EPSILON)
+          if (cachedFiles.isEmpty() && mediaFiles.isNotEmpty()) {
+            return@withContext false
+          }
+          if (!cachedFiles.all { isFileOnDisk(it.id) } || !mediaFiles.all { isFileOnDisk(it.id) }) {
+            return@withContext false
+          }
+          if (!cachedChapter.available) {
+            unmarkedChapterIds += cachedChapter.id
+          }
+        }
+
+        if (unmarkedChapterIds.isNotEmpty()) {
+          bookRepository.markChaptersCached(mediaItem.id, unmarkedChapterIds)
+        }
+
+        true
+      }
 
     private suspend fun cacheBookMedia(
       bookId: String,

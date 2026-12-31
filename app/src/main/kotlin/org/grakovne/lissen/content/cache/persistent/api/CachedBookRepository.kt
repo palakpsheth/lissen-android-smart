@@ -122,6 +122,17 @@ class CachedBookRepository
       bookDao.upsertCachedBook(ChapterOrdering.canonical(book), fetchedChapters, droppedChapters)
     }
 
+    suspend fun markChaptersCached(
+      bookId: String,
+      chapterIds: List<String>,
+    ) {
+      if (chapterIds.isEmpty()) return
+      chapterIds
+        .distinct()
+        .chunked(SQLITE_VARIABLES_LIMIT)
+        .forEach { chunk -> bookDao.markChaptersCached(bookId, chunk) }
+    }
+
     fun provideCacheState(bookId: String) = bookDao.isBookCached(bookId)
 
     fun provideCacheState(
