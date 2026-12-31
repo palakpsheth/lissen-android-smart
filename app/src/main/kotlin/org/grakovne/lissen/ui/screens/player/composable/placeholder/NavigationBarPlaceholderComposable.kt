@@ -21,10 +21,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.ui.icons.TimerPlay
+import org.grakovne.lissen.ui.screens.player.composable.PlayerNavLabelAutoSize
 
 @Composable
 fun NavigationBarPlaceholderComposable(
@@ -41,7 +43,8 @@ fun NavigationBarPlaceholderComposable(
       modifier = Modifier.fillMaxWidth(),
     ) {
       val iconSize = 24.dp
-      val labelStyle = typography.labelSmall.copy(fontSize = 10.sp)
+      val labelStyle = typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 1.2.em)
+      val labelAutoSize = PlayerNavLabelAutoSize
 
       NavigationBarItem(
         icon = {
@@ -63,6 +66,7 @@ fun NavigationBarPlaceholderComposable(
                 LibraryType.PODCAST -> stringResource(R.string.player_screen_chapter_list_navigation_podcast)
               },
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -88,6 +92,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_downloads_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -113,6 +118,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_playback_speed_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -139,6 +145,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_timer_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )

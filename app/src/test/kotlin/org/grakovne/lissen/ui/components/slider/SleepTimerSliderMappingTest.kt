@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.components.slider
 
 import org.grakovne.lissen.domain.ChaptersTimerOption
 import org.grakovne.lissen.domain.DurationTimerOption
+import org.grakovne.lissen.domain.SmartTimerOption
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -99,5 +100,30 @@ class SleepTimerSliderMappingTest {
     assertEquals(SleepTimerSliderMapping.Label.MusicNote, SleepTimerSliderMapping.labelFor(-4, chapterSelected = false))
     assertEquals(SleepTimerSliderMapping.Label.Number(5), SleepTimerSliderMapping.labelFor(5, chapterSelected = false))
     assertEquals(SleepTimerSliderMapping.Label.Close, SleepTimerSliderMapping.labelFor(0, chapterSelected = false))
+  }
+
+  @Test
+  fun `smart sleep uses the smart label at zero without changing neighbor ticks`() {
+    assertEquals(0, SleepTimerSliderMapping.toInternalValue(SmartTimerOption, 18))
+    assertEquals(
+      SleepTimerSliderMapping.Label.Smart,
+      SleepTimerSliderMapping.labelFor(0, chapterSelected = false, atZero = true, smartSelected = true),
+    )
+    assertEquals(
+      SleepTimerSliderMapping.Label.MusicNote,
+      SleepTimerSliderMapping.labelFor(-1, chapterSelected = false, atZero = true, smartSelected = true),
+    )
+    assertEquals(
+      SleepTimerSliderMapping.Label.Clock,
+      SleepTimerSliderMapping.labelFor(1, chapterSelected = false, atZero = true, smartSelected = true),
+    )
+    assertEquals(
+      SleepTimerSliderMapping.Label.Number(5),
+      SleepTimerSliderMapping.labelFor(5, chapterSelected = false, atZero = true, smartSelected = true),
+    )
+    assertEquals(
+      SleepTimerSliderMapping.Label.Close,
+      SleepTimerSliderMapping.labelFor(0, chapterSelected = false, atZero = true, smartSelected = false),
+    )
   }
 }
