@@ -49,6 +49,7 @@ import org.grakovne.lissen.common.ColorScheme
 import org.grakovne.lissen.domain.AmbientSoundMode
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
+import org.grakovne.lissen.domain.PlayingChapter
 import org.grakovne.lissen.domain.SleepTimerSettings
 import org.grakovne.lissen.domain.SmartSleepLearnedState
 import org.grakovne.lissen.domain.SmartTimerOption
@@ -600,6 +601,7 @@ class SmartSleepUxVisualAndroidTest {
     ) {
       composeRule.waitUntilAtLeastOneExists(hasText("Optimize Now"), WAIT_MS)
       composeRule.onNodeWithText("Optimize Now").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("On-device telemetry & optimizer").performScrollTo().assertIsDisplayed()
       captureScreenshot("11_telemetry_landscape_black_font130")
     }
 
@@ -646,6 +648,7 @@ class SmartSleepUxVisualAndroidTest {
       composeRule.onNodeWithText("Warm bell").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Wood tap").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Preview chime").performScrollTo().assertIsDisplayed()
+      composeRule.onNodeWithText("Fade-reset chime").performScrollTo().assertIsDisplayed()
     }
 
     withThemedActivity(fontScale = 1.0f, content = sheetContent) { schemeState ->
@@ -693,7 +696,18 @@ class SmartSleepUxVisualAndroidTest {
         year = null,
         abstract = null,
         files = emptyList(),
-        chapters = emptyList(),
+        chapters =
+          listOf(
+            PlayingChapter(
+              available = true,
+              podcastEpisodeState = null,
+              duration = 600.0,
+              start = 0.0,
+              end = 600.0,
+              title = "Chapter 1",
+              id = "ch-1",
+            ),
+          ),
         progress = null,
         libraryId = null,
         localProvided = false,
@@ -702,6 +716,8 @@ class SmartSleepUxVisualAndroidTest {
       )
     val timerDescription =
       InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_timer_navigation)
+    val downloadsText =
+      InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_downloads_navigation)
 
     data class NavCase(
       val scale: Float,
@@ -750,11 +766,14 @@ class SmartSleepUxVisualAndroidTest {
         composeRule.waitForIdle()
         val bar = composeRule.onNodeWithTag("playerNavBar").getUnclippedBoundsInRoot()
         val label = composeRule.onNodeWithText(remaining.toInt().formatTime(false), useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val downloadsLabel = composeRule.onNodeWithText(downloadsText, useUnmergedTree = true).getUnclippedBoundsInRoot()
         val icon = composeRule.onNodeWithContentDescription(timerDescription, useUnmergedTree = true).getUnclippedBoundsInRoot()
-        println("fontScale=$scale scheme=$scheme bar=$bar label=$label icon=$icon")
+        println("fontScale=$scale scheme=$scheme bar=$bar label=$label downloads=$downloadsLabel icon=$icon")
         captureScreenshot(name)
         assertTrue("fontScale=$scale label clipped by the bar: label=$label bar=$bar", label.bottom <= bar.bottom)
         assertTrue("fontScale=$scale label overlaps its icon: label=$label icon=$icon", label.top >= icon.bottom)
+        assertTrue("fontScale=$scale downloads clipped by the bar: label=$downloadsLabel bar=$bar", downloadsLabel.bottom <= bar.bottom)
+        assertTrue("fontScale=$scale downloads overflowed bar right: label=$downloadsLabel bar=$bar", downloadsLabel.right <= bar.right)
       }
     }
 

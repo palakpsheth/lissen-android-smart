@@ -155,9 +155,10 @@ fun SeriesScreen(
   )
 
   bookActionTarget?.let { target ->
+    val initialBookState = remember(target.bookId) { initialBookActionState(state.books, target.bookId) }
     val bookState by
       remember(target.bookId) { actionsViewModel.observeBookState(target.bookId) }
-        .collectAsState(initial = BookActionState())
+        .collectAsState(initial = initialBookState)
 
     BookActionSheet(
       target = target,
@@ -199,6 +200,18 @@ fun SeriesScreen(
       bookCount = state.books.size,
     )
   }
+}
+
+internal fun initialBookActionState(
+  books: List<SeriesBookUi>,
+  bookId: String,
+): BookActionState {
+  val bookUi = books.find { it.book.id == bookId } ?: return BookActionState()
+  return BookActionState(
+    progressState = bookUi.progressState,
+    downloadState = bookUi.downloadState,
+    isDownloaded = bookUi.isDownloaded,
+  )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

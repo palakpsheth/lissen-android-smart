@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.screens.player.composable
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -91,6 +92,7 @@ fun NavigationBarComposable(
     ) {
       val iconSize = 24.dp
       val labelStyle = typography.labelSmall.copy(fontSize = 10.sp)
+      val labelAutoSize = TextAutoSize.StepBased(minFontSize = 7.sp, maxFontSize = 10.sp, stepSize = 0.5.sp)
 
       NavigationBarItem(
         enabled = hasEpisodes,
@@ -113,6 +115,7 @@ fun NavigationBarComposable(
                 LibraryType.PODCAST -> stringResource(R.string.player_screen_chapter_list_navigation_podcast)
               },
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -137,6 +140,7 @@ fun NavigationBarComposable(
           Text(
             text = stringResource(R.string.player_screen_downloads_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -164,6 +168,7 @@ fun NavigationBarComposable(
           Text(
             text = provideSpeedLabel(playbackSpeed) ?: stringResource(R.string.player_screen_playback_speed_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -198,6 +203,7 @@ fun NavigationBarComposable(
                     ?.formatTime(false)
                     ?: stringResource(R.string.player_screen_timer_navigation),
                 style = labelStyle,
+                autoSize = labelAutoSize,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
@@ -211,6 +217,7 @@ fun NavigationBarComposable(
                     ?.formatTime(false)
                     ?: stringResource(R.string.timer_option_smart_short),
                 style = labelStyle,
+                autoSize = labelAutoSize,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
@@ -220,6 +227,7 @@ fun NavigationBarComposable(
               Text(
                 text = stringResource(R.string.player_screen_timer_navigation),
                 style = labelStyle,
+                autoSize = labelAutoSize,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )

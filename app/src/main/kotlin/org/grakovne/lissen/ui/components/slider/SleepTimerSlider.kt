@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.components.slider
 
 import android.content.Context
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Timer
@@ -48,6 +49,7 @@ fun SleepTimerSlider(
 
   val currentIndex = sliderValue.roundToInt()
   val chapterSelected = SleepTimerSliderMapping.chapterSelected(sliderValue)
+  val smartSelected = currentOption == SmartTimerOption && currentIndex == 0
 
   CommonSlider(
     internalValue = internalValue,
@@ -62,7 +64,11 @@ fun SleepTimerSlider(
           .timerOptionText(context, libraryType)
       }
     },
-    formatIndex = { index -> SleepTimerSliderMapping.labelFor(index, chapterSelected, atZero = currentIndex == 0).toAny() },
+    formatIndex = { index ->
+      SleepTimerSliderMapping
+        .labelFor(index, chapterSelected, atZero = currentIndex == 0, smartSelected = smartSelected)
+        .toAny()
+    },
     modifier = modifier.testTag("sleepTimerSlider"),
     labeledIndexes = SleepTimerSliderMapping.labeledIndexes(maxChapters, chapterSelected, atZero = currentIndex == 0),
     onUpdate = { value ->
@@ -83,6 +89,7 @@ private fun SleepTimerSliderMapping.Label.toAny(): Any =
   when (this) {
     is SleepTimerSliderMapping.Label.Number -> value
     SleepTimerSliderMapping.Label.Close -> Icons.Outlined.Close
+    SleepTimerSliderMapping.Label.Smart -> Icons.Outlined.Bedtime
     SleepTimerSliderMapping.Label.MusicNote -> Icons.Outlined.MusicNote
     SleepTimerSliderMapping.Label.Clock -> Icons.Outlined.Timer
   }

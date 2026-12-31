@@ -19,6 +19,8 @@ internal object SleepTimerSliderMapping {
 
     data object Close : Label
 
+    data object Smart : Label
+
     data object MusicNote : Label
 
     data object Clock : Label
@@ -70,8 +72,10 @@ internal object SleepTimerSliderMapping {
     index: Int,
     chapterSelected: Boolean,
     atZero: Boolean = false,
+    smartSelected: Boolean = false,
   ): Label =
     when {
+      index == 0 && smartSelected -> Label.Smart
       index == 0 -> Label.Close
       index < 0 && chapterSelected -> Label.Number(-index)
       index < 0 -> Label.MusicNote

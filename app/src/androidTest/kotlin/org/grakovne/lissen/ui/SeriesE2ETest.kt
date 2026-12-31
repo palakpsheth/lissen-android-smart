@@ -197,6 +197,7 @@ class SeriesE2ETest {
 
     composeRule.onNodeWithTag("seriesBook_book-2").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("actionMarkCompleted"), TIMEOUT_MS)
     composeRule.onNodeWithTag("actionMarkCompleted").performClick()
 
     composeRule.waitUntil(TIMEOUT_MS) {
@@ -213,6 +214,7 @@ class SeriesE2ETest {
     composeRule.waitUntilDoesNotExist(hasTestTag("bookActionSheet"), TIMEOUT_MS)
     composeRule.onNodeWithTag("seriesBook_book-2").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("actionMarkNew"), TIMEOUT_MS)
     composeRule.onNodeWithTag("actionMarkNew").performClick()
 
     composeRule.waitUntil(TIMEOUT_MS) {
@@ -231,6 +233,7 @@ class SeriesE2ETest {
     composeRule.waitUntilDoesNotExist(hasTestTag("bookActionSheet"), TIMEOUT_MS)
     composeRule.onNodeWithTag("seriesBook_book-4").performTouchInput { longClick() }
     composeRule.waitUntilAtLeastOneExists(hasTestTag("bookActionSheet"), TIMEOUT_MS)
+    composeRule.waitUntilAtLeastOneExists(hasTestTag("actionMarkNew"), TIMEOUT_MS)
     composeRule.onNodeWithTag("actionMarkNew").performClick()
 
     composeRule.waitUntil(TIMEOUT_MS) {

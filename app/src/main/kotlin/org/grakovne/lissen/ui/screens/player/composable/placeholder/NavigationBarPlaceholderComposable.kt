@@ -2,6 +2,7 @@ package org.grakovne.lissen.ui.screens.player.composable.placeholder
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -42,6 +43,7 @@ fun NavigationBarPlaceholderComposable(
     ) {
       val iconSize = 24.dp
       val labelStyle = typography.labelSmall.copy(fontSize = 10.sp)
+      val labelAutoSize = TextAutoSize.StepBased(minFontSize = 7.sp, maxFontSize = 10.sp, stepSize = 0.5.sp)
 
       NavigationBarItem(
         icon = {
@@ -63,6 +65,7 @@ fun NavigationBarPlaceholderComposable(
                 LibraryType.PODCAST -> stringResource(R.string.player_screen_chapter_list_navigation_podcast)
               },
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -88,6 +91,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_downloads_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -113,6 +117,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_playback_speed_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
@@ -139,6 +144,7 @@ fun NavigationBarPlaceholderComposable(
           Text(
             text = stringResource(R.string.player_screen_timer_navigation),
             style = labelStyle,
+            autoSize = labelAutoSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
