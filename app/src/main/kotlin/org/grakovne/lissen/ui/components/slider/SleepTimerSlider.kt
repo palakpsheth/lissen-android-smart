@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -38,6 +39,7 @@ fun SleepTimerSlider(
   // the half the user is dragging in, so labels flip while dragging, before the parent
   // recomposes with the new option
   var sliderValue by remember { mutableFloatStateOf(internalValue.toFloat()) }
+  var leftSmartZero by remember(option) { mutableStateOf(false) }
   LaunchedEffect(option, maxChapters) { sliderValue = internalValue.toFloat() }
   // CommonSlider keeps the first onUpdate lambda it was created with, so the value it
   // re-emits on entry must be compared against the latest one, not the captured one
@@ -49,14 +51,14 @@ fun SleepTimerSlider(
 
   val currentIndex = sliderValue.roundToInt()
   val chapterSelected = SleepTimerSliderMapping.chapterSelected(sliderValue)
-  val smartSelected = currentOption == SmartTimerOption && currentIndex == 0
+  val smartSelected = currentOption == SmartTimerOption && !leftSmartZero && currentIndex == 0
 
   CommonSlider(
     internalValue = internalValue,
     range = range,
     formatHeader = { value ->
       val clamped = value.coerceIn(floatRange)
-      if (currentOption == SmartTimerOption && clamped.roundToInt() == 0) {
+      if (currentOption == SmartTimerOption && !leftSmartZero && clamped.roundToInt() == 0) {
         context.getString(R.string.timer_option_smart_pill)
       } else {
         SleepTimerSliderMapping
@@ -77,8 +79,11 @@ fun SleepTimerSlider(
       // timer from the current chapter (and clamp a stored count past maxChapters)
       if (sliderValue.roundToInt() != currentInternalValue) {
         val mapped = SleepTimerSliderMapping.toTimerOption(sliderValue, currentMaxChapters)
-        if (!(currentOption == SmartTimerOption && mapped == null)) {
+        if (mapped != null) {
+          leftSmartZero = true
           latestOnUpdate(mapped)
+        } else if (currentOption != SmartTimerOption || leftSmartZero) {
+          latestOnUpdate(null)
         }
       }
     },

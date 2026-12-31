@@ -33,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import kotlinx.coroutines.launch
@@ -91,8 +92,8 @@ fun NavigationBarComposable(
       modifier = Modifier.fillMaxWidth(),
     ) {
       val iconSize = 24.dp
-      val labelStyle = typography.labelSmall.copy(fontSize = 10.sp)
-      val labelAutoSize = TextAutoSize.StepBased(minFontSize = 7.sp, maxFontSize = 10.sp, stepSize = 0.5.sp)
+      val labelStyle = typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 1.2.em)
+      val labelAutoSize = PlayerNavLabelAutoSize
 
       NavigationBarItem(
         enabled = hasEpisodes,
@@ -325,6 +326,8 @@ fun NavigationBarComposable(
     }
   }
 }
+
+internal val PlayerNavLabelAutoSize = TextAutoSize.StepBased(minFontSize = 7.sp, maxFontSize = 10.sp, stepSize = 0.5.sp)
 
 /**
  * The Speed tab label: the playback speed while it differs from normal, so a changed speed shows

@@ -26,6 +26,7 @@ import org.grakovne.lissen.domain.BookProgressState
 import org.grakovne.lissen.domain.CacheStatus
 import org.grakovne.lissen.domain.CatalogSeries
 import org.grakovne.lissen.domain.DownloadQueueItem
+import org.grakovne.lissen.domain.DownloadQueueState
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.bookProgressState
 import org.grakovne.lissen.domain.mergeBookProgress
@@ -40,6 +41,7 @@ data class SeriesBookUi(
   val progress: Double,
   val isDownloaded: Boolean,
   val downloadState: CacheState,
+  val queueState: DownloadQueueState? = null,
 )
 
 @Keep
@@ -474,6 +476,7 @@ class SeriesViewModel
             progress = progressFraction,
             isDownloaded = isDownloaded,
             downloadState = downloadState,
+            queueState = currentQueueById[book.id]?.state,
           )
         }
 

@@ -33,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -155,27 +156,29 @@ fun SeriesScreen(
   )
 
   bookActionTarget?.let { target ->
-    val initialBookState = remember(target.bookId) { initialBookActionState(state.books, target.bookId) }
-    val bookState by
-      remember(target.bookId) { actionsViewModel.observeBookState(target.bookId) }
-        .collectAsState(initial = initialBookState)
+    key(target.bookId) {
+      val initialBookState = remember(target.bookId) { initialBookActionState(state.books, target.bookId) }
+      val bookState by
+        remember(target.bookId, actionsViewModel) { actionsViewModel.observeBookState(target.bookId) }
+          .collectAsState(initial = initialBookState)
 
-    BookActionSheet(
-      target = target,
-      state = bookState,
-      isForceCache = isForceCache,
-      onDismissRequest = { bookActionTarget = null },
-      onMarkCompleted = { actionsViewModel.markBookCompleted(target) },
-      onMarkNew = { actionsViewModel.markBookNew(target) },
-      onDownload = { actionsViewModel.downloadBook(target) },
-      onPauseDownload = { actionsViewModel.pauseDownload(target) },
-      onResumeDownload = { actionsViewModel.resumeDownload(target) },
-      onStopDownload = { actionsViewModel.stopDownload(target) },
-      onRemoveDownload = { actionsViewModel.removeDownload(target) },
-      onRetryDownload = { actionsViewModel.retryDownload(target) },
-      onOpenSeries = null,
-      onRetrySync = actionsViewModel::retrySync,
-    )
+      BookActionSheet(
+        target = target,
+        state = bookState,
+        isForceCache = isForceCache,
+        onDismissRequest = { bookActionTarget = null },
+        onMarkCompleted = { actionsViewModel.markBookCompleted(target) },
+        onMarkNew = { actionsViewModel.markBookNew(target) },
+        onDownload = { actionsViewModel.downloadBook(target) },
+        onPauseDownload = { actionsViewModel.pauseDownload(target) },
+        onResumeDownload = { actionsViewModel.resumeDownload(target) },
+        onStopDownload = { actionsViewModel.stopDownload(target) },
+        onRemoveDownload = { actionsViewModel.removeDownload(target) },
+        onRetryDownload = { actionsViewModel.retryDownload(target) },
+        onOpenSeries = null,
+        onRetrySync = actionsViewModel::retrySync,
+      )
+    }
   }
 
   seriesActionTarget?.let { target ->
@@ -211,6 +214,7 @@ internal fun initialBookActionState(
     progressState = bookUi.progressState,
     downloadState = bookUi.downloadState,
     isDownloaded = bookUi.isDownloaded,
+    queueState = bookUi.queueState,
   )
 }
 

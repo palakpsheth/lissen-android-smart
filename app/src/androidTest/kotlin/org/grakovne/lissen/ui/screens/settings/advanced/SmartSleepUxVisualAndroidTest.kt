@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -34,6 +35,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -47,6 +49,7 @@ import kotlinx.coroutines.flow.flowOf
 import org.grakovne.lissen.R
 import org.grakovne.lissen.common.ColorScheme
 import org.grakovne.lissen.domain.AmbientSoundMode
+import org.grakovne.lissen.domain.BookFile
 import org.grakovne.lissen.domain.DetailedItem
 import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.domain.PlayingChapter
@@ -74,6 +77,7 @@ import org.grakovne.lissen.viewmodel.PlaybackSettingsViewModel
 import org.grakovne.lissen.viewmodel.PlayerViewModel
 import org.grakovne.lissen.viewmodel.SmartSleepOptimizationStatus
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -578,6 +582,8 @@ class SmartSleepUxVisualAndroidTest {
       captureScreenshot("10_tuning_landscape_black_font130")
     }
 
+    val telemetryTitle =
+      InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.smart_sleep_telemetry_title)
     withThemedActivity(
       fontScale = 1.3f,
       orientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
@@ -599,9 +605,10 @@ class SmartSleepUxVisualAndroidTest {
         )
       },
     ) {
-      composeRule.waitUntilAtLeastOneExists(hasText("Optimize Now"), WAIT_MS)
+      composeRule.waitUntilAtLeastOneExists(hasText(telemetryTitle), WAIT_MS)
+      composeRule.onNodeWithText(telemetryTitle).performScrollTo().assertIsDisplayed()
+      captureScreenshot("11_telemetry_landscape_black_font130_top")
       composeRule.onNodeWithText("Optimize Now").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("On-device telemetry & optimizer").performScrollTo().assertIsDisplayed()
       captureScreenshot("11_telemetry_landscape_black_font130")
     }
 
@@ -641,14 +648,16 @@ class SmartSleepUxVisualAndroidTest {
       )
     }
 
+    val resetChimeTitle =
+      InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.smart_sleep_reset_chime_title)
     val assertResetChimeSheet: () -> Unit = {
-      composeRule.waitUntilAtLeastOneExists(hasText("Play chime on fade reset"), WAIT_MS)
+      composeRule.waitUntilAtLeastOneExists(hasText(resetChimeTitle), WAIT_MS)
+      composeRule.onNodeWithText(resetChimeTitle).performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Play chime on fade reset").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Soft chime").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Warm bell").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Wood tap").performScrollTo().assertIsDisplayed()
       composeRule.onNodeWithText("Preview chime").performScrollTo().assertIsDisplayed()
-      composeRule.onNodeWithText("Fade-reset chime").performScrollTo().assertIsDisplayed()
     }
 
     withThemedActivity(fontScale = 1.0f, content = sheetContent) { schemeState ->
@@ -677,6 +686,9 @@ class SmartSleepUxVisualAndroidTest {
       initialScheme = ColorScheme.BLACK,
       content = sheetContent,
     ) {
+      composeRule.waitUntilAtLeastOneExists(hasText(resetChimeTitle), WAIT_MS)
+      composeRule.onNodeWithText(resetChimeTitle).performScrollTo().assertIsDisplayed()
+      captureScreenshot("26_sheet_reset_chime_landscape_black_font130_top")
       assertResetChimeSheet()
       captureScreenshot("26_sheet_reset_chime_landscape_black_font130")
     }
@@ -695,7 +707,16 @@ class SmartSleepUxVisualAndroidTest {
         series = emptyList(),
         year = null,
         abstract = null,
-        files = emptyList(),
+        files =
+          listOf(
+            BookFile(
+              id = "file-1",
+              name = "chapter-1.m4b",
+              duration = 600.0,
+              size = 9_600_000L,
+              mimeType = "audio/mp4",
+            ),
+          ),
         chapters =
           listOf(
             PlayingChapter(
@@ -765,15 +786,18 @@ class SmartSleepUxVisualAndroidTest {
       ) {
         composeRule.waitForIdle()
         val bar = composeRule.onNodeWithTag("playerNavBar").getUnclippedBoundsInRoot()
-        val label = composeRule.onNodeWithText(remaining.toInt().formatTime(false), useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val labelText = remaining.toInt().formatTime(false)
+        val label = composeRule.onNodeWithText(labelText, useUnmergedTree = true).getUnclippedBoundsInRoot()
         val downloadsLabel = composeRule.onNodeWithText(downloadsText, useUnmergedTree = true).getUnclippedBoundsInRoot()
         val icon = composeRule.onNodeWithContentDescription(timerDescription, useUnmergedTree = true).getUnclippedBoundsInRoot()
         println("fontScale=$scale scheme=$scheme bar=$bar label=$label downloads=$downloadsLabel icon=$icon")
         captureScreenshot(name)
         assertTrue("fontScale=$scale label clipped by the bar: label=$label bar=$bar", label.bottom <= bar.bottom)
+        assertTrue("fontScale=$scale label overflowed bar right: label=$label bar=$bar", label.right <= bar.right)
         assertTrue("fontScale=$scale label overlaps its icon: label=$label icon=$icon", label.top >= icon.bottom)
         assertTrue("fontScale=$scale downloads clipped by the bar: label=$downloadsLabel bar=$bar", downloadsLabel.bottom <= bar.bottom)
-        assertTrue("fontScale=$scale downloads overflowed bar right: label=$downloadsLabel bar=$bar", downloadsLabel.right <= bar.right)
+        assertNotEllipsized(labelText, "fontScale=$scale timer")
+        assertNotEllipsized(downloadsText, "fontScale=$scale downloads")
       }
     }
 
@@ -787,16 +811,30 @@ class SmartSleepUxVisualAndroidTest {
     ) {
       composeRule.waitForIdle()
       val bar = composeRule.onNodeWithTag("playerNavBarPlaceholder").getUnclippedBoundsInRoot()
-      val downloadsLabel =
-        composeRule
-          .onNodeWithText(
-            InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.player_screen_downloads_navigation),
-            useUnmergedTree = true,
-          ).getUnclippedBoundsInRoot()
+      val downloadsLabel = composeRule.onNodeWithText(downloadsText, useUnmergedTree = true).getUnclippedBoundsInRoot()
       println("placeholder bar=$bar downloads=$downloadsLabel")
       captureScreenshot("13_player_nav_placeholder_font200")
       assertTrue("placeholder label clipped by the bar: label=$downloadsLabel bar=$bar", downloadsLabel.bottom <= bar.bottom)
+      assertTrue("placeholder label overflowed bar right: label=$downloadsLabel bar=$bar", downloadsLabel.right <= bar.right)
+      assertNotEllipsized(downloadsText, "placeholder downloads")
     }
+  }
+
+  private fun assertNotEllipsized(
+    text: String,
+    label: String,
+  ) {
+    val layouts = mutableListOf<TextLayoutResult>()
+    val action =
+      composeRule
+        .onNodeWithText(text, useUnmergedTree = true)
+        .fetchSemanticsNode()
+        .config[SemanticsActions.GetTextLayoutResult]
+        .action
+    assertNotNull("$label: GetTextLayoutResult action missing for '$text'", action)
+    action!!.invoke(layouts)
+    assertTrue("$label: TextLayoutResult missing for '$text'", layouts.isNotEmpty())
+    assertFalse("$label: '$text' ellipsized/truncated", layouts.first().isLineEllipsized(0))
   }
 
   private companion object {
