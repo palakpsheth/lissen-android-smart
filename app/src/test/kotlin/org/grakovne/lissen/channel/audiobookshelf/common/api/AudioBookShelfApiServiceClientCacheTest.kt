@@ -230,7 +230,7 @@ class AudioBookShelfApiServiceClientCacheTest {
       } finally {
         try {
           server.close()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Best-effort server cleanup.
         }
       }
@@ -374,7 +374,7 @@ class AudioBookShelfApiServiceClientCacheTest {
       } finally {
         try {
           server.close()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Best-effort server cleanup.
         }
       }
@@ -598,12 +598,12 @@ class AudioBookShelfApiServiceClientCacheTest {
       } finally {
         try {
           deadLanServer.close()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Best-effort server cleanup.
         }
         try {
           externalServer.close()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Best-effort server cleanup.
         }
       }

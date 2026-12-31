@@ -117,7 +117,7 @@ class CoverOomReproTest {
   fun tearDown() {
     try {
       server.close()
-    } catch (_: Throwable) {
+    } catch (_: Exception) {
       // Best-effort server teardown in test cleanup.
     }
     previousHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
@@ -212,7 +212,7 @@ class CoverOomReproTest {
       responses.forEach {
         try {
           it.close()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Best-effort response teardown in test cleanup.
         }
       }

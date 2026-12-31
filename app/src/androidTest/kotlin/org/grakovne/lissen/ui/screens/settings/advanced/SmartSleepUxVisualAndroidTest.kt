@@ -232,38 +232,45 @@ class SmartSleepUxVisualAndroidTest {
   private fun captureScreenshot(name: String) {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     var bitmap: Bitmap? = null
+    var monochrome = true
     for (attempt in 0 until 4) {
       composeRule.waitForIdle()
-      instrumentation.waitForIdleSync()
       Thread.sleep(250L)
       val candidate = instrumentation.uiAutomation.takeScreenshot()
       if (candidate != null) {
+        bitmap?.recycle()
         bitmap = candidate
-        if (!isInteriorMonochrome(candidate)) break
+        monochrome = isInteriorMonochrome(candidate)
+        if (!monochrome) break
       }
     }
     val captured = bitmap
     assertNotNull("uiAutomation.takeScreenshot() returned null for $name", captured)
-    assertFalse("Captured blank monochrome frame for $name", isInteriorMonochrome(captured!!))
     val dir = File(instrumentation.targetContext.getExternalFilesDir("ui-audit"), "screenshots")
     dir.mkdirs()
     val outFile = File(dir, "$name.png")
-    FileOutputStream(outFile).use { stream ->
-      assertTrue("Failed to compress $name.png", captured.compress(Bitmap.CompressFormat.PNG, 100, stream))
+    try {
+      FileOutputStream(outFile).use { stream ->
+        assertTrue("Failed to compress $name.png", captured!!.compress(Bitmap.CompressFormat.PNG, 100, stream))
+      }
+    } finally {
+      captured?.recycle()
     }
+    assertFalse("Captured blank monochrome frame for $name", monochrome)
     assertTrue("Screenshot $name.png missing or tiny (${outFile.length()} bytes)", outFile.exists() && outFile.length() > 1024L)
   }
 
   private fun isInteriorMonochrome(bitmap: Bitmap): Boolean {
     if (bitmap.width < 10 || bitmap.height < 10) return true
-    // Exclude OS status bar (~top 6%) and gesture indicator pill (~bottom 3%) so a blank
-    // window still fails, while keeping bottom-anchored nav bars (y ~88%-97%) inside scope.
+    val isLandscape = bitmap.width > bitmap.height
+    // Exclude OS status bar and gesture indicator pill so a blank window still fails,
+    // while keeping bottom-anchored nav bars (portrait y ~88%-96%) inside scope.
     val startX = (bitmap.width * 0.05f).toInt().coerceIn(0, bitmap.width - 1)
     val endX = (bitmap.width * 0.95f).toInt().coerceIn(startX + 1, bitmap.width)
-    val startY = (bitmap.height * 0.06f).toInt().coerceIn(0, bitmap.height - 1)
-    val endY = (bitmap.height * 0.97f).toInt().coerceIn(startY + 1, bitmap.height)
+    val startY = (bitmap.height * if (isLandscape) 0.07f else 0.06f).toInt().coerceIn(0, bitmap.height - 1)
+    val endY = (bitmap.height * if (isLandscape) 0.96f else 0.97f).toInt().coerceIn(startY + 1, bitmap.height)
     val stepX = ((endX - startX) / 32).coerceAtLeast(1)
-    val stepY = ((endY - startY) / 64).coerceAtLeast(1)
+    val stepY = ((endY - startY) / 96).coerceAtLeast(1)
     val firstPixel = bitmap.getPixel(startX, startY)
     var y = startY
     while (y < endY) {

@@ -232,7 +232,7 @@ class ContentCachingIntegrationTest {
   fun tearDown() {
     try {
       server.close()
-    } catch (_: Throwable) {
+    } catch (_: Exception) {
       // Best-effort server cleanup.
     }
     unmockkAll()

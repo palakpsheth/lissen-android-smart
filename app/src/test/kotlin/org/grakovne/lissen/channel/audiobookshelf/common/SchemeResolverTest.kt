@@ -136,13 +136,13 @@ class SchemeResolverTest {
             accepted.add(socket.accept())
             connections.incrementAndGet()
           }
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
           // Socket closed during teardown.
         }
         accepted.forEach {
           try {
             it.close()
-          } catch (_: Throwable) {
+          } catch (_: Exception) {
             // Best-effort socket cleanup.
           }
         }

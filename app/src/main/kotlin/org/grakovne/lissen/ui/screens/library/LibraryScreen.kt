@@ -1021,18 +1021,21 @@ private data class SeriesActionSelection(
   val bookCount: Int,
 )
 
+// Best-effort pre-DB seed for BookActionSheet frame 1; RecentBook lacks isFinished/download/sync
+// flags, so percentage 100 stays InProgress(100) (matching bookProgressState) until observeBookState emits.
 internal fun initialLibraryBookActionState(
   recentBooks: List<RecentBook>,
   bookId: String,
 ): BookActionState {
   val percentage =
-    recentBooks.firstNotNullOfOrNull { book ->
-      book.takeIf { it.id == bookId }?.listenedPercentage
-    } ?: return BookActionState()
+    recentBooks
+      .filter { it.id == bookId && it.listenedPercentage != null }
+      .maxByOrNull { it.listenedLastUpdate ?: Long.MIN_VALUE }
+      ?.listenedPercentage
+      ?: return BookActionState()
   val progressState =
     when {
-      percentage >= 100 -> BookProgressState.Finished
-      percentage > 0 -> BookProgressState.InProgress(percentage.coerceIn(1, 99))
+      percentage > 0 -> BookProgressState.InProgress(percentage.coerceIn(1, 100))
       else -> BookProgressState.NotStarted
     }
   return BookActionState(progressState = progressState)
