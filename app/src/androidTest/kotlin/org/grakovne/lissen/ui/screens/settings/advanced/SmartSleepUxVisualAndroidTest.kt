@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -796,6 +797,7 @@ class SmartSleepUxVisualAndroidTest {
         assertTrue("fontScale=$scale label overflowed bar right: label=$label bar=$bar", label.right <= bar.right)
         assertTrue("fontScale=$scale label overlaps its icon: label=$label icon=$icon", label.top >= icon.bottom)
         assertTrue("fontScale=$scale downloads clipped by the bar: label=$downloadsLabel bar=$bar", downloadsLabel.bottom <= bar.bottom)
+        assertTrue("fontScale=$scale downloads overflowed bar right: label=$downloadsLabel bar=$bar", downloadsLabel.right <= bar.right)
         assertNotEllipsized(labelText, "fontScale=$scale timer")
         assertNotEllipsized(downloadsText, "fontScale=$scale downloads")
       }
@@ -829,8 +831,9 @@ class SmartSleepUxVisualAndroidTest {
       composeRule
         .onNodeWithText(text, useUnmergedTree = true)
         .fetchSemanticsNode()
-        .config[SemanticsActions.GetTextLayoutResult]
-        .action
+        .config
+        .getOrNull(SemanticsActions.GetTextLayoutResult)
+        ?.action
     assertNotNull("$label: GetTextLayoutResult action missing for '$text'", action)
     action!!.invoke(layouts)
     assertTrue("$label: TextLayoutResult missing for '$text'", layouts.isNotEmpty())

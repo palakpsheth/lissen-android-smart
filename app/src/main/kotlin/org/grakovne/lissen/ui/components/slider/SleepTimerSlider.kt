@@ -39,8 +39,13 @@ fun SleepTimerSlider(
   // the half the user is dragging in, so labels flip while dragging, before the parent
   // recomposes with the new option
   var sliderValue by remember { mutableFloatStateOf(internalValue.toFloat()) }
-  var leftSmartZero by remember(option) { mutableStateOf(false) }
-  LaunchedEffect(option, maxChapters) { sliderValue = internalValue.toFloat() }
+  var leftSmartZero by remember { mutableStateOf(false) }
+  var lastReportedIndex by remember { mutableStateOf<Int?>(null) }
+  LaunchedEffect(option, maxChapters) {
+    sliderValue = internalValue.toFloat()
+    leftSmartZero = false
+    lastReportedIndex = null
+  }
   // CommonSlider keeps the first onUpdate lambda it was created with, so the value it
   // re-emits on entry must be compared against the latest one, not the captured one
   val currentInternalValue by rememberUpdatedState(internalValue)
@@ -75,14 +80,17 @@ fun SleepTimerSlider(
     labeledIndexes = SleepTimerSliderMapping.labeledIndexes(maxChapters, chapterSelected, atZero = currentIndex == 0),
     onUpdate = { value ->
       sliderValue = value.coerceIn(currentFloatRange)
+      val targetIndex = sliderValue.roundToInt()
       // CommonSlider re-emits its current value on entry; forwarding it would re-arm the
       // timer from the current chapter (and clamp a stored count past maxChapters)
-      if (sliderValue.roundToInt() != currentInternalValue) {
+      if (targetIndex != (lastReportedIndex ?: currentInternalValue)) {
         val mapped = SleepTimerSliderMapping.toTimerOption(sliderValue, currentMaxChapters)
         if (mapped != null) {
           leftSmartZero = true
+          lastReportedIndex = targetIndex
           latestOnUpdate(mapped)
         } else if (currentOption != SmartTimerOption || leftSmartZero) {
+          lastReportedIndex = targetIndex
           latestOnUpdate(null)
         }
       }
