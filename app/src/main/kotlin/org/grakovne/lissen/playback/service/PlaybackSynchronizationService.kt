@@ -509,6 +509,13 @@ class PlaybackSynchronizationService
       backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
+      val nowMs = runCatching { SystemClock.elapsedRealtime() }.getOrNull()
+      listeningMark =
+        if (nowMs != null) {
+          accumulateListening(listeningMark, isPlaying = false, now = nowMs)
+        } else {
+          listeningMark.copy(playingSince = null)
+        }
     }
 
     fun resetForManualMark(bookId: String) {

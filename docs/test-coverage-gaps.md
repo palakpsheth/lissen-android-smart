@@ -30,7 +30,7 @@ E2E suite, and unit-testing them would assert the framework, not the app.
 
 | Production code | Why it matters |
 |---|---|
-| `playback/service/PlaybackNavigationService` | **Covered:** `app/src/androidTest/.../PlaybackNavigationAcceptanceTest` (wired into `COMPOSE_CLASSES`) verifies skipping unavailable tracks forward/backward, speed re-apply on resume, and pausing without rewinding/wrapping on missing end chapters (note: pre-existing `syncState.value.item` clearing and staying parked on the missing chapter on manual resume remain follow-ups). |
+| `playback/service/PlaybackNavigationService` | **Covered:** `app/src/androidTest/.../PlaybackNavigationAcceptanceTest` (wired into `COMPOSE_CLASSES`) verifies skipping unavailable tracks forward/backward, speed re-apply on resume, pausing and returning to the last playable chapter without rewinding/wrapping while preserving sync state via `suspendSyncForExpirySeek()` (plus manual resume), and pausing in place when all chapters are missing. |
 | `content/cache/persistent/Migrations` 14→26 | The migration test covered only single hops. A full chain test catches a broken link in the middle. (1→14 stays untested — see the note under *What was implemented*.) |
 | `playback/MediaSessionConnection` deferred actions | Deferred-action draining before connect is invisible in unit tests; needs the real session. (Left as a follow-up: requires a live `PlaybackService`, high setup cost for the value; the `DeferredActions` unit itself is already covered.) |
 
@@ -77,8 +77,10 @@ Integration (`app/src/androidTest`):
 
 - `playback/PlaybackNavigationAcceptanceTest` — runs `PlaybackNavigationService` against a
   real ExoPlayer with a silent in-memory source: forward/backward step over an unplayable
-  chapter, speed re-applied on resume, and pausing without rewinding/wrapping on both forward
-  and backward steps past the last/first playable chapter. The queue items must carry the `chapter:<book>:<index>` media id the
+  chapter, speed re-applied on resume, pausing and returning to the last playable chapter
+  without rewinding/wrapping on both forward and backward steps past the last/first playable
+  chapter (preserving sync state via `suspendSyncForExpirySeek()` and verifying manual resume),
+  and pausing without seeking when all chapters are missing. The queue items must carry the `chapter:<book>:<index>` media id the
   service parses, so this scenario uses its own silence factory that reads the duration from
   the uri — the shared `SilenceFactory` reads it from the media id and would throw.
 
@@ -100,9 +102,10 @@ Integration (`app/src/androidTest`):
   pause" / "did pause", and await `isPlaying` separately once the seek has settled.
 
   Both wrap directions are now pinned: when the search wraps around the queue, the service
-  pauses and cancels synchronization *without* seeking to the wrapped chapter, leaving the
-  listener at the missing chapter index rather than rewinding to chapter 0 or jumping to the
-  end of the book.
+  suspends synchronization via `suspendSyncForExpirySeek()`, pauses, and seeks back to the
+  last playable chapter position (so manual resume continues playing without losing sync),
+  rather than rewinding to chapter 0 or jumping to the end of the book. When all chapters are
+  missing, it pauses at the missing chapter without seeking.
 
 - `content/cache/persistent/LocalCacheStorageMigrationTest` — added `20→21` (the libraryId /
   seriesId indexes, verified through `EXPLAIN QUERY PLAN`), a full `20→26` chain carrying

@@ -240,7 +240,11 @@ class PlayerBookmarksDownloadsE2ETest {
       if (device.findObject(By.text("Mark as completed")) == null &&
         device.findObject(By.text("Mark as new")) == null
       ) {
-        runCatching { device.findObject(By.res(bookTag))?.longClick() }
+        try {
+          device.findObject(By.res(bookTag))?.longClick()
+        } catch (_: Exception) {
+          // Ignore transient UiObject2 staleness while the library refreshes.
+        }
         if (elementExists(By.text("Remove download"), 2_000)) {
           pressBack()
           waitUntilAbsent(By.text("Remove download"), 10_000)

@@ -186,7 +186,7 @@ fun BookMetadataComposable(
           MaterialTheme.typography.bodyMedium.copy(
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
           ),
-        maxLines = 1,
+        maxLines = 2,
         overflow = TextOverflow.Ellipsis,
       )
     }

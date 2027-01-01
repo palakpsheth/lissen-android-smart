@@ -382,6 +382,8 @@ private fun LearnableControlHeader(
       }
     }
 
+    Spacer(modifier = Modifier.width(8.dp))
+
     if (learnedFormatted != null) {
       IconButton(onClick = onResetLearned) {
         Icon(
@@ -398,6 +400,7 @@ private fun LearnableControlHeader(
         checked = signalEnabled,
         onCheckedChange = onSignalEnabledChange,
       )
+      Spacer(modifier = Modifier.width(12.dp))
     }
 
     LearnableToggle(

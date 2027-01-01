@@ -88,8 +88,11 @@ class PlaybackNavigationService
                   }
 
               if (nextTrack == null || wrapped) {
+                playbackSynchronizationService.suspendSyncForExpirySeek()
                 exoPlayer.pause()
-                playbackSynchronizationService.cancelSynchronization()
+                if (previousIndex in 0 until count && isTrackAvailable(previousIndex)) {
+                  exoPlayer.seekTo(previousIndex, oldPosition.positionMs.coerceAtLeast(0L))
+                }
               } else if (nextTrack != currentIndex) {
                 exoPlayer.seekTo(nextTrack, 0)
               }
