@@ -80,6 +80,13 @@ class CachedBookEntityRecentConverterTest {
   fun `non-finite currentTime returns null percentage`() {
     assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.NaN).listenedPercentage)
     assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.POSITIVE_INFINITY).listenedPercentage)
+    assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.NEGATIVE_INFINITY).listenedPercentage)
+  }
+
+  @Test
+  fun `negative zero currentTime and min int duration are handled safely`() {
+    assertEquals(0, converter.apply(bookEntity(duration = 3600), currentTime = 10L to -0.0).listenedPercentage)
+    assertNull(converter.apply(bookEntity(duration = Int.MIN_VALUE), currentTime = 10L to 120.0).listenedPercentage)
   }
 
   @Test

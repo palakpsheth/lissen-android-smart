@@ -1294,7 +1294,7 @@ class LissenMediaProvider
         if (remoteTimestamp != null && remoteTimestamp > localTimestamp) {
           remote
         } else {
-          remote.copy(listenedPercentage = local.listenedPercentage)
+          remote.copy(listenedPercentage = local.listenedPercentage ?: remote.listenedPercentage)
         }
       }
     }

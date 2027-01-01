@@ -627,6 +627,8 @@ class ForegroundRefreshTest {
 
     every { SystemClock.elapsedRealtime() } returns 6_000L
     service.suspendSyncForExpirySeek()
+    playing = false
+    playWhenReady = false
     assertEquals(item.id, syncState.value.item?.id)
 
     every { SystemClock.elapsedRealtime() } returns 3_606_000L

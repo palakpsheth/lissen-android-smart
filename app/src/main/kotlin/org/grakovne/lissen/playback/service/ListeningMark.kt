@@ -15,5 +15,5 @@ fun accumulateListening(
 ): ListeningMark =
   ListeningMark(
     playingSince = now.takeIf { isPlaying },
-    unsyncedMs = mark.unsyncedMs + (mark.playingSince?.let { now - it } ?: 0),
+    unsyncedMs = mark.unsyncedMs + (mark.playingSince?.let { (now - it).coerceAtLeast(0L) } ?: 0),
   )

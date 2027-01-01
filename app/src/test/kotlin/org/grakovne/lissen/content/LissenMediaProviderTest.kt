@@ -1768,6 +1768,30 @@ class LissenMediaProviderTest {
       }
 
     @Test
+    fun `mergeRecentBooksWithLocal keeps remote listenedPercentage when local percentage is null`() =
+      runBlocking {
+        every { preferences.isForceCache() } returns false
+        every { preferences.getPreferredLibraryType() } returns LibraryType.LIBRARY
+        val remoteBook = recent("b1", listenedPercentage = 45, lastUpdate = 1000L)
+        val localBook = recent("b1", listenedPercentage = null, lastUpdate = 2000L)
+        coEvery { mediaChannel.fetchContinueListening("l1") } returns
+          OperationResult.Success(ContinueListening(books = listOf(remoteBook), series = emptyList()))
+        coEvery { mediaChannel.fetchMediaProgress() } returns OperationResult.Success(emptyList())
+        coEvery { localCacheRepository.fetchPendingSyncBookIds() } returns emptySet()
+        coEvery { localCacheRepository.fetchRecentListenedBooks("l1") } returns
+          OperationResult.Success(listOf(localBook))
+
+        val result = provider.fetchContinueListening("l1") as OperationResult.Success
+
+        assertEquals(
+          45,
+          result.data.books
+            .single()
+            .listenedPercentage,
+        )
+      }
+
+    @Test
     fun `remote success reconciles empty remote progress snapshot for audiobook library`() =
       runBlocking {
         every { preferences.isForceCache() } returns false

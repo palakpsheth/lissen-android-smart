@@ -88,10 +88,16 @@ class PlaybackNavigationService
                   }
 
               if (nextTrack == null || wrapped) {
-                playbackSynchronizationService.suspendSyncForExpirySeek()
-                exoPlayer.pause()
-                if (previousIndex in 0 until count && isTrackAvailable(previousIndex)) {
+                val canReturnToPrevious =
+                  reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
+                    previousIndex in 0 until count &&
+                    isTrackAvailable(previousIndex)
+                if (canReturnToPrevious) {
                   exoPlayer.seekTo(previousIndex, oldPosition.positionMs.coerceAtLeast(0L))
+                  exoPlayer.pause()
+                } else {
+                  playbackSynchronizationService.suspendSyncForExpirySeek()
+                  exoPlayer.pause()
                 }
               } else if (nextTrack != currentIndex) {
                 exoPlayer.seekTo(nextTrack, 0)

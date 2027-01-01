@@ -3,6 +3,7 @@ package org.grakovne.lissen.minifiedtest
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiAutomatorTestScope
 import androidx.test.uiautomator.UiObject2
 import okhttp3.MediaType.Companion.toMediaType
@@ -242,7 +243,7 @@ class PlayerBookmarksDownloadsE2ETest {
       ) {
         try {
           device.findObject(By.res(bookTag))?.longClick()
-        } catch (_: Exception) {
+        } catch (_: StaleObjectException) {
           // Ignore transient UiObject2 staleness while the library refreshes.
         }
         if (elementExists(By.text("Remove download"), 2_000)) {
