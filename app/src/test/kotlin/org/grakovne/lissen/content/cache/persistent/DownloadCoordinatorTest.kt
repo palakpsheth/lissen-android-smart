@@ -1653,6 +1653,65 @@ class DownloadCoordinatorTest {
       assertEquals(CacheStatus.Error, coordinator.statusOf("fetch-err").status)
     }
 
+  @Test
+  fun `dispatchQueuedItems holds back sequential sibling while resumed first book is still draining`() =
+    runBlocking {
+      val b1Run1Started = CompletableDeferred<Unit>()
+      val b1CleanupEntered = CompletableDeferred<Unit>()
+      val b1ReleaseCleanup = CompletableDeferred<Unit>()
+      val executionOrder = CopyOnWriteArrayList<String>()
+      val b1Runs = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          if (item.id == "seq-1") {
+            val run = b1Runs.incrementAndGet()
+            if (run == 1) {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              b1Run1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  b1CleanupEntered.complete(Unit)
+                  b1ReleaseCleanup.await()
+                }
+              }
+            } else {
+              executionOrder += "seq-1"
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          } else {
+            executionOrder += item.id
+            emit(CacheState(CacheStatus.Completed, progress = 1.0))
+          }
+        }
+      }
+
+      coordinator.enqueueSeries(
+        seriesId = "seq-drain",
+        seriesTitle = "Seq Drain",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("seq-1" to "Book 1", "seq-2" to "Book 2"),
+      )
+      withTimeout(2_000) { b1Run1Started.await() }
+
+      val pauseJob = launch { coordinator.pause("seq-1") }
+      withTimeout(2_000) { b1CleanupEntered.await() }
+
+      coordinator.resume("seq-1")
+      coordinator.startQueued().join()
+      assertEquals(emptyList<String>(), executionOrder, "seq-2 started while sequential seq-1 was still draining")
+
+      b1ReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+
+      awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
+      assertEquals(listOf("seq-1", "seq-2"), executionOrder)
+    }
+
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {
     withTimeout(2_000) {
       while (!predicate()) {

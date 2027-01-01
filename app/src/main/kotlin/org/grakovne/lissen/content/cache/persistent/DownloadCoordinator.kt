@@ -292,6 +292,8 @@ class DownloadCoordinator
         for (row in rows) {
           if (isStopping(row.itemId)) continue
           val isLiveJob = activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
+          val isDrainingJob = drainingJobs[row.itemId]?.let { !it.isCompleted } == true
+          val keepCaching = (preserveCachingQueued || isDrainingJob) && next[row.itemId]?.status == CacheStatus.Caching
           when (row.state) {
             DownloadQueueState.PAUSED,
             DownloadQueueState.ERROR,
@@ -303,18 +305,14 @@ class DownloadCoordinator
               if (row.itemId !in pausedIds && !preserveCachingQueued) {
                 if (isLiveJob) {
                   next.putIfAbsent(row.itemId, row.toCacheState())
-                } else {
+                } else if (!keepCaching) {
                   next.remove(row.itemId)
                 }
               }
             }
 
             DownloadQueueState.QUEUED -> {
-              if (
-                row.itemId !in pausedIds &&
-                !isLiveJob &&
-                (!preserveCachingQueued || next[row.itemId]?.status != CacheStatus.Caching)
-              ) {
+              if (row.itemId !in pausedIds && !isLiveJob && !keepCaching) {
                 next.remove(row.itemId)
               }
             }
@@ -548,6 +546,9 @@ class DownloadCoordinator
 
             val draining = drainingJobs[row.itemId]
             if (draining != null && !draining.isCompleted) {
+              if (row.sequential) {
+                sequentialRunning = true
+              }
               if (drainingDispatchArmed.add(draining)) {
                 draining.invokeOnCompletion {
                   drainingDispatchArmed.remove(draining)
@@ -593,15 +594,8 @@ class DownloadCoordinator
               registeredCalls.forEach { call -> activeCalls.remove(row.itemId, call) }
               registry.settle(row.itemId, job)
               if (!suppressPersist) {
-                if (!isDispatching && !isTransferring()) {
-                  if (stoppingReason == DownloadStoppingReason.NONE) {
-                    stoppingReason = DownloadStoppingReason.IDLE
-                  }
-                  if (isIdle()) {
-                    synchronized(stateLock) {
-                      batchCompletedOrder.clear()
-                    }
-                  }
+                if (!isDispatching) {
+                  settleIdleStateIfStopped()
                 }
                 notifyStateChanged()
               }
@@ -611,6 +605,22 @@ class DownloadCoordinator
           notifyStateChanged()
         } finally {
           isDispatching = false
+          if (!suppressPersist) {
+            settleIdleStateIfStopped()
+          }
+        }
+      }
+    }
+
+    private fun settleIdleStateIfStopped() {
+      if (!isTransferring()) {
+        if (stoppingReason == DownloadStoppingReason.NONE) {
+          stoppingReason = DownloadStoppingReason.IDLE
+        }
+        if (isIdle()) {
+          synchronized(stateLock) {
+            batchCompletedOrder.clear()
+          }
         }
       }
     }
@@ -1361,70 +1371,76 @@ class DownloadCoordinator
       val stopGenerations = LinkedHashMap<String, Long>()
       val jobsToJoin = LinkedHashSet<Job>()
       runnerMutex.withLock {
-        ids = selectTargets()
-        for (id in ids) {
-          val gen = nextGeneration(id)
-          stopGenerations[id] = gen
-          addStoppingToken(id, gen)
-          pausedIds.remove(id)
-          queuedIds.remove(id)
-          activeCalls.remove(id)?.cancel()
-          drainingJobs[id]?.let { jobsToJoin += it }
-          val activeJob = activeJobs.remove(id)
-          if (activeJob != null) {
-            activeSequentialJobs.remove(id, activeJob)
-            if (!activeJob.isCompleted) {
-              drainingJobs[id] = activeJob
-              activeJob.invokeOnCompletion { drainingJobs.remove(id, activeJob) }
+        try {
+          ids = selectTargets()
+          for (id in ids) {
+            val gen = nextGeneration(id)
+            stopGenerations[id] = gen
+            addStoppingToken(id, gen)
+            pausedIds.remove(id)
+            queuedIds.remove(id)
+            activeCalls.remove(id)?.cancel()
+            drainingJobs[id]?.let { jobsToJoin += it }
+            val activeJob = activeJobs.remove(id)
+            if (activeJob != null) {
+              activeSequentialJobs.remove(id, activeJob)
+              if (!activeJob.isCompleted) {
+                drainingJobs[id] = activeJob
+                activeJob.invokeOnCompletion { drainingJobs.remove(id, activeJob) }
+              }
+              jobsToJoin += activeJob
+            } else {
+              activeSequentialJobs.remove(id)
             }
-            jobsToJoin += activeJob
-          } else {
-            activeSequentialJobs.remove(id)
           }
+          onRegistryStop()
+        } catch (ex: Throwable) {
+          for ((id, gen) in stopGenerations) {
+            removeStoppingToken(id, gen)
+          }
+          throw ex
         }
-        onRegistryStop()
       }
 
-      val activeStopIds =
-        withContext(NonCancellable) {
-          try {
-            jobsToJoin.forEach { it.cancel() }
-            jobsToJoin.joinAll()
+      withContext(NonCancellable) {
+        try {
+          jobsToJoin.forEach { it.cancel() }
+          jobsToJoin.joinAll()
 
-            runnerMutex.withLock {
-              val matchingIds = ids.filter { itemGenerations[it] == stopGenerations[it] }
-              for (id in matchingIds) {
-                manager.removePartialFiles(id)
-                queue.stop(id)
-              }
-              synchronized(stateLock) {
-                for (id in matchingIds) {
-                  itemOrder.remove(id)
-                  itemSeries.remove(id)
-                  batchCompletedOrder.remove(id)
-                }
-              }
-              for (id in matchingIds) {
-                itemDetails.remove(id)
-              }
-              _statuses.update { current ->
-                LinkedHashMap(current).apply { matchingIds.forEach(::remove) }
-              }
-              for ((id, gen) in stopGenerations) {
-                removeStoppingToken(id, gen)
-              }
-              matchingIds
+          runnerMutex.withLock {
+            val matchingIds = ids.filter { itemGenerations[it] == stopGenerations[it] }
+            for (id in matchingIds) {
+              manager.removePartialFiles(id)
+              queue.stop(id)
             }
-          } finally {
+            synchronized(stateLock) {
+              for (id in matchingIds) {
+                itemOrder.remove(id)
+                itemSeries.remove(id)
+                batchCompletedOrder.remove(id)
+              }
+            }
+            for (id in matchingIds) {
+              itemDetails.remove(id)
+            }
+            _statuses.update { current ->
+              LinkedHashMap(current).apply { matchingIds.forEach(::remove) }
+            }
             for ((id, gen) in stopGenerations) {
               removeStoppingToken(id, gen)
             }
+            for (id in matchingIds) {
+              progressBus.emit(id, CacheState(CacheStatus.Idle))
+            }
+            notifyStateChanged()
+          }
+        } finally {
+          for ((id, gen) in stopGenerations) {
+            removeStoppingToken(id, gen)
           }
         }
-
-      activeStopIds.forEach { id -> progressBus.emit(id, CacheState(CacheStatus.Idle)) }
-      notifyStateChanged()
-      syncDetachedNotification()
+        syncDetachedNotification()
+      }
     }
 
     suspend fun remove(itemId: String) {

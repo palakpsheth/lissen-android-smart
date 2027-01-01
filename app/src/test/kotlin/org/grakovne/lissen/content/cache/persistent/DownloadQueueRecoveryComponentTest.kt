@@ -269,6 +269,58 @@ class DownloadQueueRecoveryComponentTest {
       assertEquals(CacheStatus.Idle, coordinator.statusOf("stopping-book").status)
       assertEquals(0, serviceStarts.get())
     }
+
+  @Test
+  fun `recoverQueuedDownloads preserves Caching status while a resumed book is still draining`() =
+    runBlocking {
+      val run1Started = CompletableDeferred<Unit>()
+      val cleanupEntered = CompletableDeferred<Unit>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      val runs = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val run = runs.incrementAndGet()
+        flow {
+          if (run == 1) {
+            emit(CacheState(CacheStatus.Caching, progress = 0.25))
+            run1Started.complete(Unit)
+            try {
+              awaitCancellation()
+            } finally {
+              withContext(NonCancellable) {
+                cleanupEntered.complete(Unit)
+                releaseCleanup.await()
+              }
+            }
+          } else {
+            emit(CacheState(CacheStatus.Completed, progress = 1.0))
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "drain-book", title = "Drain Book", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { run1Started.await() }
+
+      val pauseJob = launch { coordinator.pause("drain-book") }
+      withTimeout(2_000) { cleanupEntered.await() }
+
+      coordinator.resume("drain-book")
+      assertEquals(CacheStatus.Caching, coordinator.statusOf("drain-book").status)
+
+      component.recoverQueuedDownloads()
+      assertEquals(CacheStatus.Caching, coordinator.statusOf("drain-book").status)
+
+      releaseCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+      withTimeout(2_000) {
+        while (coordinator.isTransferring() || queue.fetchById("drain-book") != null) {
+          kotlinx.coroutines.delay(15)
+        }
+      }
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("drain-book").status)
+    }
 }
 
 private class RecoveryFakeDownloadQueueDao : DownloadQueueDao {
