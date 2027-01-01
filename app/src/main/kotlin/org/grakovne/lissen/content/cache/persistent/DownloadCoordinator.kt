@@ -48,6 +48,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.coroutineContext
 
 enum class DownloadStoppingReason {
   NONE,
@@ -88,10 +89,12 @@ class DownloadCoordinator
     private val itemGenerations = ConcurrentHashMap<String, Long>()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
-    private val activeSequentialIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeSequentialJobs = ConcurrentHashMap<String, Job>()
     private val queuedIds = ConcurrentHashMap.newKeySet<String>()
     private val pausedIds = ConcurrentHashMap.newKeySet<String>()
-    private val stoppingIds = ConcurrentHashMap.newKeySet<String>()
+    private val stoppingTokens = ConcurrentHashMap<String, Set<Long>>()
+    private val drainingJobs = ConcurrentHashMap<String, Job>()
+    private val drainingDispatchArmed = ConcurrentHashMap.newKeySet<Job>()
     private val itemDetails = ConcurrentHashMap<String, DetailedItem>()
     private val itemSeries = ConcurrentHashMap<String, String>()
     private val batchCompletedOrder = LinkedHashMap<String, DetailedItem>()
@@ -99,6 +102,9 @@ class DownloadCoordinator
 
     @Volatile
     private var suppressPersist = false
+
+    @Volatile
+    private var isDispatching = false
 
     @Volatile
     var stoppingReason: DownloadStoppingReason = DownloadStoppingReason.NONE
@@ -122,14 +128,15 @@ class DownloadCoordinator
     internal fun activeItemIds(): Set<String> =
       activeJobs
         .entries
-        .filter { (id, job) -> id !in pausedIds && !job.isCompleted && !job.isCancelled }
+        .filter { (id, job) -> id !in pausedIds && !isStopping(id) && !job.isCompleted && !job.isCancelled }
         .map { it.key }
         .toSet()
 
-    internal fun hasQueuedWork(): Boolean = queuedIds.any { it !in pausedIds }
+    internal fun hasQueuedWork(): Boolean = queuedIds.any { it !in pausedIds && !isStopping(it) }
 
     fun isScheduled(itemId: String): Boolean =
       itemId !in pausedIds &&
+        !isStopping(itemId) &&
         (
           activeJobs[itemId]?.let { !it.isCompleted && !it.isCancelled } == true ||
             itemId in queuedIds ||
@@ -173,12 +180,12 @@ class DownloadCoordinator
       itemId: String,
       call: Call,
     ) {
-      if (suppressPersist || itemId in pausedIds) {
+      if (suppressPersist || itemId in pausedIds || isStopping(itemId)) {
         call.cancel()
         return
       }
       activeCalls[itemId] = call
-      if (suppressPersist || itemId in pausedIds) {
+      if (suppressPersist || itemId in pausedIds || isStopping(itemId)) {
         if (activeCalls.remove(itemId, call)) {
           call.cancel()
         }
@@ -230,65 +237,90 @@ class DownloadCoordinator
       runnerMutex.withLock {
         val rows = queue.fetchAll()
         if (suppressPersist) return@withLock
-        synchronized(stateLock) {
-          val runnableIds = HashSet<String>()
-          for (row in rows) {
-            if (row.itemId in stoppingIds) continue
-            itemOrder[row.itemId] = row.title
-            if (row.seriesId != null) {
-              itemSeries[row.itemId] = row.seriesId
-            }
-            when (row.state) {
-              DownloadQueueState.PAUSED -> {
-                pausedIds += row.itemId
-              }
+        reconcileQueueRowsLocked(rows, preserveCachingQueued = false)
+        notifyStateChanged()
+      }
+    }
 
-              DownloadQueueState.QUEUED,
-              DownloadQueueState.ACTIVE,
-              -> {
-                if (row.itemId !in pausedIds) {
-                  runnableIds += row.itemId
-                }
-              }
-
-              DownloadQueueState.ERROR -> {}
-            }
-          }
-          queuedIds.retainAll(runnableIds)
-          queuedIds.addAll(runnableIds)
+    internal suspend fun recoverQueuedItems(
+      recover: suspend (excludeItemIds: Set<String>) -> List<DownloadQueueItem>,
+    ): List<DownloadQueueItem> =
+      runnerMutex.withLock {
+        val excluded = activeItemIds() + pausedIds + stoppingTokens.keys + drainingJobs.keys
+        val runnable = recover(excluded)
+        if (!suppressPersist) {
+          reconcileQueueRowsLocked(queue.fetchAll(), preserveCachingQueued = false)
+          notifyStateChanged()
         }
-        _statuses.update { current ->
-          val next = LinkedHashMap(current)
-          for (row in rows) {
-            if (row.itemId in stoppingIds) continue
-            val isLiveJob = activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
-            when (row.state) {
-              DownloadQueueState.PAUSED,
-              DownloadQueueState.ERROR,
-              -> {
-                next[row.itemId] = row.toCacheState()
-              }
+        runnable
+      }
 
-              DownloadQueueState.ACTIVE -> {
-                if (row.itemId !in pausedIds) {
-                  if (isLiveJob) {
-                    next.putIfAbsent(row.itemId, row.toCacheState())
-                  } else {
-                    next.remove(row.itemId)
-                  }
-                }
-              }
+    private fun reconcileQueueRowsLocked(
+      rows: List<DownloadQueueItem>,
+      preserveCachingQueued: Boolean,
+    ) {
+      synchronized(stateLock) {
+        val runnableIds = HashSet<String>()
+        for (row in rows) {
+          if (isStopping(row.itemId)) continue
+          itemOrder[row.itemId] = row.title
+          if (row.seriesId != null) {
+            itemSeries[row.itemId] = row.seriesId
+          }
+          when (row.state) {
+            DownloadQueueState.PAUSED -> {
+              pausedIds += row.itemId
+            }
 
-              DownloadQueueState.QUEUED -> {
-                if (row.itemId !in pausedIds && !isLiveJob) {
+            DownloadQueueState.QUEUED,
+            DownloadQueueState.ACTIVE,
+            -> {
+              if (row.itemId !in pausedIds) {
+                runnableIds += row.itemId
+              }
+            }
+
+            DownloadQueueState.ERROR -> {}
+          }
+        }
+        queuedIds.retainAll(runnableIds)
+        queuedIds.addAll(runnableIds)
+      }
+
+      _statuses.update { current ->
+        val next = LinkedHashMap(current)
+        for (row in rows) {
+          if (isStopping(row.itemId)) continue
+          val isLiveJob = activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
+          when (row.state) {
+            DownloadQueueState.PAUSED,
+            DownloadQueueState.ERROR,
+            -> {
+              next[row.itemId] = row.toCacheState()
+            }
+
+            DownloadQueueState.ACTIVE -> {
+              if (row.itemId !in pausedIds && !preserveCachingQueued) {
+                if (isLiveJob) {
+                  next.putIfAbsent(row.itemId, row.toCacheState())
+                } else {
                   next.remove(row.itemId)
                 }
               }
             }
+
+            DownloadQueueState.QUEUED -> {
+              if (
+                row.itemId !in pausedIds &&
+                !isLiveJob &&
+                (!preserveCachingQueued || next[row.itemId]?.status != CacheStatus.Caching)
+              ) {
+                next.remove(row.itemId)
+              }
+            }
           }
-          next
         }
-        notifyStateChanged()
+        next
       }
     }
 
@@ -306,8 +338,7 @@ class DownloadCoordinator
       val (queued, started) =
         runnerMutex.withLock {
           suppressPersist = false
-          stoppingReason = DownloadStoppingReason.NONE
-          if (stoppingIds.remove(itemId)) {
+          if (stoppingTokens.remove(itemId) != null) {
             nextGeneration(itemId)
           }
           pausedIds.remove(itemId)
@@ -334,6 +365,7 @@ class DownloadCoordinator
             )
 
           if (serviceStarter()) {
+            stoppingReason = DownloadStoppingReason.NONE
             if (!sequential || !hasActiveSequentialJob()) {
               if (activeJobs[itemId]?.isActive != true) {
                 publishStatus(itemId, CacheState(CacheStatus.Caching))
@@ -407,16 +439,14 @@ class DownloadCoordinator
       if (books.isEmpty()) return emptyList()
       val (queued, started) =
         runnerMutex.withLock {
-          suppressPersist = false
-          stoppingReason = DownloadStoppingReason.NONE
-
           val unscheduledBooks =
             books.filterNot { (bookId, _) -> isScheduled(bookId) }
           if (unscheduledBooks.isEmpty()) return@withLock emptyList<DownloadQueueItem>() to false
 
+          suppressPersist = false
           synchronized(stateLock) {
             for ((bookId, bookTitle) in unscheduledBooks) {
-              if (stoppingIds.remove(bookId)) {
+              if (stoppingTokens.remove(bookId) != null) {
                 nextGeneration(bookId)
               }
               pausedIds.remove(bookId)
@@ -437,6 +467,7 @@ class DownloadCoordinator
             )
 
           if (serviceStarter()) {
+            stoppingReason = DownloadStoppingReason.NONE
             val firstId = items.firstOrNull()?.itemId
             if (firstId != null && !hasActiveSequentialJob() && activeJobs[firstId]?.isActive != true) {
               publishStatus(firstId, CacheState(CacheStatus.Caching))
@@ -479,137 +510,108 @@ class DownloadCoordinator
       }
 
     private fun hasActiveSequentialJob(): Boolean =
-      activeSequentialIds.any { id ->
-        id !in pausedIds && activeJobs[id]?.let { !it.isCompleted && !it.isCancelled } == true
+      activeSequentialJobs.any { (id, job) ->
+        id !in pausedIds && !isStopping(id) && !job.isCompleted && !job.isCancelled
       }
 
     private suspend fun dispatchQueuedItems() {
       runnerMutex.withLock {
-        if (suppressPersist) return
-        stoppingReason = DownloadStoppingReason.NONE
-        val rows = queue.fetchAll()
-        synchronized(stateLock) {
-          val runnableIds = HashSet<String>()
-          for (row in rows) {
-            if (row.itemId in stoppingIds) continue
-            itemOrder[row.itemId] = row.title
-            if (row.seriesId != null) {
-              itemSeries[row.itemId] = row.seriesId
-            }
-            when (row.state) {
-              DownloadQueueState.PAUSED -> {
-                pausedIds += row.itemId
-              }
-
-              DownloadQueueState.QUEUED,
-              DownloadQueueState.ACTIVE,
-              -> {
-                if (row.itemId !in pausedIds) {
-                  runnableIds += row.itemId
-                }
-              }
-
-              DownloadQueueState.ERROR -> {}
-            }
-          }
-          queuedIds.retainAll(runnableIds)
-          queuedIds.addAll(runnableIds)
+        if (
+          suppressPersist ||
+          stoppingReason == DownloadStoppingReason.TIMEOUT ||
+          stoppingReason == DownloadStoppingReason.ACCOUNT_RESET
+        ) {
+          return@withLock
         }
+        isDispatching = true
+        try {
+          stoppingReason = DownloadStoppingReason.NONE
+          val rows = queue.fetchAll()
+          reconcileQueueRowsLocked(rows, preserveCachingQueued = true)
 
-        _statuses.update { current ->
-          val next = LinkedHashMap(current)
+          var sequentialRunning =
+            hasActiveSequentialJob() ||
+              rows.any { row ->
+                row.sequential &&
+                  row.itemId !in pausedIds &&
+                  !isStopping(row.itemId) &&
+                  activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
+              }
+
           for (row in rows) {
-            if (row.itemId in stoppingIds) continue
-            val isLiveJob = activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
-            when (row.state) {
-              DownloadQueueState.PAUSED,
-              DownloadQueueState.ERROR,
-              -> {
-                next[row.itemId] = row.toCacheState()
-              }
+            if (suppressPersist) break
+            val runnable = row.state == DownloadQueueState.QUEUED || row.state == DownloadQueueState.ACTIVE
+            if (!runnable) continue
+            if (row.itemId in pausedIds) continue
+            if (isStopping(row.itemId)) continue
+            if (activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true) continue
 
-              DownloadQueueState.QUEUED -> {
-                if (row.itemId !in pausedIds && !isLiveJob && next[row.itemId]?.status != CacheStatus.Caching) {
-                  next.remove(row.itemId)
-                }
-              }
-
-              DownloadQueueState.ACTIVE -> {
-                if (row.itemId !in pausedIds && !isLiveJob && !next.containsKey(row.itemId)) {
-                  next.remove(row.itemId)
-                }
-              }
-            }
-          }
-          next
-        }
-
-        var sequentialRunning =
-          hasActiveSequentialJob() ||
-            rows.any { row ->
-              row.sequential &&
-                row.itemId !in pausedIds &&
-                activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true
-            }
-
-        for (row in rows) {
-          if (suppressPersist) break
-          val runnable = row.state == DownloadQueueState.QUEUED || row.state == DownloadQueueState.ACTIVE
-          if (!runnable) continue
-          if (row.itemId in pausedIds) continue
-          if (row.itemId in stoppingIds) continue
-          if (activeJobs[row.itemId]?.let { !it.isCompleted && !it.isCancelled } == true) continue
-          if (row.sequential && sequentialRunning) {
-            if (_statuses.value[row.itemId]?.status == CacheStatus.Caching) {
-              removeStatus(row.itemId)
-            }
-            continue
-          }
-
-          if (row.sequential) {
-            sequentialRunning = true
-            activeSequentialIds += row.itemId
-          }
-
-          val generation = nextGeneration(row.itemId)
-          val registeredCalls = ConcurrentHashMap.newKeySet<Call>()
-          val job =
-            scope.launch(start = CoroutineStart.LAZY) {
-              runQueueItem(row, generation, registeredCalls)
-            }
-          activeJobs[row.itemId] = job
-          registry.register(row.itemId, job, row.seriesId)
-          publishStatus(
-            row.itemId,
-            CacheState(
-              status = CacheStatus.Caching,
-              progress = row.progress,
-              bytesDone = row.bytesDone,
-              bytesTotal = row.bytesTotal,
-            ),
-          )
-          job.invokeOnCompletion {
-            activeSequentialIds.remove(row.itemId)
-            activeJobs.remove(row.itemId, job)
-            registeredCalls.forEach { call -> activeCalls.remove(row.itemId, call) }
-            registry.settle(row.itemId, job)
-            if (!suppressPersist) {
-              if (!isTransferring()) {
-                if (stoppingReason == DownloadStoppingReason.NONE) {
-                  stoppingReason = DownloadStoppingReason.IDLE
-                }
-                if (isIdle()) {
-                  synchronized(stateLock) {
-                    batchCompletedOrder.clear()
+            val draining = drainingJobs[row.itemId]
+            if (draining != null && !draining.isCompleted) {
+              if (drainingDispatchArmed.add(draining)) {
+                draining.invokeOnCompletion {
+                  drainingDispatchArmed.remove(draining)
+                  if (!suppressPersist) {
+                    startQueued()
                   }
                 }
               }
-              notifyStateChanged()
+              continue
             }
+
+            if (row.sequential && sequentialRunning) {
+              if (_statuses.value[row.itemId]?.status == CacheStatus.Caching) {
+                removeStatus(row.itemId)
+              }
+              continue
+            }
+
+            val generation = nextGeneration(row.itemId)
+            val registeredCalls = ConcurrentHashMap.newKeySet<Call>()
+            val job =
+              scope.launch(start = CoroutineStart.LAZY) {
+                runQueueItem(row, generation, registeredCalls)
+              }
+            if (row.sequential) {
+              sequentialRunning = true
+              activeSequentialJobs[row.itemId] = job
+            }
+            activeJobs[row.itemId] = job
+            registry.register(row.itemId, job, row.seriesId)
+            publishStatus(
+              row.itemId,
+              CacheState(
+                status = CacheStatus.Caching,
+                progress = row.progress,
+                bytesDone = row.bytesDone,
+                bytesTotal = row.bytesTotal,
+              ),
+            )
+            job.invokeOnCompletion {
+              activeSequentialJobs.remove(row.itemId, job)
+              activeJobs.remove(row.itemId, job)
+              registeredCalls.forEach { call -> activeCalls.remove(row.itemId, call) }
+              registry.settle(row.itemId, job)
+              if (!suppressPersist) {
+                if (!isDispatching && !isTransferring()) {
+                  if (stoppingReason == DownloadStoppingReason.NONE) {
+                    stoppingReason = DownloadStoppingReason.IDLE
+                  }
+                  if (isIdle()) {
+                    synchronized(stateLock) {
+                      batchCompletedOrder.clear()
+                    }
+                  }
+                }
+                notifyStateChanged()
+              }
+            }
+            job.start()
           }
-          job.start()
+          notifyStateChanged()
+        } finally {
+          isDispatching = false
         }
-        notifyStateChanged()
       }
     }
 
@@ -618,12 +620,15 @@ class DownloadCoordinator
       generation: Long,
       registeredCalls: MutableSet<Call>,
     ) {
+      val currentJob = coroutineContext[Job]
       var completedNormally = false
       try {
         executeQueueItem(row, generation, registeredCalls)
         completedNormally = true
       } finally {
-        activeSequentialIds.remove(row.itemId)
+        if (currentJob != null) {
+          activeSequentialJobs.remove(row.itemId, currentJob)
+        }
       }
 
       if (
@@ -645,13 +650,19 @@ class DownloadCoordinator
       if (!isCurrent(row.itemId, generation)) return
 
       try {
-        queue.updateState(
-          itemId = row.itemId,
-          state = DownloadQueueState.ACTIVE,
-          bytesDone = row.bytesDone,
-          bytesTotal = row.bytesTotal,
-          attempts = row.attempts,
-        )
+        val markedActive =
+          runnerMutex.withLock {
+            if (!isCurrent(row.itemId, generation)) return@withLock false
+            queue.updateState(
+              itemId = row.itemId,
+              state = DownloadQueueState.ACTIVE,
+              bytesDone = row.bytesDone,
+              bytesTotal = row.bytesTotal,
+              attempts = row.attempts,
+            )
+            true
+          }
+        if (!markedActive) return
 
         val fetchedResult = fetchBookWithRetry(row, generation) ?: return
         val (item, attemptsUsed) = fetchedResult
@@ -689,16 +700,23 @@ class DownloadCoordinator
                   val now = System.currentTimeMillis()
                   if (now - lastCheckpointMillis >= CHECKPOINT_INTERVAL_MS) {
                     lastCheckpointMillis = now
-                    queue.updateState(
-                      itemId = row.itemId,
-                      state = DownloadQueueState.ACTIVE,
-                      bytesDone = latestBytesDone,
-                      bytesTotal = latestBytesTotal,
-                      attempts = attemptsUsed,
-                      updatedAt = now,
-                    )
+                    val checkpointed =
+                      runnerMutex.withLock {
+                        if (!isCurrent(row.itemId, generation)) return@withLock false
+                        queue.updateState(
+                          itemId = row.itemId,
+                          state = DownloadQueueState.ACTIVE,
+                          bytesDone = latestBytesDone,
+                          bytesTotal = latestBytesTotal,
+                          attempts = attemptsUsed,
+                          updatedAt = now,
+                        )
+                        true
+                      }
+                    if (!checkpointed) return@collect
                   }
                 }
+                if (!isCurrent(row.itemId, generation)) return@collect
                 registry.updateStatus(item, state)
                 publishStatus(row.itemId, state)
               }
@@ -798,7 +816,8 @@ class DownloadCoordinator
             candidate.sequential &&
               candidate.itemId != failedRow.itemId &&
               (failedRow.seriesId == null || candidate.seriesId == failedRow.seriesId) &&
-              candidate.state == DownloadQueueState.QUEUED
+              candidate.state == DownloadQueueState.QUEUED &&
+              !isStopping(candidate.itemId)
           }
       for (sibling in remainingSiblings) {
         pausedIds += sibling.itemId
@@ -869,144 +888,39 @@ class DownloadCoordinator
     }
 
     suspend fun pause(itemId: String) {
-      pauseSingle(itemId, advanceSequential = true)
+      pauseItems(
+        selectTargets = { listOf(itemId) },
+        advanceSequential = true,
+      )
       syncDetachedNotification()
     }
 
-    private suspend fun pauseSingle(
-      itemId: String,
-      advanceSequential: Boolean,
-    ) {
-      val existingRow: DownloadQueueItem?
-      val initialDone: Long
-      val initialTotal: Long
-      val pausedState: CacheState
-      val job: Job?
-      runnerMutex.withLock {
-        nextGeneration(itemId)
-        pausedIds += itemId
-        queuedIds.remove(itemId)
-        activeSequentialIds.remove(itemId)
-
-        val current = _statuses.value[itemId]
-        existingRow = queue.fetchById(itemId)
-        initialDone = current?.bytesDone?.takeIf { it > 0L } ?: existingRow?.bytesDone ?: 0L
-        initialTotal = current?.bytesTotal?.takeIf { it > 0L } ?: existingRow?.bytesTotal ?: 0L
-        pausedState =
-          (current ?: existingRow?.toCacheState() ?: CacheState(CacheStatus.Paused))
-            .copy(
-              status = CacheStatus.Paused,
-              bytesDone = initialDone,
-              bytesTotal = initialTotal,
-              bytesPerSecond = 0L,
-              etaSeconds = null,
-            )
-        publishStatus(itemId, pausedState)
-
-        activeCalls.remove(itemId)?.cancel()
-        job = activeJobs.remove(itemId)
-        registry.requestPause(itemId)
-      }
-
-      job?.cancelAndJoin()
-
-      val shouldStartRemaining =
-        runnerMutex.withLock {
-          if (itemId !in pausedIds || itemId in stoppingIds) return@withLock false
-
-          val latestRow = queue.fetchById(itemId) ?: existingRow
-          val finalDone = maxOf(initialDone, latestRow?.bytesDone ?: 0L)
-          val finalTotal = initialTotal.takeIf { it > 0L } ?: latestRow?.bytesTotal ?: 0L
-          if (latestRow != null && finalTotal > 0L) {
-            queue.updateState(
-              itemId = itemId,
-              state = latestRow.state,
-              bytesDone = finalDone,
-              bytesTotal = finalTotal,
-              attempts = latestRow.attempts,
-              lastError = latestRow.lastError,
-            )
-          }
-          queue.pause(itemId)
-
-          if (finalDone != initialDone || finalTotal != initialTotal) {
-            val finalFraction =
-              if (finalTotal > 0L) {
-                (finalDone.toDouble() / finalTotal.toDouble()).coerceIn(0.0, 1.0)
-              } else {
-                pausedState.progress
-              }
-            publishStatus(
-              itemId,
-              pausedState.copy(
-                progress = finalFraction,
-                bytesDone = finalDone,
-                bytesTotal = finalTotal,
-              ),
-            )
-          }
-
-          if (
-            advanceSequential &&
-            !suppressPersist &&
-            stoppingReason != DownloadStoppingReason.TIMEOUT &&
-            stoppingReason != DownloadStoppingReason.ACCOUNT_RESET
-          ) {
-            val hasRunnableRemaining =
-              queue.fetchAll().any { row ->
-                (row.state == DownloadQueueState.QUEUED || row.state == DownloadQueueState.ACTIVE) &&
-                  row.itemId !in pausedIds &&
-                  row.itemId !in stoppingIds
-              }
-            hasRunnableRemaining && serviceStarter()
-          } else {
-            false
-          }
-        }
-
-      if (shouldStartRemaining) {
-        startQueued()
-      }
-    }
-
     suspend fun pauseSeries(seriesId: String) {
-      val pausableIds =
-        runnerMutex.withLock {
+      pauseItems(
+        selectTargets = {
           val seriesRows = queue.fetchBySeries(seriesId)
           val targetIds =
             (
               seriesRows.map { it.itemId } +
                 itemSeries.filterValues { it == seriesId }.keys
             ).distinct()
-
-          targetIds
-            .filter { id ->
-              val currentStatus = _statuses.value[id]?.status
-              val rowState = seriesRows.find { it.itemId == id }?.state
-              currentStatus == CacheStatus.Caching ||
-                rowState == DownloadQueueState.QUEUED ||
-                rowState == DownloadQueueState.ACTIVE
-            }.also { ids ->
-              for (id in ids) {
-                pausedIds += id
-                queuedIds.remove(id)
-                activeSequentialIds.remove(id)
-              }
-            }
-        }
-      for (id in pausableIds) {
-        pauseSingle(id, advanceSequential = false)
-      }
-      runnerMutex.withLock {
-        queue.pauseSeries(seriesId)
-      }
+          targetIds.filter { id ->
+            val currentStatus = _statuses.value[id]?.status
+            val rowState = seriesRows.find { it.itemId == id }?.state
+            currentStatus == CacheStatus.Caching ||
+              rowState == DownloadQueueState.QUEUED ||
+              rowState == DownloadQueueState.ACTIVE
+          }
+        },
+        advanceSequential = false,
+      )
       notifyStateChanged()
       syncDetachedNotification()
     }
 
     suspend fun pauseAll() {
-      val targetIds =
-        runnerMutex.withLock {
+      pauseItems(
+        selectTargets = {
           val rows = queue.fetchAll()
           (
             rows
@@ -1015,29 +929,132 @@ class DownloadCoordinator
               _statuses.value.filterValues { it.status == CacheStatus.Caching }.keys +
               activeJobs.keys
           ).distinct()
-            .also { ids ->
-              for (id in ids) {
-                pausedIds += id
-                queuedIds.remove(id)
-                activeSequentialIds.remove(id)
-              }
-            }
-        }
-      for (id in targetIds) {
-        pauseSingle(id, advanceSequential = false)
-      }
-      runnerMutex.withLock {
-        queue.pauseAll()
-      }
+        },
+        advanceSequential = false,
+      )
       notifyStateChanged()
       syncDetachedNotification()
     }
 
+    private suspend fun pauseItems(
+      selectTargets: suspend () -> List<String>,
+      advanceSequential: Boolean,
+    ) {
+      val targets = mutableListOf<PauseTarget>()
+      val jobsToJoin = LinkedHashSet<Job>()
+      runnerMutex.withLock {
+        val ids = selectTargets().filterNot(::isStopping)
+        if (ids.isEmpty()) return@withLock
+
+        for (id in ids) {
+          val pauseGen = nextGeneration(id)
+          pausedIds += id
+          queuedIds.remove(id)
+
+          val current = _statuses.value[id]
+          val existingRow = queue.fetchById(id)
+          val initialDone = current?.bytesDone?.takeIf { it > 0L } ?: existingRow?.bytesDone ?: 0L
+          val initialTotal = current?.bytesTotal?.takeIf { it > 0L } ?: existingRow?.bytesTotal ?: 0L
+          val pausedState =
+            (current ?: existingRow?.toCacheState() ?: CacheState(CacheStatus.Paused))
+              .copy(
+                status = CacheStatus.Paused,
+                bytesDone = initialDone,
+                bytesTotal = initialTotal,
+                bytesPerSecond = 0L,
+                etaSeconds = null,
+              )
+          publishStatus(id, pausedState)
+
+          activeCalls.remove(id)?.cancel()
+          drainingJobs[id]?.let { jobsToJoin += it }
+          val activeJob = activeJobs.remove(id)
+          if (activeJob != null) {
+            activeSequentialJobs.remove(id, activeJob)
+            if (!activeJob.isCompleted) {
+              drainingJobs[id] = activeJob
+              activeJob.invokeOnCompletion { drainingJobs.remove(id, activeJob) }
+            }
+            jobsToJoin += activeJob
+          } else {
+            activeSequentialJobs.remove(id)
+          }
+          registry.requestPause(id)
+          targets += PauseTarget(id, pauseGen, existingRow, initialDone, initialTotal, pausedState)
+        }
+      }
+      if (targets.isEmpty()) return
+
+      val shouldStartRemaining =
+        withContext(NonCancellable) {
+          jobsToJoin.forEach { it.cancel() }
+          jobsToJoin.joinAll()
+
+          runnerMutex.withLock {
+            for (target in targets) {
+              if (itemGenerations[target.id] != target.generation || target.id !in pausedIds || isStopping(target.id)) {
+                continue
+              }
+
+              val latestRow = queue.fetchById(target.id) ?: target.existingRow
+              val finalDone = maxOf(target.initialDone, latestRow?.bytesDone ?: 0L)
+              val finalTotal = target.initialTotal.takeIf { it > 0L } ?: latestRow?.bytesTotal ?: 0L
+              if (latestRow != null && finalTotal > 0L) {
+                queue.updateState(
+                  itemId = target.id,
+                  state = latestRow.state,
+                  bytesDone = finalDone,
+                  bytesTotal = finalTotal,
+                  attempts = latestRow.attempts,
+                  lastError = latestRow.lastError,
+                )
+              }
+              queue.pause(target.id)
+
+              val finalFraction =
+                if (finalTotal > 0L) {
+                  (finalDone.toDouble() / finalTotal.toDouble()).coerceIn(0.0, 1.0)
+                } else {
+                  target.pausedState.progress
+                }
+              publishStatus(
+                target.id,
+                target.pausedState.copy(
+                  progress = finalFraction,
+                  bytesDone = finalDone,
+                  bytesTotal = finalTotal,
+                ),
+              )
+            }
+
+            if (
+              advanceSequential &&
+              !suppressPersist &&
+              stoppingReason != DownloadStoppingReason.TIMEOUT &&
+              stoppingReason != DownloadStoppingReason.ACCOUNT_RESET
+            ) {
+              val hasRunnableRemaining =
+                queue.fetchAll().any { row ->
+                  (row.state == DownloadQueueState.QUEUED || row.state == DownloadQueueState.ACTIVE) &&
+                    row.itemId !in pausedIds &&
+                    !isStopping(row.itemId)
+                }
+              hasRunnableRemaining && serviceStarter()
+            } else {
+              false
+            }
+          }
+        }
+
+      if (shouldStartRemaining) {
+        startQueued()
+      }
+    }
+
     suspend fun resume(itemId: String) {
-      suppressPersist = false
-      stoppingReason = DownloadStoppingReason.NONE
       val started =
         runnerMutex.withLock {
+          if (isStopping(itemId)) return@withLock null
           val existingRow = queue.fetchById(itemId)
           val current = _statuses.value[itemId]
 
@@ -1054,6 +1071,8 @@ class DownloadCoordinator
             publishStatus(itemId, pausedState)
             false
           } else {
+            suppressPersist = false
+            stoppingReason = DownloadStoppingReason.NONE
             registry.requestResume(itemId)
             queue.resume(itemId)
 
@@ -1069,7 +1088,7 @@ class DownloadCoordinator
             }
             true
           }
-        }
+        } ?: return
 
       if (started) {
         startQueued()
@@ -1079,8 +1098,6 @@ class DownloadCoordinator
     }
 
     suspend fun resumeSeries(seriesId: String) {
-      suppressPersist = false
-      stoppingReason = DownloadStoppingReason.NONE
       val started =
         runnerMutex.withLock {
           val pausedSeriesRows = queue.fetchBySeries(seriesId).filter { it.state == DownloadQueueState.PAUSED }
@@ -1089,6 +1106,7 @@ class DownloadCoordinator
               pausedSeriesRows.map { it.itemId } +
                 itemSeries.filterValues { it == seriesId }.keys.filter { it in pausedIds }
             ).distinct()
+              .filterNot(::isStopping)
           if (ids.isEmpty()) return@withLock null
 
           ids.forEach { id ->
@@ -1106,6 +1124,8 @@ class DownloadCoordinator
             }
             false
           } else {
+            suppressPersist = false
+            stoppingReason = DownloadStoppingReason.NONE
             ids.forEach { id ->
               registry.requestResume(id)
             }
@@ -1136,8 +1156,6 @@ class DownloadCoordinator
     }
 
     suspend fun resumeAll() {
-      suppressPersist = false
-      stoppingReason = DownloadStoppingReason.NONE
       val started =
         runnerMutex.withLock {
           val pausedRows = queue.fetchAll().filter { it.state == DownloadQueueState.PAUSED }
@@ -1147,6 +1165,7 @@ class DownloadCoordinator
                 pausedIds.toList() +
                 _statuses.value.filterValues { it.status == CacheStatus.Paused }.keys
             ).distinct()
+              .filterNot(::isStopping)
           if (ids.isEmpty()) return@withLock null
 
           ids.forEach { id ->
@@ -1164,7 +1183,8 @@ class DownloadCoordinator
             }
             false
           } else {
-            pausedIds.clear()
+            suppressPersist = false
+            stoppingReason = DownloadStoppingReason.NONE
             ids.forEach { id ->
               registry.requestResume(id)
             }
@@ -1194,10 +1214,9 @@ class DownloadCoordinator
     }
 
     suspend fun retry(itemId: String) {
-      suppressPersist = false
-      stoppingReason = DownloadStoppingReason.NONE
       val started =
         runnerMutex.withLock {
+          if (isStopping(itemId)) return@withLock null
           val existingRow = queue.fetchById(itemId)
           val current = _statuses.value[itemId]
           val wasPaused = pausedIds.remove(itemId)
@@ -1218,6 +1237,8 @@ class DownloadCoordinator
             }
             false
           } else {
+            suppressPersist = false
+            stoppingReason = DownloadStoppingReason.NONE
             queue.retry(itemId)
             if (existingRow?.sequential == true && hasActiveSequentialJob()) {
               removeStatus(itemId)
@@ -1227,7 +1248,7 @@ class DownloadCoordinator
             }
             true
           }
-        }
+        } ?: return
 
       if (started) {
         startQueued()
@@ -1237,8 +1258,6 @@ class DownloadCoordinator
     }
 
     suspend fun retryErrors() {
-      suppressPersist = false
-      stoppingReason = DownloadStoppingReason.NONE
       val started =
         runnerMutex.withLock {
           val errorRows = queue.fetchAll().filter { it.state == DownloadQueueState.ERROR }
@@ -1247,6 +1266,7 @@ class DownloadCoordinator
               errorRows.map { it.itemId } +
                 _statuses.value.filterValues { it.status == CacheStatus.Error }.keys
             ).distinct()
+              .filterNot(::isStopping)
           if (ids.isEmpty()) return@withLock null
 
           val removedFromPaused = ids.filter { pausedIds.remove(it) }
@@ -1270,6 +1290,8 @@ class DownloadCoordinator
             }
             false
           } else {
+            suppressPersist = false
+            stoppingReason = DownloadStoppingReason.NONE
             for (id in ids) {
               queue.retry(id)
             }
@@ -1297,161 +1319,82 @@ class DownloadCoordinator
     }
 
     suspend fun stop(itemId: String) {
-      val stopGen: Long
-      val job: Job?
-      runnerMutex.withLock {
-        stopGen = nextGeneration(itemId)
-        stoppingIds += itemId
-        pausedIds.remove(itemId)
-        queuedIds.remove(itemId)
-        activeSequentialIds.remove(itemId)
-        activeCalls.remove(itemId)?.cancel()
-        job = activeJobs.remove(itemId)
-        registry.requestStop(itemId)
-      }
-
-      try {
-        job?.cancelAndJoin()
-        manager.removePartialFiles(itemId)
-
-        runnerMutex.withLock {
-          if (itemGenerations[itemId] == stopGen) {
-            queue.stop(itemId)
-            synchronized(stateLock) {
-              itemOrder.remove(itemId)
-              itemSeries.remove(itemId)
-              batchCompletedOrder.remove(itemId)
-            }
-            itemDetails.remove(itemId)
-            removeStatus(itemId)
-          }
-        }
-      } finally {
-        if (itemGenerations[itemId] == stopGen) {
-          stoppingIds.remove(itemId)
-        }
-      }
-      syncDetachedNotification()
+      stopItems(
+        selectTargets = { listOf(itemId) },
+        onRegistryStop = { registry.requestStop(itemId) },
+      )
     }
 
     suspend fun stopSeries(seriesId: String) {
-      val ids: List<String>
-      val stopGenerations = LinkedHashMap<String, Long>()
-      val jobsToJoin = mutableListOf<Job>()
-      runnerMutex.withLock {
-        val rows = queue.fetchBySeries(seriesId)
-        ids =
+      stopItems(
+        selectTargets = {
+          val rows = queue.fetchBySeries(seriesId)
           (
             rows.map { it.itemId } +
               itemSeries.filterValues { it == seriesId }.keys
           ).distinct()
-
-        for (id in ids) {
-          stopGenerations[id] = nextGeneration(id)
-          stoppingIds += id
-          pausedIds.remove(id)
-          queuedIds.remove(id)
-          activeSequentialIds.remove(id)
-          activeCalls.remove(id)?.cancel()
-          activeJobs.remove(id)?.let { jobsToJoin += it }
-        }
-        registry.requestStopSeries(seriesId)
-      }
-
-      val activeStopIds: List<String>
-      try {
-        jobsToJoin.forEach { it.cancel() }
-        jobsToJoin.joinAll()
-
-        for (id in ids) {
-          manager.removePartialFiles(id)
-        }
-
-        activeStopIds =
-          runnerMutex.withLock {
-            val matchingIds = ids.filter { itemGenerations[it] == stopGenerations[it] }
-            if (matchingIds.size == ids.size) {
-              queue.stopSeries(seriesId)
-            } else {
-              for (id in matchingIds) {
-                queue.stop(id)
-              }
-            }
-
-            synchronized(stateLock) {
-              for (id in matchingIds) {
-                itemOrder.remove(id)
-                itemSeries.remove(id)
-                batchCompletedOrder.remove(id)
-                itemDetails.remove(id)
-              }
-            }
-            _statuses.update { current ->
-              LinkedHashMap(current).apply { matchingIds.forEach(::remove) }
-            }
-            matchingIds
-          }
-      } finally {
-        for ((id, gen) in stopGenerations) {
-          if (itemGenerations[id] == gen) {
-            stoppingIds.remove(id)
-          }
-        }
-      }
-
-      activeStopIds.forEach { id -> scope.launch { progressBus.emit(id, CacheState(CacheStatus.Idle)) } }
-      notifyStateChanged()
-      syncDetachedNotification()
+        },
+        onRegistryStop = { registry.requestStopSeries(seriesId) },
+      )
     }
 
     suspend fun stopAll() {
+      stopItems(
+        selectTargets = {
+          (
+            queue.fetchAll().map { it.itemId } +
+              activeJobs.keys +
+              _statuses.value.keys +
+              pausedIds +
+              queuedIds
+          ).distinct()
+        },
+        onRegistryStop = { registry.drainAll() },
+      )
+    }
+
+    private suspend fun stopItems(
+      selectTargets: suspend () -> List<String>,
+      onRegistryStop: () -> Unit,
+    ) {
       val ids: List<String>
       val stopGenerations = LinkedHashMap<String, Long>()
-      val jobsToJoin = mutableListOf<Job>()
+      val jobsToJoin = LinkedHashSet<Job>()
       runnerMutex.withLock {
-        val rows = queue.fetchAll()
-        ids =
-          (
-            rows.map { it.itemId } +
-              activeJobs.keys +
-              _statuses.value.keys
-          ).distinct()
-
+        ids = selectTargets()
         for (id in ids) {
-          stopGenerations[id] = nextGeneration(id)
-          stoppingIds += id
+          val gen = nextGeneration(id)
+          stopGenerations[id] = gen
+          addStoppingToken(id, gen)
+          pausedIds.remove(id)
+          queuedIds.remove(id)
           activeCalls.remove(id)?.cancel()
-          activeJobs.remove(id)?.let { jobsToJoin += it }
+          drainingJobs[id]?.let { jobsToJoin += it }
+          val activeJob = activeJobs.remove(id)
+          if (activeJob != null) {
+            activeSequentialJobs.remove(id, activeJob)
+            if (!activeJob.isCompleted) {
+              drainingJobs[id] = activeJob
+              activeJob.invokeOnCompletion { drainingJobs.remove(id, activeJob) }
+            }
+            jobsToJoin += activeJob
+          } else {
+            activeSequentialJobs.remove(id)
+          }
         }
-        pausedIds.clear()
-        queuedIds.clear()
-        activeSequentialIds.clear()
-        registry.drainAll()
+        onRegistryStop()
       }
 
-      val activeStopIds: List<String>
-      try {
-        jobsToJoin.forEach { it.cancel() }
-        jobsToJoin.joinAll()
+      val activeStopIds =
+        withContext(NonCancellable) {
+          try {
+            jobsToJoin.forEach { it.cancel() }
+            jobsToJoin.joinAll()
 
-        for (id in ids) {
-          manager.removePartialFiles(id)
-        }
-
-        activeStopIds =
-          runnerMutex.withLock {
-            val matchingIds = ids.filter { itemGenerations[it] == stopGenerations[it] }
-            if (matchingIds.size == ids.size) {
-              queue.clearAll()
-              synchronized(stateLock) {
-                itemOrder.clear()
-                itemSeries.clear()
-                batchCompletedOrder.clear()
-              }
-              itemDetails.clear()
-              _statuses.value = emptyMap()
-            } else {
+            runnerMutex.withLock {
+              val matchingIds = ids.filter { itemGenerations[it] == stopGenerations[it] }
               for (id in matchingIds) {
+                manager.removePartialFiles(id)
                 queue.stop(id)
               }
               synchronized(stateLock) {
@@ -1459,24 +1402,27 @@ class DownloadCoordinator
                   itemOrder.remove(id)
                   itemSeries.remove(id)
                   batchCompletedOrder.remove(id)
-                  itemDetails.remove(id)
                 }
+              }
+              for (id in matchingIds) {
+                itemDetails.remove(id)
               }
               _statuses.update { current ->
                 LinkedHashMap(current).apply { matchingIds.forEach(::remove) }
               }
+              for ((id, gen) in stopGenerations) {
+                removeStoppingToken(id, gen)
+              }
+              matchingIds
             }
-            matchingIds
-          }
-      } finally {
-        for ((id, gen) in stopGenerations) {
-          if (itemGenerations[id] == gen) {
-            stoppingIds.remove(id)
+          } finally {
+            for ((id, gen) in stopGenerations) {
+              removeStoppingToken(id, gen)
+            }
           }
         }
-      }
 
-      activeStopIds.forEach { id -> scope.launch { progressBus.emit(id, CacheState(CacheStatus.Idle)) } }
+      activeStopIds.forEach { id -> progressBus.emit(id, CacheState(CacheStatus.Idle)) }
       notifyStateChanged()
       syncDetachedNotification()
     }
@@ -1550,16 +1496,24 @@ class DownloadCoordinator
             DownloadStoppingReason.NONE
           }
 
-        val allIds = (activeJobs.keys + activeCalls.keys + _statuses.value.keys + queuedIds).distinct()
+        val allIds =
+          (
+            activeJobs.keys +
+              drainingJobs.keys +
+              stoppingTokens.keys +
+              activeCalls.keys +
+              _statuses.value.keys +
+              queuedIds
+          ).distinct()
         allIds.forEach { nextGeneration(it) }
 
         val calls = activeCalls.values.toList()
         activeCalls.clear()
         calls.forEach { it.cancel() }
 
-        jobs = activeJobs.values.toList()
+        jobs = (activeJobs.values + drainingJobs.values).distinct()
         activeJobs.clear()
-        activeSequentialIds.clear()
+        activeSequentialJobs.clear()
         queuedIds.clear()
         registry.drainAll()
       }
@@ -1572,8 +1526,10 @@ class DownloadCoordinator
       runnerMutex.withLock {
         pausedIds.clear()
         queuedIds.clear()
-        stoppingIds.clear()
-        activeSequentialIds.clear()
+        stoppingTokens.clear()
+        drainingJobs.clear()
+        drainingDispatchArmed.clear()
+        activeSequentialJobs.clear()
         activeCalls.values.forEach { it.cancel() }
         activeCalls.clear()
         itemGenerations.clear()
@@ -1652,6 +1608,25 @@ class DownloadCoordinator
       }
     }
 
+    private fun isStopping(itemId: String): Boolean = stoppingTokens.containsKey(itemId)
+
+    private fun addStoppingToken(
+      itemId: String,
+      token: Long,
+    ) {
+      stoppingTokens.compute(itemId) { _, existing -> (existing ?: emptySet()) + token }
+    }
+
+    private fun removeStoppingToken(
+      itemId: String,
+      token: Long,
+    ) {
+      stoppingTokens.compute(itemId) { _, existing ->
+        val next = existing.orEmpty() - token
+        next.ifEmpty { null }
+      }
+    }
+
     private fun nextGeneration(itemId: String): Long {
       val next = generationCounter.incrementAndGet()
       itemGenerations[itemId] = next
@@ -1661,7 +1636,16 @@ class DownloadCoordinator
     private fun isCurrent(
       itemId: String,
       generation: Long,
-    ): Boolean = !suppressPersist && itemId !in pausedIds && itemGenerations[itemId] == generation
+    ): Boolean = !suppressPersist && itemId !in pausedIds && !isStopping(itemId) && itemGenerations[itemId] == generation
+
+    private data class PauseTarget(
+      val id: String,
+      val generation: Long,
+      val existingRow: DownloadQueueItem?,
+      val initialDone: Long,
+      val initialTotal: Long,
+      val pausedState: CacheState,
+    )
 
     private suspend fun publishStatus(
       itemId: String,

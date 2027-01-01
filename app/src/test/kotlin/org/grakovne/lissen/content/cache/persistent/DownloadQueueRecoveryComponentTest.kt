@@ -5,13 +5,16 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.grakovne.lissen.channel.common.MediaChannel
 import org.grakovne.lissen.channel.common.OperationResult
@@ -29,6 +32,7 @@ import org.grakovne.lissen.domain.LibraryType
 import org.grakovne.lissen.persistence.preferences.SessionPreferences
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -190,6 +194,80 @@ class DownloadQueueRecoveryComponentTest {
       assertTrue(serviceStarts.get() >= 1)
       assertEquals(DownloadQueueState.PAUSED, queue.fetchById("paused-book")?.state)
       assertEquals(CacheStatus.Paused, coordinator.statusOf("paused-book").status)
+    }
+
+  @Test
+  fun `recoverQueuedDownloads does not requeue an item mid-pause or mid-stop`() =
+    runBlocking {
+      val pauseStarted = CompletableDeferred<Unit>()
+      val pauseCleanupEntered = CompletableDeferred<Unit>()
+      val pauseReleaseCleanup = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          pauseStarted.complete(Unit)
+          try {
+            awaitCancellation()
+          } finally {
+            withContext(NonCancellable) {
+              pauseCleanupEntered.complete(Unit)
+              pauseReleaseCleanup.await()
+            }
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "pausing-book", title = "Pausing Book", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { pauseStarted.await() }
+
+      val pauseJob = launch { coordinator.pause("pausing-book") }
+      withTimeout(2_000) { pauseCleanupEntered.await() }
+
+      component.recoverQueuedDownloads()
+      pauseReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+
+      assertEquals(DownloadQueueState.PAUSED, queue.fetchById("pausing-book")?.state)
+      assertEquals(CacheStatus.Paused, coordinator.statusOf("pausing-book").status)
+      assertEquals(0, serviceStarts.get())
+
+      val stopStarted = CompletableDeferred<Unit>()
+      val stopCleanupEntered = CompletableDeferred<Unit>()
+      val stopReleaseCleanup = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          emit(CacheState(CacheStatus.Caching, progress = 0.3))
+          stopStarted.complete(Unit)
+          try {
+            awaitCancellation()
+          } finally {
+            withContext(NonCancellable) {
+              stopCleanupEntered.complete(Unit)
+              stopReleaseCleanup.await()
+            }
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "stopping-book", title = "Stopping Book", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { stopStarted.await() }
+
+      val stopJob = launch { coordinator.stop("stopping-book") }
+      withTimeout(2_000) { stopCleanupEntered.await() }
+
+      component.recoverQueuedDownloads()
+      stopReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopJob.join() }
+
+      assertNull(queue.fetchById("stopping-book"))
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("stopping-book").status)
+      assertEquals(0, serviceStarts.get())
     }
 }
 
