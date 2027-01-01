@@ -115,7 +115,11 @@ class CoverOomReproTest {
 
   @After
   fun tearDown() {
-    runCatching { server.close() }
+    try {
+      server.close()
+    } catch (_: Exception) {
+      // Best-effort server teardown in test cleanup.
+    }
     previousHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
   }
 
@@ -205,7 +209,13 @@ class CoverOomReproTest {
         leaked > STREAMS.toLong() * 8L * 1024L * 1024L,
       )
     } finally {
-      responses.forEach { runCatching { it.close() } }
+      responses.forEach {
+        try {
+          it.close()
+        } catch (_: Exception) {
+          // Best-effort response teardown in test cleanup.
+        }
+      }
     }
   }
 

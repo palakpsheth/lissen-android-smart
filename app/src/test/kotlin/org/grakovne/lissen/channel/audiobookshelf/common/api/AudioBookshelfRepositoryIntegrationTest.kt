@@ -107,7 +107,11 @@ class AudioBookshelfRepositoryIntegrationTest {
 
   @AfterEach
   fun tearDown() {
-    runCatching { server.close() }
+    try {
+      server.close()
+    } catch (_: Exception) {
+      // Best-effort server cleanup.
+    }
     unmockkAll()
   }
 

@@ -20,6 +20,7 @@ import org.grakovne.lissen.R
 import org.grakovne.lissen.domain.EqualizerSettings
 import org.grakovne.lissen.playback.BandInfo
 import org.grakovne.lissen.playback.EqualizerCapabilities
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -117,10 +118,10 @@ class EqualizerSettingsComposableTest {
 
     val band = composeRule.onNodeWithContentDescription(bandDescription("3.6k"))
 
-    band.performSemanticsAction(SemanticsActions.SetProgress) { it(3f) }
+    band.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(3f)) }
     band.assert(stateDescriptionMatcher("+3 dB"))
 
-    band.performSemanticsAction(SemanticsActions.SetProgress) { it(-42f) }
+    band.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(-42f)) }
     band.assert(stateDescriptionMatcher("−6 dB"))
   }
 

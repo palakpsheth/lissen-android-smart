@@ -143,7 +143,7 @@ fun List<PlayingChapter>.normalize(audioDuration: Double?): NormalizedChapters {
     val extendLast = safeAudio != null && lastMark.start < safeAudio - CHAPTER_EPSILON
     val boundedMarks =
       if (extendLast) {
-        orderedMarks.dropLast(1) + lastMark.copy(end = safeAudio!!)
+        orderedMarks.dropLast(1) + lastMark.copy(end = safeAudio)
       } else {
         orderedMarks
       }

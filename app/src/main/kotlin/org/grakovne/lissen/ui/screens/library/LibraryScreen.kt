@@ -47,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +79,7 @@ import org.grakovne.lissen.common.withHaptic
 import org.grakovne.lissen.domain.Book
 import org.grakovne.lissen.domain.BookActionState
 import org.grakovne.lissen.domain.BookActionTarget
+import org.grakovne.lissen.domain.BookProgressState
 import org.grakovne.lissen.domain.ContinueListening
 import org.grakovne.lissen.domain.LibraryEntry
 import org.grakovne.lissen.domain.LibraryType
@@ -938,45 +940,54 @@ fun LibraryScreen(
   }
 
   bookActionTarget?.let { target ->
-    val bookState by
-      remember(target.bookId, contentActionsViewModel) {
-        contentActionsViewModel.observeBookState(target.bookId)
-      }.collectAsState(initial = BookActionState())
-
-    BookActionSheet(
-      target = target,
-      state = bookState,
-      isForceCache = isForceCache,
-      onDismissRequest = { bookActionTarget = null },
-      onMarkCompleted = { contentActionsViewModel.markBookCompleted(target) },
-      onMarkNew = { contentActionsViewModel.markBookNew(target) },
-      onDownload = { contentActionsViewModel.downloadBook(target) },
-      onPauseDownload = { contentActionsViewModel.pauseDownload(target) },
-      onResumeDownload = { contentActionsViewModel.resumeDownload(target) },
-      onStopDownload = { contentActionsViewModel.stopDownload(target) },
-      onRemoveDownload = { contentActionsViewModel.removeDownload(target) },
-      onRetryDownload = { contentActionsViewModel.retryDownload(target) },
-      onOpenSeries = {
-        coroutineScope.launch {
-          val resolvedSeriesId =
-            target.seriesId?.takeIf { it.isNotBlank() }
-              ?: target.seriesName?.let { name ->
-                contentActionsViewModel.resolveSeriesId(name, target.libraryId)
-              }
-          if (!resolvedSeriesId.isNullOrBlank()) {
-            navController.showSeries(
-              seriesId = resolvedSeriesId,
-              seriesName = target.seriesName.orEmpty(),
-              libraryId = target.libraryId,
-              libraryType = target.libraryType,
-            )
-          } else {
-            target.seriesName?.takeIf { it.isNotBlank() }?.let(navController::showLinkedSearch)
-          }
+    key(target.bookId) {
+      val initialBookState =
+        remember(target.bookId) {
+          initialLibraryBookActionState(
+            recentBooks = continueListening.books + continueListening.series.map { it.book },
+            bookId = target.bookId,
+          )
         }
-      },
-      onRetrySync = { contentActionsViewModel.retrySync() },
-    )
+      val bookState by
+        remember(target.bookId, contentActionsViewModel) {
+          contentActionsViewModel.observeBookState(target.bookId)
+        }.collectAsState(initial = initialBookState)
+
+      BookActionSheet(
+        target = target,
+        state = bookState,
+        isForceCache = isForceCache,
+        onDismissRequest = { bookActionTarget = null },
+        onMarkCompleted = { contentActionsViewModel.markBookCompleted(target) },
+        onMarkNew = { contentActionsViewModel.markBookNew(target) },
+        onDownload = { contentActionsViewModel.downloadBook(target) },
+        onPauseDownload = { contentActionsViewModel.pauseDownload(target) },
+        onResumeDownload = { contentActionsViewModel.resumeDownload(target) },
+        onStopDownload = { contentActionsViewModel.stopDownload(target) },
+        onRemoveDownload = { contentActionsViewModel.removeDownload(target) },
+        onRetryDownload = { contentActionsViewModel.retryDownload(target) },
+        onOpenSeries = {
+          coroutineScope.launch {
+            val resolvedSeriesId =
+              target.seriesId?.takeIf { it.isNotBlank() }
+                ?: target.seriesName?.let { name ->
+                  contentActionsViewModel.resolveSeriesId(name, target.libraryId)
+                }
+            if (!resolvedSeriesId.isNullOrBlank()) {
+              navController.showSeries(
+                seriesId = resolvedSeriesId,
+                seriesName = target.seriesName.orEmpty(),
+                libraryId = target.libraryId,
+                libraryType = target.libraryType,
+              )
+            } else {
+              target.seriesName?.takeIf { it.isNotBlank() }?.let(navController::showLinkedSearch)
+            }
+          }
+        },
+        onRetrySync = { contentActionsViewModel.retrySync() },
+      )
+    }
   }
 
   seriesActionSelection?.let { selection ->
@@ -1009,6 +1020,26 @@ private data class SeriesActionSelection(
   val target: SeriesActionTarget,
   val bookCount: Int,
 )
+
+// Best-effort pre-DB seed for BookActionSheet frame 1; RecentBook lacks isFinished/download/sync
+// flags, so percentage 100 stays InProgress(100) (matching bookProgressState) until observeBookState emits.
+internal fun initialLibraryBookActionState(
+  recentBooks: List<RecentBook>,
+  bookId: String,
+): BookActionState {
+  val percentage =
+    recentBooks
+      .filter { it.id == bookId && it.listenedPercentage != null }
+      .maxByOrNull { it.listenedLastUpdate ?: Long.MIN_VALUE }
+      ?.listenedPercentage
+      ?: return BookActionState()
+  val progressState =
+    when {
+      percentage > 0 -> BookProgressState.InProgress(percentage.coerceIn(1, 100))
+      else -> BookProgressState.NotStarted
+    }
+  return BookActionState(progressState = progressState)
+}
 
 internal suspend fun refreshLibraryContent(
   refreshPaging: () -> Unit,

@@ -256,9 +256,7 @@ private fun ExpandedGroupRow(
       LibraryGridRows(columns) { PlaylistItems(group.items.row(row, columns), imageLoader, navController, grid) }
     }
 
-    is LibraryEntry.BookEntry -> {
-      Unit
-    }
+    is LibraryEntry.BookEntry -> {}
   }
 }
 

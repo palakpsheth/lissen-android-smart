@@ -178,7 +178,9 @@ class PlayerE2ETest {
     assertEquals(5, chapters.size)
     val playable = chapters.filter { it.end > it.start }
     assertEquals(playable.map { it.start }.sorted(), playable.map { it.start })
-    playable.zipWithNext { first, second -> assertEquals(first.end, second.start, 0.01) }
+    for (index in 0 until playable.lastIndex) {
+      assertEquals(playable[index].end, playable[index + 1].start, 0.01)
+    }
     chapters.forEach { assertEquals(it.end - it.start, it.duration, 0.01) }
     assertEquals(300.0, playable.last().end, 0.01)
 

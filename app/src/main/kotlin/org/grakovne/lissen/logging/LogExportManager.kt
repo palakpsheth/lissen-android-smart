@@ -354,8 +354,7 @@ class SafExportFileSink
       val staleBakIds = children.filter { it.displayName == "$name.bak" }.map { it.id }
 
       val part = DocumentsContract.createDocument(resolver, tree, mimeType, partName)
-      val canRename = part != null && supportsRename(resolver, part)
-      if (canRename && part != null) {
+      if (part != null && supportsRename(resolver, part)) {
         return promoteRenameableReplacement(
           resolver = resolver,
           tree = tree,

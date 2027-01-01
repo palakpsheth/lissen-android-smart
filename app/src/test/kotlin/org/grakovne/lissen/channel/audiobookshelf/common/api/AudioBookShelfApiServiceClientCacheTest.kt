@@ -228,7 +228,11 @@ class AudioBookShelfApiServiceClientCacheTest {
         while (it.hasNext()) cachedUrls += it.next()
         assertFalse(cachedUrls.contains(audioUrl.toString()))
       } finally {
-        runCatching { server.close() }.getOrNull()
+        try {
+          server.close()
+        } catch (_: Exception) {
+          // Best-effort server cleanup.
+        }
       }
     }
 
@@ -368,7 +372,11 @@ class AudioBookShelfApiServiceClientCacheTest {
             .id,
         )
       } finally {
-        runCatching { server.close() }.getOrNull()
+        try {
+          server.close()
+        } catch (_: Exception) {
+          // Best-effort server cleanup.
+        }
       }
     }
 
@@ -588,8 +596,16 @@ class AudioBookShelfApiServiceClientCacheTest {
             .id,
         )
       } finally {
-        runCatching { deadLanServer.close() }
-        runCatching { externalServer.close() }
+        try {
+          deadLanServer.close()
+        } catch (_: Exception) {
+          // Best-effort server cleanup.
+        }
+        try {
+          externalServer.close()
+        } catch (_: Exception) {
+          // Best-effort server cleanup.
+        }
       }
     }
 
