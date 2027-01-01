@@ -509,6 +509,17 @@ class PlaybackSynchronizationService
       backgroundRefreshJob = null
       refreshSeekTarget = null
       refreshAdoptedPosition = null
+      bankListeningPause()
+    }
+
+    private fun bankListeningPause() {
+      val nowMs = runCatching { SystemClock.elapsedRealtime() }.getOrNull()
+      listeningMark =
+        if (nowMs != null) {
+          accumulateListening(listeningMark, isPlaying = false, now = nowMs)
+        } else {
+          listeningMark.copy(playingSince = null)
+        }
     }
 
     fun resetForManualMark(bookId: String) {
@@ -569,8 +580,7 @@ class PlaybackSynchronizationService
 
       if (item.chapters.isEmpty()) return
 
-      val nowMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
-      listeningMark = accumulateListening(listeningMark, isPlaying = false, now = nowMs)
+      bankListeningPause()
 
       val completed = CompletableDeferred<Unit>()
       val chapterIndex = calculateChapterIndex(item, totalSeconds).coerceIn(0, item.chapters.lastIndex)

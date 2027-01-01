@@ -26,6 +26,7 @@ import org.grakovne.lissen.playback.service.LissenMediaSourceFactory
 import org.grakovne.lissen.playback.service.PlaybackNavigationService
 import org.grakovne.lissen.playback.service.PlaybackService
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -135,8 +136,8 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
 
   /**
    * The last chapter is the missing one, so the search wraps around the whole queue and finds
-   * chapter 0 playable. The service must pause at the missing chapter without rewinding to the
-   * start of the book.
+   * chapter 0 playable. The service must pause and return to chapter 2 at the departing position
+   * without rewinding to the start of the book, keeping sync active so manual resume plays.
    */
   @Test
   fun aForwardStepPastTheLastPlayableChapterPausesWithoutRewindingToStart() {
@@ -146,25 +147,37 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
     missing(3)
 
     awaitOnMain("a forward step out of chapter 2 into the only missing one") {
-      inChapter(2, 0L..5_000L) { player.seekToNextMediaItem() }
+      inChapter(2, 0L..3_000L) { player.seekToNextMediaItem() }
     }
 
     // !playWhenReady, not !isPlaying: the seek into the missing chapter makes isPlaying false on
     // its own while buffering, so waiting on it would return before the service has paused.
-    awaitOnMain("the service to pause playback") { !player.playWhenReady }
-    onMain {
-      assertEquals("the player must stay at chapter 3 instead of rewinding to 0", 3, player.currentMediaItemIndex)
+    awaitOnMain("the service to pause and return to chapter 2") {
+      !player.playWhenReady && player.currentMediaItemIndex == 2
     }
+    val departing = discontinuities.firstOrNull { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 2 && it.toIndex == 3 }
+    assertNotNull("expected departing seek from chapter 2 to missing chapter 3: $discontinuities", departing)
     assertTrue(
-      "the service must not seek out of chapter 3 before pausing: $discontinuities",
-      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 3 },
+      "the service must not rewind to chapter 0: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.toIndex == 0 },
     )
-    verify(timeout = 5_000) { synchronization.cancelSynchronization() }
+    assertTrue(
+      "the service must seek back from chapter 3 to chapter 2 at departing position: $discontinuities",
+      discontinuities.any { it.isSeek(from = 3, to = 2 to departing!!.fromMs.coerceAtLeast(0L)) },
+    )
+    verify(exactly = 0) { synchronization.suspendSyncForExpirySeek() }
+    verify(exactly = 0) { synchronization.cancelSynchronization() }
+
+    onMain { player.play() }
+    awaitOnMain("manual resume continues playback on chapter 2") {
+      player.isPlaying && player.currentMediaItemIndex == 2
+    }
   }
 
   /**
    * The first chapter is the missing one, so stepping backward wraps around to chapter 3.
-   * The service must pause without seeking to the end of the book.
+   * The service must pause and return to chapter 1 at the departing position without seeking to
+   * the end of the book, keeping sync active so manual resume plays.
    */
   @Test
   fun aBackwardStepPastTheFirstPlayableChapterPausesWithoutWrappingToEnd() {
@@ -174,18 +187,79 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
     playable(3)
 
     awaitOnMain("a backward step out of chapter 1 into the only missing one") {
-      inChapter(1, 0L..5_000L) { player.seekToPreviousMediaItem() }
+      inChapter(1, 0L..3_000L) { player.seekToPreviousMediaItem() }
+    }
+
+    awaitOnMain("the service to pause and return to chapter 1") {
+      !player.playWhenReady && player.currentMediaItemIndex == 1
+    }
+    val departing = discontinuities.firstOrNull { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 1 && it.toIndex == 0 }
+    assertNotNull("expected departing seek from chapter 1 to missing chapter 0: $discontinuities", departing)
+    assertTrue(
+      "the service must not wrap to chapter 3: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.toIndex == 3 },
+    )
+    assertTrue(
+      "the service must seek back from chapter 0 to chapter 1 at departing position: $discontinuities",
+      discontinuities.any { it.isSeek(from = 0, to = 1 to departing!!.fromMs.coerceAtLeast(0L)) },
+    )
+    verify(exactly = 0) { synchronization.suspendSyncForExpirySeek() }
+    verify(exactly = 0) { synchronization.cancelSynchronization() }
+
+    onMain { player.play() }
+    awaitOnMain("manual resume continues playback on chapter 1") {
+      player.isPlaying && player.currentMediaItemIndex == 1
+    }
+  }
+
+  @Test
+  fun autoTransitionIntoMissingFinalChapterPausesWithoutSeekingOrCancellingSync() {
+    playable(0)
+    playable(1)
+    playable(2)
+    missing(3)
+
+    awaitOnMain("seek near end of chapter 2") {
+      inChapter(0, 0L..5_000L) { player.seekTo(2, 5_000L) }
+    }
+
+    awaitOnMain("auto-transition into missing chapter 3 pauses playback") { !player.playWhenReady }
+    onMain {
+      assertEquals("the player must stay at chapter 3 on EOF auto-transition", 3, player.currentMediaItemIndex)
+    }
+    assertTrue(
+      "expected auto-transition from chapter 2 to missing chapter 3: $discontinuities",
+      discontinuities.any { it.reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && it.fromIndex == 2 && it.toIndex == 3 },
+    )
+    assertTrue(
+      "the service must not seek out of chapter 3 on EOF auto-transition: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 3 },
+    )
+    verify(timeout = 5_000) { synchronization.suspendSyncForExpirySeek() }
+    verify(exactly = 0) { synchronization.cancelSynchronization() }
+  }
+
+  @Test
+  fun aStepIntoAMissingChapterWhenAllChaptersAreMissingPausesWithoutSeeking() {
+    missing(0)
+    missing(1)
+    missing(2)
+    missing(3)
+
+    awaitOnMain("a forward step out of chapter 0 when all chapters are missing") {
+      inChapter(0, 0L..5_000L) { player.seekToNextMediaItem() }
     }
 
     awaitOnMain("the service to pause playback") { !player.playWhenReady }
     onMain {
-      assertEquals("the player must stay at chapter 0 instead of wrapping to 3", 0, player.currentMediaItemIndex)
+      assertEquals("the player must stay at chapter 1 when no chapter is available", 1, player.currentMediaItemIndex)
     }
     assertTrue(
-      "the service must not seek out of chapter 0 before pausing: $discontinuities",
-      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 0 },
+      "the service must not seek out of chapter 1 when all chapters are missing: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 1 },
     )
-    verify(timeout = 5_000) { synchronization.cancelSynchronization() }
+    verify(timeout = 5_000) { synchronization.suspendSyncForExpirySeek() }
+    verify(exactly = 0) { synchronization.cancelSynchronization() }
   }
 
   @Test

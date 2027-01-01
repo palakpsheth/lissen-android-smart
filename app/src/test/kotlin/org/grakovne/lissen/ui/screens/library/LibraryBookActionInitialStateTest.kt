@@ -60,7 +60,7 @@ class LibraryBookActionInitialStateTest {
       BookProgressState.InProgress(100),
       initialLibraryBookActionState(listOf(recentBook("b1", 100)), "b1").progressState,
     )
-    // CachedBookEntityRecentConverter can emit Int.MAX_VALUE on ABS 2.37.1 duration == 0.0 rows.
+    // RecentListeningResponseConverter or legacy cached rows may still supply Int.MAX_VALUE on duration == 0.0.
     assertEquals(
       BookProgressState.InProgress(100),
       initialLibraryBookActionState(listOf(recentBook("b1", Int.MAX_VALUE)), "b1").progressState,

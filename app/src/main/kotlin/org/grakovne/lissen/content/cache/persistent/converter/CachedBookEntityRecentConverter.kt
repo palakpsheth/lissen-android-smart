@@ -22,8 +22,7 @@ class CachedBookEntityRecentConverter
         listenedPercentage =
           currentTime
             ?.second
-            ?.let { it / entity.duration }
-            ?.let { it * 100 }
-            ?.toInt(),
+            ?.takeIf { it.isFinite() && entity.duration > 0 }
+            ?.let { ((it / entity.duration) * 100.0).coerceIn(0.0, 100.0).toInt() },
       )
   }

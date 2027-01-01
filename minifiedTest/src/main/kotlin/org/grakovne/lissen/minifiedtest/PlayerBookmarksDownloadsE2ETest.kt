@@ -3,6 +3,7 @@ package org.grakovne.lissen.minifiedtest
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiAutomatorTestScope
 import androidx.test.uiautomator.UiObject2
 import okhttp3.MediaType.Companion.toMediaType
@@ -240,7 +241,11 @@ class PlayerBookmarksDownloadsE2ETest {
       if (device.findObject(By.text("Mark as completed")) == null &&
         device.findObject(By.text("Mark as new")) == null
       ) {
-        runCatching { device.findObject(By.res(bookTag))?.longClick() }
+        try {
+          device.findObject(By.res(bookTag))?.longClick()
+        } catch (_: StaleObjectException) {
+          // Ignore transient UiObject2 staleness while the library refreshes.
+        }
         if (elementExists(By.text("Remove download"), 2_000)) {
           pressBack()
           waitUntilAbsent(By.text("Remove download"), 10_000)

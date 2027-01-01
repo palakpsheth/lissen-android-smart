@@ -618,6 +618,32 @@ class ForegroundRefreshTest {
   }
 
   @Test
+  fun `suspending sync preserves item and banks listening time before resume`() {
+    every { SystemClock.elapsedRealtime() } returns 1_000L
+    playing = true
+    playWhenReady = true
+    positionMs = 10_000L
+    playerEvent()
+
+    every { SystemClock.elapsedRealtime() } returns 6_000L
+    service.suspendSyncForExpirySeek()
+    playing = false
+    playWhenReady = false
+    assertEquals(item.id, syncState.value.item?.id)
+
+    every { SystemClock.elapsedRealtime() } returns 3_606_000L
+    playing = true
+    playWhenReady = true
+    positionMs = 15_000L
+    listener.captured.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+    playerEvent()
+
+    coVerify(exactly = 1) {
+      mediaProvider.syncProgress(session, any(), 0, PlaybackProgress(15.0, 15.0), 5.0, false)
+    }
+  }
+
+  @Test
   fun `a prepended episode in a newest-first podcast does not seek the stale queue`() {
     val loaded =
       podcast(

@@ -44,4 +44,14 @@ class AccumulateListeningTest {
     assertEquals(500, accumulated.unsyncedMs)
     assertNull(accumulated.playingSince)
   }
+
+  @Test
+  fun `clock behind playingSince does not subtract from unsyncedMs`() {
+    val mark = ListeningMark(playingSince = 10_000, unsyncedMs = 500)
+
+    val accumulated = accumulateListening(mark, isPlaying = false, now = 5_000)
+
+    assertEquals(500, accumulated.unsyncedMs)
+    assertNull(accumulated.playingSince)
+  }
 }

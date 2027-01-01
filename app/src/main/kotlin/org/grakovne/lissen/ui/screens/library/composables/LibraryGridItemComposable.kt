@@ -84,7 +84,7 @@ fun LibraryGridLabel(
   Text(
     text = title,
     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-    maxLines = 1,
+    maxLines = 2,
     overflow = TextOverflow.Ellipsis,
   )
 

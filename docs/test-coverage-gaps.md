@@ -30,7 +30,7 @@ E2E suite, and unit-testing them would assert the framework, not the app.
 
 | Production code | Why it matters |
 |---|---|
-| `playback/service/PlaybackNavigationService` | **Covered:** `app/src/androidTest/.../PlaybackNavigationAcceptanceTest` (wired into `COMPOSE_CLASSES`) verifies skipping unavailable tracks forward/backward, speed re-apply on resume, and pausing without rewinding/wrapping on missing end chapters (note: pre-existing `syncState.value.item` clearing and staying parked on the missing chapter on manual resume remain follow-ups). |
+| `playback/service/PlaybackNavigationService` | **Covered:** `app/src/androidTest/.../PlaybackNavigationAcceptanceTest` (wired into `COMPOSE_CLASSES`) verifies skipping unavailable tracks forward/backward, speed re-apply on resume, manual wrap steps returning to the previous playable chapter (`previousIndex`) at the departing position without cancelling or suspending sync (plus manual resume), and EOF `AUTO_TRANSITION` or all-missing steps pausing in place while calling `suspendSyncForExpirySeek()`. Note: `PlaybackNavigationAcceptanceTest` mocks `PlaybackSynchronizationService` (call contract only); real `syncState` preservation and `listeningMark` banking are covered in `ForegroundRefreshTest`. |
 | `content/cache/persistent/Migrations` 14→26 | The migration test covered only single hops. A full chain test catches a broken link in the middle. (1→14 stays untested — see the note under *What was implemented*.) |
 | `playback/MediaSessionConnection` deferred actions | Deferred-action draining before connect is invisible in unit tests; needs the real session. (Left as a follow-up: requires a live `PlaybackService`, high setup cost for the value; the `DeferredActions` unit itself is already covered.) |
 
@@ -77,8 +77,12 @@ Integration (`app/src/androidTest`):
 
 - `playback/PlaybackNavigationAcceptanceTest` — runs `PlaybackNavigationService` against a
   real ExoPlayer with a silent in-memory source: forward/backward step over an unplayable
-  chapter, speed re-applied on resume, and pausing without rewinding/wrapping on both forward
-  and backward steps past the last/first playable chapter. The queue items must carry the `chapter:<book>:<index>` media id the
+  chapter, speed re-applied on resume, manual wrap steps returning to the previous playable
+  chapter (`previousIndex`) at the departing position without rewinding/wrapping or cancelling/
+  suspending sync (plus manual resume), EOF `AUTO_TRANSITION` into a missing final chapter
+  pausing in place with `suspendSyncForExpirySeek()`, and pausing without seeking when all
+  chapters are missing. (`PlaybackSynchronizationService` is mocked here; real `syncState`
+  preservation and `listeningMark` banking are tested in `ForegroundRefreshTest`.) The queue items must carry the `chapter:<book>:<index>` media id the
   service parses, so this scenario uses its own silence factory that reads the duration from
   the uri — the shared `SilenceFactory` reads it from the media id and would throw.
 
@@ -99,10 +103,12 @@ Integration (`app/src/androidTest`):
   paused. `playWhenReady` is the signal the service actually flips — assert that for "did not
   pause" / "did pause", and await `isPlaying` separately once the seek has settled.
 
-  Both wrap directions are now pinned: when the search wraps around the queue, the service
-  pauses and cancels synchronization *without* seeking to the wrapped chapter, leaving the
-  listener at the missing chapter index rather than rewinding to chapter 0 or jumping to the
-  end of the book.
+  Both wrap directions are now pinned: on a manual wrap step, the service seeks back to the
+  previous playable chapter (`previousIndex`) at the departing position before pausing (so
+  `RewindOnPauseService` sees the seek first and sync stays active for immediate flush and
+  manual resume), rather than rewinding to chapter 0 or jumping to the end of the book. On
+  an EOF `AUTO_TRANSITION` into a missing chapter or when all chapters are missing, it
+  pauses at the missing chapter without seeking and calls `suspendSyncForExpirySeek()`.
 
 - `content/cache/persistent/LocalCacheStorageMigrationTest` — added `20→21` (the libraryId /
   seriesId indexes, verified through `EXPLAIN QUERY PLAN`), a full `20→26` chain carrying

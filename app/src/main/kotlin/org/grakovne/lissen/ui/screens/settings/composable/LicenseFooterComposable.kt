@@ -21,6 +21,21 @@ import org.grakovne.lissen.BuildConfig
 import org.grakovne.lissen.R
 import timber.log.Timber
 
+private const val DEBUG_SUFFIX = " (DEBUG)"
+
+internal fun formatAppVersionLine(
+  appName: String,
+  versionName: String,
+): String {
+  val normalizedAppName =
+    if (appName.endsWith(DEBUG_SUFFIX) && versionName.endsWith(DEBUG_SUFFIX)) {
+      appName.removeSuffix(DEBUG_SUFFIX)
+    } else {
+      appName
+    }
+  return "$normalizedAppName $versionName"
+}
+
 @Composable
 fun LicenseFooterComposable() {
   val uriHandler = LocalUriHandler.current
@@ -43,7 +58,7 @@ fun LicenseFooterComposable() {
           .fillMaxWidth()
           .padding(top = 16.dp)
           .align(Alignment.CenterHorizontally),
-      text = "${stringResource(R.string.app_name)} ${BuildConfig.VERSION_NAME}",
+      text = formatAppVersionLine(stringResource(R.string.app_name), BuildConfig.VERSION_NAME),
       style =
         TextStyle(
           fontFamily = FontFamily.Monospace,

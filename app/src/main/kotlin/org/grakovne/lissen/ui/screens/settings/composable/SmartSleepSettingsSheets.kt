@@ -60,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -352,6 +353,63 @@ private fun LearnableControlHeader(
       }
     }
 
+  val stackControls = LocalDensity.current.fontScale >= 1.3f && signalEnabled != null && onSignalEnabledChange != null
+  if (stackControls) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      Text(
+        text = label,
+        style = typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+        color = colorScheme.onSurface,
+      )
+      Text(
+        text = statusText,
+        style = typography.bodySmall,
+        color = colorScheme.onSurfaceVariant,
+      )
+      if (liveReading != null) {
+        Text(
+          text =
+            stringResource(
+              R.string.smart_sleep_live_prefix,
+              liveReading.labelRes?.let { stringResource(it) }
+                ?: liveReading.value
+                ?: stringResource(R.string.smart_sleep_live_unavailable),
+            ),
+          style = typography.bodySmall,
+          color = colorScheme.onSurfaceVariant,
+        )
+      }
+      Spacer(modifier = Modifier.height(6.dp))
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (learnedFormatted != null) {
+          IconButton(onClick = onResetLearned) {
+            Icon(
+              imageVector = Icons.Outlined.RestartAlt,
+              contentDescription = stringResource(R.string.smart_sleep_reset_learned_a11y, label),
+              tint = colorScheme.primary,
+            )
+          }
+        }
+        LearnableToggle(
+          label = stringResource(R.string.smart_sleep_signal_toggle_label),
+          checked = signalEnabled,
+          onCheckedChange = onSignalEnabledChange,
+        )
+        LearnableToggle(
+          label = stringResource(R.string.smart_sleep_learn_toggle_label),
+          checked = learnEnabled,
+          enabled = signalEnabled != false,
+          onCheckedChange = onLearnEnabledChange,
+        )
+      }
+    }
+    return
+  }
+
   Row(
     modifier = Modifier.fillMaxWidth(),
     verticalAlignment = Alignment.CenterVertically,
@@ -382,6 +440,8 @@ private fun LearnableControlHeader(
       }
     }
 
+    Spacer(modifier = Modifier.width(8.dp))
+
     if (learnedFormatted != null) {
       IconButton(onClick = onResetLearned) {
         Icon(
@@ -398,6 +458,7 @@ private fun LearnableControlHeader(
         checked = signalEnabled,
         onCheckedChange = onSignalEnabledChange,
       )
+      Spacer(modifier = Modifier.width(12.dp))
     }
 
     LearnableToggle(

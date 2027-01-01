@@ -63,6 +63,39 @@ class CachedBookEntityRecentConverterTest {
   }
 
   @Test
+  fun `zero duration returns null percentage and preserves lastUpdate`() {
+    val book = converter.apply(bookEntity(duration = 0), currentTime = 10L to 120.0)
+    assertEquals(10L, book.listenedLastUpdate)
+    assertNull(book.listenedPercentage)
+  }
+
+  @Test
+  fun `negative duration returns null percentage`() {
+    val book = converter.apply(bookEntity(duration = -5), currentTime = 10L to 120.0)
+    assertEquals(10L, book.listenedLastUpdate)
+    assertNull(book.listenedPercentage)
+  }
+
+  @Test
+  fun `non-finite currentTime returns null percentage`() {
+    assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.NaN).listenedPercentage)
+    assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.POSITIVE_INFINITY).listenedPercentage)
+    assertNull(converter.apply(bookEntity(duration = 3600), currentTime = 10L to Double.NEGATIVE_INFINITY).listenedPercentage)
+  }
+
+  @Test
+  fun `negative zero currentTime and min int duration are handled safely`() {
+    assertEquals(0, converter.apply(bookEntity(duration = 3600), currentTime = 10L to -0.0).listenedPercentage)
+    assertNull(converter.apply(bookEntity(duration = Int.MIN_VALUE), currentTime = 10L to 120.0).listenedPercentage)
+  }
+
+  @Test
+  fun `out-of-range progress clamps to 0 through 100`() {
+    assertEquals(100, converter.apply(bookEntity(duration = 3600), currentTime = 10L to 5000.0).listenedPercentage)
+    assertEquals(0, converter.apply(bookEntity(duration = 3600), currentTime = 10L to -5.0).listenedPercentage)
+  }
+
+  @Test
   fun `fields id title author subtitle are mapped`() {
     val entity = bookEntity().copy(id = "x", title = "T", author = "A", subtitle = "S")
     val book = converter.apply(entity, null)
