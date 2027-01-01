@@ -928,6 +928,218 @@ class DownloadCoordinatorTest {
       coVerify { mediaProvider.fetchBookFromServer("book-2", LibraryType.LIBRARY, preserveLocalFileIds = true) }
     }
 
+  @Test
+  fun `dispatchQueuedItems does not leave zombie queuedIds when worker errors while a second dispatch holds a stale ACTIVE snapshot`() =
+    runBlocking {
+      val workerStarted = CompletableDeferred<Unit>()
+      val emitError = CompletableDeferred<Unit>()
+      val finishWorker = CompletableDeferred<Unit>()
+      val secondDispatchFetched = CompletableDeferred<Unit>()
+      val releaseSecondDispatch = CompletableDeferred<Unit>()
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          executions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          workerStarted.complete(Unit)
+          emitError.await()
+          emit(CacheState(CacheStatus.Error, message = "Disk I/O failure"))
+          finishWorker.await()
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "book-1",
+          title = "Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { workerStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        secondDispatchFetched.complete(Unit)
+        releaseSecondDispatch.await()
+      }
+
+      val secondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { secondDispatchFetched.await() }
+
+      emitError.complete(Unit)
+      delay(50)
+      releaseSecondDispatch.complete(Unit)
+      withTimeout(2_000) { secondDispatch.join() }
+      finishWorker.complete(Unit)
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("book-1")?.state == DownloadQueueState.ERROR
+      }
+      assertEquals(1, executions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("book-1"))
+      assertEquals(CacheStatus.Error, coordinator.statusOf("book-1").status)
+    }
+
+  @Test
+  fun `dispatchQueuedItems does not relaunch errored or completed item from a stale ACTIVE snapshot`() =
+    runBlocking {
+      val errStarted = CompletableDeferred<Unit>()
+      val emitErr = CompletableDeferred<Unit>()
+      val errSecondFetched = CompletableDeferred<Unit>()
+      val releaseErrSecond = CompletableDeferred<Unit>()
+      val errExecutions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          errExecutions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          errStarted.complete(Unit)
+          emitErr.await()
+          emit(CacheState(CacheStatus.Error, message = "Disk I/O failure"))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "err-race",
+          title = "Error Race",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { errStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        errSecondFetched.complete(Unit)
+        releaseErrSecond.await()
+      }
+
+      val errSecondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { errSecondFetched.await() }
+
+      emitErr.complete(Unit)
+      delay(50)
+      releaseErrSecond.complete(Unit)
+      withTimeout(2_000) { errSecondDispatch.join() }
+      delay(30)
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("err-race")?.state == DownloadQueueState.ERROR
+      }
+      assertEquals(1, errExecutions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-race")?.state)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("err-race").status)
+
+      val doneStarted = CompletableDeferred<Unit>()
+      val emitDone = CompletableDeferred<Unit>()
+      val doneSecondFetched = CompletableDeferred<Unit>()
+      val releaseDoneSecond = CompletableDeferred<Unit>()
+      val doneExecutions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          doneExecutions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.5))
+          doneStarted.complete(Unit)
+          emitDone.await()
+          emit(CacheState(CacheStatus.Completed, progress = 1.0))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "done-race",
+          title = "Done Race",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { doneStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        doneSecondFetched.complete(Unit)
+        releaseDoneSecond.await()
+      }
+
+      val doneSecondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { doneSecondFetched.await() }
+
+      emitDone.complete(Unit)
+      delay(50)
+      releaseDoneSecond.complete(Unit)
+      withTimeout(2_000) { doneSecondDispatch.join() }
+      delay(30)
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("done-race") == null
+      }
+      assertEquals(1, doneExecutions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertNull(queue.fetchById("done-race"))
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("done-race").status)
+    }
+
+  @Test
+  fun `stop during dispatchQueuedItems does not relaunch stopped item`() =
+    runBlocking {
+      val workerStarted = CompletableDeferred<Unit>()
+      val secondDispatchFetched = CompletableDeferred<Unit>()
+      val releaseSecondDispatch = CompletableDeferred<Unit>()
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          executions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.3))
+          workerStarted.complete(Unit)
+          awaitCancellation()
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "stop-race",
+          title = "Stop Race",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { workerStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        secondDispatchFetched.complete(Unit)
+        releaseSecondDispatch.await()
+      }
+
+      val secondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { secondDispatchFetched.await() }
+
+      val stopJob = launch { coordinator.stop("stop-race") }
+      delay(50)
+      releaseSecondDispatch.complete(Unit)
+      withTimeout(2_000) {
+        secondDispatch.join()
+        stopJob.join()
+      }
+      delay(30)
+
+      assertEquals(1, executions.get())
+      assertNull(queue.fetchById("stop-race"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("stop-race"))
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("stop-race").status)
+    }
+
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {
     withTimeout(2_000) {
       while (!predicate()) {
@@ -961,6 +1173,9 @@ class DownloadCoordinatorTest {
 private class StatefulFakeDownloadQueueDao : DownloadQueueDao {
   private val rows = MutableStateFlow<LinkedHashMap<String, DownloadQueueEntity>>(linkedMapOf())
 
+  @Volatile
+  var onFetchAll: (suspend () -> Unit)? = null
+
   private fun ordered(map: Map<String, DownloadQueueEntity>): List<DownloadQueueEntity> =
     map.values.sortedWith(compareBy<DownloadQueueEntity> { it.enqueuedAt }.thenBy { it.itemId })
 
@@ -968,7 +1183,11 @@ private class StatefulFakeDownloadQueueDao : DownloadQueueDao {
 
   override fun observeById(itemId: String): Flow<DownloadQueueEntity?> = rows.map { it[itemId] }
 
-  override suspend fun fetchAll(): List<DownloadQueueEntity> = ordered(rows.value)
+  override suspend fun fetchAll(): List<DownloadQueueEntity> {
+    val snapshot = ordered(rows.value)
+    onFetchAll?.invoke()
+    return snapshot
+  }
 
   override suspend fun fetchById(itemId: String): DownloadQueueEntity? = rows.value[itemId]
 
