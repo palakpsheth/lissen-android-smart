@@ -33,8 +33,8 @@ jobs:
           # the exact observed count.
           - shard: compose-ui
             ui_shard: compose
-            # 432 static tests (floor 430 allowing 2 equalizer assumeTrue
-            # checks) and 86 Compose visual audit PNGs ([0-9][0-9]_*.png:
+            # 437 static tests (floor 435 allowing 2 equalizer assumeTrue
+            # checks; incl. PlaybackNavigationAcceptanceTest) and 86 Compose visual audit PNGs ([0-9][0-9]_*.png:
             # 40 baseline + 25 series experience + 4 26_sheet_reset_chime_*
             # + 5 27_player_settings_* + 12 28..30_author_ordering_* audit PNGs):
             # Compose UI/visual, reset chime AudioTrack, SAF sink, document
@@ -47,7 +47,7 @@ jobs:
             # LocalFallbackDataSourceTest, LissenDataSourceFactoryIntegrationTest,
             # LocalFirstCacheIntegrationTest, LocalFirstRoomOutboxIntegrationTest,
             # LocalFirstPlaybackE2ETest, and HostChangeAcceptanceTest (last).
-            min_tests: "430"
+            min_tests: "435"
             min_compose_pngs: "86"
           - shard: r8-settings
             ui_shard: e2e-settings

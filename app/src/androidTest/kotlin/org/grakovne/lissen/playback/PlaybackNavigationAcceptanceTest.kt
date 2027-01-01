@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.source.MediaSource
@@ -155,8 +156,8 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
       assertEquals("the player must stay at chapter 3 instead of rewinding to 0", 3, player.currentMediaItemIndex)
     }
     assertTrue(
-      "the service must not seek the wrapped track before pausing: $discontinuities",
-      discontinuities.none { it.isSeek(from = 3, to = 0 to 0L) },
+      "the service must not seek out of chapter 3 before pausing: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 3 },
     )
     verify(timeout = 5_000) { synchronization.cancelSynchronization() }
   }
@@ -181,8 +182,8 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
       assertEquals("the player must stay at chapter 0 instead of wrapping to 3", 0, player.currentMediaItemIndex)
     }
     assertTrue(
-      "the service must not seek the wrapped track before pausing: $discontinuities",
-      discontinuities.none { it.isSeek(from = 0, to = 3 to 0L) },
+      "the service must not seek out of chapter 0 before pausing: $discontinuities",
+      discontinuities.none { it.reason == Player.DISCONTINUITY_REASON_SEEK && it.fromIndex == 0 },
     )
     verify(timeout = 5_000) { synchronization.cancelSynchronization() }
   }

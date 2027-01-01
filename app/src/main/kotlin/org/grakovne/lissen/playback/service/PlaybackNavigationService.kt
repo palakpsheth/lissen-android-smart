@@ -63,27 +63,34 @@ class PlaybackNavigationService
             }
 
             if (currentIndex != previousIndex) {
+              if (exoPlayer.currentMediaItemIndex != currentIndex) {
+                return
+              }
+              val count = exoPlayer.mediaItemCount
+              val wrappedForward = count > 2 && previousIndex == count - 1 && currentIndex == 0
+              val wrappedBackward = count > 2 && previousIndex == 0 && currentIndex == count - 1
               val direction =
-                when (
-                  currentIndex > previousIndex ||
-                    (currentIndex == 0 && previousIndex == exoPlayer.mediaItemCount - 1)
-                ) {
-                  true -> Direction.FORWARD
-                  false -> Direction.BACKWARD
+                when {
+                  wrappedForward -> Direction.FORWARD
+                  wrappedBackward -> Direction.BACKWARD
+                  currentIndex > previousIndex -> Direction.FORWARD
+                  else -> Direction.BACKWARD
                 }
 
-              val nextTrack = findAvailableTrackIndex(exoPlayer.currentMediaItemIndex, direction, exoPlayer)
+              val nextTrack = findAvailableTrackIndex(currentIndex, direction, exoPlayer)
 
               val wrapped =
-                when (direction) {
-                  Direction.FORWARD -> nextTrack != null && nextTrack < currentIndex
-                  Direction.BACKWARD -> nextTrack != null && nextTrack > currentIndex
-                }
+                wrappedForward ||
+                  wrappedBackward ||
+                  when (direction) {
+                    Direction.FORWARD -> nextTrack != null && nextTrack < currentIndex
+                    Direction.BACKWARD -> nextTrack != null && nextTrack > currentIndex
+                  }
 
               if (nextTrack == null || wrapped) {
                 exoPlayer.pause()
                 playbackSynchronizationService.cancelSynchronization()
-              } else {
+              } else if (nextTrack != currentIndex) {
                 exoPlayer.seekTo(nextTrack, 0)
               }
             }

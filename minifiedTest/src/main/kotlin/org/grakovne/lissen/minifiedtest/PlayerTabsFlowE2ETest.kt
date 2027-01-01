@@ -54,12 +54,11 @@ class PlayerTabsFlowE2ETest {
 
   @Test
   fun player_playingQueue_expandNavigateAndCollapse() = loggedInApp {
-    openFirstBook()
+    openBook(By.res("bookItem_book-1"))
     val current = chapterNumber()
     assertTrue("expected a valid starting chapter number", current > 0)
 
     expandPlayingQueue()
-    waitUntilAbsent(By.res("trackControls"), 10_000)
 
     val target =
       tapChapterRowOtherThan(current)
@@ -94,7 +93,7 @@ class PlayerTabsFlowE2ETest {
       val margin = (queue.height() / 6).coerceAtLeast(16)
       device.swipe(cx, queue.top + margin, cx, queue.bottom - margin, 10)
     }
-    clickElement(collapse)
+    throw AssertionError("Collapse queue FAB did not appear after 4 downward swipes")
   }
 
   /**

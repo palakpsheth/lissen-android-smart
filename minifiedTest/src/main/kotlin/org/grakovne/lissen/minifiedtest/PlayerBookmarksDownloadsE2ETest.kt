@@ -113,57 +113,86 @@ class PlayerBookmarksDownloadsE2ETest {
   }
 
   @Test
-  fun player_downloads_offlinePlaybackOfCachedBook() = loggedInApp {
-    // Only skip when targeting a real remote ABS server without mock control hooks.
-    assumeTrue(
-      "mock server /__download_config control endpoint is required for offline 503 verification",
-      mockControlGet("/__download_config") != null,
-    )
+  fun player_downloads_offlinePlaybackOfCachedBook() {
+    // Only skip on remote non-local ABS servers (e.g. demo.lissenapp.org) returning 404.
+    val configProbe = mockControlGet("/__download_config")
+    val isLocalHost =
+      E2E_HOST.contains("10.0.2.2") || E2E_HOST.contains("127.0.0.1") || E2E_HOST.contains("localhost")
+    if (!isLocalHost && configProbe.code == 404) {
+      assumeTrue("mock server /__download_config control endpoint is required for offline 503 verification", false)
+    }
+    assertEquals("GET /__download_config failed against $E2E_HOST: ${configProbe.code}", 200, configProbe.code)
 
-    try {
-      waitForElement(By.res("bookItem_book-1"), 60_000)
+    loggedInApp {
+      var testFailure: Throwable? = null
+      try {
+        waitForElement(By.res("bookItem_book-1"), 60_000)
 
-      // Download from Library BookActionSheet BEFORE ever opening the player so SimpleCache stays empty.
-      longClickUntil(By.res("bookItem_book-1"), By.text("Download book"))
-      clickElement(By.text("Download book"))
-      waitUntilAbsent(By.text("Download book"), 15_000)
+        // Download from Library BookActionSheet BEFORE ever opening the player so SimpleCache stays empty.
+        longClickUntil(By.res("bookItem_book-1"), By.text("Download book"))
+        clickElement(By.text("Download book"))
+        waitUntilAbsent(By.text("Download book"), 15_000)
 
-      waitForLibraryDownloadComplete("bookItem_book-1")
+        waitForLibraryDownloadComplete("bookItem_book-1")
 
-      // Fail all subsequent HTTP audio fetches for book-1 and reset the request log.
-      val failPayload = JSONObject().put("failItemIds", JSONObject().put("book-1", 503)).toString()
-      mockControlPost("/__download_config", failPayload)
-      mockControlPost("/__reset_requests")
+        // Fail all subsequent HTTP GET audio fetches for book-1 and reset the request log.
+        val failPayload = JSONObject().put("failItemIds", JSONObject().put("book-1", 503)).toString()
+        mockControlPost("/__download_config", failPayload)
+        mockControlPost("/__reset_requests")
 
-      openBook(By.res("bookItem_book-1"))
-      clickElement(By.desc("Play"))
-      waitForElement(By.desc("Pause"))
-      assertEquals("cached book must play with HTTP 503 on audio files", "PLAYING(3)", mediaSessionState())
+        openBook(By.res("bookItem_book-1"))
+        clickElement(By.desc("Play"))
+        waitForElement(By.desc("Pause"))
 
-      val posBefore = mediaSessionPositionMs()
-      val advanceDeadline = System.currentTimeMillis() + 5_000L
-      var posAfter = posBefore
-      while (posAfter <= posBefore && System.currentTimeMillis() < advanceDeadline) {
-        Thread.sleep(250)
-        posAfter = mediaSessionPositionMs()
+        val playingDeadline = System.currentTimeMillis() + 3_000L
+        var state = mediaSessionState()
+        while (state != "PLAYING(3)" && System.currentTimeMillis() < playingDeadline) {
+          Thread.sleep(200)
+          state = mediaSessionState()
+        }
+        assertEquals("cached book must play with HTTP 503 on audio files", "PLAYING(3)", state)
+
+        val posBefore = mediaSessionPositionMs()
+        assertTrue("expected readable initial playback position, got $posBefore", posBefore >= 0L)
+        val advanceDeadline = System.currentTimeMillis() + 5_000L
+        var posAfter = posBefore
+        while (posAfter <= posBefore && System.currentTimeMillis() < advanceDeadline) {
+          Thread.sleep(250)
+          posAfter = mediaSessionPositionMs()
+        }
+        assertTrue("playback position must advance from local cache (before=$posBefore, after=$posAfter)", posAfter > posBefore)
+
+        val requestsProbe = mockControlGet("/__requests")
+        assertEquals("GET /__requests failed: ${requestsProbe.code}", 200, requestsProbe.code)
+        val recorded = JSONArray(requestsProbe.body)
+        val fileRequests =
+          (0 until recorded.length())
+            .map { recorded.getJSONObject(it).optString("path") }
+            .filter { it.startsWith("/api/items/book-1/file/") }
+        assertTrue("expected zero /file/ requests while playing cached book-1, got $fileRequests", fileRequests.isEmpty())
+
+        clickElement(By.desc("Pause"))
+        clickUntil(By.text("Downloads"), By.text("Download book"))
+        val clear = waitForAnyTextInSheet("Clear downloaded chapters")
+        scrollUntilVisible(By.text(clear))
+        clickElement(By.text(clear))
+
+        clickUntil(By.text("Downloads"), By.text("Download book"))
+        waitUntilAbsent(By.text(clear))
+      } catch (t: Throwable) {
+        testFailure = t
+        throw t
+      } finally {
+        try {
+          resetMockServerOrThrow()
+        } catch (resetError: Throwable) {
+          if (testFailure != null) {
+            testFailure.addSuppressed(resetError)
+          } else {
+            throw resetError
+          }
+        }
       }
-      assertTrue("playback position must advance from local cache (before=$posBefore, after=$posAfter)", posAfter > posBefore)
-
-      val requestsJson = mockControlGet("/__requests") ?: throw AssertionError("GET /__requests returned null")
-      val recorded = JSONArray(requestsJson)
-      val fileRequests =
-        (0 until recorded.length())
-          .map { recorded.getJSONObject(it).optString("path") }
-          .filter { it.startsWith("/api/items/book-1/file/") }
-      assertTrue("expected zero /file/ requests while playing cached book-1, got $fileRequests", fileRequests.isEmpty())
-
-      clickElement(By.desc("Pause"))
-      clickUntil(By.text("Downloads"), By.text("Download book"))
-      val clear = waitForAnyTextInSheet("Clear downloaded chapters")
-      scrollUntilVisible(By.text(clear))
-      clickElement(By.text(clear))
-    } finally {
-      resetMockServerBestEffort()
     }
   }
 
@@ -195,11 +224,20 @@ class PlayerBookmarksDownloadsE2ETest {
         waitUntilAbsent(By.text("Remove download"), 10_000)
         return
       }
-      // Open the sheet only when it is not already visible, then let it update reactively.
-      if (device.findObject(By.text("Mark as completed")) == null &&
+      if (device.findObject(By.text("Retry download")) != null) {
+        throw AssertionError("$bookTag download entered error state ('Retry download' visible)")
+      }
+      // Open the sheet only when it is not already visible, and give it time to settle.
+      if (device.findObject(By.res("bookActionSheet")) == null &&
+        device.findObject(By.text("Mark as completed")) == null &&
         device.findObject(By.text("Mark as new")) == null
       ) {
         runCatching { device.findObject(By.res(bookTag))?.longClick() }
+        if (elementExists(By.text("Remove download"), 2_000)) {
+          pressBack()
+          waitUntilAbsent(By.text("Remove download"), 10_000)
+          return
+        }
       }
       Thread.sleep(500)
     }
@@ -330,15 +368,17 @@ class PlayerBookmarksDownloadsE2ETest {
     throw AssertionError("no preset button with caption '$text' found")
   }
 
-  private fun mockControlGet(path: String): String? {
+  private data class HttpResponse(
+    val code: Int,
+    val body: String,
+  )
+
+  private fun mockControlGet(path: String): HttpResponse {
     val host = E2E_HOST.trimEnd('/')
     val request = Request.Builder().url("$host$path").build()
-    return runCatching {
-      mockClient.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) return@use null
-        response.body.string()
-      }
-    }.getOrNull()
+    mockClient.newCall(request).execute().use { response ->
+      return HttpResponse(response.code, response.body.string())
+    }
   }
 
   private fun mockControlPost(
@@ -358,8 +398,18 @@ class PlayerBookmarksDownloadsE2ETest {
     }
   }
 
-  private fun resetMockServerBestEffort() {
-    runCatching { mockControlPost("/__reset") }
+  private fun resetMockServerOrThrow() {
+    var lastError: Exception? = null
+    repeat(3) { attempt ->
+      try {
+        mockControlPost("/__reset")
+        return
+      } catch (ex: Exception) {
+        lastError = ex
+        if (attempt < 2) Thread.sleep(500)
+      }
+    }
+    throw AssertionError("Failed to reset mock ABS server after 3 attempts; subsequent tests could see stale failItemIds", lastError)
   }
 
   private companion object {
