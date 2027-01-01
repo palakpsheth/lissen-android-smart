@@ -16,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.net.URI
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
@@ -59,6 +60,12 @@ class PlayerBookmarksDownloadsE2ETest {
     val outcome = waitForAnyTextInSheet("Stop downloading", "Clear downloaded chapters")
     scrollUntilVisible(By.text(outcome))
     clickElement(By.text(outcome))
+
+    // Clear downloaded chapters calls clearPlayingBook() and navigates back to Library.
+    if (outcome == "Clear downloaded chapters") {
+      waitForElement(By.res("libraryScreen"), 15_000)
+      openFirstBook()
+    }
 
     // reopened on purpose: the option must be gone from an OPEN sheet, otherwise its absence
     // would only prove the sheet closed
@@ -116,8 +123,8 @@ class PlayerBookmarksDownloadsE2ETest {
   fun player_downloads_offlinePlaybackOfCachedBook() {
     // Only skip on remote non-local ABS servers (e.g. demo.lissenapp.org) returning 404.
     val configProbe = mockControlGet("/__download_config")
-    val isLocalHost =
-      E2E_HOST.contains("10.0.2.2") || E2E_HOST.contains("127.0.0.1") || E2E_HOST.contains("localhost")
+    val hostName = runCatching { URI(E2E_HOST).host }.getOrNull()
+    val isLocalHost = hostName in setOf("10.0.2.2", "127.0.0.1", "localhost")
     if (!isLocalHost && configProbe.code == 404) {
       assumeTrue("mock server /__download_config control endpoint is required for offline 503 verification", false)
     }
@@ -154,12 +161,12 @@ class PlayerBookmarksDownloadsE2ETest {
 
         val posBefore = mediaSessionPositionMs()
         assertTrue("expected readable initial playback position, got $posBefore", posBefore >= 0L)
-        val advanceDeadline = System.currentTimeMillis() + 5_000L
-        var posAfter = posBefore
-        while (posAfter <= posBefore && System.currentTimeMillis() < advanceDeadline) {
-          Thread.sleep(250)
-          posAfter = mediaSessionPositionMs()
-        }
+        // dumpsys media_session snapshots position at state transitions (not continuously while
+        // playing), so pause after playing 2.5s to force a fresh published position.
+        Thread.sleep(2_500L)
+        clickElement(By.desc("Pause"))
+        waitForElement(By.desc("Play"))
+        val posAfter = mediaSessionPositionMs()
         assertTrue("playback position must advance from local cache (before=$posBefore, after=$posAfter)", posAfter > posBefore)
 
         val requestsProbe = mockControlGet("/__requests")
@@ -171,14 +178,16 @@ class PlayerBookmarksDownloadsE2ETest {
             .filter { it.startsWith("/api/items/book-1/file/") }
         assertTrue("expected zero /file/ requests while playing cached book-1, got $fileRequests", fileRequests.isEmpty())
 
-        clickElement(By.desc("Pause"))
         clickUntil(By.text("Downloads"), By.text("Download book"))
         val clear = waitForAnyTextInSheet("Clear downloaded chapters")
         scrollUntilVisible(By.text(clear))
         clickElement(By.text(clear))
 
-        clickUntil(By.text("Downloads"), By.text("Download book"))
-        waitUntilAbsent(By.text(clear))
+        // Clear downloaded chapters navigates back to Library; verify via BookActionSheet without
+        // reopening the player while HTTP 503 fault injection is still active.
+        waitForElement(By.res("libraryScreen"), 15_000)
+        longClickUntil(By.res("bookItem_book-1"), By.text("Download book"))
+        waitUntilAbsent(By.text("Remove download"), 10_000)
       } catch (t: Throwable) {
         testFailure = t
         throw t
@@ -227,9 +236,8 @@ class PlayerBookmarksDownloadsE2ETest {
       if (device.findObject(By.text("Retry download")) != null) {
         throw AssertionError("$bookTag download entered error state ('Retry download' visible)")
       }
-      // Open the sheet only when it is not already visible, and give it time to settle.
-      if (device.findObject(By.res("bookActionSheet")) == null &&
-        device.findObject(By.text("Mark as completed")) == null &&
+      // Open the sheet only when it is not already visible (modal windows lack testTagsAsResourceId).
+      if (device.findObject(By.text("Mark as completed")) == null &&
         device.findObject(By.text("Mark as new")) == null
       ) {
         runCatching { device.findObject(By.res(bookTag))?.longClick() }
@@ -399,13 +407,16 @@ class PlayerBookmarksDownloadsE2ETest {
   }
 
   private fun resetMockServerOrThrow() {
-    var lastError: Exception? = null
+    var lastError: Throwable? = null
     repeat(3) { attempt ->
       try {
         mockControlPost("/__reset")
         return
       } catch (ex: Exception) {
         lastError = ex
+        if (attempt < 2) Thread.sleep(500)
+      } catch (err: AssertionError) {
+        lastError = err
         if (attempt < 2) Thread.sleep(500)
       }
     }

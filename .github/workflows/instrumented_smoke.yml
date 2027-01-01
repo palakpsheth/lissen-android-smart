@@ -33,7 +33,7 @@ jobs:
           # the exact observed count.
           - shard: compose-ui
             ui_shard: compose
-            # 437 static tests (floor 435 allowing 2 equalizer assumeTrue
+            # 440 static tests (floor 435 allowing 2 equalizer assumeTrue
             # checks; incl. PlaybackNavigationAcceptanceTest) and 86 Compose visual audit PNGs ([0-9][0-9]_*.png:
             # 40 baseline + 25 series experience + 4 26_sheet_reset_chime_*
             # + 5 27_player_settings_* + 12 28..30_author_ordering_* audit PNGs):
