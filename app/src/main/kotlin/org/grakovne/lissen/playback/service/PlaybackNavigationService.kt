@@ -73,7 +73,6 @@ class PlaybackNavigationService
                 }
 
               val nextTrack = findAvailableTrackIndex(exoPlayer.currentMediaItemIndex, direction, exoPlayer)
-              nextTrack?.let { exoPlayer.seekTo(it, 0) }
 
               val wrapped =
                 when (direction) {
@@ -84,6 +83,8 @@ class PlaybackNavigationService
               if (nextTrack == null || wrapped) {
                 exoPlayer.pause()
                 playbackSynchronizationService.cancelSynchronization()
+              } else {
+                exoPlayer.seekTo(nextTrack, 0)
               }
             }
           }

@@ -364,12 +364,12 @@ if [ "$RUN_CORE" = false ]; then
 else
 reset_mock_abs
 # MarkFinishedE2ETest MUST stay last in MINIFIED_CORE_CLASSES so book-3 mutations cannot pollute earlier tests.
-MINIFIED_CORE_CLASSES="${MINIFIED_CORE_CLASSES:-org.grakovne.lissen.minifiedtest.LoginFlowE2ETest,org.grakovne.lissen.minifiedtest.LibraryFlowE2ETest,org.grakovne.lissen.minifiedtest.PlaybackFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerGapsE2ETest,org.grakovne.lissen.minifiedtest.PlayerTabsFlowE2ETest,org.grakovne.lissen.minifiedtest.SeriesExperienceE2ETest,org.grakovne.lissen.minifiedtest.MarkFinishedE2ETest}"
+MINIFIED_CORE_CLASSES="${MINIFIED_CORE_CLASSES:-org.grakovne.lissen.minifiedtest.LoginFlowE2ETest,org.grakovne.lissen.minifiedtest.LibraryFlowE2ETest,org.grakovne.lissen.minifiedtest.PlaybackFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerGapsE2ETest,org.grakovne.lissen.minifiedtest.PlayerTabsFlowE2ETest,org.grakovne.lissen.minifiedtest.PlayerBookmarksDownloadsE2ETest,org.grakovne.lissen.minifiedtest.SeriesExperienceE2ETest,org.grakovne.lissen.minifiedtest.MarkFinishedE2ETest}"
 run_instrumentation \
   "R8 Minified Login, Library & Playback E2E" \
   "org.grakovne.lissen.minifiedtest/androidx.test.runner.AndroidJUnitRunner" \
   "$RESULTS_DIR/minified_core_e2e.txt" \
-  "${UI_MIN_TESTS:-38}" \
+  "${UI_MIN_TESTS:-44}" \
   -e class "$MINIFIED_CORE_CLASSES" \
   -e e2eHost "$E2E_HOST" \
   -e e2eUsername "demo" \

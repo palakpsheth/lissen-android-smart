@@ -5,10 +5,18 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiAutomatorTestScope
 import androidx.test.uiautomator.UiObject2
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 @RunWith(AndroidJUnit4::class)
@@ -102,6 +110,100 @@ class PlayerBookmarksDownloadsE2ETest {
     tapPresetButton("0")
     pressBack()
     assertEquals("the row should be disabled again", "Disabled", subtitleUnder("Boosted volume"))
+  }
+
+  @Test
+  fun player_downloads_offlinePlaybackOfCachedBook() = loggedInApp {
+    // Only skip when targeting a real remote ABS server without mock control hooks.
+    assumeTrue(
+      "mock server /__download_config control endpoint is required for offline 503 verification",
+      mockControlGet("/__download_config") != null,
+    )
+
+    try {
+      waitForElement(By.res("bookItem_book-1"), 60_000)
+
+      // Download from Library BookActionSheet BEFORE ever opening the player so SimpleCache stays empty.
+      longClickUntil(By.res("bookItem_book-1"), By.text("Download book"))
+      clickElement(By.text("Download book"))
+      waitUntilAbsent(By.text("Download book"), 15_000)
+
+      waitForLibraryDownloadComplete("bookItem_book-1")
+
+      // Fail all subsequent HTTP audio fetches for book-1 and reset the request log.
+      val failPayload = JSONObject().put("failItemIds", JSONObject().put("book-1", 503)).toString()
+      mockControlPost("/__download_config", failPayload)
+      mockControlPost("/__reset_requests")
+
+      openBook(By.res("bookItem_book-1"))
+      clickElement(By.desc("Play"))
+      waitForElement(By.desc("Pause"))
+      assertEquals("cached book must play with HTTP 503 on audio files", "PLAYING(3)", mediaSessionState())
+
+      val posBefore = mediaSessionPositionMs()
+      val advanceDeadline = System.currentTimeMillis() + 5_000L
+      var posAfter = posBefore
+      while (posAfter <= posBefore && System.currentTimeMillis() < advanceDeadline) {
+        Thread.sleep(250)
+        posAfter = mediaSessionPositionMs()
+      }
+      assertTrue("playback position must advance from local cache (before=$posBefore, after=$posAfter)", posAfter > posBefore)
+
+      val requestsJson = mockControlGet("/__requests") ?: throw AssertionError("GET /__requests returned null")
+      val recorded = JSONArray(requestsJson)
+      val fileRequests =
+        (0 until recorded.length())
+          .map { recorded.getJSONObject(it).optString("path") }
+          .filter { it.startsWith("/api/items/book-1/file/") }
+      assertTrue("expected zero /file/ requests while playing cached book-1, got $fileRequests", fileRequests.isEmpty())
+
+      clickElement(By.desc("Pause"))
+      clickUntil(By.text("Downloads"), By.text("Download book"))
+      val clear = waitForAnyTextInSheet("Clear downloaded chapters")
+      scrollUntilVisible(By.text(clear))
+      clickElement(By.text(clear))
+    } finally {
+      resetMockServerBestEffort()
+    }
+  }
+
+  private fun UiAutomatorTestScope.longClickUntil(
+    trigger: BySelector,
+    expected: BySelector,
+    timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    settleMs: Long = 8_000L,
+  ) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (true) {
+      if (device.findObject(expected) != null) return
+      onFreshElement(trigger, timeoutMs) { it.longClick() }
+      if (elementExists(expected, settleMs)) return
+      if (System.currentTimeMillis() >= deadline) {
+        throw AssertionError("Long-clicking $trigger never brought up $expected within ${timeoutMs}ms")
+      }
+    }
+  }
+
+  private fun UiAutomatorTestScope.waitForLibraryDownloadComplete(
+    bookTag: String,
+    timeoutMs: Long = 60_000L,
+  ) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+      if (device.findObject(By.text("Remove download")) != null) {
+        pressBack()
+        waitUntilAbsent(By.text("Remove download"), 10_000)
+        return
+      }
+      // Open the sheet only when it is not already visible, then let it update reactively.
+      if (device.findObject(By.text("Mark as completed")) == null &&
+        device.findObject(By.text("Mark as new")) == null
+      ) {
+        runCatching { device.findObject(By.res(bookTag))?.longClick() }
+      }
+      Thread.sleep(500)
+    }
+    throw AssertionError("$bookTag did not show 'Remove download' within ${timeoutMs}ms")
   }
 
   /**
@@ -228,7 +330,46 @@ class PlayerBookmarksDownloadsE2ETest {
     throw AssertionError("no preset button with caption '$text' found")
   }
 
+  private fun mockControlGet(path: String): String? {
+    val host = E2E_HOST.trimEnd('/')
+    val request = Request.Builder().url("$host$path").build()
+    return runCatching {
+      mockClient.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) return@use null
+        response.body.string()
+      }
+    }.getOrNull()
+  }
+
+  private fun mockControlPost(
+    path: String,
+    jsonBody: String = "{}",
+  ) {
+    val host = E2E_HOST.trimEnd('/')
+    val request =
+      Request
+        .Builder()
+        .url("$host$path")
+        .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+        .build()
+    mockClient.newCall(request).execute().use { response ->
+      val text = response.body.string()
+      if (!response.isSuccessful) throw AssertionError("POST ${request.url} failed with ${response.code}: $text")
+    }
+  }
+
+  private fun resetMockServerBestEffort() {
+    runCatching { mockControlPost("/__reset") }
+  }
+
   private companion object {
     const val MAX_LEFTOVER_BOOKMARKS = 10
+    val JSON_MEDIA_TYPE = "application/json".toMediaType()
+    val mockClient: OkHttpClient =
+      OkHttpClient
+        .Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
   }
 }

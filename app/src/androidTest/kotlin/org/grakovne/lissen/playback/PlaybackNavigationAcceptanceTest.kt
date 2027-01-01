@@ -134,12 +134,11 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
 
   /**
    * The last chapter is the missing one, so the search wraps around the whole queue and finds
-   * chapter 0 playable. The service pauses, but only after seeking: the listener ends up paused
-   * at the very start of the book, not stopped where they were. Asserted as it behaves - whether
-   * it should rewind at all is an open product question, see docs/test-coverage-gaps.md.
+   * chapter 0 playable. The service must pause at the missing chapter without rewinding to the
+   * start of the book.
    */
   @Test
-  fun aForwardStepPastTheLastPlayableChapterPausesAtTheStartOfTheBook() {
+  fun aForwardStepPastTheLastPlayableChapterPausesWithoutRewindingToStart() {
     playable(0)
     playable(1)
     playable(2)
@@ -153,11 +152,37 @@ class PlaybackNavigationAcceptanceTest : RealPlayerTest() {
     // its own while buffering, so waiting on it would return before the service has paused.
     awaitOnMain("the service to pause playback") { !player.playWhenReady }
     onMain {
-      assertEquals("the wrap search lands on the first playable chapter", 0, player.currentMediaItemIndex)
+      assertEquals("the player must stay at chapter 3 instead of rewinding to 0", 3, player.currentMediaItemIndex)
     }
     assertTrue(
-      "the service must seek the wrapped track before pausing: $discontinuities",
-      discontinuities.any { it.isSeek(from = 3, to = 0 to 0L) },
+      "the service must not seek the wrapped track before pausing: $discontinuities",
+      discontinuities.none { it.isSeek(from = 3, to = 0 to 0L) },
+    )
+    verify(timeout = 5_000) { synchronization.cancelSynchronization() }
+  }
+
+  /**
+   * The first chapter is the missing one, so stepping backward wraps around to chapter 3.
+   * The service must pause without seeking to the end of the book.
+   */
+  @Test
+  fun aBackwardStepPastTheFirstPlayableChapterPausesWithoutWrappingToEnd() {
+    missing(0)
+    playable(1)
+    playable(2)
+    playable(3)
+
+    awaitOnMain("a backward step out of chapter 1 into the only missing one") {
+      inChapter(1, 0L..5_000L) { player.seekToPreviousMediaItem() }
+    }
+
+    awaitOnMain("the service to pause playback") { !player.playWhenReady }
+    onMain {
+      assertEquals("the player must stay at chapter 0 instead of wrapping to 3", 0, player.currentMediaItemIndex)
+    }
+    assertTrue(
+      "the service must not seek the wrapped track before pausing: $discontinuities",
+      discontinuities.none { it.isSeek(from = 0, to = 3 to 0L) },
     )
     verify(timeout = 5_000) { synchronization.cancelSynchronization() }
   }

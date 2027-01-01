@@ -38,10 +38,10 @@ E2E suite, and unit-testing them would assert the framework, not the app.
 
 | Flow | Gap |
 |---|---|
-| Playing-queue tab | `PlayingQueueComposable` has no journey: opening the queue, its collapse, and the queue's own chapter navigation. |
-| Bookmarks | Existing test only opens the sheet. No create → appears in list → seek-to → delete round trip, which is the only thing that proves bookmarks persist across the player. |
-| Volume boost slider | `VolumeBoostSlider` + `DynamicsProcessingEqualizer` settings path has no journey at all. |
-| Offline playback | Downloads tab is opened but nothing proves a downloaded chapter plays without the network — the core promise of the cache. |
+| Playing-queue tab | **Closed:** `PlayerTabsFlowE2ETest.player_playingQueue_expandNavigateAndCollapse` covers fling expand, chapter switch while expanded, FAB reveal, and collapse. |
+| Bookmarks | **Closed:** `PlayerBookmarksDownloadsE2ETest.player_bookmark_createThenDeleteRoundTrip` is now wired into `scripts/ui_emulator_check.sh` (`MINIFIED_CORE_CLASSES`). |
+| Volume boost slider | **Closed:** `PlayerBookmarksDownloadsE2ETest.settings_volumeBoost_presetRoundTrip` is now wired into `scripts/ui_emulator_check.sh` (`MINIFIED_CORE_CLASSES`). |
+| Offline playback | **Closed:** `PlayerBookmarksDownloadsE2ETest.player_downloads_offlinePlaybackOfCachedBook` downloads `book-1` from Library before opening the player (empty `SimpleCache`), blocks `/api/items/book-1/file/` with HTTP `503` via `mock_abs_server.py`, verifies `PLAYING(3)` + advancing position, and asserts zero `/api/items/book-1/file/` network requests. |
 
 ## Explicitly out of scope
 
@@ -99,11 +99,10 @@ Integration (`app/src/androidTest`):
   paused. `playWhenReady` is the signal the service actually flips — assert that for "did not
   pause" / "did pause", and await `isPlaying` separately once the seek has settled.
 
-  One behaviour is asserted as-is rather than as-specified: when the search wraps around the
-  queue, the service seeks to the wrapped chapter *and then* pauses, so the listener ends up
-  paused at the start of the book instead of where they stopped. That may well be wrong —
-  pausing without seeking is the more defensible contract — but it is what the code does, and
-  the test pins it so a change is a deliberate one.
+  Both wrap directions are now pinned: when the search wraps around the queue, the service
+  pauses and cancels synchronization *without* seeking to the wrapped chapter, leaving the
+  listener at the missing chapter index rather than rewinding to chapter 0 or jumping to the
+  end of the book.
 
 - `content/cache/persistent/LocalCacheStorageMigrationTest` — added `20→21` (the libraryId /
   seriesId indexes, verified through `EXPLAIN QUERY PLAN`), a full `20→26` chain carrying
@@ -118,9 +117,17 @@ Integration (`app/src/androidTest`):
 
 E2E (`minifiedTest`):
 
-- `PlayerBookmarksDownloadsE2ETest` — bookmark create → appears → delete round trip;
-  download-current-chapter round trip; the next-chapters stepper round trip; volume-boost
-  preset round trip asserted through the settings row subtitle.
+- `PlayerTabsFlowE2ETest` — includes `player_playingQueue_expandNavigateAndCollapse` (fling
+  expand, switch chapter while expanded, reveal and tap the collapse FAB, confirm collapsed).
+
+- `PlayerBookmarksDownloadsE2ETest` (now wired into `scripts/ui_emulator_check.sh`
+  `MINIFIED_CORE_CLASSES` before `MarkFinishedE2ETest`) — bookmark create → appears → delete
+  round trip; download-current-chapter round trip; the next-chapters stepper round trip;
+  volume-boost preset round trip asserted through the settings row subtitle; and
+  `player_downloads_offlinePlaybackOfCachedBook` (downloads `book-1` from Library before opening
+  the player so `SimpleCache` is empty, configures `mock_abs_server.py` `/__download_config` to
+  return HTTP `503` for `/api/items/book-1/file/`, verifies `PLAYING(3)` with advancing position,
+  and asserts zero `/api/items/book-1/file/` network requests in `GET /__requests`).
 
   Two traps here are worth recording for the next person. The "Current chapter" option
   dismisses the sheet as part of requesting the download, so anything observed afterwards has
@@ -129,9 +136,9 @@ E2E (`minifiedTest`):
   reopened, so the test accepts either the stop action (still running) or the clear action
   (already finished) as proof the request took effect.
 
-Not covered here (candidates for a follow-up): the playing-queue tab journey and a true
-offline-playback journey (airplane-mode playback of a cached chapter), both of which need
-device-side network control that the current E2E harness does not expose.
+Previously deferred items (playing-queue tab journey and offline playback of a cached book) are
+now covered above. Remaining follow-up: `MediaSessionConnection` deferred actions (see note
+under *Integration*).
 
 ## Verification
 

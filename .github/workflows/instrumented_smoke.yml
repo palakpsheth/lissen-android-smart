@@ -58,12 +58,12 @@ jobs:
             min_pngs: "9"
           - shard: r8-core
             ui_shard: e2e-core
-            # 38 tests: R8 login, library (incl. author published-year sorting
-            # & live direction flip), playback, series-experience &
-            # mark-finished E2E (incl. chapter timer preset/header,
-            # SeriesExperienceE2ETest, and MarkFinishedE2ETest last).
+            # 44 tests: R8 login, library (incl. author published-year sorting
+            # & live direction flip), playback, queue expand/navigate/collapse,
+            # bookmarks/downloads/offline-cached playback, volume boost,
+            # series-experience & mark-finished E2E (MarkFinishedE2ETest last).
             # Produces no screenshots; the test-count assertion is the gate.
-            min_tests: "38"
+            min_tests: "44"
             min_pngs: "0"
     runs-on: ubuntu-latest
     timeout-minutes: 120
