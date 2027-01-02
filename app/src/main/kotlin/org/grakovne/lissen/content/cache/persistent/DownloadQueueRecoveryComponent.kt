@@ -87,8 +87,7 @@ class DownloadQueueRecoveryComponent
     internal var serviceStarter: () -> Boolean = { ContentCachingService.requestStart(context) }
 
     internal suspend fun recoverQueuedDownloads() {
-      val runnable = queue.recoverOnStart(coordinator.activeItemIds())
-      coordinator.syncStatusesFromQueue()
+      val runnable = coordinator.recoverQueuedItems { excluded -> queue.recoverOnStart(excluded) }
       if (runnable.isNotEmpty() && serviceStarter()) {
         coordinator.startQueued()
       }

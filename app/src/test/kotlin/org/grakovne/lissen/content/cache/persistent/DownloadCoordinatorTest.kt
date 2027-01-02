@@ -928,6 +928,790 @@ class DownloadCoordinatorTest {
       coVerify { mediaProvider.fetchBookFromServer("book-2", LibraryType.LIBRARY, preserveLocalFileIds = true) }
     }
 
+  @Test
+  fun `dispatchQueuedItems does not leave zombie queuedIds when worker errors while a second dispatch holds a stale ACTIVE snapshot`() =
+    runBlocking {
+      val workerStarted = CompletableDeferred<Unit>()
+      val emitError = CompletableDeferred<Unit>()
+      val finishWorker = CompletableDeferred<Unit>()
+      val secondDispatchFetched = CompletableDeferred<Unit>()
+      val releaseSecondDispatch = CompletableDeferred<Unit>()
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          executions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          workerStarted.complete(Unit)
+          emitError.await()
+          emit(CacheState(CacheStatus.Error, message = "Disk I/O failure"))
+          // Deterministically widen the brief post-Error-write, pre-invokeOnCompletion window.
+          finishWorker.await()
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "book-1",
+          title = "Book 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { workerStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        secondDispatchFetched.complete(Unit)
+        releaseSecondDispatch.await()
+      }
+
+      val secondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { secondDispatchFetched.await() }
+
+      emitError.complete(Unit)
+      // Worker's terminal ERROR transition must wait on runnerMutex until secondDispatch releases it.
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("book-1")?.state)
+      releaseSecondDispatch.complete(Unit)
+      withTimeout(2_000) { secondDispatch.join() }
+      finishWorker.complete(Unit)
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("book-1")?.state == DownloadQueueState.ERROR
+      }
+      assertEquals(1, executions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("book-1"))
+      assertEquals(CacheStatus.Error, coordinator.statusOf("book-1").status)
+    }
+
+  @Test
+  fun `dispatchQueuedItems does not relaunch errored item from a stale ACTIVE snapshot`() =
+    runBlocking {
+      val errStarted = CompletableDeferred<Unit>()
+      val emitErr = CompletableDeferred<Unit>()
+      val errSecondFetched = CompletableDeferred<Unit>()
+      val releaseErrSecond = CompletableDeferred<Unit>()
+      val errExecutions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          errExecutions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          errStarted.complete(Unit)
+          emitErr.await()
+          emit(CacheState(CacheStatus.Error, message = "Disk I/O failure"))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "err-race",
+          title = "Error Race",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { errStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        errSecondFetched.complete(Unit)
+        releaseErrSecond.await()
+      }
+
+      val errSecondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { errSecondFetched.await() }
+
+      emitErr.complete(Unit)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("err-race")?.state)
+      releaseErrSecond.complete(Unit)
+      withTimeout(2_000) { errSecondDispatch.join() }
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("err-race")?.state == DownloadQueueState.ERROR
+      }
+      assertEquals(1, errExecutions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("err-race"))
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-race")?.state)
+      assertEquals(CacheStatus.Error, coordinator.statusOf("err-race").status)
+    }
+
+  @Test
+  fun `dispatchQueuedItems does not relaunch completed item from a stale ACTIVE snapshot`() =
+    runBlocking {
+      val doneStarted = CompletableDeferred<Unit>()
+      val emitDone = CompletableDeferred<Unit>()
+      val doneSecondFetched = CompletableDeferred<Unit>()
+      val releaseDoneSecond = CompletableDeferred<Unit>()
+      val doneExecutions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          doneExecutions.incrementAndGet()
+          emit(CacheState(CacheStatus.Caching, progress = 0.5))
+          doneStarted.complete(Unit)
+          emitDone.await()
+          emit(CacheState(CacheStatus.Completed, progress = 1.0))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "done-race",
+          title = "Done Race",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+        ),
+      )
+      withTimeout(2_000) { doneStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        doneSecondFetched.complete(Unit)
+        releaseDoneSecond.await()
+      }
+
+      val doneSecondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { doneSecondFetched.await() }
+
+      emitDone.complete(Unit)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("done-race")?.state)
+      releaseDoneSecond.complete(Unit)
+      withTimeout(2_000) { doneSecondDispatch.join() }
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("done-race") == null
+      }
+      assertEquals(1, doneExecutions.get())
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("done-race"))
+      assertNull(queue.fetchById("done-race"))
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("done-race").status)
+    }
+
+  @Test
+  fun `two-item retry preserves clean queuedIds when sibling errors while second dispatch holds stale ACTIVE snapshot`() =
+    runBlocking {
+      val err1Started = CompletableDeferred<Unit>()
+      val err2Started = CompletableDeferred<Unit>()
+      val releaseErrors = CompletableDeferred<Unit>()
+      val secondDispatchFetched = CompletableDeferred<Unit>()
+      val releaseSecondDispatch = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          emit(CacheState(CacheStatus.Caching, progress = 0.2))
+          if (item.id == "err-1") err1Started.complete(Unit) else err2Started.complete(Unit)
+          releaseErrors.await()
+          emit(CacheState(CacheStatus.Error, message = if (item.id == "err-1") "Disk I/O failure" else "Network timeout"))
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "err-1", title = "Error 1", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "err-2", title = "Error 2", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) {
+        err1Started.await()
+        err2Started.await()
+      }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        secondDispatchFetched.complete(Unit)
+        releaseSecondDispatch.await()
+      }
+
+      val secondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { secondDispatchFetched.await() }
+
+      releaseErrors.complete(Unit)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("err-1")?.state)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("err-2")?.state)
+      releaseSecondDispatch.complete(Unit)
+      withTimeout(2_000) { secondDispatch.join() }
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("err-1")?.state == DownloadQueueState.ERROR &&
+          queue.fetchById("err-2")?.state == DownloadQueueState.ERROR
+      }
+
+      coordinator.serviceStarter = { false }
+      coordinator.retry("err-1")
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("err-1"))
+      assertFalse(coordinator.isScheduled("err-2"))
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-1")?.state)
+      assertEquals(DownloadQueueState.ERROR, queue.fetchById("err-2")?.state)
+    }
+
+  @Test
+  fun `stop mid-cleanup protects stoppingTokens against dispatch sync pause resume and retry without poisoning subsequent enqueue`() =
+    runBlocking {
+      val workerStarted = CompletableDeferred<Unit>()
+      val cleanupEntered = CompletableDeferred<Unit>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val run = executions.incrementAndGet()
+        flow {
+          if (run == 1) {
+            emit(CacheState(CacheStatus.Caching, progress = 0.3))
+            workerStarted.complete(Unit)
+            try {
+              awaitCancellation()
+            } finally {
+              withContext(NonCancellable) {
+                cleanupEntered.complete(Unit)
+                releaseCleanup.await()
+              }
+            }
+          } else {
+            emit(CacheState(CacheStatus.Completed, progress = 1.0))
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "b1", title = "Book 1", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { workerStarted.await() }
+
+      val stopJob = launch { coordinator.stop("b1") }
+      withTimeout(2_000) { cleanupEntered.await() }
+
+      // All concurrent operations must respect stoppingTokens without deadlocking or poisoning cleanup.
+      withTimeout(2_000) {
+        coordinator.startQueued().join()
+        coordinator.syncStatusesFromQueue()
+        coordinator.pause("b1")
+        coordinator.resume("b1")
+        coordinator.retry("b1")
+      }
+      assertFalse(coordinator.isScheduled("b1"))
+      assertFalse(coordinator.hasQueuedWork())
+
+      releaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopJob.join() }
+
+      assertEquals(1, executions.get())
+      assertNull(queue.fetchById("b1"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("b1"))
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("b1").status)
+
+      // Confirm stoppingTokens was cleared so a subsequent enqueue succeeds and completes.
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "b1", title = "Book 1", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      awaitCondition { !coordinator.isTransferring() && queue.fetchById("b1") == null }
+      assertEquals(2, executions.get())
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("b1").status)
+    }
+
+  @Test
+  fun `pause mid-cleanup with concurrent resume keeps drainingJobs single-writer and ignores stale pauseGen`() =
+    runBlocking {
+      val run1Started = CompletableDeferred<Unit>()
+      val cleanupEntered = CompletableDeferred<Unit>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      val activeWriters = AtomicInteger(0)
+      val maxConcurrentWriters = AtomicInteger(0)
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val run = executions.incrementAndGet()
+        flow {
+          val writers = activeWriters.incrementAndGet()
+          maxConcurrentWriters.updateAndGet { maxOf(it, writers) }
+          try {
+            if (run == 1) {
+              emit(CacheState(CacheStatus.Caching, progress = 0.25, bytesDone = 25, bytesTotal = 100))
+              run1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  cleanupEntered.complete(Unit)
+                  releaseCleanup.await()
+                }
+              }
+            } else {
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          } finally {
+            activeWriters.decrementAndGet()
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "b1", title = "Book 1", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { run1Started.await() }
+
+      val pauseJob = launch { coordinator.pause("b1") }
+      withTimeout(2_000) { cleanupEntered.await() }
+
+      coordinator.resume("b1")
+      coordinator.startQueued().join()
+      assertEquals(1, executions.get(), "Second writer started while draining job was still cleaning up")
+
+      releaseCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+
+      awaitCondition { !coordinator.isTransferring() && queue.fetchById("b1") == null }
+      assertEquals(1, maxConcurrentWriters.get())
+      assertEquals(2, executions.get())
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("b1").status)
+    }
+
+  @Test
+  fun `stop mid-cleanup with concurrent enqueueSeries keeps re-enqueued book alive without removing its partial files`() =
+    runBlocking {
+      val run1Started = CompletableDeferred<Unit>()
+      val cleanupEntered = CompletableDeferred<Unit>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+      val activeWriters = AtomicInteger(0)
+      val maxConcurrentWriters = AtomicInteger(0)
+      val executions = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val run = executions.incrementAndGet()
+        flow {
+          val writers = activeWriters.incrementAndGet()
+          maxConcurrentWriters.updateAndGet { maxOf(it, writers) }
+          try {
+            if (run == 1) {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              run1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  cleanupEntered.complete(Unit)
+                  releaseCleanup.await()
+                }
+              }
+            } else {
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          } finally {
+            activeWriters.decrementAndGet()
+          }
+        }
+      }
+
+      coordinator.enqueueSeries(
+        seriesId = "s1",
+        seriesTitle = "Saga",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("b1" to "Book 1"),
+      )
+      withTimeout(2_000) { run1Started.await() }
+
+      val stopJob = launch { coordinator.stop("b1") }
+      withTimeout(2_000) { cleanupEntered.await() }
+
+      val added =
+        coordinator.enqueueSeries(
+          seriesId = "s1",
+          seriesTitle = "Saga",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          books = listOf("b1" to "Book 1"),
+        )
+      assertEquals(1, added.size)
+      coordinator.startQueued().join()
+      assertEquals(1, executions.get(), "Re-enqueued writer started while draining job was still cleaning up")
+
+      releaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopJob.join() }
+
+      awaitCondition { !coordinator.isTransferring() && queue.fetchById("b1") == null }
+      verify(exactly = 0) { manager.removePartialFiles("b1") }
+      assertEquals(1, maxConcurrentWriters.get())
+      assertEquals(2, executions.get())
+      assertEquals(CacheStatus.Completed, coordinator.statusOf("b1").status)
+    }
+
+  @Test
+  fun `stopSeries and stopAll preserve books enqueued concurrently mid-cleanup`() =
+    runBlocking {
+      val s1Started = CompletableDeferred<Unit>()
+      val s1CleanupEntered = CompletableDeferred<Unit>()
+      val s1ReleaseCleanup = CompletableDeferred<Unit>()
+      val s1b2Started = CompletableDeferred<Unit>()
+      val releaseAllNew = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          when (item.id) {
+            "s1-b1" -> {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              s1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  s1CleanupEntered.complete(Unit)
+                  s1ReleaseCleanup.await()
+                }
+              }
+            }
+
+            "s1-b2" -> {
+              emit(CacheState(CacheStatus.Caching, progress = 0.4))
+              s1b2Started.complete(Unit)
+              releaseAllNew.await()
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "s1-b1",
+          title = "Saga 1",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          seriesId = "s1",
+          seriesName = "Saga",
+        ),
+      )
+      withTimeout(2_000) { s1Started.await() }
+
+      val stopSeriesJob = launch { coordinator.stopSeries("s1") }
+      withTimeout(2_000) { s1CleanupEntered.await() }
+
+      coordinator.enqueueBook(
+        BookActionTarget(
+          bookId = "s1-b2",
+          title = "Saga 2",
+          libraryId = "lib-1",
+          libraryType = LibraryType.LIBRARY,
+          seriesId = "s1",
+          seriesName = "Saga",
+        ),
+      )
+      withTimeout(2_000) { s1b2Started.await() }
+
+      s1ReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopSeriesJob.join() }
+
+      assertNull(queue.fetchById("s1-b1"))
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("s1-b1").status)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("s1-b2")?.state)
+      assertEquals(CacheStatus.Caching, coordinator.statusOf("s1-b2").status)
+
+      val allStarted = CompletableDeferred<Unit>()
+      val allCleanupEntered = CompletableDeferred<Unit>()
+      val allReleaseCleanup = CompletableDeferred<Unit>()
+      val allNewStarted = CompletableDeferred<Unit>()
+      val allNewRelease = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          when (item.id) {
+            "all-b1" -> {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              allStarted.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  allCleanupEntered.complete(Unit)
+                  allReleaseCleanup.await()
+                }
+              }
+            }
+
+            "all-b2" -> {
+              emit(CacheState(CacheStatus.Caching, progress = 0.5))
+              allNewStarted.complete(Unit)
+              allNewRelease.await()
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          }
+        }
+      }
+
+      releaseAllNew.complete(Unit)
+      awaitCondition { queue.fetchById("s1-b2") == null }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "all-b1", title = "All 1", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { allStarted.await() }
+
+      val stopAllJob = launch { coordinator.stopAll() }
+      withTimeout(2_000) { allCleanupEntered.await() }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "all-b2", title = "All 2", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { allNewStarted.await() }
+
+      allReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopAllJob.join() }
+
+      assertNull(queue.fetchById("all-b1"))
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("all-b1").status)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("all-b2")?.state)
+      assertEquals(CacheStatus.Caching, coordinator.statusOf("all-b2").status)
+
+      allNewRelease.complete(Unit)
+      awaitCondition { !coordinator.isTransferring() && queue.fetchById("all-b2") == null }
+    }
+
+  @Test
+  fun `pauseSeries and pauseAll do not overwrite concurrently resumed book back to PAUSED`() =
+    runBlocking {
+      suspend fun verifyBatchPausePreservesResume(
+        itemId: String,
+        invokeBatchPause: suspend () -> Unit,
+      ) {
+        val run1Started = CompletableDeferred<Unit>()
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>()
+        val run2Started = CompletableDeferred<Unit>()
+        val releaseRun2 = CompletableDeferred<Unit>()
+        val executions = AtomicInteger(0)
+
+        every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+          val run = executions.incrementAndGet()
+          flow {
+            if (run == 1) {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              run1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  cleanupEntered.complete(Unit)
+                  releaseCleanup.await()
+                }
+              }
+            } else {
+              emit(CacheState(CacheStatus.Caching, progress = 0.6))
+              run2Started.complete(Unit)
+              releaseRun2.await()
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          }
+        }
+
+        coordinator.enqueueBook(
+          BookActionTarget(
+            bookId = itemId,
+            title = "Book $itemId",
+            libraryId = "lib-1",
+            libraryType = LibraryType.LIBRARY,
+            seriesId = "ps1",
+            seriesName = "PauseSaga",
+          ),
+        )
+        withTimeout(2_000) { run1Started.await() }
+
+        val pauseJob = launch { invokeBatchPause() }
+        withTimeout(2_000) { cleanupEntered.await() }
+
+        coordinator.resume(itemId)
+        releaseCleanup.complete(Unit)
+        withTimeout(2_000) {
+          pauseJob.join()
+          run2Started.await()
+        }
+
+        assertEquals(CacheStatus.Caching, coordinator.statusOf(itemId).status)
+        assertTrue(queue.fetchById(itemId)?.state != DownloadQueueState.PAUSED)
+
+        releaseRun2.complete(Unit)
+        awaitCondition { !coordinator.isTransferring() && queue.fetchById(itemId) == null }
+      }
+
+      verifyBatchPausePreservesResume("ps-b1") { coordinator.pauseSeries("ps1") }
+      verifyBatchPausePreservesResume("pa-b1") { coordinator.pauseAll() }
+    }
+
+  @Test
+  fun `cancelled stop still completes NonCancellable teardown and removes queue row`() =
+    runBlocking {
+      val workerStarted = CompletableDeferred<Unit>()
+      val cleanupEntered = CompletableDeferred<Unit>()
+      val releaseCleanup = CompletableDeferred<Unit>()
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          emit(CacheState(CacheStatus.Caching, progress = 0.3))
+          workerStarted.complete(Unit)
+          try {
+            awaitCancellation()
+          } finally {
+            withContext(NonCancellable) {
+              cleanupEntered.complete(Unit)
+              releaseCleanup.await()
+            }
+          }
+        }
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "cancel-stop", title = "Cancel Stop", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { workerStarted.await() }
+
+      val stopJob = launch { coordinator.stop("cancel-stop") }
+      withTimeout(2_000) { cleanupEntered.await() }
+
+      stopJob.cancel()
+      releaseCleanup.complete(Unit)
+      withTimeout(2_000) { stopJob.join() }
+
+      verify(exactly = 1) { manager.removePartialFiles("cancel-stop") }
+      assertNull(queue.fetchById("cancel-stop"))
+      assertFalse(coordinator.hasQueuedWork())
+      assertEquals(CacheStatus.Idle, coordinator.statusOf("cancel-stop").status)
+    }
+
+  @Test
+  fun `dispatchQueuedItems respects TIMEOUT stoppingReason and fetchBookWithRetry terminal error serializes under runnerMutex`() =
+    runBlocking {
+      val executions = AtomicInteger(0)
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        flow {
+          executions.incrementAndGet()
+          emit(CacheState(CacheStatus.Completed, progress = 1.0))
+        }
+      }
+
+      coordinator.handleServiceTimeout().join()
+      assertEquals(DownloadStoppingReason.TIMEOUT, coordinator.stoppingReason)
+      queue.enqueueBook(
+        itemId = "timeout-book",
+        title = "Timeout Book",
+        option = AllItemsDownloadOption,
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+      )
+      coordinator.startQueued().join()
+      assertEquals(DownloadStoppingReason.TIMEOUT, coordinator.stoppingReason)
+      assertEquals(0, executions.get())
+
+      coordinator.clear()
+
+      val fetchStarted = CompletableDeferred<Unit>()
+      val releaseFetch = CompletableDeferred<Unit>()
+      val secondDispatchFetched = CompletableDeferred<Unit>()
+      val releaseSecondDispatch = CompletableDeferred<Unit>()
+
+      coEvery { mediaProvider.fetchBookFromServer("fetch-err", any(), any()) } coAnswers {
+        fetchStarted.complete(Unit)
+        releaseFetch.await()
+        OperationResult.Error(OperationError.NotFoundError)
+      }
+
+      coordinator.enqueueBook(
+        BookActionTarget(bookId = "fetch-err", title = "Fetch Error", libraryId = "lib-1", libraryType = LibraryType.LIBRARY),
+      )
+      withTimeout(2_000) { fetchStarted.await() }
+
+      fakeDao.onFetchAll = {
+        fakeDao.onFetchAll = null
+        secondDispatchFetched.complete(Unit)
+        releaseSecondDispatch.await()
+      }
+
+      val secondDispatch = coordinator.startQueued()
+      withTimeout(2_000) { secondDispatchFetched.await() }
+
+      releaseFetch.complete(Unit)
+      assertEquals(DownloadQueueState.ACTIVE, queue.fetchById("fetch-err")?.state)
+      releaseSecondDispatch.complete(Unit)
+      withTimeout(2_000) { secondDispatch.join() }
+
+      awaitCondition {
+        !coordinator.isTransferring() &&
+          queue.fetchById("fetch-err")?.state == DownloadQueueState.ERROR
+      }
+      assertFalse(coordinator.hasQueuedWork())
+      assertFalse(coordinator.isScheduled("fetch-err"))
+      assertEquals(CacheStatus.Error, coordinator.statusOf("fetch-err").status)
+    }
+
+  @Test
+  fun `dispatchQueuedItems holds back sequential sibling while resumed first book is still draining`() =
+    runBlocking {
+      val b1Run1Started = CompletableDeferred<Unit>()
+      val b1CleanupEntered = CompletableDeferred<Unit>()
+      val b1ReleaseCleanup = CompletableDeferred<Unit>()
+      val executionOrder = CopyOnWriteArrayList<String>()
+      val b1Runs = AtomicInteger(0)
+
+      every { manager.cacheMediaItem(any(), any(), any(), any(), any(), any()) } answers {
+        val item = firstArg<DetailedItem>()
+        flow {
+          if (item.id == "seq-1") {
+            val run = b1Runs.incrementAndGet()
+            if (run == 1) {
+              emit(CacheState(CacheStatus.Caching, progress = 0.2))
+              b1Run1Started.complete(Unit)
+              try {
+                awaitCancellation()
+              } finally {
+                withContext(NonCancellable) {
+                  b1CleanupEntered.complete(Unit)
+                  b1ReleaseCleanup.await()
+                }
+              }
+            } else {
+              executionOrder += "seq-1"
+              emit(CacheState(CacheStatus.Completed, progress = 1.0))
+            }
+          } else {
+            executionOrder += item.id
+            emit(CacheState(CacheStatus.Completed, progress = 1.0))
+          }
+        }
+      }
+
+      coordinator.enqueueSeries(
+        seriesId = "seq-drain",
+        seriesTitle = "Seq Drain",
+        libraryId = "lib-1",
+        libraryType = LibraryType.LIBRARY,
+        books = listOf("seq-1" to "Book 1", "seq-2" to "Book 2"),
+      )
+      withTimeout(2_000) { b1Run1Started.await() }
+
+      val pauseJob = launch { coordinator.pause("seq-1") }
+      withTimeout(2_000) { b1CleanupEntered.await() }
+
+      coordinator.resume("seq-1")
+      coordinator.startQueued().join()
+      assertEquals(emptyList<String>(), executionOrder, "seq-2 started while sequential seq-1 was still draining")
+
+      b1ReleaseCleanup.complete(Unit)
+      withTimeout(2_000) { pauseJob.join() }
+
+      awaitCondition { !coordinator.isTransferring() && queue.fetchAll().isEmpty() }
+      assertEquals(listOf("seq-1", "seq-2"), executionOrder)
+    }
+
   private suspend fun awaitCondition(predicate: suspend () -> Boolean) {
     withTimeout(2_000) {
       while (!predicate()) {
@@ -961,6 +1745,9 @@ class DownloadCoordinatorTest {
 private class StatefulFakeDownloadQueueDao : DownloadQueueDao {
   private val rows = MutableStateFlow<LinkedHashMap<String, DownloadQueueEntity>>(linkedMapOf())
 
+  @Volatile
+  var onFetchAll: (suspend () -> Unit)? = null
+
   private fun ordered(map: Map<String, DownloadQueueEntity>): List<DownloadQueueEntity> =
     map.values.sortedWith(compareBy<DownloadQueueEntity> { it.enqueuedAt }.thenBy { it.itemId })
 
@@ -968,7 +1755,11 @@ private class StatefulFakeDownloadQueueDao : DownloadQueueDao {
 
   override fun observeById(itemId: String): Flow<DownloadQueueEntity?> = rows.map { it[itemId] }
 
-  override suspend fun fetchAll(): List<DownloadQueueEntity> = ordered(rows.value)
+  override suspend fun fetchAll(): List<DownloadQueueEntity> {
+    val snapshot = ordered(rows.value)
+    onFetchAll?.invoke()
+    return snapshot
+  }
 
   override suspend fun fetchById(itemId: String): DownloadQueueEntity? = rows.value[itemId]
 
